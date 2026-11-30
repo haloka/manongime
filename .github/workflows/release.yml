@@ -288,6 +288,12 @@ jobs:
           tag_name: ${{ needs.build-binaries.outputs.release_tag }}
           prerelease: ${{ inputs.prerelease == true }}
           generate_release_notes: true
+          body: |
+            Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+            - **Website**: https://ime.socie.link
+            - **Privacy**: [PRIVACY.md](https://github.com/haloka/manongime/blob/main/PRIVACY.md) (100% offline, zero telemetry)
+            - **Code Signing Policy**: [CODE_SIGNING_POLICY.md](https://github.com/haloka/manongime/blob/main/CODE_SIGNING_POLICY.md)
           files: |
             ${{ runner.temp }}\release-out\*.exe
             ${{ runner.temp }}\release-out\SHA256SUMS.txt

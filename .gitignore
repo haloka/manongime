@@ -1,9 +1,10 @@
 # Repository-local tooling and editor state
 /.agents/
+/.claude/
 /.codex/
+/.cursor/
 /.idea/
 /.vscode/
-/.claude/settings.local.json
 .DS_Store
 Thumbs.db
 

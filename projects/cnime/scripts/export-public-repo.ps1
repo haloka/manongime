@@ -35,6 +35,10 @@ $excludedExact = @(
 )
 
 $excludedPrefixes = @(
+    '.claude/',
+    '.agents/',
+    '.codex/',
+    '.cursor/',
     'docs/',
     'projects/cnime/docs/',
     'projects/cnime/experiments/',

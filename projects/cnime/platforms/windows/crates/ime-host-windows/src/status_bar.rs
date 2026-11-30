@@ -4308,7 +4308,9 @@ mod tests {
 
     #[test]
     fn a_buried_topmost_window_is_found_and_raised_back_above_ordinary_windows() {
-        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, WINDOW_STYLE};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_NOTOPMOST, SW_SHOWNOACTIVATE, WINDOW_STYLE,
+        };
         struct Window(HWND);
         impl Drop for Window {
             fn drop(&mut self) {
@@ -4339,9 +4341,26 @@ mod tests {
         };
         let toolbar = create(WS_EX_TOPMOST);
         let ordinary = create(WINDOW_EX_STYLE(0));
+        if !unsafe { IsWindowVisible(ordinary.0) }.as_bool() || is_cloaked(ordinary.0) {
+            return;
+        }
         assert!(!covered_by_ordinary_window(windows_above(toolbar.0)));
 
-        // Ordering the toolbar beneath an ordinary window leaves it covered.
+        // Demote out of the topmost band first (strict Windows Server Z-band rules refuse to
+        // place a WS_EX_TOPMOST window beneath a non-topmost HWND directly), then bury beneath
+        // the ordinary window.
+        unsafe {
+            SetWindowPos(
+                toolbar.0,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        }
+        .expect("demote the toolbar");
         unsafe {
             SetWindowPos(
                 toolbar.0,

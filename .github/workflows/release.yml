@@ -33,7 +33,7 @@ jobs:
       release_tag: ${{ steps.mode.outputs.release_tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Determine release and signing mode
         id: mode
@@ -100,14 +100,14 @@ jobs:
 
       - name: Upload unsigned first-party binaries (Round 1)
         id: upload-binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-binaries
           path: ${{ runner.temp }}\unsigned-binaries\*
           if-no-files-found: error
 
       - name: Upload lexicon inspector tool (for Setup.exe --verify)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: lexicon-tool
           path: projects\cnime\target\static-crt\release\cnime-lexicon.exe
@@ -131,7 +131,7 @@ jobs:
           output-artifact-directory: ${{ runner.temp }}\signed-binaries
 
       - name: Upload signed first-party binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: signed-binaries
           path: ${{ runner.temp }}\signed-binaries\*
@@ -148,24 +148,24 @@ jobs:
       installer_name: ${{ steps.pack.outputs.installer_name }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Download signed first-party binaries
         if: needs.build-binaries.outputs.signing_enabled == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: signed-binaries
           path: ${{ runner.temp }}\binaries
 
       - name: Download unsigned first-party binaries (pre-SignPath build)
         if: needs.build-binaries.outputs.signing_enabled != 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: unsigned-binaries
           path: ${{ runner.temp }}\binaries
 
       - name: Download lexicon inspector tool
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: lexicon-tool
           path: ${{ runner.temp }}\tools
@@ -211,7 +211,7 @@ jobs:
           "installer_name=$($installerFile.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Upload unsigned installer (Round 2)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unsigned-installer
           path: ${{ runner.temp }}\unsigned-installer\MaNongIme-Setup.exe
@@ -235,7 +235,7 @@ jobs:
           output-artifact-directory: ${{ runner.temp }}\signed-installer
 
       - name: Upload signed installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: signed-installer
           path: ${{ runner.temp }}\signed-installer\MaNongIme-Setup.exe
@@ -251,14 +251,14 @@ jobs:
     steps:
       - name: Download signed installer
         if: needs.build-binaries.outputs.signing_enabled == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: signed-installer
           path: ${{ runner.temp }}\release-in
 
       - name: Download unsigned installer (pre-SignPath build)
         if: needs.build-binaries.outputs.signing_enabled != 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: unsigned-installer
           path: ${{ runner.temp }}\release-in

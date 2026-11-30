@@ -95,7 +95,7 @@ pub fn lock_server() {
 
 pub fn unlock_server() -> bool {
     let updated = SERVER_LOCKS
-        .fetch_update(Ordering::Release, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Release, Ordering::Relaxed, |value| {
             value.checked_sub(1)
         })
         .is_ok();
@@ -188,7 +188,7 @@ fn increment(counter: &AtomicU32) {
 
 fn decrement(counter: &AtomicU32) {
     let updated = counter
-        .fetch_update(Ordering::Release, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Release, Ordering::Relaxed, |value| {
             value.checked_sub(1)
         })
         .is_ok();

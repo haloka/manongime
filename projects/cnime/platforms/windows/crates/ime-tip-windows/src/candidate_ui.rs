@@ -52,6 +52,7 @@ struct CandidateUiShared {
     context_epoch: ContextEpoch,
     snapshot: RefCell<Option<CandidateSnapshot>>,
     preedit: RefCell<String>,
+    input_bytes: Cell<usize>,
     skin: CandidateSkin,
     updated_flags: Cell<u32>,
     window: RefCell<Option<CandidateWindow>>,
@@ -71,12 +72,13 @@ impl CandidateUiShared {
     }
 
     fn with_skin(snapshot: CandidateSnapshot, skin: CandidateSkin) -> Self {
-        Self::with_skin_and_preedit(snapshot, String::new(), skin)
+        Self::with_skin_and_preedit(snapshot, String::new(), 0, skin)
     }
 
     fn with_skin_and_preedit(
         snapshot: CandidateSnapshot,
         preedit: String,
+        input_bytes: usize,
         skin: CandidateSkin,
     ) -> Self {
         let context_id = snapshot.context_id();
@@ -86,6 +88,7 @@ impl CandidateUiShared {
             context_epoch,
             snapshot: RefCell::new(Some(snapshot)),
             preedit: RefCell::new(preedit),
+            input_bytes: Cell::new(input_bytes),
             skin,
             updated_flags: Cell::new(ALL_UPDATED_FLAGS),
             window: RefCell::new(None),
@@ -108,6 +111,7 @@ impl CandidateUiShared {
             context_epoch,
             snapshot: RefCell::new(None),
             preedit: RefCell::new(preedit),
+            input_bytes: Cell::new(0),
             skin,
             updated_flags: Cell::new(ALL_UPDATED_FLAGS),
             window: RefCell::new(None),
@@ -126,10 +130,15 @@ impl CandidateUiShared {
     #[cfg(test)]
     fn replace_snapshot(&self, snapshot: CandidateSnapshot) -> bool {
         let preedit = self.preedit.borrow().clone();
-        self.replace_snapshot_with_preedit(snapshot, preedit)
+        self.replace_snapshot_with_preedit(snapshot, preedit, self.input_bytes.get())
     }
 
-    fn replace_snapshot_with_preedit(&self, snapshot: CandidateSnapshot, preedit: String) -> bool {
+    fn replace_snapshot_with_preedit(
+        &self,
+        snapshot: CandidateSnapshot,
+        preedit: String,
+        input_bytes: usize,
+    ) -> bool {
         let mut current = self.snapshot.borrow_mut();
         let comparison_only = current.as_ref().is_some_and(|current| {
             current.context_id() == snapshot.context_id()
@@ -144,6 +153,7 @@ impl CandidateUiShared {
                 && (current.context_preview() != snapshot.context_preview()
                     || current.rerank_preview() != snapshot.rerank_preview())
                 && preedit == *self.preedit.borrow()
+                && input_bytes == self.input_bytes.get()
         });
         if snapshot.context_id() != self.context_id
             || snapshot.context_epoch() != self.context_epoch
@@ -161,13 +171,14 @@ impl CandidateUiShared {
         *current = Some(snapshot);
         drop(current);
         *self.preedit.borrow_mut() = preedit.clone();
+        self.input_bytes.set(input_bytes);
         if starts_new_generation {
             self.terminal_commanded.set(false);
             self.command.borrow_mut().take();
         }
         self.updated_flags.set(ALL_UPDATED_FLAGS);
         if let Some(window) = self.window.borrow_mut().as_mut() {
-            window.update(&window_snapshot, preedit);
+            window.update(&window_snapshot, preedit, input_bytes);
         }
         true
     }
@@ -210,6 +221,7 @@ impl CandidateUiShared {
         let mut window = match CandidateWindow::create(
             &snapshot,
             preedit,
+            self.input_bytes.get(),
             self.skin.clone(),
             owner,
             host_window,
@@ -347,6 +359,7 @@ impl CandidateUiLifecycle {
         document_mgr: ITfDocumentMgr,
         snapshot: CandidateSnapshot,
         preedit: String,
+        input_bytes: usize,
         owner: ComObject<TextService>,
         host_window: Option<HWND>,
     ) -> Result<Self> {
@@ -356,6 +369,7 @@ impl CandidateUiLifecycle {
             Some(document_mgr),
             snapshot,
             preedit,
+            input_bytes,
             owner,
             host_window,
         )
@@ -387,12 +401,14 @@ impl CandidateUiLifecycle {
         document_mgr: Option<ITfDocumentMgr>,
         snapshot: CandidateSnapshot,
         preedit: String,
+        input_bytes: usize,
         owner: ComObject<TextService>,
         host_window: Option<HWND>,
     ) -> Result<Self> {
         let shared = Rc::new(CandidateUiShared::with_skin_and_preedit(
             snapshot,
             preedit,
+            input_bytes,
             CandidateSkin::load_current().unwrap_or_else(|_| CandidateSkin::default()),
         ));
         Self::begin_shared(manager, document_mgr, shared, owner, host_window)
@@ -478,15 +494,19 @@ impl CandidateUiLifecycle {
     #[cfg(test)]
     pub fn update(&self, snapshot: CandidateSnapshot) -> Result<bool> {
         let preedit = self.shared.preedit.borrow().clone();
-        self.update_with_preedit(snapshot, preedit)
+        self.update_with_preedit(snapshot, preedit, self.shared.input_bytes.get())
     }
 
     pub fn update_with_preedit(
         &self,
         snapshot: CandidateSnapshot,
         preedit: String,
+        input_bytes: usize,
     ) -> Result<bool> {
-        if !self.shared.replace_snapshot_with_preedit(snapshot, preedit) {
+        if !self
+            .shared
+            .replace_snapshot_with_preedit(snapshot, preedit, input_bytes)
+        {
             return Ok(false);
         }
         if self.service_draws && self.shared.window.borrow().is_none() {
@@ -1239,6 +1259,7 @@ mod tests {
             None,
             snapshot(),
             "nihao".to_owned(),
+            "nihao".len(),
             owner,
             None,
         )?;
@@ -1306,7 +1327,7 @@ mod tests {
         assert_eq!(crate::counter::counts().candidate_windows, 0);
 
         assert!(lifecycle.matches(&snapshot()));
-        assert!(lifecycle.update_with_preedit(snapshot(), "nihao".to_owned())?);
+        assert!(lifecycle.update_with_preedit(snapshot(), "nihao".to_owned(), "nihao".len())?);
         assert_eq!(manager_object.get().begin_count.get(), 1);
         assert_eq!(manager_object.get().update_count.get(), 1);
         // SAFETY: UpdateUIElement kept the same live logical UIElement identity.
@@ -1342,6 +1363,7 @@ mod tests {
             None,
             snapshot_at(3, 4),
             "nih".to_owned(),
+            "nih".len(),
             owner,
             None,
         )?;
@@ -1372,6 +1394,7 @@ mod tests {
                 None,
                 snapshot(),
                 String::new(),
+                0,
                 owner,
                 None
             )
@@ -1393,6 +1416,7 @@ mod tests {
             None,
             snapshot(),
             String::new(),
+            0,
             owner,
             None,
         )?;
@@ -1422,6 +1446,7 @@ mod tests {
                 None,
                 snapshot(),
                 String::new(),
+                0,
                 owner,
                 None,
             )?;

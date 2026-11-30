@@ -1778,7 +1778,7 @@ impl TextService {
         if let Some(mut lifecycle) = existing {
             if lifecycle.matches(&display_snapshot) {
                 if lifecycle
-                    .update_with_preedit(display_snapshot.clone(), preedit.clone())
+                    .update_with_preedit(display_snapshot.clone(), preedit.clone(), input_bytes)
                     .is_ok()
                     && self.candidate_snapshot_is_current(&snapshot)
                     && let Ok(mut state) = self.state.try_borrow_mut()
@@ -1806,6 +1806,7 @@ impl TextService {
             document_mgr,
             display_snapshot,
             preedit,
+            input_bytes,
             owner,
             host_window,
         ) else {

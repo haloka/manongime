@@ -168,16 +168,16 @@ fn capture_screen(rect: RECT, output: &std::path::Path) -> Result<()> {
     }
 }
 
-fn snapshot(rows: &[(&str, Option<&str>)], consumed: usize) -> CandidateSnapshot {
+fn snapshot(rows: &[(&str, usize, Option<&str>)]) -> CandidateSnapshot {
     let entries = rows
         .iter()
         .enumerate()
-        .map(|(index, (text, annotation))| {
+        .map(|(index, (text, consumed, annotation))| {
             CandidateEntry::new(
                 CandidateId(index as u64 + 1),
                 *text,
                 None,
-                consumed,
+                *consumed,
                 CandidateSource::Fixture,
                 1.0,
                 annotation.map(str::to_owned),
@@ -229,19 +229,19 @@ fn candidate_window_gallery() -> Result<()> {
     std::fs::create_dir_all(&directory).map_err(|_| Error::from_thread())?;
     let dark = rgb_ref(0x1E, 0x1E, 0x1E);
     let light = rgb_ref(0xFF, 0xFF, 0xFF);
-    let rows: [(&str, Option<&str>); 5] = [
-        ("你好", Some("精确 #1 w2.31e5")),
-        ("你号", Some("精确 #2 w4.12e3")),
-        ("拟好", Some("组合 #3 w1.07e3")),
-        ("你", Some("单字 2/5 #4 w9.80e4")),
-        ("泥", Some("单字 2/5 #5 w2.20e4")),
+    let rows: [(&str, usize, Option<&str>); 5] = [
+        ("你好", 5, Some("精确 #1 w2.31e5")),
+        ("你号", 5, Some("精确 #2 w4.12e3")),
+        ("拟好", 5, Some("组合 #3 w1.07e3")),
+        ("你", 2, Some("单字 2/5 #4 w9.80e4")),
+        ("泥", 2, Some("单字 2/5 #5 w2.20e4")),
     ];
-    let long_rows: [(&str, Option<&str>); 5] = [
-        ("当码农想要个输入法", None),
-        ("当码农想要个", None),
-        ("当码农", None),
-        ("当", None),
-        ("党", None),
+    let long_rows: [(&str, usize, Option<&str>); 5] = [
+        ("当码农想要个输入法", 27, None),
+        ("当码农想要个", 18, None),
+        ("当码农", 10, None),
+        ("当", 4, None),
+        ("党", 4, None),
     ];
     let variants = [
         (
@@ -333,8 +333,15 @@ fn candidate_window_gallery() -> Result<()> {
     for (name, skin, backdrop_color, rows, preedit) in variants {
         let backdrop = Backdrop::show(backdrop_color)?;
         let owner = ComObject::new(TextService::new());
-        let snapshot = snapshot(rows, preedit.len());
-        let mut window = CandidateWindow::create(&snapshot, preedit.to_owned(), skin, owner, None)?;
+        let snapshot = snapshot(rows);
+        let mut window = CandidateWindow::create(
+            &snapshot,
+            preedit.to_owned(),
+            preedit.len(),
+            skin,
+            owner,
+            None,
+        )?;
         window.position(
             RECT {
                 left: BACKDROP.left + 48,
@@ -382,19 +389,19 @@ fn candidate_window_offscreen_gallery() -> Result<()> {
         std::env::var("CNIME_GALLERY_DIR").expect("CNIME_GALLERY_DIR output directory"),
     );
     std::fs::create_dir_all(&directory).map_err(|_| Error::from_thread())?;
-    let rows: [(&str, Option<&str>); 5] = [
-        ("你好", Some("精确 #1 w2.31e5")),
-        ("你号", Some("精确 #2 w4.12e3")),
-        ("拟好", Some("组合 #3 w1.07e3")),
-        ("你", Some("单字 2/5 #4 w9.80e4")),
-        ("泥", Some("单字 2/5 #5 w2.20e4")),
+    let rows: [(&str, usize, Option<&str>); 5] = [
+        ("你好", 5, Some("精确 #1 w2.31e5")),
+        ("你号", 5, Some("精确 #2 w4.12e3")),
+        ("拟好", 5, Some("组合 #3 w1.07e3")),
+        ("你", 2, Some("单字 2/5 #4 w9.80e4")),
+        ("泥", 2, Some("单字 2/5 #5 w2.20e4")),
     ];
-    let long_rows: [(&str, Option<&str>); 5] = [
-        ("当码农想要个输入法", None),
-        ("当码农想要个", None),
-        ("当码农", None),
-        ("当", None),
-        ("党", None),
+    let long_rows: [(&str, usize, Option<&str>); 5] = [
+        ("当码农想要个输入法", 27, None),
+        ("当码农想要个", 18, None),
+        ("当码农", 10, None),
+        ("当", 4, None),
+        ("党", 4, None),
     ];
     let variants = [
         (
@@ -510,9 +517,10 @@ fn candidate_window_offscreen_gallery() -> Result<()> {
         let paint_rows: Vec<PaintRow> = rows
             .iter()
             .enumerate()
-            .map(|(index, (text, annotation))| PaintRow {
+            .map(|(index, (text, consumed, annotation))| PaintRow {
                 number: index + 1,
                 text: (*text).to_owned(),
+                partial: *consumed < preedit.len(),
                 annotation: annotation.map(str::to_owned),
             })
             .collect();

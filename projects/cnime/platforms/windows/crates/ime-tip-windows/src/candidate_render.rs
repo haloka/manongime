@@ -32,12 +32,15 @@ const INDEX_RIGHT: f32 = 30.0;
 const INDEX_LEFT: f32 = 8.0;
 const PILL_VERTICAL_INSET: f32 = 2.0;
 const INDEX_FAMILY: &str = "Segoe UI";
+/// Muted suffix shown after candidates that leave unconverted pinyin open.
+pub(crate) const PARTIAL_SUFFIX: &str = "..";
 
 /// One visible candidate row, already formatted for presentation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PaintRow {
     pub(crate) number: usize,
     pub(crate) text: String,
+    pub(crate) partial: bool,
     pub(crate) annotation: Option<String>,
 }
 
@@ -45,7 +48,11 @@ impl PaintRow {
     /// The row as one numbered string, the form the window tests compare.
     #[cfg(test)]
     pub(crate) fn label(&self) -> String {
-        format!("{}. {}", self.number, self.text)
+        if self.partial {
+            format!("{}. {}{PARTIAL_SUFFIX}", self.number, self.text)
+        } else {
+            format!("{}. {}", self.number, self.text)
+        }
     }
 }
 
@@ -823,6 +830,8 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             },
             DRAW_TEXT_FORMAT(DT_RIGHT.0 | DT_TOP.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0),
         );
+        let text_top = baseline - face.ascent;
+        let text_bottom = text_top + face.height;
         canvas.text(
             face,
             if selected {
@@ -833,12 +842,38 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             &row.text,
             RECT {
                 left: text_left,
-                top: baseline - face.ascent,
+                top: text_top,
                 right: candidate_right,
-                bottom: baseline - face.ascent + face.height,
+                bottom: text_bottom,
             },
             ROW_TEXT,
         );
+        if row.partial {
+            let text_width = canvas.text_width(face, &row.text);
+            let suffix_gap = (px(1.0) as i32).max(1);
+            let suffix_left = text_left
+                .saturating_add(text_width)
+                .saturating_add(suffix_gap);
+            let suffix_width = canvas.text_width(face, PARTIAL_SUFFIX);
+            if suffix_left.saturating_add(suffix_width) <= candidate_right {
+                canvas.text(
+                    face,
+                    if selected {
+                        palette.selected_index
+                    } else {
+                        palette.muted
+                    },
+                    PARTIAL_SUFFIX,
+                    RECT {
+                        left: suffix_left,
+                        top: text_top,
+                        right: candidate_right,
+                        bottom: text_bottom,
+                    },
+                    DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_TOP.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0),
+                );
+            }
+        }
         if let Some(annotation) = row.annotation.as_deref().filter(|_| skin.show_annotations) {
             let color = if selected {
                 palette.selected_index
@@ -1004,8 +1039,115 @@ mod tests {
         let row = PaintRow {
             number: 3,
             text: "拟好".into(),
+            partial: false,
             annotation: None,
         };
         assert_eq!(row.label(), "3. 拟好");
+
+        let partial = PaintRow {
+            number: 2,
+            text: "当码农想要个".into(),
+            partial: true,
+            annotation: None,
+        };
+        assert_eq!(partial.label(), "2. 当码农想要个..");
+    }
+
+    #[test]
+    fn partial_rows_paint_muted_dots_after_candidate_text() {
+        let skin = CandidateSkin::default();
+        let dpi = 96;
+        let fonts = FontSet::new(&skin, dpi).expect("fonts");
+        let metrics = CandidateMetrics::for_comparison(2, dpi, &skin, "dangmanong");
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: metrics.client_width,
+            bottom: metrics.client_height,
+        };
+        let render_pixels = |partial: bool| unsafe {
+            let screen = windows::Win32::Graphics::Gdi::GetDC(None);
+            let mut canvas =
+                Canvas::create(screen, client.right, client.bottom).expect("offscreen canvas");
+            let rows = [
+                PaintRow {
+                    number: 1,
+                    text: "当码农".into(),
+                    partial,
+                    annotation: None,
+                },
+                PaintRow {
+                    number: 2,
+                    text: "当".into(),
+                    partial,
+                    annotation: None,
+                },
+            ];
+            paint(
+                canvas.dc,
+                client,
+                dpi,
+                &PaintView {
+                    rows: &rows,
+                    selected_row: 0,
+                    preedit: "dangmanong",
+                    skin: &skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                },
+                &fonts,
+            );
+            let text_w_row0 = canvas.text_width(&fonts.selected, "当码农");
+            let text_w_row1 = canvas.text_width(&fonts.candidate, "当");
+            let pixels = canvas.pixels().to_vec();
+            windows::Win32::Graphics::Gdi::ReleaseDC(None, screen);
+            (pixels, text_w_row0, text_w_row1)
+        };
+
+        let (plain, text_w_row0, text_w_row1) = render_pixels(false);
+        let (with_dots, _, _) = render_pixels(true);
+        let width = client.right as usize;
+        let changed_in_rect = |x0: i32, y0: i32, x1: i32, y1: i32| {
+            let mut changed = 0_usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = y as usize * width + x as usize;
+                    if plain[idx] != with_dots[idx] {
+                        changed += 1;
+                    }
+                }
+            }
+            changed
+        };
+        // Selected row (row 0) and unselected row (row 1) both paint trailing '..' to the right
+        // of their candidate glyphs, without altering pixels inside the candidate glyph span.
+        let row0_top = metrics.content_top;
+        let row1_top = metrics.content_top + metrics.row_height;
+        assert_eq!(
+            changed_in_rect(TEXT_LEFT, row0_top, TEXT_LEFT + text_w_row0, row0_top + metrics.row_height),
+            0
+        );
+        assert!(
+            changed_in_rect(
+                TEXT_LEFT + text_w_row0,
+                row0_top,
+                TEXT_LEFT + text_w_row0 + 24,
+                row0_top + metrics.row_height,
+            ) > 0,
+            "selected partial row must paint muted '..' after text"
+        );
+        assert_eq!(
+            changed_in_rect(TEXT_LEFT, row1_top, TEXT_LEFT + text_w_row1, row1_top + metrics.row_height),
+            0
+        );
+        assert!(
+            changed_in_rect(
+                TEXT_LEFT + text_w_row1,
+                row1_top,
+                TEXT_LEFT + text_w_row1 + 24,
+                row1_top + metrics.row_height,
+            ) > 0,
+            "unselected partial row must paint muted '..' after text"
+        );
     }
 }

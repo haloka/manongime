@@ -538,6 +538,7 @@ struct WindowState {
     rows: Vec<PaintRow>,
     fonts: Option<Rc<FontSet>>,
     preedit: String,
+    input_bytes: usize,
     candidate_ids: Vec<CandidateId>,
     selected_row: usize,
     context_id: ContextId,
@@ -555,10 +556,17 @@ struct WindowState {
     owner: ComObject<TextService>,
 }
 
+fn entry_is_partial(entry: &ime_types::CandidateEntry, input_bytes: usize) -> bool {
+    entry.source() != ime_types::CandidateSource::Fallback
+        && entry.consumed_input_bytes() > 0
+        && entry.consumed_input_bytes() < input_bytes
+}
+
 impl WindowState {
     fn new(
         snapshot: &CandidateSnapshot,
         preedit: String,
+        input_bytes: usize,
         skin: CandidateSkin,
         owner: ComObject<TextService>,
     ) -> Self {
@@ -568,6 +576,7 @@ impl WindowState {
             rows: Vec::new(),
             fonts: None,
             preedit,
+            input_bytes,
             candidate_ids: Vec::new(),
             selected_row: 0,
             context_id: snapshot.context_id(),
@@ -586,10 +595,11 @@ impl WindowState {
         state
     }
 
-    fn update(&mut self, snapshot: &CandidateSnapshot, preedit: Option<String>) {
+    fn update(&mut self, snapshot: &CandidateSnapshot, preedit: Option<(String, usize)>) {
         self.rerank_preview = snapshot.rerank_preview().cloned();
-        if let Some(preedit) = preedit {
+        if let Some((preedit, input_bytes)) = preedit {
             self.preedit = preedit;
+            self.input_bytes = input_bytes;
         }
         self.rows = snapshot
             .page_entries()
@@ -598,6 +608,7 @@ impl WindowState {
             .map(|(index, entry)| PaintRow {
                 number: index + 1,
                 text: entry.text().to_owned(),
+                partial: entry_is_partial(entry, self.input_bytes),
                 annotation: entry
                     .annotation()
                     .map(|annotation| presentation_annotation(annotation, &self.preedit)),
@@ -701,6 +712,7 @@ impl CandidateWindow {
     pub fn create(
         snapshot: &CandidateSnapshot,
         preedit: String,
+        input_bytes: usize,
         skin: CandidateSkin,
         owner: ComObject<TextService>,
         host_window: Option<HWND>,
@@ -708,7 +720,11 @@ impl CandidateWindow {
         let class = WindowClassLease::acquire()?;
         let class_name = class.class_name();
         let state = Rc::new(RefCell::new(WindowState::new(
-            snapshot, preedit, skin, owner,
+            snapshot,
+            preedit,
+            input_bytes,
+            skin,
+            owner,
         )));
         let state_ptr = Rc::as_ptr(&state);
         let ex_style: WINDOW_EX_STYLE = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
@@ -775,12 +791,12 @@ impl CandidateWindow {
         })
     }
 
-    pub fn update(&mut self, snapshot: &CandidateSnapshot, preedit: String) {
+    pub fn update(&mut self, snapshot: &CandidateSnapshot, preedit: String, input_bytes: usize) {
         let (cancel_capture, had_hint) = {
             let mut state = self.state.borrow_mut();
             let was_pressed = state.pressed.is_some();
             let had_hint = state.waiting_hint.is_some();
-            state.update(snapshot, Some(preedit));
+            state.update(snapshot, Some((preedit, input_bytes)));
             (was_pressed && state.pressed.is_none(), had_hint)
         };
         if cancel_capture {
@@ -1918,7 +1934,7 @@ mod tests {
                 assert!(split > 0 && split < client.right);
                 let owner = ComObject::new(TextService::new());
                 let state =
-                    WindowState::new(&test_snapshot(), "nibangwo".into(), skin.clone(), owner);
+                    WindowState::new(&test_snapshot(), "nibangwo".into(), 8, skin.clone(), owner);
                 assert!(
                     state
                         .candidate_at_point(split + 1, metrics.content_top + 2, dpi, client)
@@ -2084,14 +2100,19 @@ mod tests {
         let mut state = WindowState::new(
             &snapshot,
             "buyizhangka".into(),
+            "buyizhangka".len(),
             CandidateSkin::default(),
             owner,
+        );
+        assert_eq!(
+            state.rows.iter().map(PaintRow::label).collect::<Vec<_>>(),
+            ["1. 不一张卡", "2. 不一..", "3. 不宜..", "4. 不..", "5. 部.."]
         );
         assert!(snapshot.move_page(1));
         state.update(&snapshot, None);
         assert_eq!(
             state.rows.iter().map(PaintRow::label).collect::<Vec<_>>(),
-            ["1. 步", "2. 布", "3. 补", "4. 捕", "5. 卜"]
+            ["1. 步..", "2. 布..", "3. 补..", "4. 捕..", "5. 卜.."]
         );
         assert_eq!(state.candidate_ids[2], CandidateId(8));
         assert_eq!(state.selected_row, 0);
@@ -2106,6 +2127,69 @@ mod tests {
         assert!(snapshot.move_page(-1));
         state.update(&snapshot, None);
         assert_eq!(state.rows[0].label(), "1. 不一张卡");
+    }
+
+    #[test]
+    fn partial_marker_tracks_raw_input_bytes_across_mixed_ascii_and_fallbacks() {
+        let snapshot = CandidateSnapshot::new(
+            ContextId(1),
+            ContextEpoch(2),
+            Generation(3),
+            4,
+            vec![
+                CandidateEntry::new(
+                    CandidateId(1),
+                    "AI时代GB",
+                    Some("shidai".to_owned()),
+                    "shidai".len(),
+                    CandidateSource::Model,
+                    3.0,
+                    None,
+                )
+                .unwrap(),
+                CandidateEntry::new(
+                    CandidateId(2),
+                    "AI时",
+                    Some("shi".to_owned()),
+                    "shi".len(),
+                    CandidateSource::Model,
+                    2.0,
+                    None,
+                )
+                .unwrap(),
+                CandidateEntry::new(
+                    CandidateId(u64::MAX),
+                    "shi",
+                    Some("shi".to_owned()),
+                    "shi".len(),
+                    CandidateSource::Fallback,
+                    0.0,
+                    None,
+                )
+                .unwrap(),
+            ],
+            CandidateId(1),
+            0,
+            CANDIDATE_PAGE_SIZE,
+            false,
+        )
+        .unwrap();
+        let owner = ComObject::new(TextService::new());
+        // Preedit is longer ("AIshidaiGB", 10 bytes), while unconverted raw pinyin is "shidai" (6).
+        let state = WindowState::new(
+            &snapshot,
+            "AIshidaiGB".into(),
+            "shidai".len(),
+            CandidateSkin::default(),
+            owner,
+        );
+        assert_eq!(
+            state.rows.iter().map(PaintRow::label).collect::<Vec<_>>(),
+            ["1. AI时代GB", "2. AI时..", "3. shi"]
+        );
+        assert!(!state.rows[0].partial);
+        assert!(state.rows[1].partial);
+        assert!(!state.rows[2].partial);
     }
 
     fn test_snapshot() -> CandidateSnapshot {
@@ -2240,6 +2324,7 @@ mod tests {
         let mut window = CandidateWindow::create(
             &snapshot,
             "yuxiaxie".to_owned(),
+            "yuxiaxie".len(),
             CandidateSkin::default(),
             owner,
             None,
@@ -2277,6 +2362,7 @@ mod tests {
             let window = CandidateWindow::create(
                 &snapshot,
                 "nihao".to_owned(),
+                "nihao".len(),
                 CandidateSkin::default(),
                 owner.clone(),
                 None,
@@ -2303,6 +2389,7 @@ mod tests {
         let mut window = CandidateWindow::create(
             &snapshot,
             "yuxiaxie".to_owned(),
+            "yuxiaxie".len(),
             CandidateSkin::default(),
             owner,
             None,
@@ -2335,6 +2422,7 @@ mod tests {
         let mut window = CandidateWindow::create(
             &snapshot,
             "nihao".to_owned(),
+            "nihao".len(),
             CandidateSkin::default(),
             owner,
             None,
@@ -2385,7 +2473,7 @@ mod tests {
             "stale painted rows must not accept pointer selection"
         );
 
-        window.update(&snapshot, "nihaox".to_owned());
+        window.update(&snapshot, "nihaox".to_owned(), "nihaox".len());
         assert!(!window.state.borrow().pending);
         assert!(window.is_shown());
         assert_eq!(window.hwnd.0, original_hwnd);

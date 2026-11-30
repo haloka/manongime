@@ -4,53 +4,98 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>当码农想要个输入法</title>
-  <meta name="description" content="不联网，照样打得准。Windows 11 上专注于安全与流畅的纯本地拼音输入法。">
-  <meta name="theme-color" content="#F3EFE4" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#1B1916" media="(prefers-color-scheme: dark)">
+  <meta name="description" content="不联网，照样打得准。纯本地运行的 Windows 11 中文拼音输入法，Rust 编写，零网络请求，GPL-3.0 开源。">
+  <meta name="theme-color" content="#F2F2EE" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)">
   <meta name="color-scheme" content="light dark">
   <meta name="application-name" content="当码农想要个输入法">
   <link rel="canonical" href="https://ime.socie.link/">
   <link rel="icon" type="image/png" href="/assets/panda.png">
   <link rel="apple-touch-icon" href="/assets/panda-large.png">
-  <link rel="preload" href="/assets/fonts/wenkai-display.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="/assets/fonts/noto-serif.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <main class="stage">
-    <div class="jian">
-      <h1 class="headline">
-        <span class="sr-only">不联网，照样打得准</span>
-        <span class="head first" aria-hidden="true"><i style="--i:0">不</i><i style="--i:1">联</i><i style="--i:2">网</i></span>
-        <span class="head second" aria-hidden="true"><i style="--i:3">照</i><i style="--i:4">样</i><i style="--i:5">打</i><i style="--i:6">得</i><i style="--i:7">准</i></span>
-      </h1>
-      <p class="sign">当码农想要个输入法</p>
-      <span class="seal" aria-hidden="true">码农<br>之印</span>
-    </div>
-
-    <div class="info">
-      <p class="lede">专注于安全与流畅的纯本地拼音输入法</p>
-      <p class="figure"><span class="num">100%</span><span class="unit">本地运行</span></p>
-      <a class="get" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener">Windows 11 x64 安装包</a>
-      <nav class="links" aria-label="Project links">
-        <a href="https://github.com/haloka/manongime" target="_blank" rel="noopener">GitHub (GPL-3.0)</a>
-        <span aria-hidden="true">·</span>
-        <a href="https://github.com/haloka/manongime/blob/main/PRIVACY.md" target="_blank" rel="noopener">Privacy</a>
-        <span aria-hidden="true">·</span>
-        <a href="https://github.com/haloka/manongime/blob/main/CODE_SIGNING_POLICY.md" target="_blank" rel="noopener">Code Signing</a>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <img class="brand-icon" src="/assets/panda-large.png" alt="当码农想要个输入法图标" width="44" height="44">
+        <span class="brand-text">
+          <span class="brand-en">MaNongIme</span>
+          <span class="slash" aria-hidden="true">/</span>
+          <span class="brand-zh">当码农想要个输入法</span>
+        </span>
+      </div>
+      <nav class="meta-nav" aria-label="项目信息与链接">
+        <span>WIN11 X64</span>
+        <span class="dot" aria-hidden="true">&middot;</span>
+        <a href="https://github.com/haloka/manongime/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GPL-3.0</a>
+        <span class="dot" aria-hidden="true">&middot;</span>
+        <a href="https://github.com/haloka/manongime" target="_blank" rel="noopener noreferrer">GITHUB</a>
       </nav>
-      <p class="credit">
-        Free code signing provided by <a href="https://signpath.io/" target="_blank" rel="noopener">SignPath.io</a>,
-        certificate by <a href="https://signpath.org/" target="_blank" rel="noopener">SignPath Foundation</a>.
-      </p>
-    </div>
-  </main>
+    </header>
 
-  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
-    <filter id="seal-edge" x="-10%" y="-10%" width="120%" height="120%">
-      <feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="2" seed="11"/>
-      <feDisplacementMap in="SourceGraphic" scale="1.6" xChannelSelector="R" yChannelSelector="G"/>
-    </filter>
-  </svg>
+    <main class="split">
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="hero-copy">
+          <h1 id="hero-title" class="headline">不联网，<br>照样打得准</h1>
+          <p class="lede">纯本地运行的中文拼音输入法。拼音转换、候选排序与个人词库学习全部在本机完成，无云端接口，无遥测。</p>
+        </div>
+
+        <div class="actions">
+          <a class="btn-download" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">下载安装包（Windows 11 x64）</a>
+          <div class="sub-links">
+            <a href="https://github.com/haloka/manongime" target="_blank" rel="noopener noreferrer">源码</a>
+            <span class="slash" aria-hidden="true">/</span>
+            <a href="https://github.com/haloka/manongime/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私说明</a>
+          </div>
+        </div>
+      </section>
+
+      <section class="showcase" aria-label="输入法候选框示例与技术规格">
+        <div class="ime-card" aria-label="输入法候选栏演示">
+          <div class="ime-preedit">
+            <span class="pinyin">dangmanongxiangyaogeshurufa</span><span class="caret" aria-hidden="true"></span>
+          </div>
+          <ol class="ime-candidates">
+            <li class="is-active">
+              <span class="idx">1.</span>
+              <span class="cand">当码农想要个输入法</span>
+            </li>
+            <li>
+              <span class="idx">2.</span>
+              <span class="cand">当忙农想要个...</span>
+            </li>
+            <li>
+              <span class="idx">3.</span>
+              <span class="cand">忙农想...</span>
+            </li>
+            <li>
+              <span class="idx">4.</span>
+              <span class="cand mono">dangmanong...</span>
+            </li>
+          </ol>
+        </div>
+
+        <dl class="specs">
+          <div class="spec-item">
+            <dt>运行方式：</dt>
+            <dd><span class="mono">100%</span> 本机离线</dd>
+          </div>
+          <div class="spec-item">
+            <dt>引擎核心：</dt>
+            <dd class="mono">Rust + Win11 TSF</dd>
+          </div>
+          <div class="spec-item">
+            <dt>个人词库：</dt>
+            <dd>本地 <span class="mono">DPAPI</span> 加密</dd>
+          </div>
+          <div class="spec-item">
+            <dt>开源协议：</dt>
+            <dd class="mono">GPL-3.0</dd>
+          </div>
+        </dl>
+      </section>
+    </main>
+  </div>
 </body>
 </html>

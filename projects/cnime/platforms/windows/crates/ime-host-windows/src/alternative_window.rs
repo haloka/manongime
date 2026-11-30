@@ -43,6 +43,11 @@ use crate::character_language::{RequestContinuationScorer, association_clause};
 use crate::language_decision::{Parameters, RankerView, Request, context_has_han_tail};
 use crate::product_candidates::ProductDecodeCandidate;
 
+/// `CNIME_TEST_FALLBACK_RANKER_RESCUE_OFF` on an isolated test endpoint: disables rescuing a
+/// replaced composed first via `ranker_gap` past `fallback_window` (docs/161 ablation).
+pub(crate) static FALLBACK_RANKER_RESCUE_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// How the complete alternatives that stay are ordered on the decision scale (docs/118).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -315,21 +320,33 @@ pub(crate) fn organize_complete_alternatives(
             Judgement::Rare | Judgement::Unscored => None,
         };
         let gap = score.map(|score| first_score - score);
+        let ranker_gap = ranker.and_then(|view| view.gaps.get(&candidate.term).copied());
+        let fallback_by_gap = fallback == Some(candidate.stable_id)
+            && gap.is_none_or(|gap| gap < parameters.fallback_window);
+        // A replaced composed first that the n-gram-only fallback window would drop (e.g. a
+        // singleton trigram spike) stays rescued when the decision ranker still places it within
+        // `replaced_margin` (docs/161). Single dictionary words keep `Keep::Word` and `word_window`.
+        let fallback_by_ranker = fallback == Some(candidate.stable_id)
+            && !fallback_by_gap
+            && candidate.terms.len() >= 2
+            && !FALLBACK_RANKER_RESCUE_OFF.load(std::sync::atomic::Ordering::Relaxed)
+            && ranker_gap
+                .zip(
+                    parameters
+                        .composition_ranker
+                        .and_then(|rule| rule.replaced_margin),
+                )
+                .is_some_and(|(rg, replaced)| rg <= replaced);
         let keep = match judgement {
             Judgement::Unscored => Keep::Unscored,
             _ if learned(candidate) => Keep::Learned,
             _ if evidence.contains(&candidate.stable_id) => Keep::Evidence,
-            _ if fallback == Some(candidate.stable_id)
-                && gap.is_none_or(|gap| gap < parameters.fallback_window) =>
-            {
-                Keep::Fallback
-            }
+            _ if fallback_by_gap || fallback_by_ranker => Keep::Fallback,
             Judgement::Rare => Keep::Rare,
             _ if candidate.terms.len() == 1 => Keep::Word,
             _ => Keep::Plausible,
         };
         let beyond = |window: Option<f64>| gap.zip(window).is_some_and(|(gap, window)| gap > window);
-        let ranker_gap = ranker.and_then(|view| view.gaps.get(&candidate.term).copied());
         let below = |margin: Option<f64>| {
             ranker_gap
                 .zip(margin)
@@ -349,6 +366,15 @@ pub(crate) fn organize_complete_alternatives(
                 let far = below(parameters.composition_ranker.map(|rule| rule.margin));
                 compositions.push((rank, gap.unwrap_or(f64::INFINITY), far));
                 Action::Stay
+            }
+            // Rescued past the n-gram fallback window (docs/161): within the tighter composition
+            // margin it stays on the first page; between that margin and `replaced_margin` it
+            // opens the second page instead of leaving the list.
+            Keep::Fallback
+                if fallback_by_ranker
+                    && below(parameters.composition_ranker.map(|rule| rule.margin)) =>
+            {
+                Action::Later
             }
             // The first a promotion replaced is the safety net of a wrong promotion; a
             // composition stays in that role only while the ranker still gives it a chance.
@@ -1481,5 +1507,202 @@ mod tests {
             |candidate| candidate.term == "后",
         );
         assert_eq!(texts(&primary[4..]).join(" "), "候 后 厚");
+    }
+
+    fn run_fallback_rescue(
+        primary: &mut Vec<ProductDecodeCandidate>,
+        fallback: Option<u64>,
+        ranker_gaps: &[(&str, f64)],
+    ) -> Outcome {
+        let fixture = bigram_fixture(
+            "这个候选词后悬此",
+            &[
+                ("候选", 0.9),
+                ("后选", 0.9),
+                ("选词", 0.8),
+                ("后悬", 0.0001),
+                ("悬此", 0.0001),
+            ],
+        );
+        let lexicon = lexicon();
+        let first = primary[0].candidate.term.clone();
+        let view = RankerView {
+            first,
+            gaps: ranker_gaps
+                .iter()
+                .map(|(text, gap)| ((*text).to_owned(), *gap))
+                .collect(),
+        };
+        with_file(&fixture, |file| {
+            let model = CharacterLanguageModel::load(file).unwrap();
+            let scorer = RequestContinuationScorer::new(&model);
+            let request = Request {
+                lexicon: &lexicon,
+                raw_pinyin: RAW,
+                context: "",
+                exact_resolution: false,
+                minimum_syllables: 0,
+                product_limit: 9,
+            };
+            organize_complete_alternatives(
+                &request,
+                &scorer,
+                primary,
+                &Parameters {
+                    alternative_window: Some(13.0),
+                    composition_window: Some(CompositionWindow {
+                        floor: 6.0,
+                        per_syllable: 1.5,
+                    }),
+                    composition_limit: Some(2),
+                    composition_ranker: Some(CompositionRanker {
+                        margin: 1.0,
+                        replaced_margin: Some(3.0),
+                    }),
+                    fallback_window: 6.0,
+                    word_window: Some(20.0),
+                    ..DEFAULT_PARAMETERS
+                },
+                fallback,
+                &HashSet::new(),
+                |_| false,
+                "",
+                Some(Confidence {
+                    ranker: &view,
+                    page_size: 4,
+                }),
+                None,
+            )
+            .unwrap()
+        })
+    }
+
+    #[test]
+    fn a_replaced_composition_within_ranker_margin_stays_on_first_page_beyond_fallback_window() {
+        // 这个后悬此 sits far past fallback_window (6.0) on the n-gram scale, but within margin 1.0
+        // on the decision ranker -> stays on the first page as a rescued fallback (docs/161).
+        let mut primary = homepage();
+        let fallback = Some(primary[1].candidate.stable_id);
+        let outcome = run_fallback_rescue(
+            &mut primary,
+            fallback,
+            &[("这个候选词", 0.0), ("这个后悬此", 0.6), ("这个后选词", 0.5)],
+        );
+        assert!(outcome.removed.is_empty());
+        assert!(outcome.later.is_empty());
+        assert_eq!(texts(&primary)[..3], ["这个候选词", "这个后悬此", "这个后选词"]);
+    }
+
+    #[test]
+    fn a_replaced_composition_within_replaced_margin_moves_to_second_page_beyond_fallback_window() {
+        // Between margin (1.0) and replaced_margin (3.0) -> rescued to the top of the second page.
+        let mut primary = homepage();
+        let fallback = Some(primary[1].candidate.stable_id);
+        let outcome = run_fallback_rescue(
+            &mut primary,
+            fallback,
+            &[("这个候选词", 0.0), ("这个后悬此", 1.8), ("这个后选词", 0.5)],
+        );
+        assert!(outcome.removed.is_empty());
+        assert_eq!(outcome.later, ["这个后悬此"]);
+        assert_eq!(texts(&primary), ["这个候选词", "这个后选词", "这个", "这", "这个后悬此"]);
+    }
+
+    #[test]
+    fn a_replaced_composition_beyond_replaced_margin_still_leaves_the_list() {
+        let mut primary = homepage();
+        let fallback = Some(primary[1].candidate.stable_id);
+        let outcome = run_fallback_rescue(
+            &mut primary,
+            fallback,
+            &[("这个候选词", 0.0), ("这个后悬此", 3.5), ("这个后选词", 0.5)],
+        );
+        assert_eq!(outcome.removed, ["这个后悬此"]);
+        assert!(outcome.later.is_empty());
+        assert!(!texts(&primary).contains(&"这个后悬此"));
+    }
+
+    #[test]
+    fn a_non_fallback_composition_beyond_composition_window_is_not_rescued() {
+        // Not the replaced first: even a tight ranker_gap does not bypass composition_window.
+        let mut primary = homepage();
+        let outcome = run_fallback_rescue(
+            &mut primary,
+            None,
+            &[("这个候选词", 0.0), ("这个后悬此", 0.2), ("这个后选词", 0.5)],
+        );
+        assert_eq!(outcome.removed, ["这个后悬此"]);
+        assert!(outcome.later.is_empty());
+    }
+
+    #[test]
+    fn a_replaced_single_word_keeps_word_window_and_is_not_sent_to_second_page() {
+        // A single dictionary word (terms.len() == 1) past fallback_window keeps Keep::Word and is
+        // never moved to the second page by the composed-fallback rescue rule.
+        let fixture = bigram_fixture(
+            "这个候选词后悬此",
+            &[("候选", 0.9), ("后选", 0.9), ("选词", 0.8), ("后悬", 0.0001), ("悬此", 0.0001)],
+        );
+        let lexicon = lexicon();
+        let mut primary = word_list();
+        // Make a composed first (`后选|词`) followed by single-word `候选词` and `后悬此`.
+        primary.swap(0, 1);
+        let fallback = Some(primary[2].candidate.stable_id);
+        assert_eq!(primary[2].candidate.term, "后悬此");
+        assert_eq!(primary[2].candidate.terms.len(), 1);
+        let view = RankerView {
+            first: primary[0].candidate.term.clone(),
+            gaps: std::collections::HashMap::from([
+                (primary[0].candidate.term.clone(), 0.0),
+                (primary[1].candidate.term.clone(), 0.2),
+                (primary[2].candidate.term.clone(), 1.8),
+            ]),
+        };
+        let mut trace = String::new();
+        let outcome = with_file(&fixture, |file| {
+            let model = CharacterLanguageModel::load(file).unwrap();
+            let scorer = RequestContinuationScorer::new(&model);
+            let request = Request {
+                lexicon: &lexicon,
+                raw_pinyin: "houxuanci",
+                context: "",
+                exact_resolution: false,
+                minimum_syllables: 0,
+                product_limit: 9,
+            };
+            organize_complete_alternatives(
+                &request,
+                &scorer,
+                &mut primary,
+                &Parameters {
+                    alternative_window: Some(13.0),
+                    composition_window: Some(CompositionWindow {
+                        floor: 6.0,
+                        per_syllable: 1.5,
+                    }),
+                    composition_ranker: Some(CompositionRanker {
+                        margin: 1.0,
+                        replaced_margin: Some(3.0),
+                    }),
+                    fallback_window: 1.0,
+                    word_window: Some(25.0),
+                    ..DEFAULT_PARAMETERS
+                },
+                fallback,
+                &HashSet::new(),
+                |_| false,
+                "",
+                Some(Confidence {
+                    ranker: &view,
+                    page_size: 4,
+                }),
+                Some(&mut trace),
+            )
+            .unwrap()
+        });
+        assert!(outcome.later.is_empty(), "{trace}");
+        assert!(outcome.moved.is_empty(), "{trace}");
+        assert!(texts(&primary)[..3].contains(&"后悬此"), "{trace}");
+        assert!(trace.contains("\"keep\":\"word\""), "{trace}");
     }
 }

@@ -284,6 +284,8 @@ static SOFT_TYPO_REPAIR_OFF: std::sync::atomic::AtomicBool =
 /// a complete row of the page already gives keeps its row, as before docs/159 (an ablation).
 static SERVED_PREFIX_WORDS_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_FALLBACK_RANKER_RESCUE_OFF` on an isolated test endpoint: disables rescuing a
+/// replaced composed first via `ranker_gap` past `fallback_window`, as before docs/161 (an ablation).
 /// Words of the reading looked up past the first page's two for such a row (docs/159).
 const MAX_SERVED_PREFIX_WORD_LOOKUP: usize = 6;
 /// Conditional pinyin-to-character model for the decision ranker (docs/112).
@@ -2581,6 +2583,11 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     SERVED_PREFIX_WORDS_OFF.store(
         options.endpoint_scope.is_some()
             && std::env::var_os("CNIME_TEST_SERVED_PREFIX_WORDS_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    alternative_window::FALLBACK_RANKER_RESCUE_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_FALLBACK_RANKER_RESCUE_OFF").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
     if let (Some(lexicon), Some(runtime)) = (lexicon.as_mut(), nextword_runtime.as_ref())

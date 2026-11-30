@@ -20,24 +20,37 @@ $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'lib\pe-dependents.ps1')
 
 if ([string]::IsNullOrWhiteSpace($VcRuntimeDirectory)) {
-    foreach ($base in @(
-        'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Redist\MSVC',
-        'C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Redist\MSVC',
-        'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Redist\MSVC',
-        'C:\Program Files\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC',
-        'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC'
-    )) {
-        if (-not (Test-Path -LiteralPath $base -PathType Container)) { continue }
-        $found = @(
-            Get-ChildItem -LiteralPath $base -Directory |
-                Sort-Object Name -Descending |
-                ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } |
-                Where-Object { Test-Path -LiteralPath (Join-Path $_ 'vcruntime140.dll') -PathType Leaf }
-        )
-        if ($found.Count -gt 0) { $VcRuntimeDirectory = $found[0]; break }
+    $msvcRedistRoots = [System.Collections.Generic.List[string]]::new()
+    $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        foreach ($inst in @(& $vswhere -all -products * -property installationPath 2>$null)) {
+            if (-not [string]::IsNullOrWhiteSpace($inst)) {
+                $candidate = Join-Path $inst 'VC\Redist\MSVC'
+                if (Test-Path -LiteralPath $candidate -PathType Container) { $msvcRedistRoots.Add($candidate) }
+            }
+        }
+    }
+    foreach ($programRoot in @('C:\Program Files\Microsoft Visual Studio', 'C:\Program Files (x86)\Microsoft Visual Studio')) {
+        if (-not (Test-Path -LiteralPath $programRoot -PathType Container)) { continue }
+        foreach ($found in Get-ChildItem -Path (Join-Path $programRoot '*\*\VC\Redist\MSVC') -Directory -ErrorAction SilentlyContinue) {
+            if ($found.FullName -notin $msvcRedistRoots) { $msvcRedistRoots.Add($found.FullName) }
+        }
+    }
+    foreach ($base in $msvcRedistRoots) {
+        foreach ($ver in @(Get-ChildItem -LiteralPath $base -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+            $x64Dir = Join-Path $ver.FullName 'x64'
+            if (-not (Test-Path -LiteralPath $x64Dir -PathType Container)) { continue }
+            foreach ($crt in @(Get-ChildItem -LiteralPath $x64Dir -Directory -Filter 'Microsoft.VC14*.CRT' -ErrorAction SilentlyContinue | Sort-Object Name -Descending)) {
+                if (Test-Path -LiteralPath (Join-Path $crt.FullName 'vcruntime140.dll') -PathType Leaf) {
+                    $VcRuntimeDirectory = $crt.FullName; break
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($VcRuntimeDirectory)) { break }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($VcRuntimeDirectory)) { break }
     }
     if ([string]::IsNullOrWhiteSpace($VcRuntimeDirectory)) {
-        throw 'Could not auto-discover Visual Studio 2022 x64 Microsoft.VC143.CRT Redist directory; pass -VcRuntimeDirectory.'
+        throw 'Could not auto-discover Visual Studio x64 Microsoft.VC14*.CRT Redist directory; pass -VcRuntimeDirectory.'
     }
 }
 

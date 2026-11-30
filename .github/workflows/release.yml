@@ -194,12 +194,14 @@ jobs:
           $installSet = & .\projects\cnime\scripts\assemble-release-install-set.ps1 @assembleArgs | ConvertFrom-Json
 
           $buildOut = Join-Path $env:RUNNER_TEMP 'installer-build'
-          $built = & .\projects\cnime\scripts\build-windows-installer.ps1 `
+          & .\projects\cnime\scripts\build-windows-installer.ps1 `
             -InstallSetPath $installSet.package_directory `
             -OutputRoot $buildOut `
             -LexiconToolPath (Join-Path $env:RUNNER_TEMP 'tools\cnime-lexicon.exe') `
             -PrebuiltUninstallerPath (Join-Path $env:RUNNER_TEMP 'binaries\MaNongIme-Uninstall.exe') `
-            -Verify | ConvertFrom-Json
+            -Verify
+          if ($LASTEXITCODE -ne 0) { throw 'build-windows-installer.ps1 failed.' }
+          $built = Get-Content -LiteralPath (Join-Path $buildOut 'build-result.json') -Raw | ConvertFrom-Json
 
           $installerFile = Get-Item -LiteralPath $built.installer
           $stageDir = Join-Path $env:RUNNER_TEMP 'unsigned-installer'

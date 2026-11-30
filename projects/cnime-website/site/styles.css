@@ -174,7 +174,8 @@ body::after {
 }
 .get {
   position: relative;
-  display: block;
+  display: grid;
+  place-items: center;
   width: 100%;
   height: calc(52 * var(--s));
   margin-top: calc(44 * var(--s));
@@ -182,16 +183,52 @@ body::after {
   border-radius: 0;
   background: transparent;
   color: var(--ink);
+  text-decoration: none;
+  cursor: pointer;
   font: 500 calc(19 * var(--s))/1 var(--serif);
   letter-spacing: calc(1 * var(--s));
+  transition: background .18s ease, color .18s ease, border-color .18s ease;
 }
 .get::before {
   content: "";
   position: absolute;
   inset: calc(4 * var(--s));
   border: 1px solid var(--zhu);
+  pointer-events: none;
 }
-.get:disabled { cursor: default; }
+.get:hover, .get:focus-visible {
+  background: rgb(180 72 60 / .08);
+  color: var(--zhu);
+  border-color: var(--zhu);
+  outline: none;
+}
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: calc(8 * var(--s));
+  margin-top: calc(18 * var(--s));
+  font: 500 max(12px, calc(13 * var(--s)))/1.4 var(--serif);
+  color: var(--ink);
+  opacity: .78;
+}
+.links a, .credit a {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--rule);
+}
+.links a:hover, .credit a:hover {
+  color: var(--zhu);
+  text-decoration-color: var(--zhu);
+}
+.credit {
+  margin: calc(10 * var(--s)) 0 0;
+  text-align: center;
+  font: 500 max(11px, calc(11.5 * var(--s)))/1.5 var(--serif);
+  color: var(--ink);
+  opacity: .64;
+}
 
 @keyframes ink {
   from { opacity: 0; filter: blur(8px); transform: scale(1.08); }

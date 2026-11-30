@@ -45,25 +45,21 @@ python scripts\subset-font.py <下载目录>\LXGWWenKai-Medium.ttf <下载目录
 
 ## 本地预览
 
-需要 Node.js 20 或更新版本，不需要安装依赖。
+不依赖 Node.js，也不需要构建步骤；`site/` 本身就是可直接部署的静态站点。
+
+本机用 Python 标准库起一个静态服务即可预览：
 
 ```powershell
-cd C:\dev\github\rust_test\projects\cnime-website
-npm run dev
+cd projects\cnime-website
+python -m http.server 4173 --bind 127.0.0.1 --directory site
 ```
 
-打开 `http://127.0.0.1:4173`。可以通过 `PORT` 环境变量更换端口。
+打开 `http://127.0.0.1:4173`。如需更换端口，把 `4173` 改成目标端口即可。
 
-## 构建
+## 部署
 
-```powershell
-npm run build
-npm run preview
-```
-
-`site/` 保存网页源码和素材；构建先清空 `dist/`，再把静态文件复制进去，可交给静态网站托管服务。
-`scripts/` 中的预览服务器只监听本机地址，只提供网站文件。
-Git 版本管理沿用仓库根目录，构建目录不提交。
+直接将 `site/` 目录交给任意静态网站托管服务（如 GitHub Pages、Cloudflare Pages、Nginx、Caddy 等），无需编译或打包。
+Git 版本管理沿用仓库根目录。
 
 ## 内容边界
 

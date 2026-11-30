@@ -1,0 +1,7 @@
+{"case_id":"admission-word-shishi","raw_pinyin":"shishi","context":"","target":"事实","maximum_rank":64,"required_complete":["事实","实施","实时"]}
+{"case_id":"admission-word-yiyi","raw_pinyin":"yiyi","context":"","target":"意义","maximum_rank":64,"required_complete":["意义","异议"]}
+{"case_id":"admission-word-shijie","raw_pinyin":"shijie","context":"","target":"世界","maximum_rank":64,"required_complete":["世界","时节"]}
+{"case_id":"admission-valid-locative","raw_pinyin":"wodaochukankan","context":"","target":"我到处看看","maximum_rank":1}
+{"case_id":"admission-valid-ellipsis","raw_pinyin":"wocaiyifen","context":"","target":"我才一份","maximum_rank":1}
+{"case_id":"admission-valid-serial","raw_pinyin":"woxiangmaiyifen","context":"","target":"我想买一份","maximum_rank":3}
+{"case_id":"admission-valid-intact-verb","raw_pinyin":"woxiangyaoyifen","context":"","target":"我想要一份","maximum_rank":3}

@@ -1,0 +1,4 @@
+source_id	url	revision	license	usage
+rime-ice	https://github.com/iDvel/rime-ice.git	b681a34f788795034b3b288830f4861980bc8b0d	GPL-3.0-only	evaluation-only; do not copy derived product assets before license decision
+rime-lmdg	https://github.com/amzxyz/RIME-LMDG.git	84746010f4d226800afe37d115c3abade9ec9e0c	CC-BY-4.0	evaluation-only; audit data/model assets and run external librime harness
+rime-wanxiang	https://github.com/amzxyz/rime-wanxiang.git	21e186ac97bf8b9deb55aaf85c1f67605aba13a0	CC-BY-4.0	evaluation-only; end-to-end Rime schema baseline

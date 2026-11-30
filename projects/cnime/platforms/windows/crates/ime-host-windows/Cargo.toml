@@ -1,0 +1,64 @@
+[package]
+name = "ime-host-windows"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+default-run = "ime-host-windows"
+
+[[bin]]
+name = "ime-host-windows"
+path = "src/main.rs"
+
+[[bin]]
+name = "cnime-language-probe"
+path = "src/language_probe.rs"
+
+[[bin]]
+name = "cnime-status-bar-preview"
+path = "src/status_bar_preview.rs"
+
+[[bin]]
+name = "cnime-settings-preview"
+path = "src/settings_preview.rs"
+
+[[bin]]
+name = "cnime-settings"
+path = "src/settings_launcher.rs"
+
+[dependencies]
+ime-preferences-windows = { path = "../ime-preferences-windows" }
+cnime-ftrl = { path = "../../../../tools/cnime-ftrl" }
+cnime-phrase-index = { path = "../../../../tools/cnime-phrase-index" }
+ime-context = { path = "../../../../core/crates/ime-context" }
+ime-lexicon = { path = "../../../../core/crates/ime-lexicon" }
+ime-model-api = { path = "../../../../core/crates/ime-model-api" }
+ime-model-ort = { path = "../../../../core/crates/ime-model-ort" }
+ime-user-data = { path = "../../../../core/crates/ime-user-data" }
+ime-ipc-protocol = { path = "../ime-ipc-protocol" }
+ime-ipc-windows = { path = "../ime-ipc-windows" }
+ime-types = { path = "../../../../core/crates/ime-types" }
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_Compression",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_StationsAndDesktops",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

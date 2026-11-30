@@ -1,0 +1,44 @@
+{
+  "schema": "cnime-candidate-skin-v2",
+  "schema_version": 2,
+  "name": "manongime-midnight",
+  "layout": {
+    "width": 392,
+    "row_height": 44,
+    "padding": 8,
+    "gap": 6,
+    "header_height": 56,
+    "corner_radius": 14,
+    "selection_radius": 8,
+    "border_width": 2,
+    "separator_width": 1
+  },
+  "typography": {
+    "family": "Microsoft YaHei UI",
+    "candidate_size": 22,
+    "annotation_size": 15,
+    "preedit_size": 25,
+    "preview_size": 15
+  },
+  "colors": {
+    "surface": "#172033",
+    "header_surface": "#222F49",
+    "header_card": "#101827",
+    "border": "#6EE7D2",
+    "separator": "#34445F",
+    "text": "#EEF6FF",
+    "muted_text": "#9DB1CD",
+    "preedit_text": "#7CE7D6",
+    "selected_start": "#7C3AED",
+    "selected_end": "#4F46E5",
+    "selected_text": "#FFFFFF",
+    "decoration": "#97F2E4"
+  },
+  "features": {
+    "header": true,
+    "segmented_preview": false,
+    "separators": true,
+    "selection_gradient": true,
+    "decoration": "cosmic"
+  }
+}

@@ -1,0 +1,52 @@
+case_id	domain	pinyin	expected
+daily-001	daily	ni hao	你好
+daily-002	daily	xie xie	谢谢
+daily-003	daily	wo men	我们
+daily-004	daily	jin tian	今天
+daily-005	daily	ming tian	明天
+daily-006	daily	ke yi	可以
+daily-007	daily	mei wen ti	没问题
+daily-008	daily	zen me	怎么
+daily-009	daily	yin wei	因为
+daily-010	daily	suo yi	所以
+office-001	office	gong zuo	工作
+office-002	office	hui yi	会议
+office-003	office	wen dang	文档
+office-004	office	xiang mu	项目
+office-005	office	bao gao	报告
+office-006	office	ji hua	计划
+office-007	office	wen ti	问题
+office-008	office	jie jue	解决
+tech-001	tech	shu ru fa	输入法
+tech-002	tech	cao zuo xi tong	操作系统
+tech-003	tech	shu ju ku	数据库
+tech-004	tech	bian cheng	编程
+tech-005	tech	kai fa zhe	开发者
+tech-006	tech	ren gong zhi neng	人工智能
+tech-007	tech	ji qi xue xi	机器学习
+tech-008	tech	ben di mo xing	本地模型
+tech-009	tech	hou xuan ci	候选词
+tech-010	tech	chong pai	重排
+tech-011	tech	xia yi ci	下一词
+tech-012	tech	xing neng	性能
+tech-013	tech	nei cun	内存
+polyphone-001	polyphone	chong qing	重庆
+polyphone-002	polyphone	yin yue	音乐
+polyphone-003	polyphone	yin hang	银行
+polyphone-004	polyphone	xing zou	行走
+polyphone-005	polyphone	zhang da	长大
+polyphone-006	polyphone	chang du	长度
+polyphone-007	polyphone	zhong yao	重要
+polyphone-008	polyphone	chong xin	重新
+polyphone-009	polyphone	jie jie	姐姐
+polyphone-010	polyphone	mi yao	密钥
+place-001	proper	bei jing	北京
+place-002	proper	shang hai	上海
+place-003	proper	guang zhou	广州
+place-004	proper	shen zhen	深圳
+brand-001	proper	wei ruan	微软
+brand-002	proper	gu ge	谷歌
+orthography-001	orthography	lv se	绿色
+orthography-002	orthography	nve dai	虐待
+orthography-003	orthography	er hua yin	儿化音
+

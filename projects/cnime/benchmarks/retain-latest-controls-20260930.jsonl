@@ -1,0 +1,8 @@
+{"case_id":"retain-no-comma","raw_pinyin":"zhiliuzuixinde","context":"以后不要回滚版本了","target":"只留最新的","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"retain-before-final-e","raw_pinyin":"zhiliuzuixind","context":"以后不要回滚版本了，","target":"只留最新的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"retain-literal","raw_pinyin":"zhiliuzuixinde","context":"请照录“只留最新的”。","target":"只留最新的","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"electrical-literal","raw_pinyin":"zhiliuzuixinde","context":"讨论电源时，请照录“直流最新的”。","target":"直流最新的","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"electrical-supply","raw_pinyin":"zhiliudianyuan","context":"这台设备需要稳定供电，","target":"直流电源","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"electrical-motor","raw_pinyin":"zhiliudiandongji","context":"正在讨论电源和电机，","target":"直流电动机","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"keep-latest-control","raw_pinyin":"baoliuzuixinde","context":"旧的备份可以删除，","target":"保留最新的","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"retain-one-version","raw_pinyin":"zhiliuyigebanben","context":"多余的备份可以删除，","target":"只留一个版本","maximum_rank":3,"source_kind":"assistant-authored"}

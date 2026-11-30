@@ -1,0 +1,70 @@
+{
+  "schema": "cnime-rime-horizontal-protocol-v1",
+  "status": "frozen-engineering-protocol",
+  "roles": {
+    "rime-lmdg": "external dictionary, pronunciation, frequency and Gram build asset",
+    "rime-wanxiang": "end-to-end librime schema",
+    "cnime": "end-to-end CNIME engine"
+  },
+  "conversion_track": {
+    "cases": "benchmarks/data/keystroke-quality-v0.tsv",
+    "cases_sha256": "17a57947e1b42549c00cfd9b3c68bee2ed018a42301dcd34b0aae0911e384774",
+    "split": "test",
+    "candidate_width": 5,
+    "rounds": 5,
+    "warmup_cases": 12,
+    "metrics": [
+      "final_top1",
+      "final_recall_at_5",
+      "final_mrr_at_5",
+      "first_reachable_step",
+      "keystroke_saving_rate",
+      "character_accuracy",
+      "top1_changes",
+      "target_dropouts"
+    ],
+    "slices": [
+      "domain",
+      "exact",
+      "typo",
+      "correction"
+    ],
+    "learning": false,
+    "cloud": false,
+    "network_during_decode": false,
+    "synonym_normalization": false,
+    "selection_split": "none-test-is-score-only"
+  },
+  "latency_track": {
+    "rank_across_engines": false,
+    "reason": "CNIME is a scoped named-pipe roundtrip while Rime is in-process Python/ctypes",
+    "required_metrics": [
+      "p50",
+      "p95",
+      "p99",
+      "cold_deploy_seconds",
+      "source_asset_bytes",
+      "compiled_asset_bytes"
+    ]
+  },
+  "association_track": {
+    "protocol": "Q1.2 candidate-independent one/two/three-word labels",
+    "missing_capability_policy": "unsupported-not-zero",
+    "wanxiang_contextual_suggestions_default": false
+  },
+  "host_track": {
+    "surfaces": [
+      "notepad-editor",
+      "chrome-address-bar",
+      "vscode-editor"
+    ],
+    "automation_substitute_allowed": false,
+    "required_rounds": 5
+  },
+  "claim_policy": {
+    "engineering_fixture_allows_winner_claim": false,
+    "upstream_self_report_is_comparable": false,
+    "representative_real_source_set_required": true,
+    "paired_failures_and_worst_slice_required": true
+  }
+}

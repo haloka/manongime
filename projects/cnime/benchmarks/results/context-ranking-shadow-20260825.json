@@ -1,0 +1,48 @@
+{
+  "schema": "cnime-context-ranking-shadow-promotion-v1",
+  "created_at": "2026-08-25",
+  "status": "blocked",
+  "decision": "keep-ftrl-schema3-and-structured-transformer-in-shadow",
+  "production_baseline": {
+    "ftrl_feature_schema": 2,
+    "dimension": 4194304,
+    "test_cases": 3000,
+    "top1": 0.78933333,
+    "mrr": 0.86371271,
+    "improved": 619,
+    "regressed": 157
+  },
+  "ftrl_schema3_pilot": {
+    "feature_schema": 3,
+    "dimension": 262144,
+    "train_cases": 20000,
+    "validation_cases": 3000,
+    "test_cases": 3000,
+    "train_sha256": "A0931429F446F78517ADA576974E96EA2F2AB879D85193469E7AD3EC19D1D171",
+    "validation_sha256": "F07DE6A9E9FB51C951114AA59EF09A94712B88FD4B0C275435E99ADC6EE193E3",
+    "test_sha256": "AC3DF0E8BB13C80B87FF622151516A5AAE83BB71AAD128D894B0088BCDF11212",
+    "model_sha256": "5EEA92FF93584393D8DC2403E366AF4DD6CF9B688FB5382F0125E30ED747D3CD",
+    "test_top1": 0.751,
+    "test_mrr": 0.83138249,
+    "test_improved": 393,
+    "test_regressed": 385
+  },
+  "structured_int8_shadow": {
+    "automatic_generation_loading": true,
+    "changes_production_order": false,
+    "fixed_case_winner_generation_rank": 24,
+    "sample_inference_us": [1519, 1179],
+    "promotion_gate_passed": false
+  },
+  "real_selection_ledger": {
+    "encrypted_bytes": 49993896,
+    "plaintext_exported": false,
+    "dpapi_error_code": -2146893813,
+    "promotion_use": "prohibited-until-decryptable-fresh-ledger-is-available"
+  },
+  "notes": [
+    "The pilot and production models were evaluated on the same validation and test ledgers.",
+    "The pilot is intentionally smaller and is evidence against promotion, not a quality ceiling for schema 3.",
+    "No plaintext local ledger or pilot model is retained by this receipt."
+  ]
+}

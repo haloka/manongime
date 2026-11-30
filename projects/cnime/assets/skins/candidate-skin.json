@@ -1,0 +1,50 @@
+{
+  "schema": "cnime-candidate-skin-v2",
+  "schema_version": 2,
+  "name": "manongime-cosmic-cream",
+  "layout": {
+    "width": 304,
+    "max_width": 760,
+    "row_height": 38,
+    "padding": 3,
+    "gap": 6,
+    "header_height": 48,
+    "corner_radius": 12,
+    "selection_radius": 8,
+    "border_width": 0,
+    "separator_width": 1
+  },
+  "typography": {
+    "family": "Microsoft YaHei UI",
+    "candidate_size": 18,
+    "annotation_size": 14,
+    "preedit_size": 20,
+    "preview_size": 14
+  },
+  "colors": {
+    "surface": "#FFF9EF",
+    "header_surface": "#FFF0CA",
+    "header_end": "#FFF9EF",
+    "header_card": "#FFFCF6",
+    "header_wave": "#FFF3D4",
+    "border": "#E9D6AF",
+    "separator": "#F0E1C3",
+    "text": "#2B211A",
+    "muted_text": "#9C7B52",
+    "preedit_text": "#7B5F44",
+    "selected_start": "#3B70B2",
+    "selected_end": "#2F609F",
+    "selected_text": "#FFFFFF",
+    "decoration": "#E3B54A",
+    "planet": "#7FC4DB",
+    "planet_shadow": "#4D90B3",
+    "planet_ring": "#F1B43C"
+  },
+  "features": {
+    "header": true,
+    "segmented_preview": false,
+    "separators": false,
+    "selection_gradient": true,
+    "decoration": "cosmic"
+  }
+}

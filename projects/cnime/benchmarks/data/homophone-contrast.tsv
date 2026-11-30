@@ -1,0 +1,24 @@
+case_id	domain	context	pinyin	expected	candidates
+xianjin-tech-001	tech	这个系统使用	xian jin	先进	先进|现金|现今
+xianjin-tech-002	tech	我们正在研究更加	xian jin	先进	先进|现金|现今
+xianjin-tech-003	tech	这套方案非常	xian jin	先进	先进|现金|现今
+xianjin-tech-004	tech	生产线配备了	xian jin	先进	先进|现金|现今
+xianjin-tech-005	tech	项目采用目前最	xian jin	先进	先进|现金|现今
+xianjin-finance-001	finance	公司账户保留足够	xian jin	现金	先进|现金|现今
+xianjin-finance-002	finance	付款时只接受	xian jin	现金	先进|现金|现今
+xianjin-finance-003	finance	银行柜台可以提取	xian jin	现金	先进|现金|现今
+xianjin-finance-004	finance	钱包里面没有	xian jin	现金	先进|现金|现今
+xianjin-finance-005	finance	商店拒绝接收	xian jin	现金	先进|现金|现今
+xianjin-general-001	general	古代与	xian jin	现今	先进|现金|现今
+xianjin-general-002	general	这种情况延续到	xian jin	现今	先进|现金|现今
+xianjin-general-003	general	相比从前，	xian jin	现今	先进|现金|现今
+xianjin-general-004	general	直到	xian jin	现今	先进|现金|现今
+xianjin-general-005	general	放眼	xian jin	现今	先进|现金|现今
+xianjin-ambiguous-001	ambiguous	我需要	xian jin	先进|现金	先进|现金|现今
+xianjin-ambiguous-002	ambiguous	这是	xian jin	先进|现今	先进|现金|现今
+xianjin-ambiguous-003	ambiguous	准备	xian jin	现金|先进	先进|现金|现今
+jiqi-tech-001	tech	无需重启	ji qi	机器	机器|极其|及其|激起
+jiqi-tech-002	tech	系统要求重启	ji qi	机器	机器|极其|及其|激起
+jiqi-tech-003	tech	维护完成后重启	ji qi	机器	机器|极其|及其|激起
+jiqi-general-001	general	这个方法	ji qi	极其	机器|极其|及其|激起
+jiqi-general-002	general	现场环境	ji qi	极其	机器|极其|及其|激起

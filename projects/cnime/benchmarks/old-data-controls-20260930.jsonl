@@ -1,0 +1,9 @@
+{"case_id":"old-version","raw_pinyin":"yongdisanfangjiubanben","context":"用第三方旧版本测试，","target":"用第三方旧版本","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"old-plan","raw_pinyin":"yongdisanfangjiufangan","context":"用第三方旧方案测试，","target":"用第三方旧方案","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"old-record","raw_pinyin":"yongdisanfangjiujilu","context":"用第三方旧记录核对，","target":"用第三方旧记录","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"jiu-keyi","raw_pinyin":"yongdisanfangjiukeyi","context":"","target":"用第三方就可以","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"jiu-eryan","raw_pinyin":"jiushujueryan","context":"","target":"就数据而言","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"land-approval","raw_pinyin":"yongdishenpi","context":"","target":"用地审批","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"rescue-data","raw_pinyin":"yongdisanfangjiushuju","context":"请照录“用第三方救数据”。","target":"用第三方救数据","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"literal-jiu-data","raw_pinyin":"yongdisanfangjiushuju","context":"请照录“用第三方就数据”。","target":"用第三方就数据","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"negated-old-data","raw_pinyin":"yongdisanfangjiushuju","context":"不要用第三方旧数据。","target":"用第三方旧数据","maximum_rank":3,"source_kind":"assistant-authored","label_scope":"Retain an available interpretation without treating negation as positive contextual evidence."}

@@ -1,0 +1,52 @@
+[workspace]
+members = [
+    "core/crates/ime-context",
+    "core/crates/ime-core",
+    "core/crates/ime-lexicon",
+    "core/crates/ime-model-api",
+    "core/crates/ime-model-ort",
+    "core/crates/ime-pinyin",
+    "core/crates/ime-types",
+    "core/crates/ime-user-data",
+    "platforms/windows/crates/ime-host-windows",
+    "platforms/windows/crates/ime-preferences-windows",
+    "platforms/windows/crates/ime-ipc-protocol",
+    "platforms/windows/crates/ime-ipc-windows",
+    "platforms/windows/crates/ime-tip-windows",
+    "platforms/windows/tools/cnime-ipc-probe",
+    "platforms/windows/tools/cnime-ipc-fault-host",
+    "platforms/windows/tools/cnime-tip-worker-probe",
+    "platforms/windows/tools/cnime-boundary-probe",
+    "platforms/windows/tools/cnime-rank-ipc-probe",
+    "platforms/windows/tools/cnime-tipctl",
+    "platforms/windows/tools/manongime-launcher",
+    "tools/cnime-dataset",
+    "tools/cnime-decode-ipc-probe",
+    "tools/cnime-eval",
+    "tools/cnime-ftrl",
+    "tools/cnime-lexicon",
+    "tools/cnime-model-bench",
+    "tools/cnime-model-probe",
+    "tools/cnime-ort-capi-probe",
+    "tools/cnime-ngram",
+    "tools/cnime-personalize-sim",
+    "tools/cnime-phrase-index",
+    "tools/cnime-replay",
+    "tools/cnime-script-convert",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-only"
+rust-version = "1.88"
+
+[workspace.dependencies]
+memmap2 = { version = "=0.9.10" }
+libloading = { version = "=0.9.0" }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic", "ndarray", "std"] }
+ort-sys = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "disable-linking", "std"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151" }
+windows = { version = "=0.62.2", default-features = false }
+windows-core = { version = "=0.62.2" }

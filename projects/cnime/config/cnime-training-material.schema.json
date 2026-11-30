@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cnime.local/schema/training-material-v1.json",
+  "title": "CNIME training material declaration",
+  "type": "object",
+  "required": [
+    "schema",
+    "asset_id",
+    "version",
+    "kind",
+    "domain",
+    "source_family",
+    "license_status",
+    "intended_use",
+    "files"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cnime-training-material-v1"
+    },
+    "asset_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
+    },
+    "kind": {
+      "enum": ["corpus", "lexicon", "frozen-evaluation"]
+    },
+    "domain": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_family": {
+      "type": "string",
+      "minLength": 1
+    },
+    "license_status": {
+      "enum": ["approved", "local-research-only", "rejected", "unknown"]
+    },
+    "distribution_policy": {
+      "enum": [
+        "open-source-material-and-derivatives",
+        "trained-results-only",
+        "evaluation-only",
+        "local-research-only",
+        "unknown"
+      ]
+    },
+    "intended_use": {
+      "enum": ["train", "validation", "untouched-frozen", "lexicon-source"]
+    },
+    "revision": {
+      "type": ["string", "null"]
+    },
+    "source_url": {
+      "type": ["string", "null"]
+    },
+    "files": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "additionalProperties": true
+}

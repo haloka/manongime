@@ -1,0 +1,95 @@
+{
+  "schema": "cnime-training-recipes-v1",
+  "algorithm_policy": {
+    "default_architecture_frozen": true,
+    "algorithm_upgrades_allowed": true,
+    "upgrade_gate": [
+      "new validation selected without frozen-set access",
+      "new untouched frozen set passes",
+      "Rust resource and parity gates pass",
+      "product generation shadow and rollback pass"
+    ]
+  },
+  "adopted": {
+    "keystroke_recall": "bounded lexicon DAG plus controllable typo lattice",
+    "keystroke_rank": "FTRL context features with optional compact ONNX ranker",
+    "nextword_recall": "compact mmap phrase index with protected 512 core plus 128 extension pool",
+    "nextword_teacher": "offline causal Transformer plus compact five-gram interpolation",
+    "nextword_rank": "8192-feature domain residual FTRL distilled to symmetric INT8",
+    "polyphonic_lexicon": "offline G2PW only",
+    "runtime_contract": "content-addressed immutable assets with atomic channel pointers"
+  },
+  "retired": [
+    "GRU next-word teacher",
+    "hierarchical boundary generator",
+    "subword retriever",
+    "dynamic candidate-slot selector",
+    "neural pool ranker",
+    "unprotected shortlist replacement",
+    "full candidate JSONL runtime"
+  ],
+  "update_matrix": {
+    "new_lexicon": {
+      "retrain": [],
+      "rebuild": ["lexicon overlay", "phrase-index delta when multiword"],
+      "gates": ["source and license audit", "collision review", "old-hit protection"]
+    },
+    "new_corpus": {
+      "retrain": [
+        "causal teacher only when validation retrieval requires it",
+        "INT8 shortlist only when candidate distribution changes"
+      ],
+      "rebuild": ["audited corpus snapshot", "tokenized split", "phrase-index delta"],
+      "gates": ["dedup", "new validation", "no frozen identity overlap", "resource"]
+    },
+    "user_learning": {
+      "retrain": [],
+      "rebuild": ["private reversible user overlay"],
+      "gates": ["consent", "DPAPI", "rollback"],
+      "may_enter_global_training": false
+    }
+  },
+  "channels": {
+    "research_source": "research-novels-current",
+    "research_corpus": "local-corpus-current",
+    "research_ngram": "local-ngram-baseline-current",
+    "g2pw_helper": "g2pw-helper-current",
+    "product_candidate": "product-candidate",
+    "product_current": "product-current"
+  },
+  "pipelines": {
+    "research_increment": {
+      "entrypoint": "scripts/run-cnime-data-pipeline.ps1",
+      "may_promote_product": false
+    },
+    "product_generation": {
+      "entrypoint": "scripts/run-cnime-product-data-pipeline.ps1",
+      "requires": [
+        "passed untouched frozen confirmation",
+        "compact Rust parity and resource gates",
+        "all-or-none index ranker calibration manifest bundle",
+        "isolated engine shadow"
+      ],
+      "automatic_channel": "product-candidate",
+      "may_change_product_current": false
+    },
+    "novel_context_distillation": {
+      "entrypoint": "scripts/run-novel-context-distillation.ps1",
+      "candidate_source": "fixed general phrase index only",
+      "releasable_output": "numeric schema-2 INT8 residual only after all gates",
+      "forbidden_outputs": [
+        "novel raw or tokenized text",
+        "novel-derived text-bearing index",
+        "novel teacher checkpoint"
+      ],
+      "may_promote_product": false
+    }
+  },
+  "latest_decision": {
+    "r13_exact_context": "retired-failed-prelocked-gate",
+    "r13_1_singleton_suffix": "retired-failed-prelocked-gate",
+    "r14_confirmation": "passed-and-closed",
+    "r15_novel_context_distillation": "closed-research-only-after-untouched-top1-gate-failed",
+    "product_runtime": "promoted-r10-retrieval-plus-r11-ranker-calibration"
+  }
+}

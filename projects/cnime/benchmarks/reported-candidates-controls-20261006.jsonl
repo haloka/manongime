@@ -1,0 +1,10 @@
+{"case_id":"dismissed-people-aspect","raw_pinyin":"beikaichuleershigeren","context":"","target":"被开除了二十个人","maximum_rank":1,"forbidden_complete":["被开出了二十个人"],"source_kind":"assistant-authored","label_scope":"Counted people after the aspect particle keep the dismissal verb."}
+{"case_id":"dismissed-plain","raw_pinyin":"tabeikaichule","context":"","target":"他被开除了","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"ticket-aspect","raw_pinyin":"kaichuleyizhangfadan","context":"","target":"开出了一张罚单","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"bill-aspect-literal","raw_pinyin":"beikaichuleyiyirenminbidezhangdan","context":"请照录“被开除了一一人民币的账单”。","target":"被开除了一一人民币的账单","maximum_rank":1,"source_kind":"assistant-authored","label_scope":"An explicit literal keeps its first choice."}
+{"case_id":"typed-reading-first","raw_pinyin":"zhechangmianhenga","context":"","target":"这场面很尬","maximum_rank":1,"source_kind":"assistant-authored","label_scope":"A complete reading of the typed letters stays when it is the first."}
+{"case_id":"study-japanese","raw_pinyin":"woxiangxueriyu","context":"","target":"我想学日语","maximum_rank":1,"required_partial":[{"text":"我想学","consumed_input_bytes":10,"maximum_rank":3}],"source_kind":"assistant-authored"}
+{"case_id":"even-japanese","raw_pinyin":"lianriyudoubuhui","context":"","target":"连日语都不会","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"three-columns-whole","raw_pinyin":"zhesanliehebingdaoyiqi","context":"","target":"这三列合并到一起","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"hash-columns-context","raw_pinyin":"sanliehebing","context":"把两个哈希表的","target":"散列合并","maximum_rank":3,"source_kind":"assistant-authored","label_scope":"A context-supported homophone alternative stays on the homepage."}
+{"case_id":"pregnant-context","raw_pinyin":"youhuaile","context":"生完头胎两年以后，她","target":"又怀了","maximum_rank":3,"source_kind":"assistant-authored"}

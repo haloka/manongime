@@ -1,0 +1,167 @@
+[CmdletBinding()]
+param(
+    # A validated install set directory containing the compiled lexicon, FTRL rankers, neural
+    # models, and nextword assets to package into a binary-free release data bundle.
+    [Parameter(Mandatory = $true)]
+    [string]$SourceInstallSetPath,
+    # Release tag name (e.g. data-2026.11.30). Used for the archive filename and default Release URL.
+    [Parameter(Mandatory = $true)]
+    [string]$BundleTag,
+    # GitHub repository (owner/repo) whose Releases host the data bundle.
+    [string]$DataRepository = 'haloka/manongime-data',
+    # Optional extra mirror URLs (e.g. https://dl.ime.socie.link/data/manongime-data-<tag>.7z).
+    [string[]]$MirrorUrls = @(),
+    [string]$EnglishTokensPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-english-tokens.tsv'),
+    [string]$EnglishAssociationsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-english-token-associations.tsv'),
+    [string]$AsciiAdjacencyPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-ascii-adjacency.tsv'),
+    [string]$WorldNamesPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-world-names.bin'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\release-data-bundles'),
+    [string]$LockPath = (Join-Path $PSScriptRoot '..\config\build-assets.lock.json'),
+    [string]$SevenZipPath = (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
+    [switch]$DoNotUpdateLock
+)
+
+# Packages all non-executable data assets (lexicons, models, FTRL rankers, nextword indexes, and
+# the four runtime lexicon tables) into a single .7z archive for GitHub Releases, and writes
+# config/build-assets.lock.json with exact byte counts and SHA-256 hashes.
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Run using PowerShell 7.' }
+if ($BundleTag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid BundleTag: $BundleTag" }
+if (-not (Test-Path -LiteralPath $SevenZipPath -PathType Leaf)) { throw "Missing 7-Zip: $SevenZipPath" }
+
+$SourceInstallSetPath = [IO.Path]::GetFullPath($SourceInstallSetPath)
+$sourceManifestPath = Join-Path $SourceInstallSetPath 'install-set-manifest.json'
+if (-not (Test-Path -LiteralPath $sourceManifestPath -PathType Leaf)) {
+    throw "Missing install-set-manifest.json in: $SourceInstallSetPath"
+}
+$sourceManifest = Get-Content -LiteralPath $sourceManifestPath -Raw | ConvertFrom-Json
+
+# Excluded paths: executables, DLLs, skins (live in source repo), and ONNX Runtime files (fetched
+# from NuGet via fetch-m0-5-runtime.ps1).
+$excludedExact = @(
+    'candidate-skin.json',
+    'install-set-manifest.json',
+    'model-runtime/model-package-manifest.json',
+    'model-runtime/licenses/onnxruntime/LICENSE',
+    'model-runtime/licenses/onnxruntime/ThirdPartyNotices.txt'
+)
+
+$dataEntries = [ordered]@{}
+foreach ($entry in @($sourceManifest.files)) {
+    $relative = ([string]$entry.path).Replace('\', '/')
+    if ($relative -in $excludedExact) { continue }
+    if ($relative -match '\.(exe|dll|pdb)$') { continue }
+    $full = Join-Path $SourceInstallSetPath $relative.Replace('/', '\')
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        throw "Missing data file referenced by install-set-manifest.json: $full"
+    }
+    $dataEntries[$relative] = $full
+}
+
+# Always include the four runtime lexicon/table files (overriding if already present).
+$runtimeTables = [ordered]@{
+    'model-runtime/cnime-english-tokens.tsv' = $EnglishTokensPath
+    'model-runtime/cnime-english-token-associations.tsv' = $EnglishAssociationsPath
+    'model-runtime/cnime-ascii-adjacency.tsv' = $AsciiAdjacencyPath
+    'model-runtime/cnime-world-names.bin' = $WorldNamesPath
+}
+foreach ($relative in $runtimeTables.Keys) {
+    $full = [IO.Path]::GetFullPath($runtimeTables[$relative])
+    if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        throw "Missing runtime table input ($relative): $full"
+    }
+    $dataEntries[$relative] = $full
+}
+
+$requiredDataFiles = @(
+    'system.lexicon',
+    'lexicon-source-manifest.json',
+    'model-runtime/model/ranker.int8.onnx',
+    'model-runtime/model/config.json',
+    'model-runtime/model/vocab.json',
+    'model-runtime/model/model-card.md',
+    'model-runtime/cnime-english-tokens.tsv',
+    'model-runtime/cnime-english-token-associations.tsv',
+    'model-runtime/cnime-ascii-adjacency.tsv',
+    'model-runtime/cnime-world-names.bin'
+)
+foreach ($req in $requiredDataFiles) {
+    if (-not $dataEntries.Contains($req)) {
+        throw "Source install set is missing required data file: $req"
+    }
+}
+
+$outputRoot = [IO.Path]::GetFullPath($OutputDirectory)
+New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
+$archiveName = "manongime-data-$BundleTag.7z"
+$archivePath = Join-Path $outputRoot $archiveName
+if (Test-Path -LiteralPath $archivePath) {
+    throw "Archive already exists (choose a new BundleTag or remove it first): $archivePath"
+}
+
+$staging = Join-Path $outputRoot ('.staging-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $staging -Force | Out-Null
+try {
+    $fileRecords = [System.Collections.Generic.List[object]]::new()
+    foreach ($relative in @($dataEntries.Keys | Sort-Object)) {
+        $src = $dataEntries[$relative]
+        $dst = Join-Path $staging $relative.Replace('/', '\')
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
+        Copy-Item -LiteralPath $src -Destination $dst -Force
+        $bytes = (Get-Item -LiteralPath $dst).Length
+        $sha256 = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash.ToUpperInvariant()
+        $fileRecords.Add([ordered]@{
+            path = $relative
+            bytes = [int64]$bytes
+            sha256 = $sha256
+        })
+    }
+
+    Push-Location $staging
+    try {
+        & $SevenZipPath a -t7z -m0=lzma2 -mx=7 -mmt=on $archivePath * | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip failed with exit code $LASTEXITCODE." }
+    }
+    finally {
+        Pop-Location
+    }
+
+    $archiveBytes = (Get-Item -LiteralPath $archivePath).Length
+    $archiveSha256 = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToUpperInvariant()
+    $primaryUrl = "https://github.com/$DataRepository/releases/download/$BundleTag/$archiveName"
+    $urls = @($primaryUrl) + @($MirrorUrls | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+
+    $lock = [ordered]@{
+        schema = 'manongime-build-assets-lock-v1'
+        bundle_id = $BundleTag
+        license = 'GPL-3.0-only'
+        created_utc = [DateTime]::UtcNow.ToString('o')
+        archive_name = $archiveName
+        archive_bytes = [int64]$archiveBytes
+        archive_sha256 = $archiveSha256
+        urls = $urls
+        files = @($fileRecords)
+    }
+    if (-not $DoNotUpdateLock) {
+        $lockFull = [IO.Path]::GetFullPath($LockPath)
+        New-Item -ItemType Directory -Path (Split-Path -Parent $lockFull) -Force | Out-Null
+        $lock | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $lockFull -Encoding utf8
+    }
+
+    [ordered]@{
+        passed = $true
+        bundle_id = $BundleTag
+        archive = $archivePath
+        archive_bytes = [int64]$archiveBytes
+        archive_sha256 = $archiveSha256
+        file_count = $fileRecords.Count
+        lock_updated = (-not $DoNotUpdateLock)
+        lock_path = [IO.Path]::GetFullPath($LockPath)
+        upload_url = $primaryUrl
+    } | ConvertTo-Json -Depth 4
+}
+finally {
+    if (Test-Path -LiteralPath $staging) {
+        Remove-Item -LiteralPath $staging -Recurse -Force
+    }
+}

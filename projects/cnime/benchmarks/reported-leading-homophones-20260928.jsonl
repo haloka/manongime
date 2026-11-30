@@ -1,0 +1,29 @@
+{"case_id":"leading-01-screenshot","raw_pinyin":"yikaijiangde","pinyin":"yi kai jiang de","context":"","target":"已开奖的","maximum_rank":3,"maximum_complete":3,"source_kind":"user-screenshot","target_status":"assistant-inferred-not-user-confirmed","context_status":"unknown-in-screenshot-empty-for-replay"}
+{"case_id":"leading-02-drawn-context","raw_pinyin":"yikaijiangde","pinyin":"yi kai jiang de","context":"请把所有期次分成两组，先显示","target":"已开奖的","maximum_rank":3,"maximum_complete":3,"source_kind":"assistant-authored","context_status":"synthetic"}
+{"case_id":"leading-03-drawn","raw_pinyin":"yikaijiang","pinyin":"yi kai jiang","context":"这些期次目前都","target":"已开奖","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-04-drawn-le","raw_pinyin":"yikaijiangle","pinyin":"yi kai jiang le","context":"今天这一期","target":"已开奖了","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-05-already-drawn","raw_pinyin":"yijingkaijiangde","pinyin":"yi jing kai jiang de","context":"","target":"已经开奖的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-06-drawn-period","raw_pinyin":"yikaijiangdeqici","pinyin":"yi kai jiang de qi ci","context":"请列出","target":"已开奖的期次","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-07-drawn-numbers","raw_pinyin":"yikaijiangdehaoma","pinyin":"yi kai jiang de hao ma","context":"页面上显示的是","target":"已开奖的号码","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-08-not-drawn","raw_pinyin":"weikaijiangde","pinyin":"wei kai jiang de","context":"","target":"未开奖的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-09-completed","raw_pinyin":"yiwanchengde","pinyin":"yi wan cheng de","context":"","target":"已完成的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-10-sent","raw_pinyin":"yifasongde","pinyin":"yi fa song de","context":"","target":"已发送的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-11-submitted","raw_pinyin":"yitijiaode","pinyin":"yi ti jiao de","context":"","target":"已提交的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-12-published","raw_pinyin":"yifabude","pinyin":"yi fa bu de","context":"","target":"已发布的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-13-saved","raw_pinyin":"yibaocunde","pinyin":"yi bao cun de","context":"","target":"已保存的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-14-downloaded","raw_pinyin":"yixiazaide","pinyin":"yi xia zai de","context":"","target":"已下载的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-15-confirmed","raw_pinyin":"yiquerende","pinyin":"yi que ren de","context":"","target":"已确认的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-16-processed","raw_pinyin":"yichulide","pinyin":"yi chu li de","context":"","target":"已处理的","maximum_rank":10,"note":"docs/146: within the first two pages","source_kind":"assistant-authored"}
+{"case_id":"leading-17-ended","raw_pinyin":"yijieshude","pinyin":"yi jie shu de","context":"","target":"已结束的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-19-registered","raw_pinyin":"yibaomingde","pinyin":"yi bao ming de","context":"","target":"已报名的","maximum_rank":10,"note":"docs/146: within the first two pages","source_kind":"assistant-authored"}
+{"case_id":"leading-20-cancelled","raw_pinyin":"yiquxiaode","pinyin":"yi qu xiao de","context":"","target":"已取消的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-21-result-reference","raw_pinyin":"yishijijieguoweizhun","pinyin":"yi shi ji jie guo wei zhun","context":"","target":"以实际结果为准","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-22-draw-reference","raw_pinyin":"yikaijianggonggaoweizhun","pinyin":"yi kai jiang gong gao wei zhun","context":"","target":"以开奖公告为准","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-24-onset-control","raw_pinyin":"yikaishijiuzhidao","pinyin":"yi kai shi jiu zhi dao","context":"","target":"一开始就知道","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-25-door-control","raw_pinyin":"yikaimenjiukanjianle","pinyin":"yi kai men jiu kan jian le","context":"","target":"一开门就看见了","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-26-draw-control","raw_pinyin":"yikaijiangjiutongzhiwo","pinyin":"yi kai jiang jiu tong zhi wo","context":"","target":"一开奖就通知我","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-28-already-lecture","raw_pinyin":"yijingkaijiangdekecheng","pinyin":"yi jing kai jiang de ke cheng","context":"","target":"已经开讲的课程","maximum_rank":10,"note":"docs/146: within the first two pages","source_kind":"assistant-authored"}
+{"case_id":"leading-29-lecture-course","raw_pinyin":"yikaijiangdekecheng","pinyin":"yi kai jiang de ke cheng","context":"","target":"已开讲的课程","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-30-draw-time","raw_pinyin":"kaijiangdeshijian","pinyin":"kai jiang de shi jian","context":"","target":"开奖的时间","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-31-complement-control","raw_pinyin":"laoshijiangdehenqingchu","pinyin":"lao shi jiang de hen qing chu","context":"","target":"老师讲得很清楚","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"leading-32-attributive-control","raw_pinyin":"laoshijiangdenadaoti","pinyin":"lao shi jiang de na dao ti","context":"","target":"老师讲的那道题","maximum_rank":3,"source_kind":"assistant-authored"}

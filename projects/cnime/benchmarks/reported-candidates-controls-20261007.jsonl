@@ -1,0 +1,5 @@
+{"case_id": "memory-good", "raw_pinyin": "meihaodehuiyi", "context": "", "target": "美好的回忆", "maximum_rank": 1, "source_kind": "assistant-authored", "label_scope": "Memories stay where the sentence means them."}
+{"case_id": "memory-childhood", "raw_pinyin": "tongniandehuiyi", "context": "", "target": "童年的回忆", "maximum_rank": 1, "source_kind": "assistant-authored", "label_scope": "Memories stay where the sentence means them."}
+{"case_id": "memory-ours", "raw_pinyin": "zhexiedoushiwomendehuiyi", "context": "", "target": "这些都是我们的回忆", "maximum_rank": 1, "source_kind": "assistant-authored", "label_scope": "Memories stay where the sentence means them."}
+{"case_id": "memory-important", "raw_pinyin": "nashiyiduanzhongyaodehuiyi", "context": "", "target": "那是一段重要的回忆", "maximum_rank": 1, "source_kind": "assistant-authored", "label_scope": "Memories stay where the sentence means them."}
+{"case_id": "memory-verb", "raw_pinyin": "wochangchanghuiyiqinagexiatian", "context": "", "target": "我常常回忆起那个夏天", "maximum_rank": 1, "source_kind": "assistant-authored", "label_scope": "Memories stay where the sentence means them."}

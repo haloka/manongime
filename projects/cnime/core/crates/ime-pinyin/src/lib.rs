@@ -1,0 +1,1612 @@
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+
+pub const MAX_INPUT_BYTES: usize = 64;
+pub const MAX_READING_BYTES: usize = 256;
+pub const MAX_SYLLABLES: usize = 64;
+pub const MAX_SEGMENTATIONS: usize = 64;
+pub const MAX_TABLE_SYLLABLES: usize = 2_048;
+pub const MAX_TOLERANT_INPUT_BYTES: usize = 32;
+pub const MAX_TOLERANT_PATHS: usize = 64;
+pub const MAX_TOLERANT_STATES_PER_OFFSET: usize = 64;
+pub const MAX_TOLERANT_EXPANSIONS: usize = 4_096;
+pub const MAX_TOLERANT_ALIASES: usize = 131_072;
+pub const MAX_JOINT_CORRECTIONS: usize = 2;
+pub const MAX_JOINT_EXTRA_LETTERS: usize = 2;
+pub const MIN_TOLERANT_INPUT_BYTES: usize = 3;
+pub const MIN_JOINT_TWO_CORRECTION_INPUT_BYTES: usize = 6;
+pub const MAX_ACTIVE_COMPLETION_PATHS: usize = 32;
+pub const MIN_ACTIVE_COMPLETION_INPUT_BYTES: usize = 3;
+const MIN_TOLERANT_ALIAS_BYTES: usize = 2;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PinyinErrorKind {
+    Empty,
+    InputTooLong,
+    InvalidCharacter,
+    InvalidSyllable,
+    TooManySyllables,
+    UnknownSyllable,
+    CannotSegment,
+    InvalidLimit,
+    TableTooLarge,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinyinError {
+    kind: PinyinErrorKind,
+    detail: String,
+}
+
+impl PinyinError {
+    fn new(kind: PinyinErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> PinyinErrorKind {
+        self.kind
+    }
+}
+
+impl fmt::Display for PinyinError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.detail)
+    }
+}
+
+impl Error for PinyinError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinyinTable {
+    syllables: Vec<String>,
+    max_syllable_bytes: usize,
+    tolerant_aliases: BTreeMap<String, Vec<TolerantAlias>>,
+    max_tolerant_alias_bytes: usize,
+    tolerant_aliases_complete: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SegmentedPrefix {
+    pub consumed_input_bytes: usize,
+    pub paths: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CorrectionKind {
+    KeyboardNeighbor,
+    TransposedLetters,
+    MissingLetter,
+    ExtraLetter,
+    FuzzyInitial,
+    FuzzyFinal,
+}
+
+impl CorrectionKind {
+    #[must_use]
+    pub const fn cost(self) -> u16 {
+        match self {
+            Self::KeyboardNeighbor => 100,
+            Self::TransposedLetters => 105,
+            Self::MissingLetter => 110,
+            Self::ExtraLetter => 180,
+            Self::FuzzyInitial | Self::FuzzyFinal => 130,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinyinCorrection {
+    pub kind: CorrectionKind,
+    pub input_start: usize,
+    pub input_end: usize,
+    pub typed: String,
+    pub corrected_syllable: String,
+    pub cost: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TolerantSegmentation {
+    pub syllables: Vec<String>,
+    pub correction: PinyinCorrection,
+    pub corrections: Vec<PinyinCorrection>,
+    pub total_cost: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TolerancePolicy {
+    pub active_completion: bool,
+    pub keyboard_neighbors: bool,
+    pub transposed_letters: bool,
+    pub missing_letter: bool,
+    pub extra_letter: bool,
+    pub fuzzy_initials: bool,
+    pub fuzzy_finals: bool,
+    pub max_corrections: u8,
+    pub max_extra_letters: u8,
+    pub max_total_cost: u16,
+    pub compete_with_exact: bool,
+}
+
+impl TolerancePolicy {
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            active_completion: false,
+            keyboard_neighbors: false,
+            transposed_letters: false,
+            missing_letter: false,
+            extra_letter: false,
+            fuzzy_initials: false,
+            fuzzy_finals: false,
+            max_corrections: 0,
+            max_extra_letters: 0,
+            max_total_cost: 0,
+            compete_with_exact: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn product_default() -> Self {
+        Self {
+            active_completion: true,
+            keyboard_neighbors: true,
+            transposed_letters: false,
+            missing_letter: true,
+            extra_letter: false,
+            fuzzy_initials: false,
+            fuzzy_finals: false,
+            max_corrections: 1,
+            max_extra_letters: 0,
+            max_total_cost: 130,
+            compete_with_exact: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn joint_v1() -> Self {
+        Self {
+            active_completion: true,
+            keyboard_neighbors: true,
+            transposed_letters: true,
+            missing_letter: true,
+            extra_letter: true,
+            fuzzy_initials: false,
+            fuzzy_finals: false,
+            max_corrections: MAX_JOINT_CORRECTIONS as u8,
+            max_extra_letters: MAX_JOINT_EXTRA_LETTERS as u8,
+            max_total_cost: 360,
+            compete_with_exact: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_fuzzy(mut self, initials: bool, finals: bool) -> Self {
+        self.fuzzy_initials = initials;
+        self.fuzzy_finals = finals;
+        if (initials || finals) && self.max_corrections == 0 {
+            self.max_corrections = 1;
+            self.max_total_cost = 130;
+        }
+        self
+    }
+
+    #[must_use]
+    const fn allows(self, kind: CorrectionKind) -> bool {
+        match kind {
+            CorrectionKind::KeyboardNeighbor => self.keyboard_neighbors,
+            CorrectionKind::TransposedLetters => self.transposed_letters,
+            CorrectionKind::MissingLetter => self.missing_letter,
+            CorrectionKind::ExtraLetter => self.extra_letter,
+            CorrectionKind::FuzzyInitial => self.fuzzy_initials,
+            CorrectionKind::FuzzyFinal => self.fuzzy_finals,
+        }
+    }
+
+    #[must_use]
+    const fn is_enabled(self) -> bool {
+        self.max_corrections > 0
+            && (self.keyboard_neighbors
+                || self.transposed_letters
+                || self.missing_letter
+                || self.extra_letter
+                || self.fuzzy_initials
+                || self.fuzzy_finals)
+    }
+}
+
+impl Default for TolerancePolicy {
+    fn default() -> Self {
+        Self::product_default()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TolerantAlias {
+    canonical: String,
+    kinds: Vec<CorrectionKind>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TolerantState {
+    syllables: Vec<String>,
+    corrections: Vec<PinyinCorrection>,
+    total_cost: u16,
+}
+
+impl PinyinTable {
+    pub fn new(values: impl IntoIterator<Item = impl Into<String>>) -> Result<Self, PinyinError> {
+        let mut syllables = values.into_iter().map(Into::into).collect::<Vec<String>>();
+        if syllables.len() > MAX_TABLE_SYLLABLES {
+            return Err(PinyinError::new(
+                PinyinErrorKind::TableTooLarge,
+                format!(
+                    "pinyin syllable table contains {} values; maximum is {MAX_TABLE_SYLLABLES}",
+                    syllables.len()
+                ),
+            ));
+        }
+        for syllable in &syllables {
+            validate_syllable(syllable)?;
+        }
+        syllables.sort();
+        syllables.dedup();
+        if syllables.is_empty() {
+            return Err(PinyinError::new(
+                PinyinErrorKind::Empty,
+                "pinyin syllable table must not be empty",
+            ));
+        }
+        let max_syllable_bytes = syllables.iter().map(String::len).max().unwrap_or(0);
+        let (tolerant_aliases, tolerant_aliases_complete) = build_tolerant_aliases(&syllables);
+        let max_tolerant_alias_bytes = tolerant_aliases.keys().map(String::len).max().unwrap_or(0);
+        Ok(Self {
+            syllables,
+            max_syllable_bytes,
+            tolerant_aliases,
+            max_tolerant_alias_bytes,
+            tolerant_aliases_complete,
+        })
+    }
+
+    /// Builds the runtime table for CNIME's full-pinyin product path.
+    ///
+    /// Imported dictionaries may contain abbreviation keys such as `z`, `sh`, or `i`.
+    /// Those keys remain valid source data, but treating them as complete syllables makes
+    /// continuous full pinyin exponentially ambiguous. Typo tolerance and abbreviations belong
+    /// to a separately bounded lattice in M0.7, not the exact full-pinyin segmentation table.
+    pub fn new_full_pinyin(
+        values: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Result<Self, PinyinError> {
+        let syllables = values
+            .into_iter()
+            .map(Into::into)
+            .filter(|value: &String| is_full_pinyin_syllable(value))
+            .collect::<Vec<_>>();
+        Self::new(syllables)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.syllables.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.syllables.is_empty()
+    }
+
+    #[must_use]
+    pub fn contains(&self, syllable: &str) -> bool {
+        self.syllables
+            .binary_search_by(|known| known.as_str().cmp(syllable))
+            .is_ok()
+    }
+
+    pub fn segment(&self, input: &str, max_paths: usize) -> Result<Vec<Vec<String>>, PinyinError> {
+        if !(1..=MAX_SEGMENTATIONS).contains(&max_paths) {
+            return Err(PinyinError::new(
+                PinyinErrorKind::InvalidLimit,
+                format!("max paths must be between 1 and {MAX_SEGMENTATIONS}"),
+            ));
+        }
+        let normalized = normalize_input(input)?;
+        if normalized.contains(' ') {
+            let syllables = normalized
+                .split_ascii_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if syllables.len() > MAX_SYLLABLES {
+                return Err(PinyinError::new(
+                    PinyinErrorKind::TooManySyllables,
+                    format!(
+                        "pinyin contains {} syllables; maximum is {MAX_SYLLABLES}",
+                        syllables.len()
+                    ),
+                ));
+            }
+            if let Some(unknown) = syllables.iter().find(|value| !self.contains(value)) {
+                return Err(PinyinError::new(
+                    PinyinErrorKind::UnknownSyllable,
+                    format!("unknown pinyin syllable: {unknown}"),
+                ));
+            }
+            return Ok(vec![syllables]);
+        }
+
+        let Some(segmented) = self.segment_longest_normalized(&normalized, max_paths) else {
+            return Err(PinyinError::new(
+                PinyinErrorKind::CannotSegment,
+                format!("pinyin input cannot be segmented: {normalized}"),
+            ));
+        };
+        if segmented.consumed_input_bytes != normalized.len() {
+            return Err(PinyinError::new(
+                PinyinErrorKind::CannotSegment,
+                format!("pinyin input cannot be segmented: {normalized}"),
+            ));
+        }
+        Ok(segmented.paths)
+    }
+
+    /// Returns the longest segmentable leading substring and its bounded full-pinyin paths.
+    ///
+    /// This is a forward lattice pass over byte offsets. It is used by the interactive decoder
+    /// so an incomplete active syllable does not trigger repeated whole-prefix segmentation.
+    pub fn segment_longest_prefix(
+        &self,
+        input: &str,
+        max_paths: usize,
+    ) -> Result<Option<SegmentedPrefix>, PinyinError> {
+        if !(1..=MAX_SEGMENTATIONS).contains(&max_paths) {
+            return Err(PinyinError::new(
+                PinyinErrorKind::InvalidLimit,
+                format!("max paths must be between 1 and {MAX_SEGMENTATIONS}"),
+            ));
+        }
+        let normalized = normalize_input(input)?;
+        if normalized.contains(' ') {
+            let paths = self.segment(&normalized, max_paths)?;
+            return Ok(Some(SegmentedPrefix {
+                consumed_input_bytes: normalized.len(),
+                paths,
+            }));
+        }
+        Ok(self.segment_longest_normalized(&normalized, max_paths))
+    }
+
+    /// Returns full-input pinyin paths containing exactly one bounded correction.
+    ///
+    /// Exact full-pinyin coverage always wins and returns an empty tolerant set. The caller can
+    /// therefore invoke this only after its M0.6 exact lookup without risking an exact candidate
+    /// being displaced by typo tolerance.
+    pub fn segment_tolerant(
+        &self,
+        input: &str,
+        policy: TolerancePolicy,
+    ) -> Result<Vec<TolerantSegmentation>, PinyinError> {
+        self.segment_tolerant_internal(input, policy, false)
+    }
+
+    /// Returns the same bounded one-edit lattice even when `input` also has an exact full-pinyin
+    /// segmentation. This is only for a decoder comparing a weak per-character exact decode with
+    /// a whole-word correction; callers must never use it to displace an exact dictionary term.
+    pub fn segment_tolerant_competing(
+        &self,
+        input: &str,
+        policy: TolerancePolicy,
+    ) -> Result<Vec<TolerantSegmentation>, PinyinError> {
+        self.segment_tolerant_internal(input, policy, true)
+    }
+
+    /// Returns full-input paths repaired by deleting one accidentally repeated letter.
+    ///
+    /// This deterministic lane is intentionally exposed separately from the general tolerant
+    /// lattice. Interactive decoders can run it before returning a valid shorter exact prefix,
+    /// without paying for or enabling arbitrary edit expansion on every long composition.
+    pub fn segment_repeated_letter(
+        &self,
+        input: &str,
+        policy: TolerancePolicy,
+    ) -> Result<Vec<TolerantSegmentation>, PinyinError> {
+        if !policy.is_enabled() {
+            return Ok(Vec::new());
+        }
+        let normalized = normalize_input(input)?;
+        if normalized.contains(' ')
+            || normalized.len() < MIN_TOLERANT_INPUT_BYTES
+            || normalized.len() > MAX_TOLERANT_INPUT_BYTES
+        {
+            return Ok(Vec::new());
+        }
+        Ok(self.segment_repeated_letter_fast(&normalized, policy))
+    }
+
+    fn segment_tolerant_internal(
+        &self,
+        input: &str,
+        policy: TolerancePolicy,
+        allow_exact_segmentation: bool,
+    ) -> Result<Vec<TolerantSegmentation>, PinyinError> {
+        if !policy.is_enabled() || !self.tolerant_aliases_complete {
+            return Ok(Vec::new());
+        }
+        let normalized = normalize_input(input)?;
+        if normalized.contains(' ')
+            || normalized.len() < MIN_TOLERANT_INPUT_BYTES
+            || normalized.len() > MAX_TOLERANT_INPUT_BYTES
+        {
+            return Ok(Vec::new());
+        }
+        if !allow_exact_segmentation
+            && self
+                .segment_longest_normalized(&normalized, 1)
+                .is_some_and(|segmented| segmented.consumed_input_bytes == normalized.len())
+        {
+            return Ok(Vec::new());
+        }
+        let repeated_letter = self.segment_repeated_letter_fast(&normalized, policy);
+        if !repeated_letter.is_empty() {
+            return Ok(repeated_letter);
+        }
+
+        let mut states_at = vec![Vec::<TolerantState>::new(); normalized.len() + 1];
+        states_at[0].push(TolerantState {
+            syllables: Vec::new(),
+            corrections: Vec::new(),
+            total_cost: 0,
+        });
+        let maximum_edge_bytes = self.max_syllable_bytes.max(self.max_tolerant_alias_bytes);
+        let correction_limit = usize::from(policy.max_corrections)
+            .min(MAX_JOINT_CORRECTIONS)
+            .min(
+                if normalized.len() >= MIN_JOINT_TWO_CORRECTION_INPUT_BYTES {
+                    2
+                } else {
+                    1
+                },
+            );
+        let mut expansions = 0_usize;
+
+        for offset in 0..normalized.len() {
+            if states_at[offset].is_empty() {
+                continue;
+            }
+            let prefixes = states_at[offset].clone();
+            let maximum_end = normalized.len().min(offset + maximum_edge_bytes);
+            for end in offset + 1..=maximum_end {
+                let typed = &normalized[offset..end];
+                if self.contains(typed) {
+                    for prefix in &prefixes {
+                        if prefix.syllables.len() >= MAX_SYLLABLES {
+                            continue;
+                        }
+                        if expansions == MAX_TOLERANT_EXPANSIONS {
+                            return Ok(Vec::new());
+                        }
+                        expansions += 1;
+                        let mut state = prefix.clone();
+                        state.syllables.push(typed.to_owned());
+                        states_at[end].push(state);
+                    }
+                }
+                if let Some(aliases) = self.tolerant_aliases.get(typed) {
+                    for alias in aliases {
+                        if alias.kinds.iter().any(|kind| !policy.allows(*kind)) {
+                            continue;
+                        }
+                        for prefix in prefixes.iter().filter(|prefix| {
+                            prefix.corrections.len() + alias.kinds.len() <= correction_limit
+                                && count_corrections(
+                                    &prefix.corrections,
+                                    CorrectionKind::ExtraLetter,
+                                ) + count_kinds(&alias.kinds, CorrectionKind::ExtraLetter)
+                                    <= usize::from(policy.max_extra_letters)
+                                        .min(MAX_JOINT_EXTRA_LETTERS)
+                        }) {
+                            if prefix.syllables.len() >= MAX_SYLLABLES {
+                                continue;
+                            }
+                            let alias_cost = alias
+                                .kinds
+                                .iter()
+                                .fold(0_u16, |cost, kind| cost.saturating_add(kind.cost()));
+                            let next_cost = prefix.total_cost.saturating_add(alias_cost);
+                            if next_cost > policy.max_total_cost {
+                                continue;
+                            }
+                            if expansions == MAX_TOLERANT_EXPANSIONS {
+                                return Ok(Vec::new());
+                            }
+                            expansions += 1;
+                            let mut state = prefix.clone();
+                            state.syllables.push(alias.canonical.clone());
+                            state.corrections.extend(alias.kinds.iter().map(|kind| {
+                                PinyinCorrection {
+                                    kind: *kind,
+                                    input_start: offset,
+                                    input_end: end,
+                                    typed: typed.to_owned(),
+                                    corrected_syllable: alias.canonical.clone(),
+                                    cost: kind.cost(),
+                                }
+                            }));
+                            state.total_cost = next_cost;
+                            states_at[end].push(state);
+                        }
+                    }
+                }
+                sort_and_bound_tolerant_states(&mut states_at[end]);
+            }
+        }
+
+        let mut results = std::mem::take(&mut states_at[normalized.len()])
+            .into_iter()
+            .filter_map(|state| {
+                state
+                    .corrections
+                    .first()
+                    .cloned()
+                    .map(|correction| TolerantSegmentation {
+                        syllables: state.syllables,
+                        correction,
+                        corrections: state.corrections,
+                        total_cost: state.total_cost,
+                    })
+            })
+            .collect::<Vec<_>>();
+        results.sort_by(|left, right| {
+            left.total_cost
+                .cmp(&right.total_cost)
+                .then_with(|| compare_correction_sequences(&left.corrections, &right.corrections))
+                .then_with(|| left.syllables.len().cmp(&right.syllables.len()))
+                .then_with(|| left.syllables.cmp(&right.syllables))
+        });
+        results.dedup_by(|left, right| left.syllables == right.syllables);
+        results.truncate(MAX_TOLERANT_PATHS);
+        Ok(results)
+    }
+
+    fn segment_repeated_letter_fast(
+        &self,
+        normalized: &str,
+        policy: TolerancePolicy,
+    ) -> Vec<TolerantSegmentation> {
+        if !policy.allows(CorrectionKind::ExtraLetter)
+            || policy.max_corrections == 0
+            || policy.max_extra_letters == 0
+            || policy.max_total_cost < CorrectionKind::ExtraLetter.cost()
+        {
+            return Vec::new();
+        }
+        let bytes = normalized.as_bytes();
+        let mut results = Vec::new();
+        for removed_index in 1..bytes.len() {
+            if bytes[removed_index] != bytes[removed_index - 1] {
+                continue;
+            }
+            let mut corrected = bytes.to_vec();
+            corrected.remove(removed_index);
+            let Ok(corrected) = String::from_utf8(corrected) else {
+                continue;
+            };
+            let Ok(paths) = self.segment(&corrected, MAX_TOLERANT_PATHS) else {
+                continue;
+            };
+            for syllables in paths {
+                let mut input_start = 0;
+                let mut correction = None;
+                for syllable in &syllables {
+                    let corrected_end = input_start + syllable.len();
+                    if removed_index <= corrected_end {
+                        let input_end = corrected_end + 1;
+                        correction = Some(PinyinCorrection {
+                            kind: CorrectionKind::ExtraLetter,
+                            input_start,
+                            input_end,
+                            typed: normalized[input_start..input_end].to_owned(),
+                            corrected_syllable: syllable.clone(),
+                            cost: CorrectionKind::ExtraLetter.cost(),
+                        });
+                        break;
+                    }
+                    input_start = corrected_end;
+                }
+                let Some(correction) = correction else {
+                    continue;
+                };
+                results.push(TolerantSegmentation {
+                    syllables,
+                    correction: correction.clone(),
+                    corrections: vec![correction],
+                    total_cost: CorrectionKind::ExtraLetter.cost(),
+                });
+            }
+        }
+        results.sort_by(|left, right| {
+            compare_correction_sequences(&left.corrections, &right.corrections)
+                .then_with(|| left.syllables.len().cmp(&right.syllables.len()))
+                .then_with(|| left.syllables.cmp(&right.syllables))
+        });
+        results.dedup_by(|left, right| left.syllables == right.syllables);
+        results.truncate(MAX_TOLERANT_PATHS);
+        results
+    }
+
+    /// Completes only the final unfinished syllable and returns bounded canonical paths.
+    ///
+    /// This is predictive completion, not typo correction: every typed byte remains an exact
+    /// prefix of the returned reading. A fully segmentable input never enters this path.
+    pub fn complete_active_syllable(
+        &self,
+        input: &str,
+        max_paths: usize,
+    ) -> Result<Vec<Vec<String>>, PinyinError> {
+        if !(1..=MAX_ACTIVE_COMPLETION_PATHS).contains(&max_paths) {
+            return Err(PinyinError::new(
+                PinyinErrorKind::InvalidLimit,
+                format!(
+                    "active completion paths must be between 1 and {MAX_ACTIVE_COMPLETION_PATHS}"
+                ),
+            ));
+        }
+        let normalized = normalize_input(input)?;
+        if normalized.contains(' ') || normalized.len() < MIN_ACTIVE_COMPLETION_INPUT_BYTES {
+            return Ok(Vec::new());
+        }
+        let mut paths = Vec::<Vec<String>>::new();
+        let earliest_boundary = normalized.len().saturating_sub(self.max_syllable_bytes);
+        for boundary in earliest_boundary..normalized.len() {
+            let active_tail = &normalized[boundary..];
+            let prefixes = if boundary == 0 {
+                vec![Vec::<String>::new()]
+            } else {
+                match self.segment(&normalized[..boundary], max_paths) {
+                    Ok(paths) => paths,
+                    Err(_) => continue,
+                }
+            };
+            for syllable in self.syllables.iter().filter(|syllable| {
+                syllable.starts_with(active_tail) && syllable.len() > active_tail.len()
+            }) {
+                for prefix in &prefixes {
+                    if prefix.len() >= MAX_SYLLABLES {
+                        continue;
+                    }
+                    let mut path = prefix.clone();
+                    path.push(syllable.clone());
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
+        paths.dedup();
+        paths.truncate(max_paths);
+        Ok(paths)
+    }
+
+    /// Extends only the final already-valid syllable (for example `xu` to
+    /// `xue`). This is a cheap completion path for long phrases where running
+    /// the full typo lattice on every key would violate the synchronous
+    /// deadline.
+    pub fn extend_final_syllable(
+        &self,
+        input: &str,
+        max_paths: usize,
+    ) -> Result<Vec<Vec<String>>, PinyinError> {
+        if !(1..=MAX_ACTIVE_COMPLETION_PATHS).contains(&max_paths) {
+            return Err(PinyinError::new(
+                PinyinErrorKind::InvalidLimit,
+                format!(
+                    "final extension paths must be between 1 and {MAX_ACTIVE_COMPLETION_PATHS}"
+                ),
+            ));
+        }
+        let normalized = normalize_input(input)?;
+        if normalized.contains(' ') || normalized.len() < MIN_ACTIVE_COMPLETION_INPUT_BYTES {
+            return Ok(Vec::new());
+        }
+        let segmented = self.segment(&normalized, max_paths)?;
+        let mut paths = Vec::<Vec<String>>::new();
+        for path in segmented {
+            let Some(active) = path.last() else {
+                continue;
+            };
+            for syllable in self
+                .syllables
+                .iter()
+                .filter(|syllable| syllable.starts_with(active) && syllable.len() > active.len())
+            {
+                let mut extended = path[..path.len() - 1].to_vec();
+                extended.push(syllable.clone());
+                paths.push(extended);
+            }
+        }
+        paths.sort_by(|left, right| left.len().cmp(&right.len()).then_with(|| left.cmp(right)));
+        paths.dedup();
+        paths.truncate(max_paths);
+        Ok(paths)
+    }
+
+    /// Builds the bounded one-edit paths for an omitted letter at the end of the
+    /// final, already-valid syllable (for example `za` to `zao`).
+    ///
+    /// Unlike the general tolerant lattice this never revisits an earlier
+    /// boundary or correction family, so it is safe to run on the foreground
+    /// key path before the more expensive typo search.
+    pub fn segment_final_syllable_missing_letter(
+        &self,
+        input: &str,
+        max_paths: usize,
+    ) -> Result<Vec<TolerantSegmentation>, PinyinError> {
+        if !(1..=MAX_ACTIVE_COMPLETION_PATHS).contains(&max_paths) {
+            return Err(PinyinError::new(
+                PinyinErrorKind::InvalidLimit,
+                format!(
+                    "final missing-letter paths must be between 1 and {MAX_ACTIVE_COMPLETION_PATHS}"
+                ),
+            ));
+        }
+        let normalized = normalize_input(input)?;
+        if normalized.contains(' ') || normalized.len() < MIN_ACTIVE_COMPLETION_INPUT_BYTES {
+            return Ok(Vec::new());
+        }
+        let exact_paths = self.segment(&normalized, max_paths)?;
+        let minimum_syllables = exact_paths.iter().map(Vec::len).min().unwrap_or_default();
+        let mut paths = Vec::<TolerantSegmentation>::new();
+        for exact in exact_paths
+            .into_iter()
+            .filter(|path| path.len() == minimum_syllables)
+        {
+            let Some(typed) = exact.last() else {
+                continue;
+            };
+            let input_start = normalized.len().saturating_sub(typed.len());
+            for corrected in self.syllables.iter().filter(|syllable| {
+                syllable.starts_with(typed.as_str()) && syllable.len() == typed.len() + 1
+            }) {
+                let mut syllables = exact[..exact.len() - 1].to_vec();
+                syllables.push(corrected.clone());
+                let correction = PinyinCorrection {
+                    kind: CorrectionKind::MissingLetter,
+                    input_start,
+                    input_end: normalized.len(),
+                    typed: typed.clone(),
+                    corrected_syllable: corrected.clone(),
+                    cost: CorrectionKind::MissingLetter.cost(),
+                };
+                paths.push(TolerantSegmentation {
+                    syllables,
+                    correction: correction.clone(),
+                    corrections: vec![correction],
+                    total_cost: CorrectionKind::MissingLetter.cost(),
+                });
+            }
+        }
+        paths.sort_by(|left, right| {
+            left.syllables
+                .len()
+                .cmp(&right.syllables.len())
+                .then_with(|| left.syllables.cmp(&right.syllables))
+        });
+        paths.dedup_by(|left, right| left.syllables == right.syllables);
+        paths.truncate(max_paths);
+        Ok(paths)
+    }
+
+    fn segment_longest_normalized(&self, input: &str, max_paths: usize) -> Option<SegmentedPrefix> {
+        let mut paths_at = vec![Vec::<Vec<String>>::new(); input.len() + 1];
+        paths_at[0].push(Vec::new());
+        for offset in 0..input.len() {
+            if paths_at[offset].is_empty() {
+                continue;
+            }
+            let prefixes = paths_at[offset].clone();
+            let maximum_end = input.len().min(offset + self.max_syllable_bytes);
+            for end in offset + 1..=maximum_end {
+                let syllable = &input[offset..end];
+                if !self.contains(syllable) {
+                    continue;
+                }
+                for prefix in &prefixes {
+                    if prefix.len() >= MAX_SYLLABLES {
+                        continue;
+                    }
+                    let mut path = prefix.clone();
+                    path.push(syllable.to_owned());
+                    paths_at[end].push(path);
+                }
+                paths_at[end].sort_by(|left, right| {
+                    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+                });
+                paths_at[end].dedup();
+                paths_at[end].truncate(max_paths);
+            }
+        }
+        let consumed_input_bytes = (1..=input.len())
+            .rev()
+            .find(|offset| !paths_at[*offset].is_empty())?;
+        Some(SegmentedPrefix {
+            consumed_input_bytes,
+            paths: std::mem::take(&mut paths_at[consumed_input_bytes]),
+        })
+    }
+}
+
+fn sort_and_bound_tolerant_states(states: &mut Vec<TolerantState>) {
+    states.sort_by(|left, right| {
+        left.total_cost
+            .cmp(&right.total_cost)
+            .then_with(|| compare_correction_sequences(&left.corrections, &right.corrections))
+            .then_with(|| left.syllables.len().cmp(&right.syllables.len()))
+            .then_with(|| left.syllables.cmp(&right.syllables))
+    });
+    states.dedup_by(|left, right| {
+        left.syllables == right.syllables && left.corrections.len() == right.corrections.len()
+    });
+    states.truncate(MAX_TOLERANT_STATES_PER_OFFSET);
+}
+
+fn compare_correction_sequences(left: &[PinyinCorrection], right: &[PinyinCorrection]) -> Ordering {
+    left.len().cmp(&right.len()).then_with(|| {
+        left.iter()
+            .zip(right)
+            .map(|(left, right)| compare_corrections(left, right))
+            .find(|ordering| !ordering.is_eq())
+            .unwrap_or(Ordering::Equal)
+    })
+}
+
+fn compare_corrections(left: &PinyinCorrection, right: &PinyinCorrection) -> Ordering {
+    left.cost
+        .cmp(&right.cost)
+        .then_with(|| left.kind.cmp(&right.kind))
+        .then_with(|| left.input_start.cmp(&right.input_start))
+        .then_with(|| left.input_end.cmp(&right.input_end))
+        .then_with(|| left.corrected_syllable.cmp(&right.corrected_syllable))
+}
+
+fn count_corrections(corrections: &[PinyinCorrection], kind: CorrectionKind) -> usize {
+    corrections
+        .iter()
+        .filter(|correction| correction.kind == kind)
+        .count()
+}
+
+fn count_kinds(kinds: &[CorrectionKind], kind: CorrectionKind) -> usize {
+    kinds.iter().filter(|current| **current == kind).count()
+}
+
+fn build_tolerant_aliases(syllables: &[String]) -> (BTreeMap<String, Vec<TolerantAlias>>, bool) {
+    let mut aliases = BTreeMap::<String, Vec<TolerantAlias>>::new();
+    let mut alias_count = 0_usize;
+    for canonical in syllables {
+        for (typed, kinds) in aliases_for_syllable(canonical) {
+            if typed == *canonical || typed.len() < MIN_TOLERANT_ALIAS_BYTES {
+                continue;
+            }
+            if alias_count == MAX_TOLERANT_ALIASES {
+                return (BTreeMap::new(), false);
+            }
+            let targets = aliases.entry(typed).or_default();
+            if targets
+                .iter()
+                .any(|target| target.canonical == *canonical && target.kinds == kinds)
+            {
+                continue;
+            }
+            targets.push(TolerantAlias {
+                canonical: canonical.clone(),
+                kinds,
+            });
+            alias_count += 1;
+        }
+    }
+    for targets in aliases.values_mut() {
+        targets.sort_by(|left, right| {
+            alias_cost(&left.kinds)
+                .cmp(&alias_cost(&right.kinds))
+                .then_with(|| left.kinds.cmp(&right.kinds))
+                .then_with(|| left.canonical.cmp(&right.canonical))
+        });
+    }
+    (aliases, true)
+}
+
+fn alias_cost(kinds: &[CorrectionKind]) -> u16 {
+    kinds
+        .iter()
+        .fold(0_u16, |cost, kind| cost.saturating_add(kind.cost()))
+}
+
+fn aliases_for_syllable(canonical: &str) -> Vec<(String, Vec<CorrectionKind>)> {
+    let mut aliases = Vec::<(String, Vec<CorrectionKind>)>::new();
+    let bytes = canonical.as_bytes();
+    for (index, character) in bytes.iter().copied().enumerate() {
+        for neighbor in keyboard_neighbors(character) {
+            let mut typed = bytes.to_vec();
+            typed[index] = *neighbor;
+            if let Ok(typed) = String::from_utf8(typed) {
+                aliases.push((typed, vec![CorrectionKind::KeyboardNeighbor]));
+            }
+        }
+    }
+    // Two nearby-key substitutions can occur inside one syllable (`fsng -> dang`,
+    // `gsp -> gao`). A state-per-syllable lattice cannot compose two one-edit aliases for the
+    // same edge, so enumerate this bounded pair explicitly. Product-default policy still rejects
+    // it because that policy permits only one correction.
+    for first in 0..bytes.len() {
+        for second in first + 1..bytes.len() {
+            for first_neighbor in keyboard_neighbors(bytes[first]) {
+                for second_neighbor in keyboard_neighbors(bytes[second]) {
+                    let mut typed = bytes.to_vec();
+                    typed[first] = *first_neighbor;
+                    typed[second] = *second_neighbor;
+                    if let Ok(typed) = String::from_utf8(typed) {
+                        aliases.push((
+                            typed,
+                            vec![
+                                CorrectionKind::KeyboardNeighbor,
+                                CorrectionKind::KeyboardNeighbor,
+                            ],
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for index in 0..bytes.len().saturating_sub(1) {
+        if bytes[index] == bytes[index + 1] {
+            continue;
+        }
+        let mut typed = bytes.to_vec();
+        typed.swap(index, index + 1);
+        if let Ok(typed) = String::from_utf8(typed) {
+            aliases.push((typed, vec![CorrectionKind::TransposedLetters]));
+        }
+    }
+    if bytes.len() > MIN_TOLERANT_ALIAS_BYTES {
+        for index in 0..bytes.len() {
+            let mut typed = bytes.to_vec();
+            typed.remove(index);
+            if let Ok(typed) = String::from_utf8(typed) {
+                aliases.push((typed, vec![CorrectionKind::MissingLetter]));
+            }
+        }
+    }
+    // An accidental extra key is constrained to the QWERTY neighborhood of either key beside
+    // the insertion boundary. This covers repeated keys and realistic adjacent-key insertions
+    // without opening an unbounded arbitrary-character channel. Two such edges may compose across
+    // syllables under `joint_v1`, while the policy and lattice caps keep the total search bounded.
+    for boundary in 0..=bytes.len() {
+        let mut inserted = Vec::<u8>::new();
+        if boundary > 0 {
+            inserted.push(bytes[boundary - 1]);
+            inserted.extend_from_slice(keyboard_neighbors(bytes[boundary - 1]));
+        }
+        if boundary < bytes.len() {
+            inserted.push(bytes[boundary]);
+            inserted.extend_from_slice(keyboard_neighbors(bytes[boundary]));
+        }
+        inserted.sort_unstable();
+        inserted.dedup();
+        for extra in inserted {
+            let mut typed = Vec::with_capacity(bytes.len() + 1);
+            typed.extend_from_slice(&bytes[..boundary]);
+            typed.push(extra);
+            typed.extend_from_slice(&bytes[boundary..]);
+            if let Ok(typed) = String::from_utf8(typed) {
+                aliases.push((typed, vec![CorrectionKind::ExtraLetter]));
+            }
+        }
+    }
+    fuzzy_initial_aliases(canonical, &mut aliases);
+    fuzzy_final_aliases(canonical, &mut aliases);
+    aliases
+}
+
+fn fuzzy_initial_aliases(canonical: &str, aliases: &mut Vec<(String, Vec<CorrectionKind>)>) {
+    for (left, right) in [("zh", "z"), ("ch", "c"), ("sh", "s")] {
+        if let Some(suffix) = canonical.strip_prefix(left) {
+            aliases.push((
+                format!("{right}{suffix}"),
+                vec![CorrectionKind::FuzzyInitial],
+            ));
+        } else if let Some(suffix) = canonical.strip_prefix(right) {
+            aliases.push((
+                format!("{left}{suffix}"),
+                vec![CorrectionKind::FuzzyInitial],
+            ));
+        }
+    }
+    for (left, right) in [("n", "l")] {
+        if let Some(suffix) = canonical.strip_prefix(left) {
+            aliases.push((
+                format!("{right}{suffix}"),
+                vec![CorrectionKind::FuzzyInitial],
+            ));
+        } else if let Some(suffix) = canonical.strip_prefix(right) {
+            aliases.push((
+                format!("{left}{suffix}"),
+                vec![CorrectionKind::FuzzyInitial],
+            ));
+        }
+    }
+}
+
+fn fuzzy_final_aliases(canonical: &str, aliases: &mut Vec<(String, Vec<CorrectionKind>)>) {
+    for (left, right) in [("ang", "an"), ("eng", "en"), ("ing", "in")] {
+        if let Some(prefix) = canonical.strip_suffix(left) {
+            aliases.push((format!("{prefix}{right}"), vec![CorrectionKind::FuzzyFinal]));
+        } else if let Some(prefix) = canonical.strip_suffix(right) {
+            aliases.push((format!("{prefix}{left}"), vec![CorrectionKind::FuzzyFinal]));
+        }
+    }
+}
+
+fn keyboard_neighbors(character: u8) -> &'static [u8] {
+    match character {
+        b'q' => b"wa",
+        b'w' => b"qase",
+        b'e' => b"wsdr",
+        b'r' => b"edft",
+        b't' => b"rfgy",
+        b'y' => b"tghu",
+        b'u' => b"yhji",
+        b'i' => b"ujko",
+        b'o' => b"iklp",
+        b'p' => b"ol",
+        b'a' => b"qwzs",
+        b's' => b"weadzx",
+        b'd' => b"erfsxc",
+        b'f' => b"rtgdvc",
+        b'g' => b"tyfhvb",
+        b'h' => b"yugjbn",
+        b'j' => b"uihknm",
+        b'k' => b"iojlm",
+        b'l' => b"opk",
+        b'z' => b"asx",
+        b'x' => b"sdzc",
+        b'c' => b"dfxv",
+        b'v' => b"fgbc",
+        b'b' => b"ghvn",
+        b'n' => b"hjbm",
+        b'm' => b"jkn",
+        _ => b"",
+    }
+}
+
+#[must_use]
+pub fn is_full_pinyin_syllable(value: &str) -> bool {
+    match value {
+        // These are complete zero-initial syllables in ordinary full pinyin.
+        "a" | "e" | "o" => true,
+        // Dictionary sources commonly use these as abbreviation keys, not complete syllables.
+        "zh" | "ch" | "sh" => false,
+        _ => value.len() > 1,
+    }
+}
+
+pub fn normalize_input(value: &str) -> Result<String, PinyinError> {
+    normalize(value, MAX_INPUT_BYTES, true)
+}
+
+pub fn normalize_reading(value: &str) -> Result<Vec<String>, PinyinError> {
+    let normalized = normalize(value, MAX_READING_BYTES, false)?;
+    let syllables = normalized
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if syllables.len() > MAX_SYLLABLES {
+        return Err(PinyinError::new(
+            PinyinErrorKind::TooManySyllables,
+            format!(
+                "pinyin reading contains {} syllables; maximum is {MAX_SYLLABLES}",
+                syllables.len()
+            ),
+        ));
+    }
+    for syllable in &syllables {
+        validate_syllable(syllable)?;
+    }
+    Ok(syllables)
+}
+
+fn normalize(value: &str, maximum: usize, allow_continuous: bool) -> Result<String, PinyinError> {
+    if value.len() > maximum {
+        return Err(PinyinError::new(
+            PinyinErrorKind::InputTooLong,
+            format!(
+                "pinyin input length {} exceeds maximum {maximum}",
+                value.len()
+            ),
+        ));
+    }
+
+    let mut result = String::with_capacity(value.len());
+    let mut last_was_separator = true;
+    for raw in value.trim().chars() {
+        let character = raw.to_ascii_lowercase();
+        if character.is_ascii_lowercase() || character == 'v' {
+            result.push(character);
+            last_was_separator = false;
+        } else if matches!(character, ' ' | '\'' | '-') {
+            if !last_was_separator {
+                result.push(' ');
+                last_was_separator = true;
+            }
+        } else {
+            return Err(PinyinError::new(
+                PinyinErrorKind::InvalidCharacter,
+                format!("invalid pinyin character: {raw}"),
+            ));
+        }
+    }
+    while result.ends_with(' ') {
+        result.pop();
+    }
+    if result.is_empty() {
+        return Err(PinyinError::new(
+            PinyinErrorKind::Empty,
+            "pinyin must not be empty",
+        ));
+    }
+    if !allow_continuous && !result.contains(' ') {
+        validate_syllable(&result)?;
+    }
+    Ok(result)
+}
+
+fn validate_syllable(value: &str) -> Result<(), PinyinError> {
+    if value.is_empty()
+        || value.len() > 8
+        || !value
+            .chars()
+            .all(|character| character.is_ascii_lowercase() || character == 'v')
+    {
+        return Err(PinyinError::new(
+            PinyinErrorKind::InvalidSyllable,
+            format!("invalid toneless pinyin syllable: {value}"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table() -> PinyinTable {
+        PinyinTable::new(["an", "hao", "jin", "ni", "xi", "xian"]).expect("valid table")
+    }
+
+    #[test]
+    fn normalizes_case_and_explicit_separators() {
+        assert_eq!(normalize_input("  Xi'An-Jin  ").unwrap(), "xi an jin");
+        assert_eq!(
+            normalize_reading("NI HAO").unwrap(),
+            vec!["ni".to_owned(), "hao".to_owned()]
+        );
+    }
+
+    #[test]
+    fn segments_ambiguous_continuous_pinyin_deterministically() {
+        let paths = table().segment("xianjin", 8).unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                vec!["xian".to_owned(), "jin".to_owned()],
+                vec!["xi".to_owned(), "an".to_owned(), "jin".to_owned()]
+            ]
+        );
+    }
+
+    #[test]
+    fn bounded_segmentation_keeps_long_syllables_ahead_of_letter_paths() {
+        let table = PinyinTable::new([
+            "c", "ci", "e", "g", "h", "i", "n", "o", "s", "shi", "t", "tong", "x", "xi", "yong",
+            "z", "zhe",
+        ])
+        .unwrap();
+        let paths = table.segment("zhecixitongshiyong", 8).unwrap();
+        assert_eq!(
+            paths[0],
+            ["zhe", "ci", "xi", "tong", "shi", "yong"].map(str::to_owned)
+        );
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.len() <= paths.last().unwrap().len())
+        );
+    }
+
+    #[test]
+    fn full_pinyin_table_excludes_abbreviation_keys() {
+        let table =
+            PinyinTable::new_full_pinyin(["a", "e", "o", "i", "z", "zh", "zhe", "ci", "xi"])
+                .unwrap();
+        assert!(table.contains("a"));
+        assert!(table.contains("zhe"));
+        assert!(!table.contains("i"));
+        assert!(!table.contains("z"));
+        assert!(!table.contains("zh"));
+        assert_eq!(
+            table.segment("zhecixi", 8).unwrap(),
+            vec![["zhe", "ci", "xi"].map(str::to_owned).to_vec()]
+        );
+    }
+
+    #[test]
+    fn longest_prefix_keeps_incomplete_active_syllable_outside_the_lattice() {
+        let table = PinyinTable::new_full_pinyin(["zhe", "ci", "xi", "tong"]).unwrap();
+        let segmented = table
+            .segment_longest_prefix("zhecixit", 8)
+            .unwrap()
+            .unwrap();
+        assert_eq!(segmented.consumed_input_bytes, "zhecixi".len());
+        assert_eq!(
+            segmented.paths,
+            vec![["zhe", "ci", "xi"].map(str::to_owned).to_vec()]
+        );
+    }
+
+    #[test]
+    fn tolerant_lattice_handles_one_neighbor_or_missing_letter() {
+        let table = PinyinTable::new_full_pinyin(["ni", "hao", "hou"]).unwrap();
+        let neighbor = table
+            .segment_tolerant("nihso", TolerancePolicy::default())
+            .unwrap();
+        assert_eq!(neighbor[0].syllables, ["ni", "hao"].map(str::to_owned));
+        assert_eq!(
+            neighbor[0].correction.kind,
+            CorrectionKind::KeyboardNeighbor
+        );
+        assert_eq!(neighbor[0].correction.typed, "hso");
+        assert_eq!(neighbor[0].correction.corrected_syllable, "hao");
+
+        let missing = table
+            .segment_tolerant("niho", TolerancePolicy::default())
+            .unwrap();
+        assert_eq!(missing[0].syllables, ["ni", "hao"].map(str::to_owned));
+        assert_eq!(missing[0].correction.kind, CorrectionKind::MissingLetter);
+        assert_eq!(missing[0].correction.input_start, 2);
+        assert_eq!(missing[0].correction.input_end, 4);
+    }
+
+    #[test]
+    fn exact_full_pinyin_and_disabled_policy_never_enter_tolerance() {
+        let table = PinyinTable::new_full_pinyin(["ni", "hao"]).unwrap();
+        assert!(
+            table
+                .segment_tolerant("nihao", TolerancePolicy::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            table
+                .segment_tolerant("nihso", TolerancePolicy::disabled())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn competing_lattice_can_correct_a_valid_syllable_boundary_for_whole_word_ranking() {
+        let table = PinyinTable::new_full_pinyin(["ni", "mi", "hou", "tao"]).unwrap();
+        assert!(
+            table
+                .segment_tolerant("nihoutao", TolerancePolicy::default())
+                .unwrap()
+                .is_empty(),
+            "the ordinary API preserves exact-segmentation precedence"
+        );
+
+        let competing = table
+            .segment_tolerant_competing("nihoutao", TolerancePolicy::default())
+            .unwrap();
+        let corrected = competing
+            .iter()
+            .find(|path| path.syllables == ["mi", "hou", "tao"])
+            .expect("ni can be a keyboard-neighbor typo for mi");
+        assert_eq!(corrected.correction.kind, CorrectionKind::KeyboardNeighbor);
+        assert_eq!(corrected.correction.typed, "ni");
+        assert_eq!(corrected.correction.corrected_syllable, "mi");
+    }
+
+    #[test]
+    fn completes_only_the_unfinished_active_syllable() {
+        let table = PinyinTable::new_full_pinyin(["ni", "ha", "hao", "hei", "hen", "hou"]).unwrap();
+        let paths = table.complete_active_syllable("nih", 16).unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                ["ni", "ha"].map(str::to_owned).to_vec(),
+                ["ni", "hao"].map(str::to_owned).to_vec(),
+                ["ni", "hei"].map(str::to_owned).to_vec(),
+                ["ni", "hen"].map(str::to_owned).to_vec(),
+                ["ni", "hou"].map(str::to_owned).to_vec(),
+            ]
+        );
+        assert!(
+            table
+                .complete_active_syllable("nihao", 16)
+                .unwrap()
+                .is_empty(),
+            "a complete exact reading must never be treated as prediction"
+        );
+        assert!(
+            table.complete_active_syllable("ni", 16).unwrap().is_empty(),
+            "short complete input stays on the exact path"
+        );
+
+        let phrase = PinyinTable::new_full_pinyin(["zhong", "guo", "ke", "xue", "yuan"])
+            .unwrap()
+            .complete_active_syllable("zhongguokexueyua", 16)
+            .unwrap();
+        assert_eq!(
+            phrase,
+            vec![
+                ["zhong", "guo", "ke", "xue", "yuan"]
+                    .map(str::to_owned)
+                    .to_vec()
+            ]
+        );
+    }
+
+    #[test]
+    fn extends_only_the_final_already_valid_syllable() {
+        let table =
+            PinyinTable::new_full_pinyin(["shang", "hai", "da", "xue", "xu", "xun"]).unwrap();
+        let paths = table.extend_final_syllable("shanghaidaxu", 16).unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                ["shang", "hai", "da", "xue"].map(str::to_owned).to_vec(),
+                ["shang", "hai", "da", "xun"].map(str::to_owned).to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn bounds_a_final_missing_letter_without_rebuilding_the_typo_lattice() {
+        let table =
+            PinyinTable::new_full_pinyin(["qing", "gai", "za", "zai", "zao", "zang"]).unwrap();
+        let paths = table
+            .segment_final_syllable_missing_letter("qinggaiza", 16)
+            .unwrap();
+        assert_eq!(
+            paths
+                .iter()
+                .map(|path| path.syllables.join(" "))
+                .collect::<Vec<_>>(),
+            vec!["qing gai zai", "qing gai zao"]
+        );
+        assert!(paths.iter().all(|path| {
+            path.correction.kind == CorrectionKind::MissingLetter
+                && path.correction.input_start == 7
+                && path.correction.input_end == 9
+                && path.correction.typed == "za"
+        }));
+
+        let unambiguous =
+            PinyinTable::new_full_pinyin(["ni", "hou", "ta", "tao", "o", "ou"]).unwrap();
+        assert!(
+            unambiguous
+                .segment_final_syllable_missing_letter("nihoutao", 16)
+                .unwrap()
+                .is_empty(),
+            "a fragmented alternative must not reinterpret a complete minimal path"
+        );
+    }
+
+    #[test]
+    fn fuzzy_rules_are_explicit_and_resegment_after_the_changed_edge() {
+        let table = PinyinTable::new_full_pinyin(["zhong", "wen", "xi", "an", "jin"]).unwrap();
+        assert!(
+            table
+                .segment_tolerant("zongwen", TolerancePolicy::disabled())
+                .unwrap()
+                .is_empty()
+        );
+        let fuzzy = table
+            .segment_tolerant(
+                "zongwen",
+                TolerancePolicy::disabled().with_fuzzy(true, false),
+            )
+            .unwrap();
+        assert_eq!(fuzzy[0].syllables, ["zhong", "wen"].map(str::to_owned));
+        assert_eq!(fuzzy[0].correction.kind, CorrectionKind::FuzzyInitial);
+
+        let boundary = table
+            .segment_tolerant("xianhin", TolerancePolicy::default())
+            .unwrap();
+        assert_eq!(
+            boundary[0].syllables,
+            ["xi", "an", "jin"].map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn tolerant_lattice_rejects_two_edits_and_overlong_input() {
+        let table = PinyinTable::new_full_pinyin(["ni", "hao"]).unwrap();
+        assert!(
+            table
+                .segment_tolerant("nihsp", TolerancePolicy::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            table
+                .segment_tolerant(
+                    &format!("nihso{}", "x".repeat(MAX_TOLERANT_INPUT_BYTES)),
+                    TolerancePolicy::default(),
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn joint_lattice_allows_two_costed_edges_only_for_long_input() {
+        let table = PinyinTable::new_full_pinyin(["ni", "mi", "hou", "tao"]).unwrap();
+        let paths = table
+            .segment_tolerant_competing("nihoutso", TolerancePolicy::joint_v1())
+            .unwrap();
+        let corrected = paths
+            .iter()
+            .find(|path| path.syllables == ["mi", "hou", "tao"])
+            .expect("two bounded neighbor edges");
+        assert_eq!(corrected.corrections.len(), 2);
+        assert_eq!(corrected.total_cost, 200);
+        assert!(
+            table
+                .segment_tolerant("nihsp", TolerancePolicy::joint_v1())
+                .unwrap()
+                .is_empty(),
+            "short input remains limited to one correction"
+        );
+    }
+
+    #[test]
+    fn joint_lattice_allows_two_keyboard_errors_inside_one_syllable() {
+        let table = PinyinTable::new_full_pinyin(["wen", "dang", "bao", "gao"]).unwrap();
+        let document = table
+            .segment_tolerant("wenfsng", TolerancePolicy::joint_v1())
+            .unwrap();
+        let corrected = document
+            .iter()
+            .find(|path| path.syllables == ["wen", "dang"])
+            .expect("two substitutions inside dang");
+        assert_eq!(corrected.corrections.len(), 2);
+        assert_eq!(corrected.total_cost, 200);
+
+        let report = table
+            .segment_tolerant("baogsp", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert!(report.iter().any(|path| path.syllables == ["bao", "gao"]));
+        assert!(
+            table
+                .segment_tolerant("wenfsng", TolerancePolicy::product_default())
+                .unwrap()
+                .is_empty(),
+            "one-edit product policy must not consume a two-edit alias"
+        );
+    }
+
+    #[test]
+    fn joint_lattice_models_transposition_and_duplicated_letters() {
+        let table = PinyinTable::new_full_pinyin(["gong", "zuo"]).unwrap();
+        let transposed = table
+            .segment_tolerant("gnogzuo", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert_eq!(transposed[0].syllables, ["gong", "zuo"].map(str::to_owned));
+        assert_eq!(
+            transposed[0].correction.kind,
+            CorrectionKind::TransposedLetters
+        );
+
+        let extra = table
+            .segment_tolerant("gongzzuo", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert_eq!(extra[0].syllables, ["gong", "zuo"].map(str::to_owned));
+        assert_eq!(extra[0].correction.kind, CorrectionKind::ExtraLetter);
+    }
+
+    #[test]
+    fn repeated_letter_fast_path_restores_a_complete_sentence() {
+        let table = PinyinTable::new_full_pinyin(["a", "zhe", "jiu", "shi"]).unwrap();
+        let corrected = table
+            .segment_repeated_letter("azhejiuushi", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert_eq!(
+            corrected[0].syllables,
+            ["a", "zhe", "jiu", "shi"].map(str::to_owned)
+        );
+        assert_eq!(corrected[0].correction.kind, CorrectionKind::ExtraLetter);
+        assert_eq!(corrected[0].correction.typed, "jiuu");
+        assert_eq!(corrected[0].correction.corrected_syllable, "jiu");
+    }
+
+    #[test]
+    fn joint_lattice_models_bounded_qwerty_insertions() {
+        let table = PinyinTable::new_full_pinyin(["diao", "lai", "qu", "gong", "zuo"]).unwrap();
+        let inserted = table
+            .segment_tolerant("diaolaidfiaoqu", TolerancePolicy::joint_v1())
+            .unwrap();
+        let corrected = inserted
+            .iter()
+            .find(|path| path.syllables == ["diao", "lai", "diao", "qu"])
+            .expect("one adjacent key inserted inside diao");
+        assert_eq!(corrected.corrections.len(), 1);
+        assert_eq!(corrected.correction.kind, CorrectionKind::ExtraLetter);
+
+        let two_insertions = table
+            .segment_tolerant("gfongzxuo", TolerancePolicy::joint_v1())
+            .unwrap();
+        let corrected = two_insertions
+            .iter()
+            .find(|path| path.syllables == ["gong", "zuo"])
+            .expect("two inserted keys compose across syllables");
+        assert_eq!(corrected.corrections.len(), 2);
+        assert_eq!(corrected.total_cost, 360);
+
+        let mut one_extra_only = TolerancePolicy::joint_v1();
+        one_extra_only.max_extra_letters = 1;
+        assert!(
+            table
+                .segment_tolerant("gfongzxuo", one_extra_only)
+                .unwrap()
+                .iter()
+                .all(|path| path.syllables != ["gong", "zuo"]),
+            "the explicit policy cap rejects a second inserted key"
+        );
+        assert!(
+            table
+                .segment_tolerant("gqongzuo", TolerancePolicy::joint_v1())
+                .unwrap()
+                .iter()
+                .all(|path| path.syllables != ["gong", "zuo"]),
+            "a non-neighbor insertion stays outside the controlled channel"
+        );
+    }
+
+    #[test]
+    fn explicit_unknown_syllable_and_bad_limits_are_rejected() {
+        assert_eq!(
+            table().segment("ni xyz", 8).unwrap_err().kind(),
+            PinyinErrorKind::UnknownSyllable
+        );
+        assert_eq!(
+            table().segment("nihao", 0).unwrap_err().kind(),
+            PinyinErrorKind::InvalidLimit
+        );
+    }
+
+    #[test]
+    fn invalid_and_oversized_inputs_are_bounded() {
+        assert_eq!(
+            normalize_input("ni3hao").unwrap_err().kind(),
+            PinyinErrorKind::InvalidCharacter
+        );
+        for hostile in ["你hao", "ni\0hao", "ni\nhao", "ni🙂hao", "../nihao"] {
+            assert_eq!(
+                normalize_input(hostile).unwrap_err().kind(),
+                PinyinErrorKind::InvalidCharacter,
+                "{hostile:?}"
+            );
+        }
+        assert_eq!(
+            normalize_input(&"a".repeat(MAX_INPUT_BYTES + 1))
+                .unwrap_err()
+                .kind(),
+            PinyinErrorKind::InputTooLong
+        );
+    }
+}

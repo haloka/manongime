@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath Artifact Configuration (Round 1: first-party binaries only).
+     Upload this configuration to SignPath under artifact configuration slug "binaries".
+     Third-party DLLs (onnxruntime.dll and Microsoft VC++ runtime DLLs) are NEVER included here. -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="MaNongImeTip.dll" />
+    <pe-file path="MaNongImeHost.exe" />
+    <pe-file path="MaNongImeLauncher.exe" />
+    <pe-file path="MaNongIme.exe" />
+    <pe-file path="MaNongImeControl.exe" />
+    <pe-file path="MaNongIme-Uninstall.exe" />
+  </zip-file>
+</artifact-configuration>

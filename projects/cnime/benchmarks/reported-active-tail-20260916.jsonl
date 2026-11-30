@@ -1,0 +1,8 @@
+{"case_id":"active-tail-reported-empty","raw_pinyin":"shurufapiny","context":"","target":"输入法拼音","maximum_rank":1}
+{"case_id":"active-tail-reported-context","raw_pinyin":"shurufapiny","context":"帮我重新设计下这个","target":"输入法拼音","maximum_rank":1}
+{"case_id":"active-tail-before-y","raw_pinyin":"shurufapin","context":"帮我重新设计下这个","target":"输入法拼音","maximum_rank":1}
+{"case_id":"active-tail-before-n","raw_pinyin":"shurufapinyi","context":"帮我重新设计下这个","target":"输入法拼音","maximum_rank":1}
+{"case_id":"active-tail-complete-empty","raw_pinyin":"shurufapinyin","context":"","target":"输入法拼音","maximum_rank":1}
+{"case_id":"active-tail-complete-context","raw_pinyin":"shurufapinyin","context":"帮我重新设计下这个","target":"输入法拼音","maximum_rank":1}
+{"case_id":"active-tail-employment-control","raw_pinyin":"gongsipiny","context":"","target":"公司聘用","maximum_rank":1}
+{"case_id":"active-tail-explicit-yong","raw_pinyin":"shurufapinyong","context":"","target":"输入法聘用","maximum_rank":1}

@@ -1,0 +1,12 @@
+{"case_id":"bill-ten-billion","raw_pinyin":"beikaichushiyirenminbidezhangdan","pinyin":"bei kai chu shi yi ren min bi de zhang dan","context":"","target":"被开出十亿人民币的账单","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"bill-dollar","raw_pinyin":"beikaichuyiyimeiyuandezhangdan","pinyin":"bei kai chu yi yi mei yuan de zhang dan","context":"","target":"被开出一亿美元的账单","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"airport-empty","raw_pinyin":"guanxiguojikonggang","pinyin":"guan xi guo ji kong gang","context":"","target":"关西国际空港","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"airport-airfield","raw_pinyin":"guanxiguojijichang","pinyin":"guan xi guo ji ji chang","context":"日本","target":"关西国际机场","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"airport-literal","raw_pinyin":"guanxiguojikonggang","pinyin":"guan xi guo ji kong gang","context":"请照录“关系国际空港”。","target":"关系国际空港","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"airport-negated-literal","raw_pinyin":"guanxiguojikonggang","pinyin":"guan xi guo ji kong gang","context":"不要写成“关系国际空港”。日本","target":"关西国际空港","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"bill-literal","raw_pinyin":"beikaichuyiyirenminbidezhangdan","pinyin":"bei kai chu yi yi ren min bi de zhang dan","context":"请照录“被开除一一人民币的账单”。","target":"被开除一一人民币的账单","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"dismissal-guard","raw_pinyin":"beikaichule","pinyin":"bei kai chu le","context":"他因严重违纪","target":"被开除了","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"dismiss-employee-guard","raw_pinyin":"kaichuyuangong","pinyin":"kai chu yuan gong","context":"公司决定","target":"开除员工","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"distributive-guard","raw_pinyin":"yiyihedui","pinyin":"yi yi he dui","context":"请把资料","target":"一一核对","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"relations-guard","raw_pinyin":"guojiguanxi","pinyin":"guo ji guan xi","context":"研究","target":"国际关系","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"relates-to-guard","raw_pinyin":"guanxidao","pinyin":"guan xi dao","context":"这件事","target":"关系到","maximum_rank":1,"source_kind":"assistant-authored"}

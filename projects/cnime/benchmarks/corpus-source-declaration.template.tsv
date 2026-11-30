@@ -1,0 +1,2 @@
+source_id	relative_path	work_title	author	acquisition_source	acquisition_date	rights_holder	license_document	training_allowed	model_distribution_allowed	ngram_distribution_allowed	attribution	territory	expires_on	reviewer	status	notes
+example-001	example.txt	示例作品	示例作者	https://example.invalid/source	YYYY-MM-DD	待确认	path/to/license.pdf	no	no	no	待确认	待确认		待确认	draft	删除示例行后逐来源填写；status=approved 前不得进入发布训练

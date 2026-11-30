@@ -1,0 +1,5 @@
+case_id	domain	expected	candidate	score
+fixture-rank-001	daily	你好	你号	0.7
+fixture-rank-001	daily	你好	你好	0.9
+fixture-rank-002	tech	输入法	输入法	0.8
+fixture-rank-002	tech	输入法	输入发	0.2

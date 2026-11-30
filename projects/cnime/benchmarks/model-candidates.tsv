@@ -1,0 +1,13 @@
+model_id	role	architecture	raw_mib	quantized_min_mib	quantized_max_mib	license	license_status	source_url	notes
+cnime/ftrl-baseline	rerank	linear-ftrl	5	3	5	project-owned	cleared	internal://cnime/ftrl-baseline	Mandatory deterministic feature baseline
+uer/chinese_roberta_L-2_H-128	rerank	bert-2x128	12.2	4	7	unspecified-on-model-page	review	https://huggingface.co/uer/chinese_roberta_L-2_H-128	Extreme low-resource encoder; requires IME fine-tuning
+uer/chinese_roberta_L-4_H-256	rerank	bert-4x256	33.6	10	16	unspecified-on-model-page	review	https://huggingface.co/uer/chinese_roberta_L-4_H-256	Strong size-quality research candidate
+hfl/minirbt-h256	rerank	distilled-bert-h256	39.6	12	20	Apache-2.0	cleared	https://huggingface.co/hfl/minirbt-h256	Primary standard-profile candidate
+hfl/chinese-electra-180g-small-discriminator	rerank	electra-small	47.1	15	25	Apache-2.0	cleared	https://huggingface.co/hfl/chinese-electra-180g-small-discriminator	Quality candidate; add ranking head
+cnime/pruned-5gram	next-word	modified-kneser-ney	unknown	20	80	project-data-dependent	review	internal://cnime/pruned-5gram	Preferred first next-word baseline; license follows training corpus
+cnime/gru-next-word	next-word	2-layer-gru	unknown	10	30	project-owned	cleared	internal://cnime/gru-next-word	Purpose-trained candidate after corpus is cleared
+uer/gpt2-distil-chinese-cluecorpussmall	next-word	gpt2-6x768	232.7	65	90	unspecified-on-model-page	review	https://huggingface.co/uer/gpt2-distil-chinese-cluecorpussmall	Experimental reference; likely presses active-memory budget
+amzxyz/wanxiang-lts-zh-hans	grammar	octagram	unknown	unknown	unknown	CC-BY-4.0	review	https://github.com/amzxyz/RIME-LMDG	External statistical baseline; artifact size and attribution must be measured
+openbmb/MiniCPM4-0.5B	experimental	causal-lm-0.4b	827.8	250	350	Apache-2.0	cleared	https://huggingface.co/openbmb/MiniCPM4-0.5B	Separate optional pack only; custom model code increases packaging risk
+Qwen/Qwen3-0.6B-Base	experimental	causal-lm-0.6b	1134.9	350	500	Apache-2.0	cleared	https://huggingface.co/Qwen/Qwen3-0.6B-Base	Separate optional pack only
+

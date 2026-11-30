@@ -1,0 +1,6 @@
+{"case_id":"reference-contrast","raw_pinyin":"xiaogeda","context":"名称：“小哥大”，不是“小疙瘩”。再次输入：","target":"小哥大","maximum_rank":1,"required_complete":["小疙瘩"]}
+{"case_id":"reference-next-sentence","raw_pinyin":"xiaogeda","context":"名称：“小哥大”。其他写法不采用。再次输入：","target":"小哥大","maximum_rank":1,"required_complete":["小疙瘩"]}
+{"case_id":"reference-corrected-name","raw_pinyin":"xiaogeda","context":"不是“小疙瘩”，而是“小哥大”。请重复：","target":"小哥大","maximum_rank":1}
+{"case_id":"reference-negated-name","raw_pinyin":"xiaogeda","context":"“小哥大”不对，请描述皮肤上的","target":"小疙瘩","maximum_rank":1}
+{"case_id":"reference-latest-negative","raw_pinyin":"xiaogeda","context":"前文写作“小哥大”。后来说明：“小哥大”不对。请描述皮肤上的","target":"小疙瘩","maximum_rank":1}
+{"case_id":"reference-latest-positive","raw_pinyin":"xiaogeda","context":"前文不要写“小哥大”。现在名称：“小哥大”。请重复：","target":"小哥大","maximum_rank":1}

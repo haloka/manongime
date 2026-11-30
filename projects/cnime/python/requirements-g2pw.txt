@@ -1,0 +1,7 @@
+# Offline build-time only. This environment is not shipped with CNIME.
+g2pw==0.1.1
+numpy==2.2.6
+onnxruntime==1.23.2
+pypinyin==0.55.0
+transformers==5.14.1
+jieba==0.42.1

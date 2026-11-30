@@ -1,0 +1,54 @@
+{
+  "schema": "cnime-hf-job-profile-v1",
+  "name": "cnime-q1-5-causal-l4x1",
+  "flavor": "l4x1",
+  "timeout": "6h",
+  "image": "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime",
+  "billing_snapshot": {
+    "checked_utc": "2026-07-28",
+    "gpu": "NVIDIA L4",
+    "gpu_memory_gib": 24,
+    "cpu": "8 vCPU",
+    "memory_gib": 30,
+    "ephemeral_storage_gib": 400,
+    "usd_per_hour": 0.8,
+    "timeout_cost_ceiling_usd": 4.8
+  },
+  "runtime_estimate": {
+    "local_reference": {
+      "gpu": "NVIDIA GeForce GTX 1660 SUPER",
+      "positions": 17047555,
+      "seconds": 10399.3,
+      "positions_per_second": 1639.29
+    },
+    "l4_total_minutes_low": 50,
+    "l4_total_minutes_high": 90,
+    "expected_cost_usd_low": 0.67,
+    "expected_cost_usd_high": 1.2,
+    "status": "estimate-until-first-same-workload-l4-run"
+  },
+  "training": {
+    "epochs": 1,
+    "batch_size": 1024,
+    "negatives": 1024,
+    "embedding_dim": 128,
+    "model_dim": 256,
+    "layers": 4,
+    "heads": 4,
+    "feedforward_dim": 768,
+    "eval_batch_size": 64,
+    "threads": 8,
+    "amp": true,
+    "device": "cuda"
+  },
+  "volumes": {
+    "input": "local directory synced and mounted read-only",
+    "source": "local directory synced and mounted read-only",
+    "output": "local directory synced and mounted read-write; sync back after completion"
+  },
+  "upgrade_when": {
+    "l40sx1": "model or sampled-negative working set no longer fits comfortably in 24 GiB, or controlled L4 profiling is compute-bound",
+    "a100-large": "working set exceeds 48 GiB or a measured full-softmax/multi-task workload justifies the higher hourly cost",
+    "multi_gpu": "only after the training code implements and verifies DDP"
+  }
+}

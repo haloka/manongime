@@ -1,0 +1,7 @@
+{"case_id":"export-clean-empty","raw_pinyin":"wodaochuyifen","context":"","target":"我导出一份","maximum_rank":1}
+{"case_id":"export-typo-empty","raw_pinyin":"wodaochuyyifen","context":"","target":"我导出一份","maximum_rank":1}
+{"case_id":"export-clean-context","raw_pinyin":"wodaochuyifen","context":"你需要这份统计报表，稍等，","target":"我导出一份","maximum_rank":1}
+{"case_id":"export-typo-context","raw_pinyin":"wodaochuyyifen","context":"你需要这份统计报表，稍等，","target":"我导出一份","maximum_rank":1}
+{"case_id":"export-typo-you","maximum_rank":1,"target":"你导出一份","context":"","raw_pinyin":"nidaochuyyifen"}
+{"case_id":"export-typo-head","maximum_rank":1,"target":"我导出一份","context":"","raw_pinyin":"wwodaochuyifen"}
+{"case_id":"export-typo-middle","maximum_rank":1,"target":"我导出一份","context":"","raw_pinyin":"woddaochuyifen"}

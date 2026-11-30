@@ -1,0 +1,148 @@
+首字及相近表达：29条检查（2026-09-30依用户要求删除3条）
+目标和拼音由助手显式编写；第1条目标为推定，原前文未知。
+此处复选框表示待逐轮运行；实际结果另存artifacts，不覆盖此输入清单。
+
+[ ] leading-01-screenshot → 已开奖的
+    拼音：yi kai jiang de
+    原始：yikaijiangde
+    前文：（空；首条原始前文未知）
+
+[ ] leading-02-drawn-context → 已开奖的
+    拼音：yi kai jiang de
+    原始：yikaijiangde
+    前文：请把所有期次分成两组，先显示
+
+[ ] leading-03-drawn → 已开奖
+    拼音：yi kai jiang
+    原始：yikaijiang
+    前文：这些期次目前都
+
+[ ] leading-04-drawn-le → 已开奖了
+    拼音：yi kai jiang le
+    原始：yikaijiangle
+    前文：今天这一期
+
+[ ] leading-05-already-drawn → 已经开奖的
+    拼音：yi jing kai jiang de
+    原始：yijingkaijiangde
+    前文：（空）
+
+[ ] leading-06-drawn-period → 已开奖的期次
+    拼音：yi kai jiang de qi ci
+    原始：yikaijiangdeqici
+    前文：请列出
+
+[ ] leading-07-drawn-numbers → 已开奖的号码
+    拼音：yi kai jiang de hao ma
+    原始：yikaijiangdehaoma
+    前文：页面上显示的是
+
+[ ] leading-08-not-drawn → 未开奖的
+    拼音：wei kai jiang de
+    原始：weikaijiangde
+    前文：（空）
+
+[ ] leading-09-completed → 已完成的
+    拼音：yi wan cheng de
+    原始：yiwanchengde
+    前文：（空）
+
+[ ] leading-10-sent → 已发送的
+    拼音：yi fa song de
+    原始：yifasongde
+    前文：（空）
+
+[ ] leading-11-submitted → 已提交的
+    拼音：yi ti jiao de
+    原始：yitijiaode
+    前文：（空）
+
+[ ] leading-12-published → 已发布的
+    拼音：yi fa bu de
+    原始：yifabude
+    前文：（空）
+
+[ ] leading-13-saved → 已保存的
+    拼音：yi bao cun de
+    原始：yibaocunde
+    前文：（空）
+
+[ ] leading-14-downloaded → 已下载的
+    拼音：yi xia zai de
+    原始：yixiazaide
+    前文：（空）
+
+[ ] leading-15-confirmed → 已确认的
+    拼音：yi que ren de
+    原始：yiquerende
+    前文：（空）
+
+[ ] leading-16-processed → 已处理的
+    拼音：yi chu li de
+    原始：yichulide
+    前文：（空）
+
+[ ] leading-17-ended → 已结束的
+    拼音：yi jie shu de
+    原始：yijieshude
+    前文：（空）
+
+[ ] leading-19-registered → 已报名的
+    拼音：yi bao ming de
+    原始：yibaomingde
+    前文：（空）
+
+[ ] leading-20-cancelled → 已取消的
+    拼音：yi qu xiao de
+    原始：yiquxiaode
+    前文：（空）
+
+[ ] leading-21-result-reference → 以实际结果为准
+    拼音：yi shi ji jie guo wei zhun
+    原始：yishijijieguoweizhun
+    前文：（空）
+
+[ ] leading-22-draw-reference → 以开奖公告为准
+    拼音：yi kai jiang gong gao wei zhun
+    原始：yikaijianggonggaoweizhun
+    前文：（空）
+
+[ ] leading-24-onset-control → 一开始就知道
+    拼音：yi kai shi jiu zhi dao
+    原始：yikaishijiuzhidao
+    前文：（空）
+
+[ ] leading-25-door-control → 一开门就看见了
+    拼音：yi kai men jiu kan jian le
+    原始：yikaimenjiukanjianle
+    前文：（空）
+
+[ ] leading-26-draw-control → 一开奖就通知我
+    拼音：yi kai jiang jiu tong zhi wo
+    原始：yikaijiangjiutongzhiwo
+    前文：（空）
+
+[ ] leading-28-already-lecture → 已经开讲的课程
+    拼音：yi jing kai jiang de ke cheng
+    原始：yijingkaijiangdekecheng
+    前文：（空）
+
+[ ] leading-29-lecture-course → 已开讲的课程
+    拼音：yi kai jiang de ke cheng
+    原始：yikaijiangdekecheng
+    前文：（空）
+
+[ ] leading-30-draw-time → 开奖的时间
+    拼音：kai jiang de shi jian
+    原始：kaijiangdeshijian
+    前文：（空）
+
+[ ] leading-31-complement-control → 老师讲得很清楚
+    拼音：lao shi jiang de hen qing chu
+    原始：laoshijiangdehenqingchu
+    前文：（空）
+
+[ ] leading-32-attributive-control → 老师讲的那道题
+    拼音：lao shi jiang de na dao ti
+    原始：laoshijiangdenadaoti
+    前文：（空）

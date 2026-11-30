@@ -1,0 +1,10 @@
+{"case_id":"electrical-fragment-context","raw_pinyin":"zhiliuzuixinde","context":"正在比较交流和直流电源，","target":"直流最新的","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"electrical-fragment-literal","raw_pinyin":"zhiliuzuixinde","context":"请照录“直流最新的”。","target":"直流最新的","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"literal-terminal-week","raw_pinyin":"baimudasanjiaozhou","context":"请照录“百慕大三角周”。","target":"百慕大三角周","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"bermuda-prefix-word","raw_pinyin":"baimudasanjiao","context":"","target":"百慕大三角","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"real-dismissal-employee","raw_pinyin":"beikaichudeyuangong","context":"","target":"被开除的员工","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"real-dismissal-three-people","raw_pinyin":"beikaichudesangeren","context":"","target":"被开除的三个人","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"literal-attributive-bill","raw_pinyin":"beikaichudeyiyirenminbizhangdan","context":"请照录“被开除的一一人民币账单”。","target":"被开除的一一人民币账单","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"distributive-check","raw_pinyin":"yiyiheduishuju","context":"","target":"一一核对数据","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"electrical-supply-empty","raw_pinyin":"zhiliudianyuan","context":"","target":"直流电源","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"keep-latest-empty","raw_pinyin":"baoliuzuixinde","context":"","target":"保留最新的","maximum_rank":1,"source_kind":"assistant-authored"}

@@ -1,0 +1,8 @@
+{"raw_pinyin":"nidaochuyifen","case_id":"export-you","target":"你导出一份","context":"","maximum_rank":1}
+{"raw_pinyin":"tadaochuyifen","case_id":"export-he","target":"他导出一份","context":"","maximum_rank":1}
+{"raw_pinyin":"wodaochuyizhang","case_id":"export-sheet","target":"我导出一张","context":"","maximum_rank":1}
+{"raw_pinyin":"wodaochuyifenwenjian","case_id":"export-document","target":"我导出一份文件","context":"","maximum_rank":1}
+{"raw_pinyin":"wodaochu","case_id":"prefix-no-object","target":"我到处","context":"","maximum_rank":1}
+{"raw_pinyin":"wodaochukankan","case_id":"locative-predicate","target":"我到处看看","context":"","maximum_rank":1}
+{"raw_pinyin":"woyeyifen","case_id":"quantity-adverb-also","target":"我也一份","context":"","maximum_rank":1}
+{"raw_pinyin":"wocaiyifen","case_id":"quantity-adverb-only","target":"我才一份","context":"","maximum_rank":1}

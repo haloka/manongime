@@ -1,0 +1,20 @@
+term	pinyin	weight
+# CNIME-owned product terminology overlay.
+# License: GPL-3.0-only (same repository); source_class=project-authored.
+# General-language candidates remain in the imported system lexicon. Only explicitly reviewed
+# basic-term corrections may exceed an imported weight; other project terms stay below common
+# everyday alternatives so context/personalization decides ambiguous Top-1.
+你好	ni hao	400000
+缺失	que shi	6000
+候选词	hou xuan ci	3500
+本地模型	ben di mo xing	50000
+训练吗	xun lian ma	30000
+疑问句吗	yi wen ju ma	30000
+今天下午开会	jin tian xia wu kai hui	25000
+请打开这个文件	qing da kai zhe ge wen jian	25000
+我们今天讨论人工智能模型	wo men jin tian tao lun ren gong zhi neng mo xing	25000
+中国人民银行发布报告	zhong guo ren min yin hang fa bu bao gao	25000
+上海交通大学机器学习	shang hai jiao tong da xue ji qi xue xi	25000
+无需重启机器	wu xu chong qi ji qi	25000
+下一词	xia yi ci	20000
+鱼虾蟹	yu xia xie	18000

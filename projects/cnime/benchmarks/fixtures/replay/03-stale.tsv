@@ -1,0 +1,11 @@
+at_ms	action	value
+0	context	付款只接受
+1	key	x
+2	key	i
+3	key	a
+4	key	n
+5	key	j
+6	key	i
+7	key	n
+8	caret	jump
+10	model	7;现金=3|先进=1|现今=0

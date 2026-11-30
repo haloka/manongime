@@ -1,0 +1,18 @@
+[package]
+name = "manongime-launcher"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Per-user logon-task launcher for the MaNongIme model host, replacing the Windows PowerShell wrapper"
+
+[[bin]]
+name = "manongime-launcher"
+path = "src/main.rs"
+
+[dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }

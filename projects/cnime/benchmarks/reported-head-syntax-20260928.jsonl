@@ -1,0 +1,16 @@
+{"case_id":"head-drawn-empty","raw_pinyin":"yikaijiangde","pinyin":"yi kai jiang de","context":"","target":"已开奖的","maximum_rank":1,"maximum_complete":3}
+{"case_id":"head-drawn-context","raw_pinyin":"yikaijiangde","pinyin":"yi kai jiang de","context":"请把已经完成的期次筛选出来，列出","target":"已开奖的","maximum_rank":1}
+{"case_id":"head-submitted","raw_pinyin":"yitijiaode","pinyin":"yi ti jiao de","context":"","target":"已提交的","maximum_rank":1}
+{"case_id":"head-downloaded","raw_pinyin":"yixiazaide","pinyin":"yi xia zai de","context":"","target":"已下载的","maximum_rank":1}
+{"case_id":"head-confirmed","raw_pinyin":"yiquerende","pinyin":"yi que ren de","context":"","target":"已确认的","maximum_rank":1}
+{"case_id":"head-cancelled","raw_pinyin":"yiquxiaode","pinyin":"yi qu xiao de","context":"","target":"已取消的","maximum_rank":1}
+{"case_id":"head-completed-control","raw_pinyin":"yiwanchengde","pinyin":"yi wan cheng de","context":"","target":"已完成的","maximum_rank":1}
+{"case_id":"head-saved-control","raw_pinyin":"yibaocunde","pinyin":"yi bao cun de","context":"","target":"已保存的","maximum_rank":1}
+{"case_id":"head-onset-control","raw_pinyin":"yikaishijiuzhidao","pinyin":"yi kai shi jiu zhi dao","context":"","target":"一开始就知道","maximum_rank":1}
+{"case_id":"head-draw-conditional","raw_pinyin":"yikaijiangjiutongzhiwo","pinyin":"yi kai jiang jiu tong zhi wo","context":"","target":"一开奖就通知我","maximum_rank":1}
+{"case_id":"head-door-conditional","raw_pinyin":"yikaimenjiukanjianle","pinyin":"yi kai men jiu kan jian le","context":"","target":"一开门就看见了","maximum_rank":1}
+{"case_id":"head-quantity-control","raw_pinyin":"yigongjinde","pinyin":"yi gong jin de","context":"","target":"一公斤的","maximum_rank":1}
+{"case_id":"head-reference-control","raw_pinyin":"yishijijieguoweizhun","pinyin":"yi shi ji jie guo wei zhun","context":"","target":"以实际结果为准","maximum_rank":1}
+{"case_id":"head-monday-boundary","raw_pinyin":"yikaijiangde","pinyin":"yi kai jiang de","context":"这是上周","target":"一开奖的","maximum_rank":1}
+{"case_id":"head-weekday-boundary","raw_pinyin":"yikaijiangde","pinyin":"yi kai jiang de","context":"这是星期","target":"一开奖的","maximum_rank":1}
+{"case_id":"head-lecture-alternative","raw_pinyin":"yikaijiangde","pinyin":"yi kai jiang de","context":"","target":"已开奖的","maximum_rank":1,"required_complete":["一开奖的","一开讲的"],"required_partial":[{"text":"一开","consumed_input_bytes":5},{"text":"已开","consumed_input_bytes":5}]}

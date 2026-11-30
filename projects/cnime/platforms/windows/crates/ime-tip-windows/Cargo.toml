@@ -1,0 +1,42 @@
+[package]
+name = "ime-tip-windows"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+ime-preferences-windows = { path = "../ime-preferences-windows" }
+ferrous-opencc = { version = "=0.4.0" }
+ime-core = { path = "../../../../core/crates/ime-core" }
+ime-model-api = { path = "../../../../core/crates/ime-model-api" }
+ime-ipc-protocol = { path = "../ime-ipc-protocol" }
+ime-ipc-windows = { path = "../ime-ipc-windows" }
+ime-types = { path = "../../../../core/crates/ime-types" }
+serde.workspace = true
+serde_json.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_UI_TextServices",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core.workspace = true

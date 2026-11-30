@@ -1,0 +1,71 @@
+{
+  "schema": "cnime-keystroke-label-review-v1",
+  "reviewed_case_count": 87,
+  "reviewed_at": "2026-07-28",
+  "source_cases": "benchmarks/data/keystroke-quality-v1.tsv",
+  "policy": {
+    "historical_source_is_immutable": true,
+    "clear_label_corrections_replace_future_gold": true,
+    "literal_competitors_do_not_replace_intentional_typo_targets": true
+  },
+  "gold_corrections": [
+    {
+      "case_id": "KQ-EXACT-tech-011",
+      "input": "xiayici",
+      "previous": "下一词",
+      "corrected": "下一次",
+      "kind": "human-reviewed-label-correction"
+    }
+  ],
+  "hard_negatives": [
+    {
+      "case_id": "KQ-TYPO-003",
+      "input": "wenfang",
+      "positive": "文档",
+      "negative": "文房",
+      "kind": "human-reviewed-literal-competitor"
+    },
+    {
+      "case_id": "KQ-TYPO-004",
+      "input": "baofao",
+      "positive": "报告",
+      "negative": "爆发哦",
+      "kind": "human-reviewed-literal-competitor"
+    },
+    {
+      "case_id": "KQ-TYPO-006",
+      "input": "beijin",
+      "positive": "北京",
+      "negative": "被禁",
+      "kind": "human-reviewed-literal-competitor"
+    },
+    {
+      "case_id": "KQ-TYPO-007",
+      "input": "shangai",
+      "positive": "上海",
+      "negative": "删改",
+      "kind": "human-reviewed-literal-competitor"
+    },
+    {
+      "case_id": "KQ-TYPO-011",
+      "input": "shenzhe",
+      "positive": "深圳",
+      "negative": "伸着",
+      "kind": "human-reviewed-literal-competitor"
+    },
+    {
+      "case_id": "KQ-TYPO-019",
+      "input": "yinhan",
+      "positive": "银行",
+      "negative": "隐含",
+      "kind": "human-reviewed-literal-competitor"
+    },
+    {
+      "case_id": "KQ-TYPO-020",
+      "input": "yinyu",
+      "positive": "音乐",
+      "negative": "阴雨",
+      "kind": "human-reviewed-literal-competitor"
+    }
+  ]
+}

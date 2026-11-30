@@ -1,0 +1,14 @@
+{"case_id":"reported-judgment-empty","raw_pinyin":"laipanduanxia","context":"","target":"来判断下","maximum_rank":1}
+{"case_id":"reported-candidates-empty","raw_pinyin":"houxuanziyediushi","context":"","target":"候选字也丢失","maximum_rank":1}
+{"case_id":"reported-three-columns-empty","raw_pinyin":"zhesanliehebingdaoyiqi","context":"","target":"这三列合并到一起","maximum_rank":1}
+{"case_id":"reported-broken-empty","raw_pinyin":"youhuaile","context":"","target":"又坏了","maximum_rank":1}
+{"case_id":"judgment-explicit-context","raw_pinyin":"laipanduanxia","context":"这几个结果哪个正确，请你","target":"来判断下","maximum_rank":1}
+{"case_id":"broken-software-context","raw_pinyin":"youhuaile","context":"刚修复的输入法","target":"又坏了","maximum_rank":1}
+{"case_id":"hash-meaning-guard","raw_pinyin":"sanlie","context":"计算文件的哈希值，也就是","target":"散列","maximum_rank":3}
+{"case_id":"three-columns-short","raw_pinyin":"sanlie","context":"表格现在有三行，横向分成","target":"三列","maximum_rank":3}
+{"case_id":"pregnancy-meaning-guard","raw_pinyin":"youhuaile","context":"生完头胎两年以后，她","target":"又怀了","maximum_rank":3}
+{"case_id":"exact-judgment","raw_pinyin":"panduan","context":"","target":"判断","maximum_rank":1}
+{"case_id":"candidate-word","raw_pinyin":"houxuanzi","context":"输入法的","target":"候选字","maximum_rank":3}
+{"case_id":"three-columns-boundaries","raw_pinyin":"sanliehebing","context":"把表格的","target":"三列合并","maximum_rank":10,"note":"docs/146: within the first two pages"}
+{"case_id":"regression-buyizhangka","raw_pinyin":"buyizhangka","context":"","target":"补一张卡","maximum_rank":1}
+{"case_id":"regression-laifenxi","raw_pinyin":"laifenxi","context":"","target":"来分析","maximum_rank":1}

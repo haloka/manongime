@@ -1,0 +1,74 @@
+{
+  "schema": "cnime-release-content-attestation-v1",
+  "reference_generation_id": "72A3B192D51F2F40BEA39D465C7EAA3A437CC42CAF6004C6B1B2CC55810E430A",
+  "policy_sha256": "c2f9107dc345b3529c1ceadc5173d5f1cc2ae9ad34e71b0d3c0aa7ff79e43185",
+  "artifacts": [
+    {
+      "path": "system.lexicon",
+      "sha256": "7b9e3bacd60a0f027e71d5e125ed4b46bd07b6a60e98bce0ba9fc754df57cc32",
+      "artifact_class": "compiled-lexicon",
+      "restricted_source_lineage": true,
+      "expected_magic": [
+        "CNIMELX2",
+        "CNIMELX3"
+      ],
+      "processed_derivative": true,
+      "content_filter_applied": true,
+      "entity_filter_applied": true,
+      "lineage_basis": "rime-ice plus project overlay plus statistically filtered G2PW novel-derived generic terms; raw text and contexts excluded"
+    },
+    {
+      "path": "composition-ranker.ftrl",
+      "sha256": "74b179e8933ec642575d582c4a809b49093af44e97480f9c60dc4d7ebdf2de61",
+      "artifact_class": "quantized-parameters",
+      "restricted_source_lineage": true,
+      "expected_magic": "CNIMEFTR",
+      "required": false,
+      "lineage_basis": "boundary-aware 4M FTRL with character backoff trained from research-novels-current derivative; validation Top-1 80.076%, test Top-1 78.098%"
+    },
+    {
+      "path": "exact-context-ranker.ftrl",
+      "sha256": "e942166ae9fe9541d8a5321beef70f2fcc11624760959be97fcfe52b85413beb",
+      "artifact_class": "quantized-parameters",
+      "restricted_source_lineage": false,
+      "expected_magic": "CNIMEFTR",
+      "lineage_basis": "Wanxiang generic dictionary phrase-boundary FTRL; 400000 train cases and no handwritten product overlay"
+    },
+    {
+      "path": "exact-context-index.bin",
+      "sha256": "45a86377c72221b623c4b0812afb4430081ce006466b424fd2d317a12c1bab7f",
+      "artifact_class": "hashed-membership-index",
+      "restricted_source_lineage": false,
+      "expected_magic": "CNIMCTX1",
+      "lineage_basis": "deduplicated hashes of Wanxiang generic two and three character phrase membership; no plaintext surfaces"
+    },
+    {
+      "path": "model-runtime/model/ranker.int8.onnx",
+      "sha256": "41ad0a5a56ae309c842e47ec13fc14b07104a6e3f15441a6ee056b613070d654",
+      "artifact_class": "quantized-parameters",
+      "restricted_source_lineage": false,
+      "lineage_basis": "M0.5 integration fixture"
+    },
+    {
+      "path": "model-runtime/model/vocab.json",
+      "sha256": "172acc86e57a57d10ee5564ec56c3532abc00aaa654a2e1cdb79337e5e3c3210",
+      "artifact_class": "text-vocabulary",
+      "restricted_source_lineage": false,
+      "lineage_basis": "M0.5 integration fixture vocabulary"
+    },
+    {
+      "path": "nextword/phrase-index.cpi",
+      "sha256": "3b6085ed9a94995ebfc51fab461593dad415c9d94a268b8042cad78eaf46992f",
+      "artifact_class": "text-bearing-phrase-index",
+      "restricted_source_lineage": false,
+      "lineage_basis": "Q1.3 licensed multidomain train plus R8-R10 bank and financial overlays"
+    },
+    {
+      "path": "nextword/shortlist-int8.bin",
+      "sha256": "12cadee18415ecf12358dccb373fcd500781c9f579804a733c2e2f385011698a",
+      "artifact_class": "quantized-parameters",
+      "restricted_source_lineage": false,
+      "lineage_basis": "R11 multidomain shortlist"
+    }
+  ]
+}

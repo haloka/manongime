@@ -1,0 +1,6 @@
+{"case_id":"arrival-screenshot","raw_pinyin":"nizenmelaile","pinyin":"ni zen me lai le","context":"亲爱的 ","target":"你怎么来了","maximum_rank":1,"source_kind":"user-screenshot","target_status":"assistant-inferred-from-visible-context","context_status":"visible-prefix-in-screenshot","observed_top1":"你怎么赖了"}
+{"case_id":"arrival-empty","raw_pinyin":"nizenmelaile","pinyin":"ni zen me lai le","context":"","target":"你怎么来了","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"arrival-greeting","raw_pinyin":"nizenmelaile","pinyin":"ni zen me lai le","context":"好久不见，","target":"你怎么来了","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"arrival-literal-control","raw_pinyin":"nizenmelaile","pinyin":"ni zen me lai le","context":"请照录“你怎么赖了”。","target":"你怎么赖了","maximum_rank":1,"required_complete":["你怎么来了"],"source_kind":"assistant-authored"}
+{"case_id":"arrival-negated-literal","raw_pinyin":"nizenmelaile","pinyin":"ni zen me lai le","context":"不要写成“你怎么赖了”。","target":"你怎么来了","maximum_rank":1,"source_kind":"assistant-authored"}
+{"case_id":"boundary-screenshot-repeat","raw_pinyin":"zixuexidebianjie","pinyin":"zi xue xi de bian jie","context":"","target":"自学习的边界","maximum_rank":1,"forbidden_complete":["自学西德边界"],"source_kind":"user-screenshot","target_status":"user-confirmed-in-prior-turn","context_status":"unknown-in-screenshot-empty-for-replay"}

@@ -1,0 +1,11 @@
+step	action	context	pinyin	candidates	selected	expected
+0	expect	付款只接受	xian jin	先进=3|现金=2|现今=1		先进
+1	select	付款只接受	xian jin	先进=3|现金=2|现今=1	现金	
+2	expect	付款只接受	xian jin	先进=3|现金=2|现今=1		现金
+3	undo	付款只接受	xian jin	先进=3|现金=2|现今=1		
+4	expect	付款只接受	xian jin	先进=3|现金=2|现今=1		先进
+5	select	付款只接受	xian jin	先进=3|现金=2|现今=1	现金	
+6	clear	付款只接受	xian jin	先进=3|现金=2|现今=1		
+7	expect	付款只接受	xian jin	先进=3|现金=2|现今=1		先进
+8	private-select	秘密支付	xian jin	先进=3|现金=2|现今=1	现金	
+9	private-expect	秘密支付	xian jin	先进=3|现金=2|现今=1		先进

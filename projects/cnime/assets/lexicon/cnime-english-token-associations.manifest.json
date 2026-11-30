@@ -1,0 +1,20 @@
+{
+  "schema": "cnime-english-token-association-source-v1",
+  "generated_utc": "2026-08-27T17:49:44.843564+09:00",
+  "token_lexicon": {
+    "path": "assets/lexicon/cnime-english-tokens.tsv",
+    "sha256": "436F8F0E0A5179EFACACF7F8D6B5BC08A98211DCF306CA1BFC56A1A6D10DC052",
+    "eligible_tokens": 4153
+  },
+  "ecdict": {
+    "repository": "https://github.com/skywind3000/ECDICT",
+    "commit": "bc015ed2e24a7abef49fc6dbbb7fe32c1dadaf8b",
+    "path": "ecdict.csv",
+    "sha256": "1A6947E04785DB63613A92E14903CDAE7954F7E84860B10E68E5C7CBB3F9C3CF"
+  },
+  "output": {
+    "path": "assets/lexicon/cnime-english-token-associations.tsv",
+    "rows": 7492,
+    "sha256": "D28443D474290B70A5FA6267F82E70FA6C1EB2DBEB84E7E0E662814FB4234740"
+  }
+}

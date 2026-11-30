@@ -1,0 +1,16 @@
+{"case_id":"language-guard-software-broken","raw_pinyin":"youhuaile","context":"刚修复的输入法","target":"又坏了","maximum_rank":1,"forbidden_complete":["有坏了"],"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-pregnancy","raw_pinyin":"youhuaile","context":"生完头胎两年以后，她","target":"又怀了","maximum_rank":1,"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-pastry","raw_pinyin":"laichigaodian","context":"","target":"来吃糕点","maximum_rank":1,"forbidden_complete":["来迟糕点","来迟高点"],"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-columns","raw_pinyin":"zhesanliehebingdaoyiqi","context":"","target":"这三列合并到一起","maximum_rank":1,"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-teacher","raw_pinyin":"laoshijiangdenadaoti","context":"","target":"老师讲的那道题","maximum_rank":1,"forbidden_top1_fragments":["石匠"],"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-formula","raw_pinyin":"gongshi","context":"计算面积时可以套用这个","target":"公式","maximum_rank":1,"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-situation","raw_pinyin":"xingshi","context":"我们必须认清当前的国际","target":"形势","maximum_rank":1,"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-reflect","raw_pinyin":"fanying","context":"这份调查能够真实","target":"反映","maximum_rank":1,"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-fire","raw_pinyin":"qihuo","context":"快拿灭火器，厨房突然","target":"起火","maximum_rank":1,"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-futures-no-context","raw_pinyin":"qihuo","context":"","target":"期货","maximum_rank":1,"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-new-towel","raw_pinyin":"xinmaidemaojin","context":"","target":"新买的毛巾","maximum_rank":1,"forbidden_top1_fragments":["IDE"],"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-doctor-cups","raw_pinyin":"yishengbazhuoshangdebeizishouhaole","context":"","target":"医生把桌上的杯子收好了","maximum_rank":3,"source_kind":"assistant-authored-guard"}
+{"case_id":"language-guard-lyric-stars","raw_pinyin":"woxianghenizaiyiqikanxingxing","context":"","target":"我想和你在一起看星星","maximum_rank":1,"source_kind":"assistant-authored-lyric-style"}
+{"case_id":"language-guard-lyric-scenery","raw_pinyin":"nishiwoxinzhongzuimeidefengjing","context":"","target":"你是我心中最美的风景","maximum_rank":1,"source_kind":"assistant-authored-lyric-style"}
+{"case_id":"language-guard-lyric-memory","raw_pinyin":"huiyizaifengliqiaoqiaopiaosan","context":"","target":"回忆在风里悄悄飘散","maximum_rank":3,"source_kind":"assistant-authored-lyric-style"}
+{"case_id":"language-guard-lyric-wait","raw_pinyin":"wohuiyizhidengnihuilai","context":"不管走多远","target":"我会一直等你回来","maximum_rank":1,"source_kind":"assistant-authored-lyric-style"}

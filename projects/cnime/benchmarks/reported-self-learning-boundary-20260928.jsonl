@@ -1,0 +1,6 @@
+{"case_id":"reported-zixuexidebianjie","raw_pinyin":"zixuexidebianjie","pinyin":"zi xue xi de bian jie","context":"","target":"自学习的边界","maximum_rank":3,"source_kind":"user-screenshot","target_status":"user-confirmed","context_status":"unknown-in-screenshot-empty-for-replay","screenshot":"codex-clipboard-7cf874a9-56ec-4272-b42e-f7e1a7e0c94b.png","observed_top1":"自学西德边界"}
+{"case_id":"control-xuexidebianjie","raw_pinyin":"xuexidebianjie","pinyin":"xue xi de bian jie","context":"","target":"学习的边界","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"control-zixuexidefangfa","raw_pinyin":"zixuexidefangfa","pinyin":"zi xue xi de fang fa","context":"","target":"自学习的方法","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"control-zixuexidenengli","raw_pinyin":"zixuexidenengli","pinyin":"zi xue xi de neng li","context":"","target":"自学习的能力","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"control-zixuedejianyi","raw_pinyin":"zixuedejianyi","pinyin":"zi xue de jian yi","context":"","target":"自学的建议","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"control-xidedebianjie","raw_pinyin":"xidedebianjie","pinyin":"xi de de bian jie","context":"","target":"西德的边界","maximum_rank":3,"source_kind":"assistant-authored"}

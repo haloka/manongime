@@ -1,0 +1,11 @@
+{"case_id":"reported-mooncake-empty","raw_pinyin":"laichiyuebing","context":"","target":"来吃月饼","maximum_rank":1,"maximum_complete":3,"required_partial":[{"text":"来吃","consumed_input_bytes":6}]}
+{"case_id":"reported-mooncake-context","raw_pinyin":"laichiyuebing","context":"中秋节大家一起聚一聚，晚上记得","target":"来吃月饼","maximum_rank":1,"maximum_complete":3}
+{"case_id":"coffee-control","raw_pinyin":"xianghekafei","context":"","target":"想喝咖啡","maximum_rank":1}
+{"case_id":"movie-control","raw_pinyin":"qukandianying","context":"","target":"去看电影","maximum_rank":1}
+{"case_id":"late-arrival-control","raw_pinyin":"laichile","context":"路上堵车耽误了时间，他今天又","target":"来迟了","maximum_rank":3}
+{"case_id":"existing-anchor-control","raw_pinyin":"xiayigeci","context":"","target":"下一个词","maximum_rank":3}
+{"case_id":"quantity-control","raw_pinyin":"wodaochuyifen","context":"","target":"我导出一份","maximum_rank":1}
+{"case_id":"quantity-raw-typo-control","raw_pinyin":"wodaochuyyifen","context":"","target":"我导出一份","maximum_rank":1}
+{"case_id":"trusted-mouse-control","raw_pinyin":"youxianshubiao","context":"","target":"有线鼠标","maximum_rank":1}
+{"case_id":"generated-team-decision-control","raw_pinyin":"duiyoujuedingmingtianqukanpengyou","context":"","target":"队友决定明天去看朋友","maximum_rank":1}
+{"case_id":"generated-team-cup-control","raw_pinyin":"duiyoushuozhegepaizidebeizibucuo","context":"","target":"队友说这个牌子的杯子不错","maximum_rank":1}

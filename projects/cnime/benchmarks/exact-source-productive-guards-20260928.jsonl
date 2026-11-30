@@ -1,0 +1,5 @@
+{"case_id":"productive-guard-shuale","raw_pinyin":"shuale","context":"","target":"刷了","maximum_rank":1,"required_complete":["耍了"],"source_kind":"source-certificate-audit-control"}
+{"case_id":"productive-guard-wopei","raw_pinyin":"wopei","context":"","target":"我呸","maximum_rank":1,"required_complete":["我配"],"source_kind":"source-certificate-audit-control"}
+{"case_id":"productive-guard-meigai","raw_pinyin":"meigai","context":"","target":"没改","maximum_rank":1,"required_complete":["没盖"],"source_kind":"source-certificate-audit-control"}
+{"case_id":"productive-guard-nipaide","raw_pinyin":"nipaide","context":"","target":"你拍的","maximum_rank":1,"required_complete":["你拍得"],"source_kind":"source-certificate-audit-control"}
+{"case_id":"productive-guard-yaotu","raw_pinyin":"yaotu","context":"","target":"要吐","maximum_rank":1,"required_complete":["要涂"],"source_kind":"source-certificate-audit-control"}

@@ -1,0 +1,11 @@
+case_id	split	domain	input_mode	actions	target_text	baseline_actions	source_class	source_ref
+KQ-SMOKE-001	smoke	daily	exact	n|i|h|a|o	你好	6	synthetic	fixture-nihao
+KQ-SMOKE-003	smoke	daily	exact	y|i|w|e|n|j|u|m|a	疑问句吗	10	synthetic	fixture-yiwenjuma
+KQ-SMOKE-004	smoke	daily	exact	j|i|e|x|i|a|l|a|i	接下来	10	synthetic	user-reported-candidate-tier-jiexialai
+KQ-SMOKE-005	smoke	daily	exact	z|h|e|h|o|u|x|u|a|n	这候选	11	synthetic	user-reported-candidate-tier-zhehouxuan
+KQ-SMOKE-006	smoke	daily	exact	n|i|z|h|e|x|i|e	你这些	9	synthetic	user-reported-candidate-tier-nizhexie
+KQ-SMOKE-007	smoke	daily	exact	x|u|n|l|i|a|n|m|a	训练吗	10	synthetic	user-reported-candidate-tier-xunlianma
+KQ-SMOKE-008	smoke	daily	exact	y|u|x|i|a|x|i|e	鱼虾蟹	9	synthetic	user-reported-candidate-tier-yuxiaxie
+KQ-SMOKE-009	smoke	daily	exact	z|h|e|b|i|a|n|d|e|l|i|u|b|a|i	这边的留白	16	synthetic	user-reported-segmentation-zhebiandeliubai
+KQ-SMOKE-010	smoke	daily	exact	z|h|e|h|o|u|x|u|a|n|c|i	这候选词	13	synthetic	user-reported-segmentation-zhehouxuanci
+KQ-SMOKE-011	smoke	daily	exact	x|i|a|y|i|g|e|c|i	下一个词	10	synthetic	user-reported-segmentation-xiayigeci

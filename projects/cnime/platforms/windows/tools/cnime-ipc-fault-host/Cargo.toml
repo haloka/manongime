@@ -1,0 +1,17 @@
+[package]
+name = "cnime-ipc-fault-host"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cnime-ipc-fault-host"
+path = "src/main.rs"
+
+[dependencies]
+ime-ipc-protocol = { path = "../../crates/ime-ipc-protocol" }
+ime-ipc-windows = { path = "../../crates/ime-ipc-windows", features = ["fault-injection"] }
+windows = { workspace = true, features = [
+    "Win32_System_Threading",
+] }

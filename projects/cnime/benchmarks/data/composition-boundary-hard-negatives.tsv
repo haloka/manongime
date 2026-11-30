@@ -1,0 +1,47 @@
+case_id	split	domain	source_group	context	pinyin	target	candidate	stable_id	base_weight	base_rank	source_class	input_mode	correction_kind	correction_cost	correction_count	segment_count
+boundary-qing-xishuo-word	train	general	boundary-contrast-reviewed-v1	请	xi shuo	细说	细说	0000000000000001	1.0	1	synthetic	exact	none	0	0	1
+boundary-qing-xishuo-word	train	general	boundary-contrast-reviewed-v1	请	xi shuo	细说	戏说	0000000000000002	1.0	2	synthetic	exact	none	0	0	1
+boundary-qing-xishuo-word	train	general	boundary-contrast-reviewed-v1	请	xi shuo	细说	洗说	0000000000000003	1.0	3	synthetic	exact	none	0	0	1
+boundary-qing-xishuo-word	train	general	boundary-contrast-reviewed-v1	请	xi shuo	细说	西说	0000000000000004	1.0	4	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	洗	0000000000000011	1.0	1	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	西	0000000000000012	1.0	2	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	喜	0000000000000013	1.0	3	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	系	0000000000000014	1.0	4	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	息	0000000000000015	1.0	5	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	细	0000000000000016	1.0	6	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	晰	0000000000000017	1.0	7	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	习	0000000000000018	1.0	8	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	吸	0000000000000019	1.0	9	synthetic	exact	none	0	0	1
+boundary-qing-xi-char	train	general	boundary-contrast-reviewed-v1	请	xi	细	希	000000000000001a	1.0	10	synthetic	exact	none	0	0	1
+boundary-qingxi-shuo-char	train	general	boundary-contrast-reviewed-v1	请细	shuo	说	说	0000000000000021	1.0	1	synthetic	exact	none	0	0	1
+boundary-qingxi-shuo-char	train	general	boundary-contrast-reviewed-v1	请细	shuo	说	硕	0000000000000022	1.0	2	synthetic	exact	none	0	0	1
+boundary-qingxi-shuo-char	train	general	boundary-contrast-reviewed-v1	请细	shuo	说	书	0000000000000023	1.0	3	synthetic	exact	none	0	0	1
+boundary-qingxi-shuo-char	train	general	boundary-contrast-reviewed-v1	请细	shuo	说	朔	0000000000000024	1.0	4	synthetic	exact	none	0	0	1
+boundary-qingxi-protect	train	general	boundary-contrast-reviewed-v1	清	xi	晰	洗	0000000000000031	1.0	1	synthetic	exact	none	0	0	1
+boundary-qingxi-protect	train	general	boundary-contrast-reviewed-v1	清	xi	晰	晰	0000000000000032	1.0	2	synthetic	exact	none	0	0	1
+boundary-qingxi-protect	train	general	boundary-contrast-reviewed-v1	清	xi	晰	西	0000000000000033	1.0	3	synthetic	exact	none	0	0	1
+boundary-qingxi-protect	train	general	boundary-contrast-reviewed-v1	清	xi	晰	细	0000000000000034	1.0	4	synthetic	exact	none	0	0	1
+boundary-clear-explanation	train	general	boundary-contrast-reviewed-v1	清晰	shuo ming	说明	说明	0000000000000041	1.0	1	synthetic	exact	none	0	0	1
+boundary-clear-explanation	train	general	boundary-contrast-reviewed-v1	清晰	shuo ming	说明	说名	0000000000000042	1.0	2	synthetic	exact	none	0	0	1
+boundary-clear-explanation	train	general	boundary-contrast-reviewed-v1	清晰	shuo ming	说明	硕明	0000000000000043	1.0	3	synthetic	exact	none	0	0	1
+boundary-detailed-explanation	train	general	boundary-contrast-reviewed-v1	详细	shuo ming	说明	说明	0000000000000051	1.0	1	synthetic	exact	none	0	0	1
+boundary-detailed-explanation	train	general	boundary-contrast-reviewed-v1	详细	shuo ming	说明	说名	0000000000000052	1.0	2	synthetic	exact	none	0	0	1
+boundary-detailed-explanation	train	general	boundary-contrast-reviewed-v1	详细	shuo ming	说明	硕明	0000000000000053	1.0	3	synthetic	exact	none	0	0	1
+boundary-please-explain	train	general	boundary-contrast-reviewed-v1	请	shuo ming	说明	说明	0000000000000061	1.0	1	synthetic	exact	none	0	0	1
+boundary-please-explain	train	general	boundary-contrast-reviewed-v1	请	shuo ming	说明	说名	0000000000000062	1.0	2	synthetic	exact	none	0	0	1
+boundary-please-explain	train	general	boundary-contrast-reviewed-v1	请	shuo ming	说明	硕明	0000000000000063	1.0	3	synthetic	exact	none	0	0	1
+boundary-please-explain-detail	train	general	boundary-contrast-reviewed-v1	请详细	shuo ming	说明	说明	0000000000000071	1.0	1	synthetic	exact	none	0	0	1
+boundary-please-explain-detail	train	general	boundary-contrast-reviewed-v1	请详细	shuo ming	说明	说名	0000000000000072	1.0	2	synthetic	exact	none	0	0	1
+boundary-please-explain-detail	train	general	boundary-contrast-reviewed-v1	请详细	shuo ming	说明	硕明	0000000000000073	1.0	3	synthetic	exact	none	0	0	1
+boundary-can-detail	train	general	boundary-contrast-reviewed-v1	能否	xi shuo	细说	细说	0000000000000081	1.0	1	synthetic	exact	none	0	0	1
+boundary-can-detail	train	general	boundary-contrast-reviewed-v1	能否	xi shuo	细说	戏说	0000000000000082	1.0	2	synthetic	exact	none	0	0	1
+boundary-can-detail	train	general	boundary-contrast-reviewed-v1	能否	xi shuo	细说	洗说	0000000000000083	1.0	3	synthetic	exact	none	0	0	1
+boundary-please-detail-again	train	general	boundary-contrast-reviewed-v1	请再	xi shuo	细说	细说	0000000000000091	1.0	1	synthetic	exact	none	0	0	1
+boundary-please-detail-again	train	general	boundary-contrast-reviewed-v1	请再	xi shuo	细说	戏说	0000000000000092	1.0	2	synthetic	exact	none	0	0	1
+boundary-please-detail-again	train	general	boundary-contrast-reviewed-v1	请再	xi shuo	细说	洗说	0000000000000093	1.0	3	synthetic	exact	none	0	0	1
+boundary-clear-expression	train	general	boundary-contrast-reviewed-v1	清晰	biao da	表达	表达	00000000000000a1	1.0	1	synthetic	exact	none	0	0	1
+boundary-clear-expression	train	general	boundary-contrast-reviewed-v1	清晰	biao da	表达	表大	00000000000000a2	1.0	2	synthetic	exact	none	0	0	1
+boundary-clear-expression	train	general	boundary-contrast-reviewed-v1	清晰	biao da	表达	标达	00000000000000a3	1.0	3	synthetic	exact	none	0	0	1
+boundary-please-explanation	train	general	boundary-contrast-reviewed-v1	请	jiang jie	讲解	讲解	00000000000000b1	1.0	1	synthetic	exact	none	0	0	1
+boundary-please-explanation	train	general	boundary-contrast-reviewed-v1	请	jiang jie	讲解	降解	00000000000000b2	1.0	2	synthetic	exact	none	0	0	1
+boundary-please-explanation	train	general	boundary-contrast-reviewed-v1	请	jiang jie	讲解	讲届	00000000000000b3	1.0	3	synthetic	exact	none	0	0	1

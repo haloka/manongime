@@ -1,0 +1,11 @@
+{"case_id":"completion-analysis-exact","raw_pinyin":"laifenxi","context":"","target":"来分析","maximum_rank":1}
+{"case_id":"completion-analysis-extended","raw_pinyin":"laifenxiang","context":"","target":"来分享","maximum_rank":3}
+{"case_id":"completion-direct-niha","raw_pinyin":"niha","context":"","target":"你好","maximum_rank":1}
+{"case_id":"completion-direct-ticket","raw_pinyin":"duoshaopi","context":"","target":"多少票","maximum_rank":3}
+{"case_id":"completion-direct-beijing","raw_pinyin":"beij","context":"","target":"北京","maximum_rank":3}
+{"case_id":"completion-dictionary-alternatives","raw_pinyin":"shishi","context":"","target":"事实","maximum_rank":64,"required_complete":["事实","实施","实时"]}
+{"case_id":"completion-keyboard","raw_pinyin":"shurufajianp","context":"","target":"输入法键盘","maximum_rank":3,"required_partial":[{"text":"输入法","consumed_input_bytes":7}]}
+{"case_id":"completion-system","raw_pinyin":"jisuanjixit","context":"","target":"计算机系统","maximum_rank":3,"required_partial":[{"text":"计算机","consumed_input_bytes":8}]}
+{"case_id":"completion-mixed-english","raw_pinyin":"jinruaishidai","context":"","target":"进入AI时代","maximum_rank":3}
+{"case_id":"completion-quantity-tail","raw_pinyin":"wodaochuyife","context":"","target":"我导出一份","maximum_rank":1,"required_partial":[{"text":"我导出","consumed_input_bytes":8}]}
+{"case_id":"completion-quantity-duplicate","raw_pinyin":"wodaochuyyife","context":"","target":"我导出一份","maximum_rank":1,"required_partial":[{"text":"我导出","consumed_input_bytes":8}]}

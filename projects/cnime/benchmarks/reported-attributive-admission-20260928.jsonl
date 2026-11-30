@@ -1,0 +1,9 @@
+{"case_id":"attributive-user-empty","raw_pinyin":"zixuexidebianjie","pinyin":"zi xue xi de bian jie","context":"","target":"自学习的边界","maximum_rank":1,"forbidden_complete":["自学西德边界"],"source_kind":"user-screenshot","target_status":"user-confirmed","context_status":"unknown-in-screenshot-empty-for-replay"}
+{"case_id":"attributive-user-context","raw_pinyin":"zixuexidebianjie","pinyin":"zi xue xi de bian jie","context":"我们来讨论一下人工智能","target":"自学习的边界","maximum_rank":1,"forbidden_complete":["自学西德边界"],"source_kind":"assistant-authored","context_status":"synthetic"}
+{"case_id":"attributive-explicit-literal","raw_pinyin":"zixuexidebianjie","pinyin":"zi xue xi de bian jie","context":"请照录“自学西德边界”。","target":"自学西德边界","maximum_rank":1,"required_complete":["自学习的边界"],"source_kind":"assistant-authored","context_status":"synthetic-literal-preservation"}
+{"case_id":"attributive-negated-literal","raw_pinyin":"zixuexidebianjie","pinyin":"zi xue xi de bian jie","context":"不要写成“自学西德边界”。","target":"自学习的边界","maximum_rank":1,"forbidden_complete":["自学西德边界"],"source_kind":"assistant-authored"}
+{"case_id":"attributive-geographic-term","raw_pinyin":"xidebianjie","pinyin":"xi de bian jie","context":"","target":"西德边界","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"attributive-geographic-name","raw_pinyin":"xide","pinyin":"xi de","context":"","target":"西德","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"attributive-self-study-english","raw_pinyin":"zixueyingyu","pinyin":"zi xue ying yu","context":"","target":"自学英语","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"attributive-self-study-programming","raw_pinyin":"zixuebiancheng","pinyin":"zi xue bian cheng","context":"","target":"自学编程","maximum_rank":3,"source_kind":"assistant-authored"}
+{"case_id":"attributive-self-study-advice","raw_pinyin":"zixuedejianyi","pinyin":"zi xue de jian yi","context":"","target":"自学的建议","maximum_rank":1,"source_kind":"assistant-authored"}

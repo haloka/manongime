@@ -1,0 +1,19 @@
+{
+  "schema": "cnime-keystroke-quality-exclusions-v1",
+  "created_at": "2026-08-03",
+  "policy": "excluded-from-active-quality-and-promotion-gates; historical frozen files remain immutable",
+  "cases": [
+    {
+      "case_id": "KQ-TYPO-001",
+      "input": "nihoutao",
+      "target": "猕猴桃",
+      "reason": "user-retired-over-aggressive-cross-syllable-correction"
+    },
+    {
+      "case_id": "KQ-JOINT-001",
+      "input": "nihoutso",
+      "target": "猕猴桃",
+      "reason": "user-retired-over-aggressive-multi-error-correction"
+    }
+  ]
+}

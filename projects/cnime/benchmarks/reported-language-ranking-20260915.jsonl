@@ -1,0 +1,9 @@
+{"case_id":"export-clean-empty","raw_pinyin":"wodaochuyifen","context":"","target":"我导出一份","maximum_rank":1}
+{"case_id":"export-typo-empty","raw_pinyin":"wodaochuyyifen","context":"","target":"我导出一份","maximum_rank":1}
+{"case_id":"export-clean-context","raw_pinyin":"wodaochuyifen","context":"你需要这份统计报表，稍等，","target":"我导出一份","maximum_rank":1}
+{"case_id":"export-typo-context","raw_pinyin":"wodaochuyyifen","context":"你需要这份统计报表，稍等，","target":"我导出一份","maximum_rank":1}
+{"case_id":"locative-guard","raw_pinyin":"wodaochuzhaoren","context":"","target":"我到处找人","maximum_rank":3}
+{"case_id":"speech-guard","raw_pinyin":"daochuyifanxinsheng","context":"","target":"道出一番心声","maximum_rank":3}
+{"case_id":"print-quantity","raw_pinyin":"dayinyifen","context":"","target":"打印一份","maximum_rank":1}
+{"case_id":"export-quantity","raw_pinyin":"daochuliangfen","context":"","target":"导出两份","maximum_rank":3}
+{"case_id":"repeated-interjection","raw_pinyin":"azhejiuushi","context":"","target":"啊这就是","maximum_rank":1}

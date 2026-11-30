@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>当码农想要个输入法</title>
+  <meta name="description" content="不联网，照样打得准。Windows 11 上专注于安全与流畅的纯本地拼音输入法。">
+  <meta name="theme-color" content="#F3EFE4" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#1B1916" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
+  <meta name="application-name" content="当码农想要个输入法">
+  <link rel="canonical" href="https://ime.socie.link/">
+  <link rel="icon" type="image/png" href="/assets/panda.png">
+  <link rel="apple-touch-icon" href="/assets/panda-large.png">
+  <link rel="preload" href="/assets/fonts/wenkai-display.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/fonts/noto-serif.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="stage">
+    <div class="jian">
+      <h1 class="headline">
+        <span class="sr-only">不联网，照样打得准</span>
+        <span class="head first" aria-hidden="true"><i style="--i:0">不</i><i style="--i:1">联</i><i style="--i:2">网</i></span>
+        <span class="head second" aria-hidden="true"><i style="--i:3">照</i><i style="--i:4">样</i><i style="--i:5">打</i><i style="--i:6">得</i><i style="--i:7">准</i></span>
+      </h1>
+      <p class="sign">当码农想要个输入法</p>
+      <span class="seal" aria-hidden="true">码农<br>之印</span>
+    </div>
+
+    <div class="info">
+      <p class="lede">专注于安全与流畅的纯本地拼音输入法</p>
+      <p class="figure"><span class="num">100%</span><span class="unit">本地运行</span></p>
+      <button class="get" type="button" disabled>安装包还没公开</button>
+    </div>
+  </main>
+
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <filter id="seal-edge" x="-10%" y="-10%" width="120%" height="120%">
+      <feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="2" seed="11"/>
+      <feDisplacementMap in="SourceGraphic" scale="1.6" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </svg>
+</body>
+</html>

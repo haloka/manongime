@@ -1,0 +1,83 @@
+{
+  "schema": "cnime-rime-horizontal-protocol-v2",
+  "protocol_id": "cnime-rime-horizontal-v2",
+  "status": "frozen-engineering-protocol",
+  "supersedes": "benchmarks/rime-horizontal-v1.json",
+  "change": "Adds xunlianma -> 训练吗 as a multiword-boundary and sentence-final-particle regression case without rewriting v0 history.",
+  "roles": {
+    "rime-lmdg": "external dictionary, pronunciation, frequency and Gram build asset",
+    "rime-wanxiang": "end-to-end librime schema",
+    "cnime": "end-to-end CNIME engine"
+  },
+  "conversion_track": {
+    "cases": "benchmarks/data/keystroke-quality-v1.tsv",
+    "cases_sha256": "bd4cd81ffcf6280ab375da9713118a894f840d278bd27abebf40dcbfd0ec5bbd",
+    "split": "test",
+    "case_count": 87,
+    "candidate_width": 5,
+    "rounds": 5,
+    "warmup_cases": 12,
+    "metrics": [
+      "final_top1",
+      "final_recall_at_5",
+      "final_mrr_at_5",
+      "first_reachable_step",
+      "keystroke_saving_rate",
+      "character_accuracy",
+      "top1_changes",
+      "target_dropouts"
+    ],
+    "focus_cases": [
+      {
+        "case_id": "KQ-EXACT-tech-014",
+        "input": "xunlianma",
+        "target": "训练吗",
+        "required_final_rank": 1,
+        "failure_class": "multiword-boundary-and-sentence-final-particle"
+      }
+    ],
+    "slices": [
+      "domain",
+      "exact",
+      "typo",
+      "correction"
+    ],
+    "learning": false,
+    "cloud": false,
+    "network_during_decode": false,
+    "synonym_normalization": false,
+    "selection_split": "none-test-is-score-only"
+  },
+  "latency_track": {
+    "rank_across_engines": false,
+    "reason": "CNIME is a scoped named-pipe roundtrip while Rime is in-process Python/ctypes",
+    "required_metrics": [
+      "p50",
+      "p95",
+      "p99",
+      "cold_deploy_seconds",
+      "source_asset_bytes",
+      "compiled_asset_bytes"
+    ]
+  },
+  "association_track": {
+    "protocol": "Q1.2 candidate-independent one/two/three-word labels",
+    "missing_capability_policy": "unsupported-not-zero",
+    "wanxiang_contextual_suggestions_default": false
+  },
+  "host_track": {
+    "surfaces": [
+      "notepad-editor",
+      "chrome-address-bar",
+      "vscode-editor"
+    ],
+    "automation_substitute_allowed": false,
+    "required_rounds": 5
+  },
+  "claim_policy": {
+    "engineering_fixture_allows_winner_claim": false,
+    "upstream_self_report_is_comparable": false,
+    "representative_real_source_set_required": true,
+    "paired_failures_and_worst_slice_required": true
+  }
+}

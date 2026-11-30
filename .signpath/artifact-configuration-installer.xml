@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SignPath Artifact Configuration (Round 2: offline Setup.exe only).
+     Upload this configuration to SignPath under artifact configuration slug "installer". -->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="MaNongIme-Setup.exe" />
+  </zip-file>
+</artifact-configuration>

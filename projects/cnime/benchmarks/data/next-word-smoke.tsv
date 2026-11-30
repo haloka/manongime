@@ -1,0 +1,17 @@
+case_id	domain	context	expected
+next-001	daily	谢谢	你|大家|您的
+next-002	daily	我想	知道|问一下|看看
+next-003	daily	今天	下午|晚上|天气
+next-004	daily	明天	早上|上午|见
+next-005	office	这个问题	需要|可以|已经
+next-006	office	会议	时间|记录|安排
+next-007	office	项目	进度|计划|负责人
+next-008	office	请确认	一下|时间|信息
+next-009	tech	输入法	词库|设置|候选
+next-010	tech	本地模型	推理|文件|占用
+next-011	tech	性能	测试|优化|指标
+next-012	tech	内存	占用|限制|使用
+next-013	tech	数据库	连接|查询|事务
+next-014	tech	机器学习	模型|算法|训练
+next-015	tech	候选词	排序|列表|窗口
+

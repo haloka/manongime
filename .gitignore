@@ -1,0 +1,66 @@
+# Repository-local tooling and editor state
+/.agents/
+/.codex/
+/.idea/
+/.vscode/
+/.claude/settings.local.json
+.DS_Store
+Thumbs.db
+
+# Rust build output (each product may own an independent workspace)
+**/target/
+
+# Python environments and bytecode
+**/.venv*/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+.coverage
+coverage.xml
+*.py[cod]
+
+# Product-local corpora, downloaded sources, generated evidence, and caches
+/projects/*/raw_txt/
+/projects/*/artifacts/
+/projects/*/data-local/
+/projects/*/.cache/
+
+# Legacy CNIME short-path test/package scratch directories
+/q/
+/u/
+
+# Local model payloads are reproducible/downloaded assets, not source
+*.onnx
+*.ort
+*.gram
+*.gguf
+*.safetensors
+
+# Local secrets and transient logs
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.log
+*.tmp
+
+# Future platform-local build state
+**/node_modules/
+**/.gradle/
+**/local.properties
+**/.swiftpm/
+**/.build/
+**/DerivedData/
+**/xcuserdata/
+**/.vs/
+*.suo
+*.user
+/projects/cnime/.claude
+
+# Runtime lexicon tables (fetched via scripts/fetch-build-assets.ps1)
+/projects/cnime/assets/lexicon/cnime-world-names.bin
+/projects/cnime/assets/lexicon/cnime-english-tokens.tsv
+/projects/cnime/assets/lexicon/cnime-english-token-associations.tsv
+/projects/cnime/assets/lexicon/cnime-ascii-adjacency.tsv

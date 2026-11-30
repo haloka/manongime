@@ -1,0 +1,47 @@
+# key	surface	priority
+# Short or high-value technical tokens that may outrank a complete Chinese path when both
+# surrounding pinyin islands decode coherently. General dictionary words remain recall-only.
+ai	AI	100
+api	API	98
+app	APP	94
+ar	AR	92
+chatgpt	ChatGPT	96
+cpu	CPU	96
+css	CSS	90
+db	DB	88
+dns	DNS	90
+docker	Docker	88
+github	GitHub	92
+gpu	GPU	96
+gpt	GPT	98
+html	HTML	92
+http	HTTP	94
+https	HTTPS	94
+id	ID	86
+ip	IP	90
+it	IT	86
+java	Java	88
+js	JS	88
+json	JSON	94
+linux	Linux	88
+openai	OpenAI	96
+os	OS	88
+pc	PC	86
+python	Python	90
+qa	QA	86
+ram	RAM	92
+rust	Rust	88
+seo	SEO	88
+sql	SQL	94
+ssh	SSH	90
+ssl	SSL	90
+tcp	TCP	90
+ts	TS	86
+ui	UI	92
+url	URL	90
+usb	USB	90
+ux	UX	92
+vr	VR	92
+wifi	WiFi	90
+windows	Windows	90
+xml	XML	90

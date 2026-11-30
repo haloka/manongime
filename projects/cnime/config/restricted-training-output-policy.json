@@ -1,0 +1,58 @@
+{
+  "schema": "cnime-restricted-training-output-policy-v1",
+  "policy_id": "novel-processed-lexicon-publication-20260803",
+  "restricted_source_channel": "research-novels-current",
+  "source_material": {
+    "training_allowed": true,
+    "source_asset_release_allowed": false,
+    "cleaned_text_release_allowed": false,
+    "source_excerpt_release_allowed": false
+  },
+  "restricted_derivatives": {
+    "allowed_artifact_classes": [
+      "quantized-parameters",
+      "aggregate-metrics",
+      "compiled-lexicon"
+    ],
+    "conditional_artifact_classes": [
+      "text-bearing-phrase-index"
+    ],
+    "allowed_text_bearing_artifact_classes": [
+      "compiled-lexicon"
+    ],
+    "allowed_text_bearing_requirements": [
+      "processed derivative only",
+      "generic term and entity filtering",
+      "source excerpt gate"
+    ],
+    "conditional_requirements": [
+      "no restricted novel character names",
+      "no fictional location names",
+      "reviewed entity hash catalog",
+      "source excerpt gate"
+    ]
+  },
+  "attestation_required_globs": [
+    "*.ftrl",
+    "exact-context-index.bin",
+    "system.lexicon",
+    "model-runtime/model/*.onnx",
+    "model-runtime/model/vocab.json",
+    "nextword/phrase-index.cpi",
+    "nextword/shortlist-int8.bin"
+  ],
+  "source_excerpt": {
+    "normalization": "NFKC casefold and retain alphanumeric characters",
+    "minimum_normalized_characters": 24,
+    "minimum_cjk_characters": 18,
+    "evidence_may_contain_plaintext": false
+  },
+  "prohibited_release_content": [
+    "raw source files",
+    "cleaned or tokenized source text",
+    "sentences paragraphs or large excerpts",
+    "restricted novel character names",
+    "fictional location names"
+  ],
+  "publication_rule": "Processed novel-derived lexicons may be published; raw, cleaned, tokenized, contextual, and excerpt-bearing source material may not be published."
+}

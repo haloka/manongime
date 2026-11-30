@@ -1,0 +1,18 @@
+[package]
+name = "cnime-ftrl"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Deterministic sparse FTRL candidate ranker baseline for CNIME"
+
+[lib]
+name = "cnime_ftrl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cnime-ftrl"
+path = "src/main.rs"
+
+[dependencies]
+ime-context = { path = "../../core/crates/ime-context" }

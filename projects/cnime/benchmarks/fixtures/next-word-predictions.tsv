@@ -1,0 +1,6 @@
+case_id	domain	expected	candidate	score
+fixture-next-001	daily	你|大家	你	0.9
+fixture-next-001	daily	你|大家	好	0.5
+fixture-next-002	tech	测试|优化	评估	0.8
+fixture-next-002	tech	测试|优化	测试	0.7
+

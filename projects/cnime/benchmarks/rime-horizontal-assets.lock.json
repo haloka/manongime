@@ -1,0 +1,24 @@
+{
+  "schema": "cnime-rime-horizontal-assets-lock-v1",
+  "repositories": {
+    "rime-lmdg": {
+      "url": "https://github.com/amzxyz/RIME-LMDG.git",
+      "revision": "84746010f4d226800afe37d115c3abade9ec9e0c",
+      "license": "CC-BY-4.0"
+    },
+    "rime-wanxiang": {
+      "url": "https://github.com/amzxyz/rime-wanxiang.git",
+      "revision": "21e186ac97bf8b9deb55aaf85c1f67605aba13a0",
+      "license": "CC-BY-4.0"
+    }
+  },
+  "assets": {
+    "wanxiang-lts-zh-hans.gram": {
+      "url": "https://github.com/amzxyz/RIME-LMDG/releases/download/LTS/wanxiang-lts-zh-hans.gram",
+      "bytes": 420252716,
+      "sha256": "ebf9f316da025a4d9df82b9637157358d1fc083e4e808629e4c794f3c117290d",
+      "license": "CC-BY-4.0",
+      "usage": "evaluation-only"
+    }
+  }
+}

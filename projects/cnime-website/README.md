@@ -15,6 +15,7 @@
 - 顶栏：左侧展示 `MaNongIme / 当码农想要个输入法` 与熊猫图标，右侧以等宽字体标注 `WIN11 X64 · GPL-3.0 · GITHUB`。
 - 左栏：大标题“不联网，照样打得准”、纯本地运行简介，以及指向 GitHub Releases 的下载按钮和源码 / 隐私说明链接。
 - 右栏：输入法候选栏静态示例（输入 `dangmanongxiangyaogeshurufa`，首候选“当码农想要个输入法”以图标同款砖橘色 `#D14722` 高亮），下方为 2×2 细线技术规格表（运行方式、引擎核心、个人词库、开源协议）。
+- 底栏：SignPath Foundation 免费代码签名致谢与 `CODE_SIGNING_POLICY.md` 链接。
 - 视觉语言：浅暖灰底（`#F2F2EE`）配 `1px` 细线网格与系统原生无衬线黑体 / 等宽字体；支持深色模式（`prefers-color-scheme: dark`）与移动端单栏响应式排版。
 
 ## 本地预览

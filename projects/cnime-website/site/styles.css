@@ -63,7 +63,7 @@ a {
 
 .page {
   width: min(100%, 1376px);
-  padding: clamp(24px, 3.2vw, 44px) clamp(24px, 4.1vw, 56px) clamp(36px, 4.8vw, 68px);
+  padding: clamp(20px, 2.6vw, 34px) clamp(24px, 4.1vw, 56px) clamp(20px, 2.6vw, 34px);
 }
 
 /* ---------- Header ---------- */
@@ -146,8 +146,8 @@ a {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: clamp(36px, 4.5vw, 64px);
-  padding: clamp(36px, 4.4vw, 60px) clamp(28px, 3.8vw, 54px) 0 0;
+  gap: clamp(32px, 4vw, 54px);
+  padding: clamp(32px, 3.8vw, 52px) clamp(28px, 3.8vw, 54px) clamp(28px, 3.2vw, 42px) 0;
   border-right: 1px solid var(--rule);
 }
 
@@ -234,8 +234,8 @@ a {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: clamp(32px, 4vw, 56px);
-  padding: clamp(36px, 4.4vw, 60px) 0 0 clamp(28px, 4.4vw, 64px);
+  gap: clamp(28px, 3.6vw, 48px);
+  padding: clamp(32px, 3.8vw, 52px) 0 clamp(28px, 3.2vw, 42px) clamp(28px, 4.4vw, 64px);
 }
 
 .ime-card {
@@ -355,6 +355,41 @@ a {
 .spec-item dd {
   margin: 0;
   font-weight: 500;
+}
+
+/* ---------- Footer ---------- */
+.footbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding-top: clamp(14px, 1.5vw, 20px);
+  border-top: 1px solid var(--rule);
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.credit {
+  margin: 0;
+}
+
+.credit a {
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  transition: color 140ms ease;
+}
+
+.credit a:hover,
+.credit a:focus-visible {
+  color: var(--accent);
+  outline: none;
+}
+
+.foot-domain {
+  letter-spacing: 0.03em;
 }
 
 @media (prefers-reduced-motion: reduce) {

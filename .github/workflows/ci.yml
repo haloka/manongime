@@ -42,14 +42,14 @@ jobs:
           & $compiler @common /target:winexe /main:Uninstaller "/out:$(Join-Path $tmp 'MaNongIme-Uninstall.exe')" @uninstallerSources
           if ($LASTEXITCODE -ne 0) { throw 'Uninstaller compilation failed.' }
 
-          $setupSrc = (Get-Content -LiteralPath (Join-Path $sources 'Setup.cs') -Raw) `
-            .Replace('__PACKAGE_SHA256__', '0' * 64) `
-            .Replace('__VERSION__', '0.0.0-ci') `
-            .Replace('__PAYLOAD_ID__', '0' * 64) `
-            .Replace('__INSTALL_SET_MANIFEST_SHA256__', '0' * 64) `
-            .Replace('__BRIDGE_PROTOCOL_MINOR__', '10') `
-            .Replace('__NEXTWORD_SCHEMA__', '1') `
-            .Replace('__ENGINE_FILES__', '"candidate-skin.json"')
+          $setupSrc = Get-Content -LiteralPath (Join-Path $sources 'Setup.cs') -Raw
+          $setupSrc = $setupSrc.Replace('__PACKAGE_SHA256__', '0' * 64)
+          $setupSrc = $setupSrc.Replace('__VERSION__', '0.0.0-ci')
+          $setupSrc = $setupSrc.Replace('__PAYLOAD_ID__', '0' * 64)
+          $setupSrc = $setupSrc.Replace('__INSTALL_SET_MANIFEST_SHA256__', '0' * 64)
+          $setupSrc = $setupSrc.Replace('__BRIDGE_PROTOCOL_MINOR__', '10')
+          $setupSrc = $setupSrc.Replace('__NEXTWORD_SCHEMA__', '1')
+          $setupSrc = $setupSrc.Replace('__ENGINE_FILES__', '"candidate-skin.json"')
           $genCs = Join-Path $tmp 'Setup.generated.cs'
           [IO.File]::WriteAllText($genCs, $setupSrc, [Text.UTF8Encoding]::new($false))
           $shared = @('Payload.cs', 'Xz.cs', 'Native.cs') | ForEach-Object { Join-Path $sources $_ }

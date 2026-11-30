@@ -1,5 +1,11 @@
 # MaNongIme — 当码农想要个输入法
 
+[![CI](https://github.com/haloka/manongime/actions/workflows/ci.yml/badge.svg)](https://github.com/haloka/manongime/actions/workflows/ci.yml)
+[![Release](https://github.com/haloka/manongime/actions/workflows/release.yml/badge.svg)](https://github.com/haloka/manongime/actions/workflows/release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/haloka/manongime?include_prereleases&label=Release)](https://github.com/haloka/manongime/releases)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
+[![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6)](#building--testing--本地编译与测试)
+
 A **100% offline, privacy-first Chinese Pinyin Input Method Editor (IME)** for Windows 11 x64, written in Rust.
 
 - **Website**: <https://ime.socie.link>

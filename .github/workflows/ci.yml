@@ -27,7 +27,7 @@ jobs:
         working-directory: projects/cnime
         run: |
           cargo check --workspace
-          cargo test -p ime-preferences-windows -p ime-ipc-protocol -p ime-host-windows -p ime-tip-windows
+          cargo test -p ime-types -p ime-pinyin -p ime-context -p ime-lexicon -p ime-user-data -p ime-model-api -p ime-model-ort -p ime-core -p ime-preferences-windows -p ime-ipc-protocol -p ime-ipc-windows -p ime-host-windows -p ime-tip-windows
 
       - name: Compile C# installer and uninstaller (/warnaserror+)
         run: |

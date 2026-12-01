@@ -1080,6 +1080,14 @@ impl UserData {
     }
 
     fn prune_contextual(&mut self) {
+        let importance = |entry: &ContextualEntry| -> f32 {
+            let weight = entry.weight.abs();
+            if weight > 0.0 {
+                weight
+            } else {
+                (entry.updates as f32).ln_1p()
+            }
+        };
         while self.contextual_entries.len() > MAX_CONTEXTUAL_ENTRIES {
             let Some(key) = self
                 .contextual_entries
@@ -1087,7 +1095,7 @@ impl UserData {
                 .min_by(|left, right| {
                     left.last_used_bucket
                         .cmp(&right.last_used_bucket)
-                        .then_with(|| left.weight.abs().total_cmp(&right.weight.abs()))
+                        .then_with(|| importance(left).total_cmp(&importance(right)))
                         .then_with(|| left.key.cmp(&right.key))
                 })
                 .map(|entry| entry.key)
@@ -1300,16 +1308,7 @@ const DOMAIN_SEEDS: &[(&str, &[&str])] = &[
             "版本",
             "算法",
             "模型",
-            "候选",
-            "词库",
-            "语料",
-            "排序",
-            "权重",
-            "上下文",
             "系统",
-            "领域",
-            "画像",
-            "全局",
         ],
     ),
     (
@@ -1323,7 +1322,7 @@ const DOMAIN_SEEDS: &[(&str, &[&str])] = &[
         "finance",
         &[
             "银行", "账户", "交易", "金额", "利率", "贷款", "基金", "股票", "债券", "财务", "充值",
-            "结算", "投注", "赔率",
+            "结算",
         ],
     ),
     (
@@ -1829,15 +1828,15 @@ mod tests {
             software
         );
         assert!(
-            data.context_domain_candidate_boost("全局领域", "画像", false) > 0.0,
+            data.context_domain_candidate_boost("软件开发", "对象", false) > 0.0,
             "current visible software context should align a software candidate immediately"
         );
         assert_eq!(
-            data.context_domain_candidate_boost("全局领域", "花香", false),
+            data.context_domain_candidate_boost("软件开发", "对像", false),
             0.0
         );
         assert_eq!(
-            data.context_domain_candidate_boost("全局领域", "画像", true),
+            data.context_domain_candidate_boost("软件开发", "对象", true),
             0.0
         );
         assert!(

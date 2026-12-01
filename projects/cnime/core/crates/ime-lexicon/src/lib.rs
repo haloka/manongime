@@ -4065,13 +4065,14 @@ fn build_pairwise_alternate_result(
     terms[right_index] = right.candidate.term.clone();
     candidate_ids[right_index] = right.candidate.stable_id;
 
-    let base_grammar = grammatical_frame_bonus(&seed.terms, &seed.term_pinyin);
+    let base_grammar =
+        grammatical_frame_bonus(&seed.terms, &seed.term_pinyin) + simile_frame_bonus(&seed.terms);
     let mut score = seed.score - base_grammar;
     for (index, replacement) in [(left_index, left), (right_index, right)] {
         let base_weight = edges[index][0].candidate.weight.max(0.0001);
         score += replacement.candidate.weight.max(0.0001).ln() - base_weight.ln();
     }
-    score += grammatical_frame_bonus(&terms, &seed.term_pinyin);
+    score += grammatical_frame_bonus(&terms, &seed.term_pinyin) + simile_frame_bonus(&terms);
 
     let mut covered_syllables = 0;
     let mut trusted_covered_syllables = 0;

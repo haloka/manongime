@@ -667,7 +667,7 @@ pub(crate) const BASE_MODEL_PARAMETERS: Parameters = Parameters {
     pronoun_dead_zone: 1.5,
     pronoun_swap_bases: 3,
     decision_ranker: Some(decision_ranker::Mode::Base),
-    p2c_top_k: 16,
+    p2c_top_k: 6,
     alternative_order: Some(ALTERNATIVE_ORDER),
     character_order: Some(CHARACTER_ORDER),
     single_syllable: Some(SINGLE_SYLLABLE_BASE),

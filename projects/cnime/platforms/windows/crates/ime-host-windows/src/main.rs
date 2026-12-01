@@ -1966,8 +1966,8 @@ fn keep_loaded_engine_resident() {
     windows::core::link!("kernel32.dll" "system" fn K32GetProcessMemoryInfo(process: HANDLE, counters: *mut ProcessMemoryCounters, size: u32) -> i32);
     windows::core::link!("kernel32.dll" "system" fn SetProcessWorkingSetSizeEx(process: HANDLE, minimum: usize, maximum: usize, flags: u32) -> i32);
 
-    if std::env::var("CNIME_HOST_KEEP_RESIDENT").is_ok_and(|value| value.trim() == "0") {
-        println!("resident=off reason=disabled");
+    if !std::env::var("CNIME_HOST_KEEP_RESIDENT").is_ok_and(|value| value.trim() == "1") {
+        println!("resident=off reason=opt_in_only");
         return;
     }
     let mut status = MEMORYSTATUSEX {
@@ -5341,64 +5341,6 @@ fn decode_view(
                     MAX_CONTEXTUAL_FULL_CANDIDATES,
                 );
                 let contextual_full_candidate_count = contextual_full_candidates.len();
-                let head_boundary_scores = if sensitive_base_only {
-                    Vec::new()
-                } else {
-                    composition_ranker.map_or_else(Vec::new, |ranker| {
-                        rank_head_boundary_candidates(
-                            ranker,
-                            context_features.normalized_clause(),
-                            &contextual_full_candidates,
-                        )
-                    })
-                };
-                let head_boundary_shadow_ranking = head_boundary_scores
-                    .iter()
-                    .map(|score| score.stable_id)
-                    .collect::<Vec<_>>();
-                let head_boundary_shadow_top1_stable_id =
-                    head_boundary_shadow_ranking.first().copied().unwrap_or(0);
-                let head_boundary_winner = (!sensitive_base_only
-                    && resolution.kind == CandidateResolutionKind::Decoded
-                    && resolution.correction_count == 0
-                    && resolution.consumed_input_bytes == payload.raw_pinyin.len())
-                .then(|| {
-                    select_head_boundary_promotion(
-                        &contextual_full_candidates,
-                        &head_boundary_scores,
-                        exact_context_index,
-                        context_features.normalized_clause(),
-                    )
-                })
-                .flatten();
-                for candidate in &contextual_full_candidates {
-                    if !resolution.candidates.iter().any(|current| {
-                        current.stable_id == candidate.stable_id
-                            || same_candidate_path(current, candidate)
-                    }) {
-                        resolution.candidates.push(candidate.clone());
-                    }
-                }
-                let document_context = context_session
-                    .map_or(payload.left_context.as_str(), |session| {
-                        session.recent_text.as_str()
-                    });
-                let context_semantic_tokens = nextword_runtime.map_or_else(
-                    || {
-                        ContextFeaturesV2::extract(document_context)
-                            .units()
-                            .to_vec()
-                    },
-                    |runtime| runtime.tokenize_context(document_context),
-                );
-                let recurrent_context_winner = (!sensitive_base_only)
-                    .then(|| {
-                        select_recurrent_context_candidate(
-                            &contextual_full_candidates,
-                            document_context,
-                        )
-                    })
-                    .flatten();
                 let recall_correction = CandidateCorrectionPath {
                     kind: resolution.correction.as_ref().map_or_else(
                         || "none".to_owned(),
@@ -5423,132 +5365,6 @@ fn decode_view(
                 if let Some((stable_id, correction)) = mixed_corrected_row.as_ref() {
                     recall_ledger.set_correction(*stable_id, correction);
                 }
-                let pairwise_recall_candidate_ids = resolution
-                    .candidates
-                    .iter()
-                    .filter(|candidate| {
-                        decoder.is_pairwise_alternate_candidate(candidate.stable_id)
-                    })
-                    .map(|candidate| candidate.stable_id)
-                    .collect::<Vec<_>>();
-                // Preserve every boundary path in the recall ledger, then give semantic/product
-                // decoded ranking one canonical item per stable surface: the best score with the
-                // strongest lexical representation that preserves the leading word anchor. This
-                // prevents duplicate IDs and fragmented suffixes from hiding an intact exact word
-                // without turning an unrelated resegmentation into the semantic candidate.
-                let association_backed_candidate_ids =
-                    if resolution.kind == CandidateResolutionKind::Decoded {
-                        if let Some(ranker) = composition_ranker {
-                            canonicalize_candidate_representations_by(
-                                &mut resolution.candidates,
-                                |candidate| {
-                                    composition_score_components(ranker, candidate)
-                                        .map(|components| components.word)
-                                },
-                            )
-                        } else {
-                            canonicalize_candidate_representations(&mut resolution.candidates)
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                let repeated_letter_fast_correction = resolution
-                    .correction
-                    .as_ref()
-                    .is_some_and(is_repeated_letter_fast_correction);
-                let semantic_winner = if recurrent_context_winner.is_some() {
-                    recurrent_context_winner
-                } else if head_boundary_winner.is_some() {
-                    head_boundary_winner
-                } else if repeated_letter_fast_correction {
-                    decoder_top1_stable_id
-                } else if is_abbreviation_resolution {
-                    resolution
-                        .candidates
-                        .first()
-                        .map(|candidate| candidate.stable_id)
-                } else if sensitive_base_only {
-                    None
-                } else {
-                    composition_ranker.and_then(|ranker| {
-                        rerank_decoded_compositions_with_association_support(
-                            ranker,
-                            &mut resolution,
-                            &association_backed_candidate_ids,
-                            &pairwise_recall_candidate_ids,
-                        )
-                    })
-                };
-                let composition_promoted = recurrent_context_winner.is_none()
-                    && head_boundary_winner.is_none()
-                    && !repeated_letter_fast_correction
-                    && semantic_winner.is_some();
-                let exact_context_promoted = if recurrent_context_winner.is_none()
-                    && head_boundary_winner.is_none()
-                    && !sensitive_base_only
-                    && let Some(ranker) = exact_context_ranker
-                {
-                    rerank_exact_context(
-                        ranker,
-                        composition_ranker,
-                        exact_context_index,
-                        immediate_context,
-                        &payload.raw_pinyin,
-                        &mut resolution,
-                    )
-                } else {
-                    false
-                };
-                // Freeze the winner only after structural and guarded context reranking have had
-                // their chance. Exact input therefore keeps the core Top-1 when no model qualifies,
-                // while a qualified contextual winner cannot be replaced later by mixed score scales
-                // in the product homepage tier.
-                let protected_decoder_winner = recurrent_context_winner
-                    .or(head_boundary_winner)
-                    .or_else(|| {
-                        if repeated_letter_fast_correction {
-                            decoder_top1_stable_id
-                        } else if is_abbreviation_resolution
-                            || resolution.correction_count != 0
-                            || resolution.consumed_input_bytes != payload.raw_pinyin.len()
-                        {
-                            None
-                        } else if resolution.kind == CandidateResolutionKind::Exact {
-                            resolution
-                                .candidates
-                                .first()
-                                .map(|candidate| candidate.stable_id)
-                        } else if resolution.kind == CandidateResolutionKind::Decoded {
-                            decoder_top1_stable_id
-                        } else {
-                            None
-                        }
-                    });
-                if !sensitive_base_only && let Some(ranker) = correction_ranker {
-                    rerank_corrected_generation(
-                        ranker,
-                        immediate_context,
-                        &payload.raw_pinyin,
-                        &mut resolution,
-                    );
-                }
-                let association_homepage_candidate_ids = if !sensitive_base_only
-                    && resolution.kind == CandidateResolutionKind::Decoded
-                    && resolution.correction_count == 0
-                    && resolution.consumed_input_bytes == payload.raw_pinyin.len()
-                {
-                    composition_ranker.map_or_else(Vec::new, |ranker| {
-                        association_supported_homepage_head_candidates(
-                            ranker,
-                            &resolution,
-                            &payload.raw_pinyin,
-                            protected_decoder_winner,
-                        )
-                    })
-                } else {
-                    Vec::new()
-                };
-                trace_candidate_stage("reranked", &payload.raw_pinyin, &resolution.candidates);
                 let mut resolution_kind = match resolution.kind {
                     CandidateResolutionKind::Exact => DecodeResolutionKind::Exact,
                     CandidateResolutionKind::Decoded => DecodeResolutionKind::Decoded,
@@ -5600,70 +5416,306 @@ fn decode_view(
                         }
                     };
                 }
-                let mut product_candidates = product_decode_candidates_with_semantic_winner(
-                    lexicon,
-                    &payload.raw_pinyin,
-                    &resolution,
-                    product_limit,
-                    semantic_winner,
-                    protected_decoder_winner,
-                    end_boundary_index,
-                )?;
-                if is_mixed_abbreviation {
-                    append_mixed_abbreviation_partials(
-                        &mut product_candidates,
-                        &mixed_prefix_candidates,
-                        &saved_partial_candidates,
-                        product_limit,
+                let trace_decode_enabled = std::env::var_os("CNIME_TRACE_DECODE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"));
+                let compute_rerank_preview = !sensitive_base_only
+                    && protocol_minor >= ime_ipc_protocol::RERANK_PREVIEW_PROTOCOL_MINOR
+                    && (cfg!(test)
+                        || trace_decode_enabled
+                        || std::env::var_os("CNIME_ENABLE_RERANK_PREVIEW").as_deref()
+                            == Some(std::ffi::OsStr::new("1"))
+                        || (ime_preferences_windows::active()
+                            && ime_preferences_windows::current()
+                                .preferences
+                                .appearance
+                                .diagnostics));
+                let mut head_boundary_shadow_ranking = Vec::new();
+                let mut head_boundary_shadow_top1_stable_id = 0_u64;
+                let mut head_boundary_winner = None;
+                let mut recurrent_context_winner = None;
+                let mut composition_promoted = false;
+                let mut exact_context_promoted = false;
+                let mut nextword_promoted = false;
+                let mut personalization_changed_top1 = false;
+                let mut before_nextword_top1 = String::new();
+                let mut before_personalization_top1 = String::new();
+                let mut reranked_top1 = String::new();
+                let mut product_candidates = Vec::new();
+                if compute_rerank_preview {
+                    let head_boundary_scores = composition_ranker.map_or_else(Vec::new, |ranker| {
+                        rank_head_boundary_candidates(
+                            ranker,
+                            context_features.normalized_clause(),
+                            &contextual_full_candidates,
+                        )
+                    });
+                    head_boundary_shadow_ranking = head_boundary_scores
+                        .iter()
+                        .map(|score| score.stable_id)
+                        .collect::<Vec<_>>();
+                    head_boundary_shadow_top1_stable_id =
+                        head_boundary_shadow_ranking.first().copied().unwrap_or(0);
+                    head_boundary_winner = (resolution.kind == CandidateResolutionKind::Decoded
+                        && resolution.correction_count == 0
+                        && resolution.consumed_input_bytes == payload.raw_pinyin.len())
+                    .then(|| {
+                        select_head_boundary_promotion(
+                            &contextual_full_candidates,
+                            &head_boundary_scores,
+                            exact_context_index,
+                            context_features.normalized_clause(),
+                        )
+                    })
+                    .flatten();
+                    for candidate in &contextual_full_candidates {
+                        if !resolution.candidates.iter().any(|current| {
+                            current.stable_id == candidate.stable_id
+                                || same_candidate_path(current, candidate)
+                        }) {
+                            resolution.candidates.push(candidate.clone());
+                        }
+                    }
+                    let document_context = context_session
+                        .map_or(payload.left_context.as_str(), |session| {
+                            session.recent_text.as_str()
+                        });
+                    let context_semantic_tokens = nextword_runtime.map_or_else(
+                        || {
+                            ContextFeaturesV2::extract(document_context)
+                                .units()
+                                .to_vec()
+                        },
+                        |runtime| runtime.tokenize_context(document_context),
                     );
-                }
-                selection_phase!("product-build");
-                for stable_id in &association_homepage_candidate_ids {
-                    if let Some(candidate) = resolution
+                    recurrent_context_winner = select_recurrent_context_candidate(
+                        &contextual_full_candidates,
+                        document_context,
+                    );
+                    let pairwise_recall_candidate_ids = resolution
                         .candidates
                         .iter()
-                        .find(|candidate| candidate.stable_id == *stable_id)
+                        .filter(|candidate| {
+                            decoder.is_pairwise_alternate_candidate(candidate.stable_id)
+                        })
+                        .map(|candidate| candidate.stable_id)
+                        .collect::<Vec<_>>();
+                    let association_backed_candidate_ids =
+                        if resolution.kind == CandidateResolutionKind::Decoded {
+                            if let Some(ranker) = composition_ranker {
+                                canonicalize_candidate_representations_by(
+                                    &mut resolution.candidates,
+                                    |candidate| {
+                                        composition_score_components(ranker, candidate)
+                                            .map(|components| components.word)
+                                    },
+                                )
+                            } else {
+                                canonicalize_candidate_representations(&mut resolution.candidates)
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                    let repeated_letter_fast_correction = resolution
+                        .correction
+                        .as_ref()
+                        .is_some_and(is_repeated_letter_fast_correction);
+                    let semantic_winner = if recurrent_context_winner.is_some() {
+                        recurrent_context_winner
+                    } else if head_boundary_winner.is_some() {
+                        head_boundary_winner
+                    } else if repeated_letter_fast_correction {
+                        decoder_top1_stable_id
+                    } else if is_abbreviation_resolution {
+                        resolution
+                            .candidates
+                            .first()
+                            .map(|candidate| candidate.stable_id)
+                    } else {
+                        composition_ranker.and_then(|ranker| {
+                            rerank_decoded_compositions_with_association_support(
+                                ranker,
+                                &mut resolution,
+                                &association_backed_candidate_ids,
+                                &pairwise_recall_candidate_ids,
+                            )
+                        })
+                    };
+                    composition_promoted = recurrent_context_winner.is_none()
+                        && head_boundary_winner.is_none()
+                        && !repeated_letter_fast_correction
+                        && semantic_winner.is_some();
+                    exact_context_promoted = if recurrent_context_winner.is_none()
+                        && head_boundary_winner.is_none()
+                        && let Some(ranker) = exact_context_ranker
                     {
-                        // Add the evidence-backed complete candidate to the bounded product pool;
-                        // homepage organization below will place it after the protected winner and
-                        // before partial selection candidates.
-                        push_product_decode_candidate(
+                        rerank_exact_context(
+                            ranker,
+                            composition_ranker,
+                            exact_context_index,
+                            immediate_context,
+                            &payload.raw_pinyin,
+                            &mut resolution,
+                        )
+                    } else {
+                        false
+                    };
+                    let protected_decoder_winner = recurrent_context_winner
+                        .or(head_boundary_winner)
+                        .or_else(|| {
+                            if repeated_letter_fast_correction {
+                                decoder_top1_stable_id
+                            } else if is_abbreviation_resolution
+                                || resolution.correction_count != 0
+                                || resolution.consumed_input_bytes != payload.raw_pinyin.len()
+                            {
+                                None
+                            } else if resolution.kind == CandidateResolutionKind::Exact {
+                                resolution
+                                    .candidates
+                                    .first()
+                                    .map(|candidate| candidate.stable_id)
+                            } else if resolution.kind == CandidateResolutionKind::Decoded {
+                                decoder_top1_stable_id
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(ranker) = correction_ranker {
+                        rerank_corrected_generation(
+                            ranker,
+                            immediate_context,
+                            &payload.raw_pinyin,
+                            &mut resolution,
+                        );
+                    }
+                    let association_homepage_candidate_ids = if resolution.kind
+                        == CandidateResolutionKind::Decoded
+                        && resolution.correction_count == 0
+                        && resolution.consumed_input_bytes == payload.raw_pinyin.len()
+                    {
+                        composition_ranker.map_or_else(Vec::new, |ranker| {
+                            association_supported_homepage_head_candidates(
+                                ranker,
+                                &resolution,
+                                &payload.raw_pinyin,
+                                protected_decoder_winner,
+                            )
+                        })
+                    } else {
+                        Vec::new()
+                    };
+                    trace_candidate_stage("reranked", &payload.raw_pinyin, &resolution.candidates);
+                    product_candidates = product_decode_candidates_with_semantic_winner(
+                        lexicon,
+                        &payload.raw_pinyin,
+                        &resolution,
+                        product_limit,
+                        semantic_winner,
+                        protected_decoder_winner,
+                        end_boundary_index,
+                    )?;
+                    if is_mixed_abbreviation {
+                        append_mixed_abbreviation_partials(
                             &mut product_candidates,
-                            candidate.clone(),
-                            resolution.consumed_input_bytes,
+                            &mixed_prefix_candidates,
+                            &saved_partial_candidates,
                             product_limit,
                         );
                     }
-                }
-                // Rule D (docs/132): an abbreviation is a list of whole entries, not a composition
-                // followed by its prefix words and characters, so it keeps every entry that
-                // product_candidates admitted instead of the composition homepage's three.
-                if resolution.kind == CandidateResolutionKind::Decoded
-                    && resolution.correction_count == 0
-                    && resolution.consumed_input_bytes == payload.raw_pinyin.len()
-                    && (!is_abbreviation_resolution
-                        || ABBREVIATION_HOMEPAGE.load(std::sync::atomic::Ordering::Relaxed))
-                {
-                    append_supported_interior_homophones(
+                    selection_phase!("product-build");
+                    for stable_id in &association_homepage_candidate_ids {
+                        if let Some(candidate) = resolution
+                            .candidates
+                            .iter()
+                            .find(|candidate| candidate.stable_id == *stable_id)
+                        {
+                            push_product_decode_candidate(
+                                &mut product_candidates,
+                                candidate.clone(),
+                                resolution.consumed_input_bytes,
+                                product_limit,
+                            );
+                        }
+                    }
+                    if resolution.kind == CandidateResolutionKind::Decoded
+                        && resolution.correction_count == 0
+                        && resolution.consumed_input_bytes == payload.raw_pinyin.len()
+                        && (!is_abbreviation_resolution
+                            || ABBREVIATION_HOMEPAGE.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        append_supported_interior_homophones(
+                            lexicon,
+                            &payload.raw_pinyin,
+                            &resolution,
+                            product_limit,
+                            &mut product_candidates,
+                        )?;
+                        organize_decoded_product_homepage(
+                            &mut product_candidates,
+                            resolution.consumed_input_bytes,
+                            &association_homepage_candidate_ids,
+                        );
+                    }
+                    selection_phase!("product-organize");
+                    trace_product_candidate_stage(
+                        "product",
+                        &payload.raw_pinyin,
+                        &product_candidates,
+                    );
+                    before_nextword_top1 = product_candidate_top1(&product_candidates);
+                    nextword_promoted = if !is_abbreviation_resolution
+                        && !NEXTWORD_RERANK_OFF.load(std::sync::atomic::Ordering::Relaxed)
+                        && let Some(runtime) = nextword_runtime
+                    {
+                        rerank_nextword_candidates(
+                            runtime,
+                            immediate_context,
+                            &payload.raw_pinyin,
+                            &resolution,
+                            &mut product_candidates,
+                        )
+                    } else {
+                        false
+                    };
+                    selection_phase!("nextword");
+                    let mixed_english = mixed_request.merge(
+                        &payload.raw_pinyin,
+                        immediate_context,
+                        product_limit,
+                        &mut product_candidates,
+                    )?;
+                    if mixed_english.inserted > 0 && trace_decode_enabled {
+                        println!(
+                            "trace=mixed_english generated={} inserted={} promoted_top1={}",
+                            mixed_english.generated,
+                            mixed_english.inserted,
+                            mixed_english.promoted_top1,
+                        );
+                    }
+                    selection_phase!("mixed-english");
+                    before_personalization_top1 = product_candidate_top1(&product_candidates);
+                    if let Some(user) = user_data.as_ref() {
+                        rerank_personalized_candidates(
+                            user,
+                            resolution.consumed_input_bytes,
+                            current_learning_time_bucket(),
+                            document_context,
+                            &context_semantic_tokens,
+                            &payload.raw_pinyin,
+                            &mut product_candidates,
+                        );
+                    }
+                    selection_phase!("rerank-learning");
+                    reranked_top1 = product_candidate_top1(&product_candidates);
+                    personalization_changed_top1 = reranked_top1 != before_personalization_top1;
+                    append_product_leading_homophones(
                         lexicon,
                         &payload.raw_pinyin,
                         &resolution,
                         product_limit,
                         &mut product_candidates,
                     )?;
-                    organize_decoded_product_homepage(
-                        &mut product_candidates,
-                        resolution.consumed_input_bytes,
-                        &association_homepage_candidate_ids,
-                    );
-                }
-                selection_phase!("product-organize");
-                for (index, choice) in product_candidates.iter().enumerate() {
-                    recall_ledger.record_product_candidate(
-                        &choice.candidate,
-                        choice.consumed_input_bytes,
-                        index + 1,
-                    );
+                    selection_phase!("leading-alternates");
                 }
                 if std::env::var_os("CNIME_TRACE_RECALL_LEDGER").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
@@ -5685,8 +5737,6 @@ fn decode_view(
                         );
                     }
                 }
-                // Training-path trace only (opt-in environment variable); the structured context
-                // model itself no longer runs in the service (docs/104).
                 if !sensitive_base_only
                     && recall_ledger.paths().len() >= 2
                     && candidate_path::trace_training_request(
@@ -5712,69 +5762,6 @@ fn decode_view(
                     }
                 }
                 selection_phase!("ledger-shadow");
-                trace_product_candidate_stage("product", &payload.raw_pinyin, &product_candidates);
-                let before_nextword_top1 = product_candidate_top1(&product_candidates);
-                let nextword_promoted = if !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && !NEXTWORD_RERANK_OFF.load(std::sync::atomic::Ordering::Relaxed)
-                    && let Some(runtime) = nextword_runtime
-                {
-                    rerank_nextword_candidates(
-                        runtime,
-                        immediate_context,
-                        &payload.raw_pinyin,
-                        &resolution,
-                        &mut product_candidates,
-                    )
-                } else {
-                    false
-                };
-                selection_phase!("nextword");
-                let mixed_english = if sensitive_base_only {
-                    mixed_english::MixedEnglishMerge::default()
-                } else {
-                    mixed_request.merge(
-                        &payload.raw_pinyin,
-                        immediate_context,
-                        product_limit,
-                        &mut product_candidates,
-                    )?
-                };
-                if mixed_english.inserted > 0
-                    && std::env::var_os("CNIME_TRACE_DECODE").as_deref()
-                        == Some(std::ffi::OsStr::new("1"))
-                {
-                    println!(
-                        "trace=mixed_english generated={} inserted={} promoted_top1={}",
-                        mixed_english.generated,
-                        mixed_english.inserted,
-                        mixed_english.promoted_top1,
-                    );
-                }
-                selection_phase!("mixed-english");
-                let before_personalization_top1 = product_candidate_top1(&product_candidates);
-                if !sensitive_base_only && let Some(user) = user_data.as_ref() {
-                    rerank_personalized_candidates(
-                        user,
-                        resolution.consumed_input_bytes,
-                        current_learning_time_bucket(),
-                        document_context,
-                        &context_semantic_tokens,
-                        &payload.raw_pinyin,
-                        &mut product_candidates,
-                    );
-                }
-                selection_phase!("rerank-learning");
-                let reranked_top1 = product_candidate_top1(&product_candidates);
-                let personalization_changed_top1 = reranked_top1 != before_personalization_top1;
-                append_product_leading_homophones(
-                    lexicon,
-                    &payload.raw_pinyin,
-                    &resolution,
-                    product_limit,
-                    &mut product_candidates,
-                )?;
-                selection_phase!("leading-alternates");
                 let mut primary_candidates = baseline_product_candidates_in_request(
                     lexicon,
                     &payload.raw_pinyin,
@@ -6323,7 +6310,7 @@ fn decode_view(
                 // rank behind it, so the response failed its own validation ("rerank primary
                 // mapping") and the client lost its pipe (qingeyezai, docs/143).
                 let repeated = product_candidates::keep_first_of_each_text(&mut primary_candidates);
-                let rerank_preview = (!sensitive_base_only)
+                let rerank_preview = compute_rerank_preview
                     .then(|| rerank_comparison_payload(&primary_candidates, &product_candidates));
                 product_candidates = primary_candidates;
                 if repeated > 0 {

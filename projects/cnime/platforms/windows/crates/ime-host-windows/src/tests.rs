@@ -1693,9 +1693,8 @@ fn baseline_complete_boundary_protection_keeps_lexical_anchor_and_small_score_ga
     let result = baseline_product_candidates(&lexicon, raw, &resolution, 16, false).unwrap();
     assert_eq!(result[0].candidate.term, "黑色神木虽然不能带会员是宇宙");
 
-    // A second representation of the first surface merges into it before the swap, so the
-    // decoder's index of the alternative is past the end of the merged list: it used to panic,
-    // and now nothing is swapped (docs/132).
+    // Even when a second representation of the first surface merges into it during
+    // canonicalization, the post-merge lookup still finds the valid full-coverage alternative.
     resolution.candidates[1].weight = 65.0;
     let duplicate = make(
         &["黑色", "神木", "虽然", "不能带", "会员", "是", "宇", "宙"],
@@ -1714,7 +1713,7 @@ fn baseline_complete_boundary_protection_keeps_lexical_anchor_and_small_score_ga
     );
     resolution.candidates.insert(1, duplicate);
     let result = baseline_product_candidates(&lexicon, raw, &resolution, 16, false).unwrap();
-    assert_eq!(result[0].candidate.term, "黑色神木虽然不能带会员是宇宙");
+    assert_eq!(result[0].candidate.term, "黑色神木虽然不能带回原始宇宙");
 }
 
 #[test]
@@ -2875,19 +2874,19 @@ fn product_exact_tier_restores_a_strong_same_surface_whole_in_decoder_position()
 fn global_domain_profile_reranks_existing_wholes_without_bypassing_quality_tiers() {
     let fresh_user_data = UserData::default();
     let mut contextual = vec![
-        product_choice("花香", "hua xiang", 67_850.0, "huaxiang".len()),
-        product_choice("画像", "hua xiang", 43_605.0, "huaxiang".len()),
+        product_choice("对像", "dui xiang", 67_850.0, "duixiang".len()),
+        product_choice("对象", "dui xiang", 43_605.0, "duixiang".len()),
     ];
     rerank_personalized_candidates(
         &fresh_user_data,
-        "huaxiang".len(),
+        "duixiang".len(),
         10,
-        "全局领域",
+        "软件开发",
         &[],
-        "huaxiang",
+        "duixiang",
         &mut contextual,
     );
-    assert_eq!(contextual[0].candidate.term, "画像");
+    assert_eq!(contextual[0].candidate.term, "对象");
 
     let mut lexical_echo = vec![
         product_choice("悬疑", "xuan yi", 24_235.0, "xuanyi".len()),

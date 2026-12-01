@@ -631,27 +631,27 @@ fn baseline_product_candidates_base(
     }
     if resolution.kind == CandidateResolutionKind::Decoded
         && resolution.correction_count == 0
-        && let Some(base) = resolution.candidates.first()
-        && let Some(index) = resolution.candidates.iter().position(|alternative| {
-            base.lexical_coverage.total_syllables >= 7
-                && base.lexical_coverage.covered_syllables < base.lexical_coverage.total_syllables
-                && alternative.pinyin == base.pinyin
-                && (alternative.lexical_coverage.covered_syllables
-                    == alternative.lexical_coverage.total_syllables
-                    || alternative.lexical_coverage.covered_syllables
-                        >= base.lexical_coverage.covered_syllables + 2)
-                && alternative.terms.len() + 1 <= base.terms.len()
-                && alternative.terms.len() >= 3
-                && base.terms.len() >= 3
-                && alternative.terms.first() == base.terms.first()
-                && base.terms[0].chars().count() >= 2
-                && base.base_log_score() - alternative.base_log_score() <= 1.0
-        })
-        // Canonicalization above merged the representations of each surface, so this index into
-        // the decoder's list can be past the end of the merged one; then nothing is swapped
-        // (docs/132). Finding the alternative's surface again in the merged list was tried and
-        // ranked held-out typo input worse, so an index that still fits keeps its old meaning.
-        && index < structural_resolution.candidates.len()
+        && let Some(base) = structural_resolution.candidates.first().cloned()
+        && let Some(index) = structural_resolution
+            .candidates
+            .iter()
+            .position(|alternative| {
+                base.lexical_coverage.total_syllables >= 7
+                    && base.lexical_coverage.covered_syllables
+                        < base.lexical_coverage.total_syllables
+                    && alternative.pinyin == base.pinyin
+                    && (alternative.lexical_coverage.covered_syllables
+                        == alternative.lexical_coverage.total_syllables
+                        || alternative.lexical_coverage.covered_syllables
+                            >= base.lexical_coverage.covered_syllables + 2)
+                    && alternative.terms.len() + 1 <= base.terms.len()
+                    && alternative.terms.len() >= 3
+                    && base.terms.len() >= 3
+                    && alternative.terms.first() == base.terms.first()
+                    && base.terms[0].chars().count() >= 2
+                    && base.base_log_score() - alternative.base_log_score() <= 1.0
+            })
+        && index > 0
     {
         structural_resolution.candidates.swap(0, index);
     }

@@ -34,27 +34,58 @@ def is_cjk_unified(text: str) -> bool:
     return 2 <= len(text) <= 8 and all("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
-def load_denylist(benchmarks_dir: Path, tiers_ps1: Path) -> set[str]:
-    denied: set[str] = set()
-    if benchmarks_dir.is_dir():
-        for path in sorted(benchmarks_dir.glob("*.jsonl")):
-            for line in path.read_text(encoding="utf-8-sig").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                for key in ("forbidden_complete", "forbidden"):
-                    vals = row.get(key)
-                    if isinstance(vals, list):
-                        for v in vals:
-                            if isinstance(v, str) and v:
-                                denied.add(v)
-    if tiers_ps1.is_file():
-        text = tiers_ps1.read_text(encoding="utf-8-sig")
-        for match in re.finditer(r"forbidden\s*=\s*@\(([^)]*)\)", text, re.DOTALL):
-            for quoted in re.findall(r"'([^']+)'", match.group(1)):
-                denied.add(quoted)
-    return denied
+META_PAGE_SUFFIXES: tuple[str, ...] = (
+    "列表",
+    "年表",
+    "目录",
+    "消歧义",
+    "索引",
+    "时间线",
+)
+CRIME_OR_NSFW_MARKERS: tuple[str, ...] = (
+    "碎尸案",
+    "性侵案",
+    "强奸案",
+    "命案",
+    "杀人案",
+    "灭门案",
+    "分尸案",
+    "三级片",
+)
+REGIONAL_LEXICAL_MARKERS: tuple[str, ...] = (
+    "网路",
+    "软体",
+    "硬体",
+    "百慕达",
+    "纽西兰",
+    "寮国",
+    "麦可",
+)
+FIXED_COMPOUND_READINGS: dict[str, str] = {
+    "县长": "xian zhang",
+    "市长": "shi zhang",
+    "省长": "sheng zhang",
+    "镇长": "zhen zhang",
+    "外传": "wai zhuan",
+    "前传": "qian zhuan",
+    "正传": "zheng zhuan",
+    "后传": "hou zhuan",
+    "音乐": "yin yue",
+    "乐团": "yue tuan",
+    "乐队": "yue dui",
+}
+
+
+def is_clean_proper_name(name: str) -> bool:
+    if not is_cjk_unified(name):
+        return False
+    if name.endswith(META_PAGE_SUFFIXES):
+        return False
+    if any(marker in name for marker in CRIME_OR_NSFW_MARKERS):
+        return False
+    if any(marker in name for marker in REGIONAL_LEXICAL_MARKERS):
+        return False
+    return True
 
 
 def load_system_lexicon(path: Path):
@@ -209,6 +240,12 @@ def derive_pinyin(
         matched = False
         for span in range(min(4, n - i), 1, -1):
             sub = name[i : i + span]
+            fixed = FIXED_COMPOUND_READINGS.get(sub)
+            if fixed is not None:
+                syllables.extend(fixed.split(" "))
+                i += span
+                matched = True
+                break
             entry = multi_best.get(sub)
             if entry is not None:
                 syllables.extend(entry[0].split(" "))
@@ -228,9 +265,6 @@ def derive_pinyin(
 
 
 def build_layer(args: argparse.Namespace) -> None:
-    denied = load_denylist(Path(args.benchmarks_dir), Path(args.tiers_ps1))
-    print(f"loaded denylist: {len(denied):,} blocked terms")
-
     existing_terms, multi_best, single_best = load_system_lexicon(Path(args.system_lexicon))
     print(
         f"loaded system lexicon: {len(existing_terms):,} multi-char terms, "
@@ -242,6 +276,7 @@ def build_layer(args: argparse.Namespace) -> None:
     domains = load_domains(Path(args.domains))
     print(f"loaded item domains: {len(domains):,}")
 
+    two_char_floor = max(args.min_views, 5000)
     best_views: dict[str, tuple[int, str]] = {}
     with lzma.open(args.names, "rt", encoding="utf-8") as stream:
         for line in stream:
@@ -251,13 +286,14 @@ def build_layer(args: argparse.Namespace) -> None:
             name = parts[0]
             views = int(parts[1])
             item = parts[2] if len(parts) > 2 else ""
-            if views < args.min_views:
+            min_required = two_char_floor if len(name) == 2 else args.min_views
+            if views < min_required:
                 continue
-            if not is_cjk_unified(name):
+            if not is_clean_proper_name(name):
                 continue
             if name not in wikidata_names:
                 continue
-            if name in existing_terms or name in denied:
+            if name in existing_terms:
                 continue
             prev = best_views.get(name, (0, ""))
             if views > prev[0]:
@@ -385,10 +421,6 @@ def main() -> None:
     parser.add_argument("--names", default=str(root / "u/world-lexicon-20261113/data/names.tsv.xz"))
     parser.add_argument("--domains", default=str(root / "u/world-lexicon-20261113/data/domains.tsv"))
     parser.add_argument("--system-lexicon", default=str(default_sys))
-    parser.add_argument("--benchmarks-dir", default=str(root / "projects/cnime/benchmarks"))
-    parser.add_argument(
-        "--tiers-ps1", default=str(root / "projects/cnime/scripts/check-product-candidate-tiers.ps1")
-    )
     parser.add_argument("--out-bin", default=str(root / "projects/cnime/assets/lexicon/cnime-world-names.bin"))
     parser.add_argument(
         "--out-manifest",

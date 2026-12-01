@@ -337,7 +337,6 @@ name = "ime-host-windows"
 version = "0.1.0"
 dependencies = [
  "cnime-ftrl",
- "cnime-phrase-index",
  "ime-context",
  "ime-ipc-protocol",
  "ime-ipc-windows",

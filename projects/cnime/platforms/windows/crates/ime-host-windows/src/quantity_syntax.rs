@@ -115,8 +115,8 @@ pub struct QuantitySyntax {
     path_sequence: Option<path_sequence::PathSequence>,
 }
 #[derive(Clone, Debug)]
-struct Token {
-    text: String,
+pub(super) struct Token {
+    pub(super) text: String,
     tag: u16,
 }
 
@@ -557,7 +557,7 @@ impl QuantitySyntax {
         ]
     }
 
-    fn tokens(&self, text: &str) -> Vec<Token> {
+    pub(super) fn tokens(&self, text: &str) -> Vec<Token> {
         let mut offsets = text
             .char_indices()
             .map(|(index, _)| index)

@@ -2093,111 +2093,6 @@ fn product_choice(
     }
 }
 
-fn nextword_prediction(term: &str, span: u8, rank: usize, score: f64) -> ProductPrediction {
-    ProductPrediction {
-        term: term.to_owned(),
-        span,
-        rank,
-        heuristic_score: score,
-    }
-}
-
-#[test]
-fn nextword_promotion_is_whole_only_gap_bounded_and_base_protected() {
-    let whole = "buji".len();
-    let candidates = vec![
-        product_choice("不及", "bu ji", 100.0, whole),
-        product_choice("不急", "bu ji", 80.0, whole),
-        product_choice("不", "bu", 500.0, "bu".len()),
-    ];
-    assert_eq!(
-        select_nextword_promotion_index(
-            &[nextword_prediction("不急", 1, 1, 4.0)],
-            CandidateResolutionKind::Exact,
-            whole,
-            &candidates,
-        ),
-        Some(1)
-    );
-    assert_eq!(
-        select_nextword_promotion_index(
-            &[
-                nextword_prediction("不及", 1, 2, 3.5),
-                nextword_prediction("不急", 1, 1, 4.0),
-            ],
-            CandidateResolutionKind::Exact,
-            whole,
-            &candidates,
-        ),
-        None,
-        "one-rank noise must not dislodge a predicted base"
-    );
-    assert_eq!(
-        select_nextword_promotion_index(
-            &[
-                nextword_prediction("不及", 1, 4, 2.0),
-                nextword_prediction("不急", 1, 1, 4.0),
-            ],
-            CandidateResolutionKind::Exact,
-            whole,
-            &candidates,
-        ),
-        Some(1)
-    );
-    assert_eq!(
-        select_nextword_promotion_index(
-            &[nextword_prediction("不", 1, 1, 9.0)],
-            CandidateResolutionKind::Exact,
-            whole,
-            &candidates,
-        ),
-        None,
-        "prefix/single-character escape hatches never enter nextword reranking"
-    );
-
-    let distant = vec![
-        product_choice("不及", "bu ji", 100.0, whole),
-        product_choice("不急", "bu ji", 10.0, whole),
-    ];
-    assert_eq!(
-        select_nextword_promotion_index(
-            &[nextword_prediction("不急", 1, 1, 9.0)],
-            CandidateResolutionKind::Exact,
-            whole,
-            &distant,
-        ),
-        None,
-        "nextword evidence cannot rescue a lexically implausible candidate"
-    );
-
-    let mut associated = vec![
-        product_choice("有时需要", "you shi xu yao", 100.0, "youshixuyao".len()),
-        product_choice("优势需要", "you shi xu yao", 99.9, "youshixuyao".len()),
-    ];
-    associated[0].candidate.terms = vec!["有时".to_owned(), "需要".to_owned()];
-    associated[1].candidate.terms = vec!["优势".to_owned(), "需要".to_owned()];
-    assert_eq!(
-        select_nextword_promotion_index(
-            &[nextword_prediction("优势", 1, 1, 9.0)],
-            CandidateResolutionKind::Exact,
-            "youshixuyao".len(),
-            &associated,
-        ),
-        Some(1),
-        "a predicted leading word may rank an existing full-pinyin candidate"
-    );
-    assert_eq!(
-        select_nextword_morphology_index(
-            &[nextword_prediction("优点", 1, 16, 0.45)],
-            CandidateResolutionKind::Exact,
-            "youshixuyao".len(),
-            &associated,
-        ),
-        Some(1),
-        "same-length leading morphology is bounded to existing complete candidates"
-    );
-}
-
 #[test]
 fn product_decode_tiers_keep_real_wholes_then_raw_single_characters() {
     let lexicon = product_selection_lexicon();
@@ -7738,7 +7633,6 @@ fn persistent_host_survives_clients_that_disconnect_before_handshake() {
                 exact_context_ranker: None,
                 exact_context_index: None,
                 end_boundary_index: None,
-                nextword_runtime: None,
                 personalization: None,
                 input_config: None,
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
@@ -7841,7 +7735,6 @@ fn persistent_host_survives_clients_that_give_no_identity() {
                 exact_context_ranker: None,
                 exact_context_index: None,
                 end_boundary_index: None,
-                nextword_runtime: None,
                 personalization: None,
                 input_config: None,
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
@@ -7936,7 +7829,6 @@ fn data_acceptance_exceeds_the_legacy_gate_and_management_stays_independent() {
                 exact_context_ranker: None,
                 exact_context_index: None,
                 end_boundary_index: None,
-                nextword_runtime: None,
                 personalization: None,
                 input_config: Some(input_config),
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
@@ -8824,7 +8716,6 @@ fn app_container_endpoints_serve_any_client_but_never_shut_the_host_down() {
                 exact_context_ranker: None,
                 exact_context_index: None,
                 end_boundary_index: None,
-                nextword_runtime: None,
                 personalization: None,
                 input_config: None,
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,

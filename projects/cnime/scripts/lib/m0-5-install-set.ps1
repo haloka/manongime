@@ -1,20 +1,12 @@
 $script:CnimeM05RequiredInstallSetFiles = @(
     'candidate-skin.json',
-    'cnime-tipctl.exe',
-    'ime_tip_windows.dll',
     'lexicon-source-manifest.json',
     'model-runtime/cnime-ascii-adjacency.tsv',
     'model-runtime/cnime-english-token-associations.tsv',
     'model-runtime/cnime-english-tokens.tsv',
     'model-runtime/cnime-world-names.bin',
-    'model-runtime/ime-host-windows.exe',
     'model-runtime/licenses/onnxruntime/LICENSE',
     'model-runtime/licenses/onnxruntime/ThirdPartyNotices.txt',
-    'model-runtime/model/config.json',
-    'model-runtime/model/model-card.md',
-    'model-runtime/model/ranker.int8.onnx',
-    'model-runtime/model/vocab.json',
-    'model-runtime/model-package-manifest.json',
     'model-runtime/onnxruntime.dll',
     'system.lexicon'
 )
@@ -23,7 +15,15 @@ $script:CnimeM05OptionalInstallSetFiles = @(
     'MaNongImeControl.exe',
     'MaNongImeTip.dll',
     'model-runtime/MaNongImeHost.exe',
+    'model-runtime/ime-host-windows.exe',
+    'ime_tip_windows.dll',
+    'cnime-tipctl.exe',
     'cnime-settings.exe',
+    'model-runtime/model/config.json',
+    'model-runtime/model/model-card.md',
+    'model-runtime/model/ranker.int8.onnx',
+    'model-runtime/model/vocab.json',
+    'model-runtime/model-package-manifest.json',
     'licenses/opencc/LICENSE.txt',
     'licenses/opencc/NOTICE.txt',
     'model-runtime/quantity-syntax.json',
@@ -208,7 +208,7 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
     if ([string]$manifest.schema -ne 'cnime-m0-5-install-set-v1' -or
         [string]$manifest.distribution_status -ne 'engineering-only' -or
         [string]$manifest.windows_arch -ne 'x86_64' -or
-        [int]$manifest.lexicon_format_version -notin @(2, 3, 4) -or
+        [int]$manifest.lexicon_format_version -notin @(2, 3, 4, 5) -or
         [string]::IsNullOrWhiteSpace([string]$manifest.payload_id) -or
         [string]::IsNullOrWhiteSpace([string]$manifest.model_payload_id)) {
         throw "M0.5 install-set manifest policy is invalid: $manifestPath"
@@ -216,6 +216,11 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
 
     $files = @($manifest.files)
     $paths = @($files | ForEach-Object { [string]$_.path })
+    if (('model-runtime/MaNongImeHost.exe' -notin $paths -and 'model-runtime/ime-host-windows.exe' -notin $paths) -or
+        ('MaNongImeTip.dll' -notin $paths -and 'ime_tip_windows.dll' -notin $paths) -or
+        ('MaNongImeControl.exe' -notin $paths -and 'cnime-tipctl.exe' -notin $paths)) {
+        throw "M0.5 install-set is missing required host, tip, or control entry point: $root"
+    }
     $nextwordCorePaths = @(
         $paths | Where-Object { $_ -in $script:CnimeM05NextwordCoreInstallSetFiles }
     )
@@ -309,7 +314,7 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         'model-runtime/MaNongImeHost.exe' = 'model-runtime/ime-host-windows.exe'
     }
     foreach ($alias in $brandedAliases.Keys) {
-        if ($alias -in $paths) {
+        if ($alias -in $paths -and $brandedAliases[$alias] -in $paths) {
             $actual = @($files | Where-Object path -eq $alias)
             $original = @($files | Where-Object path -eq $brandedAliases[$alias])
             if ($original.Count -ne 1 -or $actual[0].sha256 -ne $original[0].sha256 -or $actual[0].bytes -ne $original[0].bytes) {
@@ -339,45 +344,47 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
     }
 
     $modelManifestPath = Join-Path $root 'model-runtime\model-package-manifest.json'
-    $modelManifest = Get-Content -LiteralPath $modelManifestPath -Raw | ConvertFrom-Json
-    $modelIpcMinorMax = [int]$modelManifest.compatibility.ipc_minor_max
-    if ([string]$modelManifest.schema -ne 'cnime-m0-5-model-payload-v1' -or
-        [string]$modelManifest.payload_id -ne [string]$manifest.model_payload_id -or
-        [string]$modelManifest.distribution_status -ne 'engineering-only' -or
-        [string]$modelManifest.compatibility.windows_arch -ne 'x86_64' -or
-        [int]$modelManifest.compatibility.ipc_major -ne 1 -or
-        [int]$modelManifest.compatibility.ipc_minor_min -ne 0 -or
-        $modelIpcMinorMax -notin @(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) -or
-        [int]$modelManifest.compatibility.rank_schema -ne 1 -or
-        [string]$modelManifest.model.quality_claim -ne 'integration-fixture-only' -or
-        [bool]$modelManifest.model.product_ranking_enabled -or
-        [string]$modelManifest.launch.mode -ne 'persistent-engine-current' -or
-        -not [bool]$modelManifest.management.graceful_shutdown -or
-        -not [bool]$modelManifest.management.control_endpoint) {
-        throw "Nested M0.5 model package policy is invalid: $modelManifestPath"
-    }
-    if ($modelIpcMinorMax -ge 4 -and (
-        [string]$modelManifest.launch.supervisor -ne 'backoff-circuit-v1' -or
-        -not [bool]$modelManifest.management.input_config
-    )) {
-        throw "Nested M0.5 model package lacks the IPC v4 supervisor/config contract: $modelManifestPath"
-    }
-    if ($modelIpcMinorMax -ge 5 -and
-        -not [bool]$modelManifest.management.frontend_status) {
-        throw "Nested M0.5 model package lacks the IPC v5 frontend-status contract: $modelManifestPath"
-    }
-    $modelFiles = @($modelManifest.files)
-    if ($modelFiles.Count -ne 8 -or
-        @($modelFiles.path | Sort-Object -Unique).Count -ne 8) {
-        throw "Nested M0.5 model package has the wrong file set: $modelManifestPath"
-    }
-    foreach ($modelFile in $modelFiles) {
-        $relative = "model-runtime/$([string]$modelFile.path)"
-        $outer = @($files | Where-Object path -eq $relative)
-        if ($outer.Count -ne 1 -or
-            [int64]$outer[0].bytes -ne [int64]$modelFile.bytes -or
-            [string]$outer[0].sha256 -ne [string]$modelFile.sha256) {
-            throw "Nested and outer M0.5 manifests disagree: $relative"
+    if (Test-Path -LiteralPath $modelManifestPath -PathType Leaf) {
+        $modelManifest = Get-Content -LiteralPath $modelManifestPath -Raw | ConvertFrom-Json
+        $modelIpcMinorMax = [int]$modelManifest.compatibility.ipc_minor_max
+        if ([string]$modelManifest.schema -ne 'cnime-m0-5-model-payload-v1' -or
+            [string]$modelManifest.payload_id -ne [string]$manifest.model_payload_id -or
+            [string]$modelManifest.distribution_status -ne 'engineering-only' -or
+            [string]$modelManifest.compatibility.windows_arch -ne 'x86_64' -or
+            [int]$modelManifest.compatibility.ipc_major -ne 1 -or
+            [int]$modelManifest.compatibility.ipc_minor_min -ne 0 -or
+            $modelIpcMinorMax -notin @(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) -or
+            [int]$modelManifest.compatibility.rank_schema -ne 1 -or
+            [string]$modelManifest.model.quality_claim -ne 'integration-fixture-only' -or
+            [bool]$modelManifest.model.product_ranking_enabled -or
+            [string]$modelManifest.launch.mode -ne 'persistent-engine-current' -or
+            -not [bool]$modelManifest.management.graceful_shutdown -or
+            -not [bool]$modelManifest.management.control_endpoint) {
+            throw "Nested M0.5 model package policy is invalid: $modelManifestPath"
+        }
+        if ($modelIpcMinorMax -ge 4 -and (
+            [string]$modelManifest.launch.supervisor -ne 'backoff-circuit-v1' -or
+            -not [bool]$modelManifest.management.input_config
+        )) {
+            throw "Nested M0.5 model package lacks the IPC v4 supervisor/config contract: $modelManifestPath"
+        }
+        if ($modelIpcMinorMax -ge 5 -and
+            -not [bool]$modelManifest.management.frontend_status) {
+            throw "Nested M0.5 model package lacks the IPC v5 frontend-status contract: $modelManifestPath"
+        }
+        $modelFiles = @($modelManifest.files)
+        if ($modelFiles.Count -ne 8 -or
+            @($modelFiles.path | Sort-Object -Unique).Count -ne 8) {
+            throw "Nested M0.5 model package has the wrong file set: $modelManifestPath"
+        }
+        foreach ($modelFile in $modelFiles) {
+            $relative = "model-runtime/$([string]$modelFile.path)"
+            $outer = @($files | Where-Object path -eq $relative)
+            if ($outer.Count -ne 1 -or
+                [int64]$outer[0].bytes -ne [int64]$modelFile.bytes -or
+                [string]$outer[0].sha256 -ne [string]$modelFile.sha256) {
+                throw "Nested and outer M0.5 manifests disagree: $relative"
+            }
         }
     }
 

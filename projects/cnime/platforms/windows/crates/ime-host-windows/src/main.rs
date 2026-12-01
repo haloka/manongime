@@ -55,7 +55,6 @@ use cnime_ftrl::{
     CandidateGenerationFeatures, EndBoundaryIndex, ExactContextCandidate, ExactContextIndex,
     Model as FtrlModel, read_model, select_exact_context_candidate,
 };
-use cnime_phrase_index::batch::{ProductNextwordRuntime, ProductPrediction};
 use context_session::{ContextSessionStore, ContextSessionView};
 use daily_use_log::{DailyUseCandidatePath, DailyUseObservation, DailyUseRecorder};
 use ime_context::{ContextFeaturesV2, surface_recency_distance};
@@ -165,11 +164,6 @@ const MAX_PRODUCT_SAME_BOUNDARY_FINAL_SINGLE_ALTERNATE_LOG_SCORE_GAP: f32 = 2.0;
 const END_BOUNDARY_ALTERNATE_LOG_ODDS_WEIGHT: f64 = 0.72;
 const END_BOUNDARY_ALTERNATE_MIN_LOG_ODDS: f64 = 0.0;
 const END_BOUNDARY_ALTERNATE_MAX_BASE_LOG_SCORE_GAP: f32 = 2.0;
-const NEXTWORD_PREDICTION_LIMIT_PER_SPAN: usize = 32;
-const MAX_NEXTWORD_RERANK_CANDIDATES: usize = 5;
-const MAX_NEXTWORD_BASE_LOG_SCORE_GAP: f64 = 1.25;
-const MAX_NEXTWORD_PROMOTED_RANK: usize = 3;
-const MIN_NEXTWORD_RANK_ADVANTAGE: usize = 2;
 const RECENT_DAILY_USE_DECODES: usize = 256;
 const MAX_ABBREVIATION_INPUT_BYTES: usize = 32;
 const MAX_ABBREVIATION_FINAL_CANDIDATES: usize = 32;
@@ -186,10 +180,6 @@ static PRIMARY_NEURAL: std::sync::OnceLock<Mutex<ime_model_ort::NeuralLanguageMo
 /// The neural model is used regardless of the user's enhanced-model preference: a scoped
 /// neural experiment, or `CNIME_TEST_ENHANCED_MODEL` on an isolated test endpoint.
 static PRIMARY_NEURAL_FORCED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// `CNIME_TEST_NEXTWORD_RERANK_OFF` on an isolated test endpoint: the nextword promotion after a
-/// left context is skipped (an ablation; tokenization and completion keep the runtime).
-static NEXTWORD_RERANK_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 /// `CNIME_TEST_REPEATED_KEY_OFF` on an isolated test endpoint: no repeated-key rewrite (docs/132).
 static REPEATED_KEY_OFF: std::sync::atomic::AtomicBool =
@@ -2165,8 +2155,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         let runtime = &resolved_engine
             .as_ref()
             .ok_or("the neural language model needs the engine's ONNX Runtime")?
-            .model_paths
-            .runtime;
+            .onnx_runtime;
         let threads = options.primary_neural_threads.unwrap_or(2);
         match ime_model_ort::NeuralLanguageModel::load(
             runtime,
@@ -2224,8 +2213,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         let runtime = &resolved_engine
             .as_ref()
             .ok_or("the pinyin-to-character model needs the engine's ONNX Runtime")?
-            .model_paths
-            .runtime;
+            .onnx_runtime;
         let threads = options.primary_neural_threads.unwrap_or(2);
         match ime_model_ort::PinyinToCharacterModel::load(
             runtime,
@@ -2286,8 +2274,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         let runtime = &resolved_engine
             .as_ref()
             .ok_or("the phrase plausibility model needs the engine's ONNX Runtime")?
-            .model_paths
-            .runtime;
+            .onnx_runtime;
         match ime_model_ort::PhrasePlausibilityModel::load(
             runtime,
             &model_path,
@@ -2375,51 +2362,33 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         .and_then(|engine| engine.end_boundary_index.as_deref())
         .map(EndBoundaryIndex::read)
         .transpose()?;
-    let nextword_runtime = resolved_engine
-        .as_ref()
-        .and_then(|engine| engine.nextword.as_ref())
-        .map(|runtime| {
-            ProductNextwordRuntime::open_with_tokenizer(
-                &runtime.index,
-                &runtime.ranker,
-                &runtime.calibration,
-                &runtime.ranker_sha256,
-                runtime.tokenizer.as_deref(),
-            )
-            .map(Arc::new)
-        })
-        .transpose()?;
     let abbreviation_lexicon = resolved_engine
         .as_ref()
         .and_then(|engine| engine.abbreviation_lexicon.as_deref())
         .map(|path| Lexicon::open(path).map(Arc::new))
         .transpose()?;
-    trace_startup("nextword-and-abbreviation");
+    trace_startup("abbreviation-lexicon");
     if options.validate_engine_current {
         let resolved = resolved_engine
             .as_ref()
             .ok_or("--validate-engine-current requires --engine-current")?;
-        let nextword_probe = nextword_runtime
-            .as_ref()
-            .map(|runtime| {
-                runtime.predict("bank-query", &["公司".to_owned(), "账户".to_owned()], 2, 3)
-            })
-            .transpose()?
-            .map_or(0, |values| values.len());
         println!(
-            "status=passed generation={} lexicon={} abbreviation_lexicon={} runtime={} model={} product_ranker={} correction_ranker={} composition_ranker={} exact_context_ranker={} exact_context_index={} end_boundary_index={} nextword={} nextword_probe_candidates={}",
+            "status=passed generation={} lexicon={} abbreviation_lexicon={} runtime={} model={} product_ranker={} correction_ranker={} composition_ranker={} exact_context_ranker={} exact_context_index={} end_boundary_index={} nextword=retired",
             resolved.generation_id,
             resolved.lexicon.display(),
             resolved
                 .abbreviation_lexicon
                 .as_deref()
                 .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
-            resolved.model_paths.runtime.display(),
-            resolved.model_paths.model.display(),
+            resolved.onnx_runtime.display(),
+            resolved
+                .model_paths
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |paths| paths.model.display().to_string()),
             if resolved.product_ranker_enabled {
                 "enabled"
             } else {
-                "shadow-only"
+                "disabled"
             },
             resolved
                 .correction_ranker
@@ -2441,17 +2410,6 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 || "none".to_owned(),
                 |index| format!("ready:entries={}", index.len())
             ),
-            nextword_runtime.as_ref().map_or_else(
-                || "none".to_owned(),
-                |runtime| format!(
-                    "ready:mmap={}:features={}:schema={}:tokenizer_vocab={}",
-                    runtime.mapped_bytes(),
-                    runtime.ranker_feature_count(),
-                    runtime.ranker_feature_schema(),
-                    runtime.tokenizer_vocabulary_size()
-                )
-            ),
-            nextword_probe,
         );
         return Ok(());
     }
@@ -2516,11 +2474,6 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             }));
     }
     trace_startup("system-lexicon");
-    NEXTWORD_RERANK_OFF.store(
-        options.endpoint_scope.is_some()
-            && std::env::var_os("CNIME_TEST_NEXTWORD_RERANK_OFF").is_some(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
     REPEATED_KEY_OFF.store(
         options.endpoint_scope.is_some()
             && std::env::var_os("CNIME_TEST_REPEATED_KEY_OFF").is_some(),
@@ -2654,24 +2607,22 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             && std::env::var_os("CNIME_TEST_PHRASE_PLAUSIBILITY_OFF").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
-    if let (Some(lexicon), Some(runtime)) = (lexicon.as_mut(), nextword_runtime.as_ref())
+    if let Some(lexicon) = lexicon.as_mut()
         && let Some(lexicon) = Arc::get_mut(lexicon)
+        && let Some(associations) = QUANTITY_SYNTAX
+            .get()
+            .and_then(|syntax| syntax.word_associations())
         && !(options.endpoint_scope.is_some()
             && std::env::var_os("CNIME_TEST_SENTENCE_TRANSITIONS_OFF").is_some())
     {
         lexicon.set_word_transition_model(Arc::new(
-            sentence_language::SentenceLanguageModel::with_associations(
-                Arc::clone(runtime),
-                QUANTITY_SYNTAX
-                    .get()
-                    .and_then(|syntax| syntax.word_associations()),
-            ),
+            sentence_language::SentenceLanguageModel::with_associations(Some(associations)),
         ));
     }
     let selected_model_paths = resolved_engine
         .as_ref()
         .filter(|engine| engine.product_ranker_enabled)
-        .map(|engine| &engine.model_paths)
+        .and_then(|engine| engine.model_paths.as_ref())
         .or(options.model_paths.as_ref());
     let mut ranker = selected_model_paths
         .map(|paths| {
@@ -2686,13 +2637,8 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         })
         .transpose()?;
     // The structured context model only fed the retired right-hand comparison column and its
-    // shadow observations; it is no longer loaded or run (docs/104). Installed tasks and packages
-    // may still name its files, which are accepted and ignored.
-    if options.structured_model_paths.is_some()
-        || resolved_engine
-            .as_ref()
-            .is_some_and(|engine| engine.structured_model_paths.is_some())
-    {
+    // shadow observations; it is no longer loaded or run (docs/104).
+    if options.structured_model_paths.is_some() {
         println!("structured_shadow=disabled");
     }
     let mut supported_capabilities = if ranker.is_some() {
@@ -2730,7 +2676,6 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 exact_context_ranker: exact_context_ranker.map(Arc::new),
                 exact_context_index: exact_context_index.map(Arc::new),
                 end_boundary_index: end_boundary_index.map(Arc::new),
-                nextword_runtime,
                 personalization,
                 input_config,
                 supported_capabilities,
@@ -2862,7 +2807,6 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                             exact_context_ranker: exact_context_ranker.as_ref(),
                             exact_context_index: exact_context_index.as_ref(),
                             end_boundary_index: end_boundary_index.as_ref(),
-                            nextword_runtime: nextword_runtime.as_deref(),
                             personalization: personalization.as_deref(),
                             context_session: context_view.as_ref(),
                         },
@@ -2917,7 +2861,6 @@ struct PersistentRuntime {
     exact_context_ranker: Option<Arc<FtrlModel>>,
     exact_context_index: Option<Arc<ExactContextIndex>>,
     end_boundary_index: Option<Arc<EndBoundaryIndex>>,
-    nextword_runtime: Option<Arc<ProductNextwordRuntime>>,
     personalization: Option<Arc<PersonalizationState>>,
     input_config: Option<Arc<Mutex<InputConfigStore>>>,
     supported_capabilities: u64,
@@ -2935,7 +2878,6 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
         exact_context_ranker,
         exact_context_index,
         end_boundary_index,
-        nextword_runtime,
         personalization,
         input_config,
         supported_capabilities,
@@ -3053,7 +2995,6 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
         exact_context_ranker,
         exact_context_index,
         end_boundary_index,
-        nextword_runtime,
         personalization,
         shutting_down: Arc::clone(&shutting_down),
         expected_client_pid: options.expected_client_pid,
@@ -3150,7 +3091,6 @@ struct DataEndpointShared {
     exact_context_ranker: Option<Arc<FtrlModel>>,
     exact_context_index: Option<Arc<ExactContextIndex>>,
     end_boundary_index: Option<Arc<EndBoundaryIndex>>,
-    nextword_runtime: Option<Arc<ProductNextwordRuntime>>,
     personalization: Option<Arc<PersonalizationState>>,
     shutting_down: Arc<AtomicBool>,
     expected_client_pid: Option<u32>,
@@ -3224,7 +3164,6 @@ fn run_data_listener(
                         exact_context_ranker: connection.exact_context_ranker.as_deref(),
                         exact_context_index: connection.exact_context_index.as_deref(),
                         end_boundary_index: connection.end_boundary_index.as_deref(),
-                        nextword_runtime: connection.nextword_runtime.as_deref(),
                         personalization: connection.personalization.as_deref(),
                         shutting_down: &connection.shutting_down,
                     },
@@ -3654,7 +3593,6 @@ struct PersistentConnectionContext<'a> {
     exact_context_ranker: Option<&'a FtrlModel>,
     exact_context_index: Option<&'a ExactContextIndex>,
     end_boundary_index: Option<&'a EndBoundaryIndex>,
-    nextword_runtime: Option<&'a ProductNextwordRuntime>,
     personalization: Option<&'a PersonalizationState>,
     shutting_down: &'a AtomicBool,
 }
@@ -3679,7 +3617,6 @@ fn serve_persistent_connection(
         exact_context_ranker,
         exact_context_index,
         end_boundary_index,
-        nextword_runtime,
         personalization,
         shutting_down,
     } = context;
@@ -3787,7 +3724,6 @@ fn serve_persistent_connection(
                         exact_context_ranker,
                         exact_context_index,
                         end_boundary_index,
-                        nextword_runtime,
                         personalization,
                         context_session: context_view.as_ref(),
                     },
@@ -4066,7 +4002,6 @@ struct DecodeModels<'a> {
     exact_context_ranker: Option<&'a FtrlModel>,
     exact_context_index: Option<&'a ExactContextIndex>,
     end_boundary_index: Option<&'a EndBoundaryIndex>,
-    nextword_runtime: Option<&'a ProductNextwordRuntime>,
     personalization: Option<&'a PersonalizationState>,
     context_session: Option<&'a ContextSessionView>,
 }
@@ -4084,11 +4019,25 @@ impl DecodeModels<'_> {
             exact_context_ranker: None,
             exact_context_index: None,
             end_boundary_index: None,
-            nextword_runtime: None,
             personalization: None,
             context_session: None,
         }
     }
+}
+
+fn tokenize_context_units(context: &str) -> Vec<String> {
+    if let Some(syntax) = QUANTITY_SYNTAX.get() {
+        let tokens = syntax
+            .tokens(context)
+            .into_iter()
+            .map(|token| token.text)
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>();
+        if !tokens.is_empty() {
+            return tokens;
+        }
+    }
+    ContextFeaturesV2::extract(context).units().to_vec()
 }
 
 fn decode_immediate_context<'a>(
@@ -4939,7 +4888,6 @@ fn decode_view(
         exact_context_ranker,
         exact_context_index,
         end_boundary_index,
-        nextword_runtime,
         personalization,
         context_session,
     } = models;
@@ -5479,14 +5427,7 @@ fn decode_view(
                         .map_or(payload.left_context.as_str(), |session| {
                             session.recent_text.as_str()
                         });
-                    let context_semantic_tokens = nextword_runtime.map_or_else(
-                        || {
-                            ContextFeaturesV2::extract(document_context)
-                                .units()
-                                .to_vec()
-                        },
-                        |runtime| runtime.tokenize_context(document_context),
-                    );
+                    let context_semantic_tokens = tokenize_context_units(document_context);
                     recurrent_context_winner = select_recurrent_context_candidate(
                         &contextual_full_candidates,
                         document_context,
@@ -5663,20 +5604,7 @@ fn decode_view(
                         &product_candidates,
                     );
                     before_nextword_top1 = product_candidate_top1(&product_candidates);
-                    nextword_promoted = if !is_abbreviation_resolution
-                        && !NEXTWORD_RERANK_OFF.load(std::sync::atomic::Ordering::Relaxed)
-                        && let Some(runtime) = nextword_runtime
-                    {
-                        rerank_nextword_candidates(
-                            runtime,
-                            immediate_context,
-                            &payload.raw_pinyin,
-                            &resolution,
-                            &mut product_candidates,
-                        )
-                    } else {
-                        false
-                    };
+                    nextword_promoted = false;
                     selection_phase!("nextword");
                     let mixed_english = mixed_request.merge(
                         &payload.raw_pinyin,
@@ -6055,10 +5983,7 @@ fn decode_view(
                 }
                 selection_phase!("primary-language-decision");
                 let before_primary_personalization = product_candidate_top1(&primary_candidates);
-                let primary_context_tokens = nextword_runtime.map_or_else(
-                    || context_features.units().to_vec(),
-                    |runtime| runtime.tokenize_context(immediate_context),
-                );
+                let primary_context_tokens = tokenize_context_units(immediate_context);
                 let primary_user = user_data.clone().unwrap_or_default();
                 let primary_promotion = if !sensitive_base_only && !is_abbreviation_resolution {
                     // The exact-context ranker does not read the converted prefix or the decision
@@ -7047,315 +6972,6 @@ fn rerank_personalized_candidates(
             .cmp(&right_tier.0)
             .then_with(|| right_tier.1.total_cmp(&left_tier.1))
     });
-}
-
-#[derive(Clone, Copy, Debug)]
-struct NextwordEvidence {
-    span: u8,
-    rank: usize,
-    heuristic_score: f64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct NextwordMorphologyEvidence {
-    prefix_chars: usize,
-    rank: usize,
-    heuristic_score: f64,
-}
-
-fn best_nextword_evidence(
-    predictions: &[ProductPrediction],
-    candidate: &Candidate,
-) -> Option<NextwordEvidence> {
-    let mut prefixes = Vec::<(String, u8)>::new();
-    let mut prefix = String::new();
-    for (index, term) in candidate.terms.iter().take(3).enumerate() {
-        prefix.push_str(term);
-        if prefix.chars().count() >= 2 {
-            prefixes.push((prefix.clone(), u8::try_from(index + 1).unwrap_or(3)));
-        }
-    }
-    predictions
-        .iter()
-        .filter(|prediction| {
-            prediction.term == candidate.term
-                || prefixes
-                    .iter()
-                    .any(|(prefix, span)| prediction.term == *prefix && prediction.span == *span)
-        })
-        .map(|prediction| NextwordEvidence {
-            span: prediction.span,
-            rank: prediction.rank,
-            heuristic_score: prediction.heuristic_score,
-        })
-        .min_by(|left, right| {
-            left.rank
-                .cmp(&right.rank)
-                .then_with(|| right.heuristic_score.total_cmp(&left.heuristic_score))
-                .then_with(|| left.span.cmp(&right.span))
-        })
-}
-
-fn best_nextword_morphology_evidence(
-    predictions: &[ProductPrediction],
-    candidate: &Candidate,
-) -> Option<NextwordMorphologyEvidence> {
-    let leading = candidate.terms.first()?;
-    let leading_chars = leading.chars().collect::<Vec<_>>();
-    if !(2..=4).contains(&leading_chars.len()) {
-        return None;
-    }
-    predictions
-        .iter()
-        .filter(|prediction| prediction.span == 1 && prediction.term != *leading)
-        .filter_map(|prediction| {
-            let predicted_chars = prediction.term.chars().collect::<Vec<_>>();
-            if predicted_chars.len() != leading_chars.len() {
-                return None;
-            }
-            let prefix_chars = leading_chars
-                .iter()
-                .zip(&predicted_chars)
-                .take_while(|(left, right)| left == right)
-                .count();
-            (prefix_chars > 0).then_some(NextwordMorphologyEvidence {
-                prefix_chars,
-                rank: prediction.rank,
-                heuristic_score: prediction.heuristic_score,
-            })
-        })
-        .max_by(|left, right| {
-            left.prefix_chars
-                .cmp(&right.prefix_chars)
-                .then_with(|| right.rank.cmp(&left.rank))
-                .then_with(|| left.heuristic_score.total_cmp(&right.heuristic_score))
-        })
-}
-
-fn select_nextword_morphology_index(
-    predictions: &[ProductPrediction],
-    resolution_kind: CandidateResolutionKind,
-    whole_input_bytes: usize,
-    candidates: &[ProductDecodeCandidate],
-) -> Option<usize> {
-    let eligible = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, choice)| choice.consumed_input_bytes == whole_input_bytes)
-        .take(MAX_NEXTWORD_RERANK_CANDIDATES)
-        .collect::<Vec<_>>();
-    let (base_index, base) = *eligible.first()?;
-    if base_index != 0 {
-        return None;
-    }
-    let base_log_score = product_candidate_log_score(resolution_kind, &base.candidate);
-    let base_evidence = best_nextword_morphology_evidence(predictions, &base.candidate);
-    eligible
-        .into_iter()
-        .skip(1)
-        .filter_map(|(index, choice)| {
-            let evidence = best_nextword_morphology_evidence(predictions, &choice.candidate)?;
-            let base_gap =
-                base_log_score - product_candidate_log_score(resolution_kind, &choice.candidate);
-            if evidence.rank > 32 || base_gap > MAX_NEXTWORD_BASE_LOG_SCORE_GAP {
-                return None;
-            }
-            let beats_base = base_evidence.is_none_or(|base| {
-                evidence.prefix_chars > base.prefix_chars
-                    || (evidence.prefix_chars == base.prefix_chars
-                        && evidence.rank.saturating_add(MIN_NEXTWORD_RANK_ADVANTAGE) <= base.rank)
-            });
-            beats_base.then_some((index, evidence))
-        })
-        .max_by(|left, right| {
-            left.1
-                .prefix_chars
-                .cmp(&right.1.prefix_chars)
-                .then_with(|| right.1.rank.cmp(&left.1.rank))
-                .then_with(|| left.1.heuristic_score.total_cmp(&right.1.heuristic_score))
-        })
-        .map(|(index, _)| index)
-}
-
-fn product_candidate_log_score(
-    _resolution_kind: CandidateResolutionKind,
-    candidate: &Candidate,
-) -> f64 {
-    candidate.base_log_score()
-}
-
-fn select_nextword_promotion_index(
-    predictions: &[ProductPrediction],
-    resolution_kind: CandidateResolutionKind,
-    whole_input_bytes: usize,
-    candidates: &[ProductDecodeCandidate],
-) -> Option<usize> {
-    let eligible = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, choice)| choice.consumed_input_bytes == whole_input_bytes)
-        .take(MAX_NEXTWORD_RERANK_CANDIDATES)
-        .collect::<Vec<_>>();
-    let (base_index, base) = *eligible.first()?;
-    if base_index != 0 {
-        return None;
-    }
-    let base_log_score = product_candidate_log_score(resolution_kind, &base.candidate);
-    let base_evidence = best_nextword_evidence(predictions, &base.candidate);
-
-    eligible
-        .into_iter()
-        .skip(1)
-        .filter_map(|(index, choice)| {
-            let evidence = best_nextword_evidence(predictions, &choice.candidate)?;
-            let base_gap =
-                base_log_score - product_candidate_log_score(resolution_kind, &choice.candidate);
-            if evidence.rank > MAX_NEXTWORD_PROMOTED_RANK
-                || base_gap > MAX_NEXTWORD_BASE_LOG_SCORE_GAP
-            {
-                return None;
-            }
-            let beats_base = base_evidence.map_or(evidence.rank == 1, |base| {
-                evidence.rank.saturating_add(MIN_NEXTWORD_RANK_ADVANTAGE) <= base.rank
-            });
-            beats_base.then_some((index, evidence))
-        })
-        .min_by(|left, right| {
-            left.1
-                .rank
-                .cmp(&right.1.rank)
-                .then_with(|| right.1.heuristic_score.total_cmp(&left.1.heuristic_score))
-                .then_with(|| left.0.cmp(&right.0))
-        })
-        .map(|(index, _)| index)
-}
-
-fn rerank_nextword_candidates(
-    runtime: &ProductNextwordRuntime,
-    left_context: &str,
-    raw_pinyin: &str,
-    resolution: &CandidateResolution,
-    candidates: &mut Vec<ProductDecodeCandidate>,
-) -> bool {
-    if left_context.is_empty()
-        || resolution.correction_count != 0
-        || resolution.kind == CandidateResolutionKind::Completion
-        || resolution.consumed_input_bytes != raw_pinyin.len()
-        || candidates.len() < 2
-    {
-        return false;
-    }
-    let context_tokens = runtime.tokenize_context(left_context);
-    if context_tokens.is_empty() {
-        return false;
-    }
-    let predictions = match runtime.predict_all(
-        "general",
-        &context_tokens,
-        NEXTWORD_PREDICTION_LIMIT_PER_SPAN,
-    ) {
-        Ok(predictions) => predictions,
-        Err(error) => {
-            if std::env::var_os("CNIME_TRACE_NEXTWORD").as_deref()
-                == Some(std::ffi::OsStr::new("1"))
-            {
-                eprintln!("trace=nextword status=skipped error={error}");
-            }
-            return false;
-        }
-    };
-    let exact_selected_index = select_nextword_promotion_index(
-        &predictions,
-        resolution.kind,
-        resolution.consumed_input_bytes,
-        candidates,
-    );
-    let morphology_context = ContextFeaturesV2::extract(left_context);
-    let morphology_context_is_clean =
-        morphology_context.ascii_runs() == 0 && morphology_context.numeric_runs() == 0;
-    let calibrated_morphology_index = (exact_selected_index.is_none()
-        && morphology_context_is_clean)
-        .then(|| {
-            select_nextword_morphology_index(
-                &predictions,
-                resolution.kind,
-                resolution.consumed_input_bytes,
-                candidates,
-            )
-        })
-        .flatten();
-    let direct_morphology_index = calibrated_morphology_index.and_then(|_| {
-        runtime
-            .continuation_scores(&context_tokens)
-            .ok()
-            .and_then(|evidence| {
-                select_nextword_morphology_index(
-                    &evidence,
-                    resolution.kind,
-                    resolution.consumed_input_bytes,
-                    candidates,
-                )
-            })
-    });
-    let selected_index = exact_selected_index.or_else(|| {
-        let calibrated = calibrated_morphology_index?;
-        (direct_morphology_index == Some(calibrated)).then_some(calibrated)
-    });
-    let tracing =
-        std::env::var_os("CNIME_TRACE_NEXTWORD").as_deref() == Some(std::ffi::OsStr::new("1"));
-    if tracing {
-        let matched = candidates
-            .iter()
-            .filter(|choice| choice.consumed_input_bytes == resolution.consumed_input_bytes)
-            .take(MAX_NEXTWORD_RERANK_CANDIDATES)
-            .filter_map(|choice| {
-                best_nextword_evidence(&predictions, &choice.candidate).map(|evidence| {
-                    format!(
-                        "{}:{}:{}:{:.4}",
-                        choice.candidate.term,
-                        evidence.span,
-                        evidence.rank,
-                        evidence.heuristic_score
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        println!(
-            "trace=nextword status={} context_tokens={} matched={} morphology_calibrated={} morphology_direct={} candidate_terms={}",
-            if selected_index.is_some() {
-                "selected"
-            } else {
-                "no-promotion"
-            },
-            context_tokens.join("|"),
-            matched.join("|"),
-            calibrated_morphology_index.map_or(0, |index| index + 1),
-            direct_morphology_index.map_or(0, |index| index + 1),
-            candidates
-                .iter()
-                .take(MAX_NEXTWORD_RERANK_CANDIDATES)
-                .map(|choice| format!(
-                    "{}:[{}]",
-                    choice.candidate.term,
-                    choice.candidate.terms.join("/")
-                ))
-                .collect::<Vec<_>>()
-                .join("|")
-        );
-    }
-    let Some(selected_index) = selected_index else {
-        return false;
-    };
-    let selected = candidates.remove(selected_index);
-    if tracing {
-        println!(
-            "trace=nextword status=promoted context_tokens={} candidate={}",
-            context_tokens.join("|"),
-            selected.candidate.term
-        );
-    }
-    candidates.insert(0, selected);
-    true
 }
 
 fn probability_logit(probability: f64) -> f64 {

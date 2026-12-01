@@ -29,7 +29,6 @@ path = "src/settings_launcher.rs"
 [dependencies]
 ime-preferences-windows = { path = "../ime-preferences-windows" }
 cnime-ftrl = { path = "../../../../tools/cnime-ftrl" }
-cnime-phrase-index = { path = "../../../../tools/cnime-phrase-index" }
 ime-context = { path = "../../../../core/crates/ime-context" }
 ime-lexicon = { path = "../../../../core/crates/ime-lexicon" }
 ime-model-api = { path = "../../../../core/crates/ime-model-api" }

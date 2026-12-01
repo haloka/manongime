@@ -18,19 +18,22 @@ const REQUIRED_ENGLISH_TOKENS: &str = "model-runtime/cnime-english-tokens.tsv";
 const REQUIRED_ENGLISH_ASSOCIATIONS: &str = "model-runtime/cnime-english-token-associations.tsv";
 const REQUIRED_ASCII_ADJACENCY: &str = "model-runtime/cnime-ascii-adjacency.tsv";
 const REQUIRED_WORLD_NAMES: &str = "model-runtime/cnime-world-names.bin";
-const REQUIRED_FILES: [&str; 12] = [
+const REQUIRED_HOST_PRIMARY: &str = "model-runtime/MaNongImeHost.exe";
+const REQUIRED_HOST_ALIAS: &str = "model-runtime/ime-host-windows.exe";
+const REQUIRED_FILES: [&str; 7] = [
     "candidate-skin.json",
     "system.lexicon",
-    "model-runtime/ime-host-windows.exe",
     "model-runtime/onnxruntime.dll",
-    "model-runtime/model/ranker.int8.onnx",
-    "model-runtime/model/config.json",
-    "model-runtime/model/vocab.json",
-    "model-runtime/model-package-manifest.json",
     REQUIRED_ENGLISH_TOKENS,
     REQUIRED_ENGLISH_ASSOCIATIONS,
     REQUIRED_ASCII_ADJACENCY,
     REQUIRED_WORLD_NAMES,
+];
+const LEGACY_MODEL_FILES: [&str; 4] = [
+    "model-runtime/model/ranker.int8.onnx",
+    "model-runtime/model/config.json",
+    "model-runtime/model/vocab.json",
+    "model-runtime/model-package-manifest.json",
 ];
 const OPTIONAL_CORRECTION_RANKER: &str = "correction-ranker.ftrl";
 const OPTIONAL_COMPOSITION_RANKER: &str = "composition-ranker.ftrl";
@@ -88,30 +91,20 @@ pub(crate) struct ResolvedEngineGeneration {
     pub(crate) primary_p2c: Option<ResolvedNeuralLanguage>,
     /// The right-to-left pinyin-to-character model next to `primary_p2c`.
     pub(crate) primary_p2c_reverse: Option<PathBuf>,
-    pub(crate) model_paths: ModelPackagePaths,
-    pub(crate) structured_model_paths: Option<ModelPackagePaths>,
+    pub(crate) onnx_runtime: PathBuf,
+    pub(crate) model_paths: Option<ModelPackagePaths>,
     pub(crate) product_ranker_enabled: bool,
     pub(crate) correction_ranker: Option<PathBuf>,
     pub(crate) composition_ranker: Option<PathBuf>,
     pub(crate) exact_context_ranker: Option<PathBuf>,
     pub(crate) exact_context_index: Option<PathBuf>,
     pub(crate) end_boundary_index: Option<PathBuf>,
-    pub(crate) nextword: Option<ResolvedNextwordRuntime>,
 }
 
 #[derive(Debug)]
 pub(crate) struct ResolvedNeuralLanguage {
     pub(crate) model: PathBuf,
     pub(crate) vocabulary: PathBuf,
-}
-
-#[derive(Debug)]
-pub(crate) struct ResolvedNextwordRuntime {
-    pub(crate) index: PathBuf,
-    pub(crate) ranker: PathBuf,
-    pub(crate) calibration: PathBuf,
-    pub(crate) tokenizer: Option<PathBuf>,
-    pub(crate) ranker_sha256: String,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -226,6 +219,18 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
     }
 
     validate_file(&root, &manifest.install_set_manifest)?;
+    let has_host_primary = manifest.files.contains_key(REQUIRED_HOST_PRIMARY);
+    let has_host_alias = manifest.files.contains_key(REQUIRED_HOST_ALIAS);
+    if !has_host_primary && !has_host_alias {
+        return Err("required host executable is missing".into());
+    }
+    let legacy_model_count = LEGACY_MODEL_FILES
+        .iter()
+        .filter(|path| manifest.files.contains_key(**path))
+        .count();
+    if legacy_model_count != 0 && legacy_model_count != LEGACY_MODEL_FILES.len() {
+        return Err("engine-current legacy model package is incomplete".into());
+    }
     let has_correction = manifest.files.contains_key(OPTIONAL_CORRECTION_RANKER);
     let has_composition = manifest.files.contains_key(OPTIONAL_COMPOSITION_RANKER);
     let has_exact_context = manifest.files.contains_key(OPTIONAL_EXACT_CONTEXT_RANKER);
@@ -284,6 +289,9 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
     }
     if manifest.files.len()
         != REQUIRED_FILES.len()
+            + usize::from(has_host_primary)
+            + usize::from(has_host_alias)
+            + legacy_model_count
             + usize::from(has_correction)
             + usize::from(has_composition)
             + usize::from(has_exact_context)
@@ -304,6 +312,9 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
             .any(|required| !manifest.files.contains_key(*required))
         || manifest.files.keys().any(|path| {
             !REQUIRED_FILES.contains(&path.as_str())
+                && path != REQUIRED_HOST_PRIMARY
+                && path != REQUIRED_HOST_ALIAS
+                && !LEGACY_MODEL_FILES.contains(&path.as_str())
                 && path != OPTIONAL_CORRECTION_RANKER
                 && path != OPTIONAL_COMPOSITION_RANKER
                 && path != OPTIONAL_EXACT_CONTEXT_RANKER
@@ -325,11 +336,16 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
     }
 
     let mut resolved = BTreeMap::new();
-    for required in REQUIRED_FILES {
-        let identity = manifest
-            .files
-            .get(required)
-            .ok_or("required engine file is missing")?;
+    for required in REQUIRED_FILES
+        .into_iter()
+        .chain([REQUIRED_HOST_PRIMARY, REQUIRED_HOST_ALIAS])
+    {
+        let Some(identity) = manifest.files.get(required) else {
+            if required == REQUIRED_HOST_PRIMARY || required == REQUIRED_HOST_ALIAS {
+                continue;
+            }
+            return Err("required engine file is missing".into());
+        };
         let actual = validate_file(&root, identity)?;
         if actual.parent().is_none() || !actual.starts_with(&expected_version) {
             return Err(
@@ -337,6 +353,18 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
             );
         }
         resolved.insert(required, actual);
+    }
+    for relative in LEGACY_MODEL_FILES {
+        if let Some(identity) = manifest.files.get(relative) {
+            let actual = validate_file(&root, identity)?;
+            if actual.parent().is_none() || !actual.starts_with(&expected_version) {
+                return Err(format!(
+                    "legacy model file is outside the selected generation: {relative}"
+                )
+                .into());
+            }
+            resolved.insert(relative, actual);
+        }
     }
     for relative in STRUCTURED_SHADOW_FILES {
         if let Some(identity) = manifest.files.get(relative) {
@@ -488,56 +516,42 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
         }
     }
 
-    let nextword = if has_nextword {
+    // Legacy nextword and structured-shadow files are validated if listed in older manifests,
+    // but are retired and no longer loaded at runtime.
+    if has_nextword {
         let runtime_manifest_path = resolved
             .get("nextword/runtime-manifest.json")
             .ok_or("validated nextword manifest is missing")?;
         let runtime_manifest: NextwordRuntimeManifest =
             serde_json::from_slice(&std::fs::read(runtime_manifest_path)?)?;
         validate_nextword_manifest(&manifest, &runtime_manifest)?;
-        Some(ResolvedNextwordRuntime {
-            index: resolved
-                .remove("nextword/phrase-index.cpi")
-                .ok_or("validated nextword index is missing")?,
-            ranker: resolved
-                .remove("nextword/shortlist-int8.bin")
-                .ok_or("validated nextword ranker is missing")?,
-            calibration: resolved
-                .remove("nextword/fusion-calibration.json")
-                .ok_or("validated nextword calibration is missing")?,
-            tokenizer: resolved.remove(OPTIONAL_NEXTWORD_TOKENIZER),
-            ranker_sha256: runtime_manifest.assets.ranker.sha256,
-        })
-    } else {
-        None
-    };
+    }
 
     let generation_id_bytes = decode_generation_id(&manifest.generation_id)?;
-    let model_manifest_path = resolved
-        .get("model-runtime/model-package-manifest.json")
-        .ok_or("validated model package manifest is missing")?;
-    let model_manifest: ModelPackageManifest =
-        serde_json::from_slice(&std::fs::read(model_manifest_path)?)?;
-    let product_ranker_enabled = validate_model_ranker_policy(&manifest, &model_manifest)?;
     let runtime = resolved
         .remove("model-runtime/onnxruntime.dll")
         .ok_or("validated runtime path is missing")?;
-    let structured_model_paths = if structured_shadow_count == STRUCTURED_SHADOW_FILES.len() {
-        Some(ModelPackagePaths {
-            runtime: runtime.clone(),
-            model: resolved
-                .remove("model-runtime/structured/ranker.int8.onnx")
-                .ok_or("validated structured shadow model is missing")?,
-            config: resolved
-                .remove("model-runtime/structured/config.json")
-                .ok_or("validated structured shadow config is missing")?,
-            vocab: resolved
-                .remove("model-runtime/structured/vocab.json")
-                .ok_or("validated structured shadow vocabulary is missing")?,
-        })
-    } else {
-        None
-    };
+    let (product_ranker_enabled, model_paths) =
+        if let Some(model_manifest_path) = resolved.get("model-runtime/model-package-manifest.json") {
+            let model_manifest: ModelPackageManifest =
+                serde_json::from_slice(&std::fs::read(model_manifest_path)?)?;
+            let enabled = validate_model_ranker_policy(&manifest, &model_manifest)?;
+            let paths = ModelPackagePaths {
+                runtime: runtime.clone(),
+                model: resolved
+                    .remove("model-runtime/model/ranker.int8.onnx")
+                    .ok_or("validated model path is missing")?,
+                config: resolved
+                    .remove("model-runtime/model/config.json")
+                    .ok_or("validated config path is missing")?,
+                vocab: resolved
+                    .remove("model-runtime/model/vocab.json")
+                    .ok_or("validated vocabulary path is missing")?,
+            };
+            (enabled, Some(paths))
+        } else {
+            (false, None)
+        };
     Ok(ResolvedEngineGeneration {
         generation_id: manifest.generation_id,
         generation_id_bytes,
@@ -569,26 +583,14 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
         phrase_plausibility: resolved.remove(OPTIONAL_PHRASE_PLAUSIBILITY),
         primary_p2c,
         primary_p2c_reverse: resolved.remove(OPTIONAL_PRIMARY_P2C_REVERSE),
-        model_paths: ModelPackagePaths {
-            runtime,
-            model: resolved
-                .remove("model-runtime/model/ranker.int8.onnx")
-                .ok_or("validated model path is missing")?,
-            config: resolved
-                .remove("model-runtime/model/config.json")
-                .ok_or("validated config path is missing")?,
-            vocab: resolved
-                .remove("model-runtime/model/vocab.json")
-                .ok_or("validated vocabulary path is missing")?,
-        },
-        structured_model_paths,
+        onnx_runtime: runtime,
+        model_paths,
         product_ranker_enabled,
         correction_ranker: resolved.remove(OPTIONAL_CORRECTION_RANKER),
         composition_ranker: resolved.remove(OPTIONAL_COMPOSITION_RANKER),
         exact_context_ranker: resolved.remove(OPTIONAL_EXACT_CONTEXT_RANKER),
         exact_context_index: resolved.remove(OPTIONAL_EXACT_CONTEXT_INDEX),
         end_boundary_index: resolved.remove(OPTIONAL_END_BOUNDARY_INDEX),
-        nextword,
     })
 }
 
@@ -867,18 +869,12 @@ mod tests {
             }
         };
         engine.install_set_manifest = put("install-set-manifest.json", b"{}");
-        for name in REQUIRED_FILES {
+        for name in REQUIRED_FILES
+            .into_iter()
+            .chain([REQUIRED_HOST_PRIMARY])
+        {
             engine.files.insert(name.to_owned(), put(name, b"fixture"));
         }
-        let model = serde_json::json!({"schema":MODEL_PACKAGE_SCHEMA,"payload_id":"C".repeat(64),
-            "distribution_status":"engineering-only","model":{"quality_claim":"integration-fixture-only","product_ranking_enabled":false}});
-        engine.files.insert(
-            "model-runtime/model-package-manifest.json".to_owned(),
-            put(
-                "model-runtime/model-package-manifest.json",
-                &serde_json::to_vec(&model).unwrap(),
-            ),
-        );
         let manifest_path = root.join("engine-current.json");
         let save = |engine: &EngineCurrentManifest| {
             std::fs::write(&manifest_path, serde_json::to_vec(engine).unwrap()).unwrap()

@@ -1452,6 +1452,43 @@ fn compact_v5_roundtrips_queries_decoding_roles_and_rejects_corruption() {
 }
 
 #[test]
+fn hybrid_lm_roundtrips_and_scores_word_and_char_transitions() {
+    use crate::hybrid_lm::{HybridLmBuildInput, HybridLanguageModel, encode_hybrid_lm};
+    let bytes = encode_hybrid_lm(HybridLmBuildInput {
+        words: vec![
+            ("<unk>".into(), 1e-6, 0.9),
+            ("<s>".into(), 1e-4, 0.9),
+            ("建好".into(), 0.01, 0.5),
+            ("仓库".into(), 0.02, 0.5),
+            ("见".into(), 0.03, 0.5),
+            ("好".into(), 0.04, 0.5),
+        ],
+        chars: vec![
+            ('\0', 1e-6, 0.9),
+            ('\x01', 1e-4, 0.9),
+            ('建', 0.02, 0.5),
+            ('好', 0.05, 0.5),
+            ('仓', 0.02, 0.5),
+            ('库', 0.02, 0.5),
+        ],
+        word_bigrams: vec![(2, 3, 0.45, 0.4), (5, 3, 0.01, 0.8)],
+        word_trigrams: vec![(1, 2, 3, 0.50)],
+        char_bigrams: vec![(2, 3, 0.35, 0.4), (3, 4, 0.20, 0.5), (4, 5, 0.80, 0.3)],
+        char_trigrams: vec![(2, 3, 4, 0.25)],
+    })
+    .unwrap();
+    let lm = HybridLanguageModel::from_bytes(bytes.clone()).unwrap();
+    let s_good = lm.transition_score(Some("<s>"), Some("建好"), "仓库");
+    let s_bad = lm.transition_score(Some("见"), Some("好"), "仓库");
+    assert!(s_good > s_bad);
+    assert!(lm.continuation_log_probability("", "建好仓库") > lm.continuation_log_probability("", "见好仓库"));
+    let mut tampered = bytes;
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert!(HybridLanguageModel::from_bytes(tampered).is_err());
+}
+
+#[test]
 fn decodes_a_whole_sentence_with_bounded_beam() {
     let results = lexicon().decode("shiyongmoxing", 5, 16).unwrap();
     assert_eq!(results[0].text, "使用模型");

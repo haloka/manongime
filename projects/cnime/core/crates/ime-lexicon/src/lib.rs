@@ -2,6 +2,7 @@
 
 mod format;
 mod format_v5;
+pub mod hybrid_lm;
 mod storage;
 
 use std::cmp::Ordering;
@@ -125,6 +126,12 @@ pub trait WordTransitionModel: Send + Sync {
     fn bonus(&self, previous: &str, next: &str) -> f32;
     fn minimum_input_bytes(&self) -> usize {
         1
+    }
+    fn supports_signed_transition(&self) -> bool {
+        false
+    }
+    fn transition_score(&self, _prev2: Option<&str>, prev1: Option<&str>, next: &str) -> f32 {
+        prev1.map_or(0.0, |p| self.bonus(p, next).clamp(0.0, 3.0))
     }
     /// Opt-in prediction scoring must be bounded and memory-only. It is independent of
     /// whether recall-only dictionary entries count as trusted lexical coverage.
@@ -3725,9 +3732,22 @@ impl Lexicon {
                             && let Some(model) = &self.word_transition_model
                             && let Some(previous) = state.terms.last()
                         {
-                            let bonus = model.bonus(previous, &edge.term);
-                            if bonus.is_finite() {
-                                score += bonus.clamp(0.0, 3.0);
+                            if model.supports_signed_transition() {
+                                let prev2 = state
+                                    .terms
+                                    .len()
+                                    .checked_sub(2)
+                                    .map(|idx| state.terms[idx].as_ref());
+                                let bonus =
+                                    model.transition_score(prev2, Some(previous), &edge.term);
+                                if bonus.is_finite() {
+                                    score += bonus.clamp(-4.0, 5.0);
+                                }
+                            } else {
+                                let bonus = model.bonus(previous, &edge.term);
+                                if bonus.is_finite() {
+                                    score += bonus.clamp(0.0, 3.0);
+                                }
                             }
                         }
                         #[cfg(feature = "calibration")]

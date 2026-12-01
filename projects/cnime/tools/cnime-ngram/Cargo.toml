@@ -6,3 +6,4 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ime-lexicon = { path = "../../core/crates/ime-lexicon" }

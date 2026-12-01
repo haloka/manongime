@@ -177,6 +177,9 @@ pub(crate) static QUANTITY_SYNTAX: std::sync::OnceLock<quantity_syntax::Quantity
 /// Neural character language model for the primary decision (ONNX Runtime, one session).
 static PRIMARY_NEURAL: std::sync::OnceLock<Mutex<ime_model_ort::NeuralLanguageModel>> =
     std::sync::OnceLock::new();
+/// Compact Hybrid Word+Char MKN 3-gram for unified lattice & continuation scoring (`CNIMELM1`).
+static LATTICE_LM: std::sync::OnceLock<Arc<ime_lexicon::hybrid_lm::HybridLanguageModel>> =
+    std::sync::OnceLock::new();
 /// The neural model is used regardless of the user's enhanced-model preference: a scoped
 /// neural experiment, or `CNIME_TEST_ENHANCED_MODEL` on an isolated test endpoint.
 static PRIMARY_NEURAL_FORCED: std::sync::atomic::AtomicBool =
@@ -2131,6 +2134,17 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             }
         );
     }
+    if let Some(path) = resolved_engine
+        .as_ref()
+        .and_then(|engine| engine.lattice_lm.as_deref())
+    {
+        let lm = Arc::new(ime_lexicon::hybrid_lm::HybridLanguageModel::open(path)?);
+        let bytes = lm.file_bytes();
+        LATTICE_LM
+            .set(lm)
+            .map_err(|_| "lattice language model already initialized")?;
+        println!("lattice_lm={} bytes={bytes} activation=validated-generation", path.display());
+    }
     // The neural model refines the decision above. A scoped experiment must load (a replay must
     // not silently measure the n-gram decision); the validated generation's model is optional
     // and a model that cannot load leaves the n-gram decision in place.
@@ -2609,15 +2623,19 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     );
     if let Some(lexicon) = lexicon.as_mut()
         && let Some(lexicon) = Arc::get_mut(lexicon)
-        && let Some(associations) = QUANTITY_SYNTAX
-            .get()
-            .and_then(|syntax| syntax.word_associations())
         && !(options.endpoint_scope.is_some()
             && std::env::var_os("CNIME_TEST_SENTENCE_TRANSITIONS_OFF").is_some())
     {
-        lexicon.set_word_transition_model(Arc::new(
-            sentence_language::SentenceLanguageModel::with_associations(Some(associations)),
-        ));
+        if let Some(lm) = LATTICE_LM.get() {
+            lexicon.set_word_transition_model(Arc::clone(lm) as Arc<dyn ime_lexicon::WordTransitionModel>);
+        } else if let Some(associations) = QUANTITY_SYNTAX
+            .get()
+            .and_then(|syntax| syntax.word_associations())
+        {
+            lexicon.set_word_transition_model(Arc::new(
+                sentence_language::SentenceLanguageModel::with_associations(Some(associations)),
+            ));
+        }
     }
     let selected_model_paths = resolved_engine
         .as_ref()
@@ -7652,11 +7670,14 @@ impl language_decision::PlausibilityScorer for PlausibilityAdapter {
 fn active_decision_parameters() -> (language_decision::Parameters, bool) {
     let enhanced = PRIMARY_NEURAL.get().is_some()
         && (PRIMARY_NEURAL_FORCED.load(std::sync::atomic::Ordering::Relaxed)
-            || (ime_preferences_windows::active()
-                && ime_preferences_windows::current()
+            || if ime_preferences_windows::active() {
+                ime_preferences_windows::current()
                     .preferences
                     .general
-                    .enhanced_model));
+                    .enhanced_model
+            } else {
+                std::env::var_os("CNIME_TEST_ENHANCED_MODEL_OFF").is_none()
+            });
     let parameters = if enhanced {
         &LANGUAGE_DECISION_PARAMETERS
     } else {

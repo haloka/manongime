@@ -152,6 +152,9 @@ dependencies = [
 [[package]]
 name = "cnime-ngram"
 version = "0.1.0"
+dependencies = [
+ "ime-lexicon",
+]
 
 [[package]]
 name = "cnime-ort-capi-probe"

@@ -1,4 +1,5 @@
 mod encode;
+mod hybrid_train;
 mod mkn;
 mod train;
 
@@ -14,6 +15,7 @@ fn usage() -> &'static str {
         "  encode --source DIR --out DIR --min-count N --max-vocab N\n",
         "  train --encoded FILE --vocab FILE --out DIR --order N --thresholds CSV --top-k N\n",
         "  train-mkn --encoded FILE --vocab FILE --out DIR --bigram-threshold N --trigram-threshold N --top-k N\n",
+        "  train-hybrid --corpus FILE --vocab FILE --out FILE [--max-word-bi N] [--max-word-tri N] [--max-char-bi N] [--max-char-tri N]\n",
         "  evaluate-mkn --model DIR --encoded FILE --out FILE\n",
         "  audit-mkn --model DIR --out FILE\n",
         "  evaluate --model DIR --encoded FILE --out FILE [--max-order N] [--strategy highest|backoff-union|interpolated] [--order-weight F] [--candidate-k N]\n",
@@ -118,6 +120,15 @@ fn run() -> io::Result<()> {
             number(&flags, "bigram-threshold")?,
             number(&flags, "trigram-threshold")?,
             number(&flags, "top-k")?,
+        ),
+        "train-hybrid" => hybrid_train::run(
+            &PathBuf::from(required(&flags, "corpus")?),
+            &PathBuf::from(required(&flags, "vocab")?),
+            &PathBuf::from(required(&flags, "out")?),
+            flags.get("max-word-bi").and_then(|v| v.parse().ok()).unwrap_or(1_100_000),
+            flags.get("max-word-tri").and_then(|v| v.parse().ok()).unwrap_or(1_500_000),
+            flags.get("max-char-bi").and_then(|v| v.parse().ok()).unwrap_or(300_000),
+            flags.get("max-char-tri").and_then(|v| v.parse().ok()).unwrap_or(1_100_000),
         ),
         "evaluate-mkn" => mkn::evaluate(
             &PathBuf::from(required(&flags, "model")?),

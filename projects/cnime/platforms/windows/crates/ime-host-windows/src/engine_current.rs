@@ -43,6 +43,7 @@ const OPTIONAL_END_BOUNDARY_INDEX: &str = "end-boundary-index.bin";
 const OPTIONAL_ABBREVIATION_LEXICON: &str = "abbreviation.lexicon";
 const OPTIONAL_QUANTITY_SYNTAX: &str = "model-runtime/quantity-syntax.json";
 const OPTIONAL_PRIMARY_LANGUAGE: &str = "model-runtime/primary-language.bin";
+const OPTIONAL_LATTICE_LM: &str = "model-runtime/lattice-lm.bin";
 /// The neural character model refines the primary-language decision, so it needs that model too.
 const PRIMARY_NEURAL_FILES: [&str; 2] = [
     "model-runtime/primary-neural.onnx",
@@ -86,6 +87,7 @@ pub(crate) struct ResolvedEngineGeneration {
     pub(crate) abbreviation_lexicon: Option<PathBuf>,
     pub(crate) quantity_syntax: Option<PathBuf>,
     pub(crate) primary_language: Option<PathBuf>,
+    pub(crate) lattice_lm: Option<PathBuf>,
     pub(crate) primary_neural: Option<ResolvedNeuralLanguage>,
     pub(crate) phrase_plausibility: Option<PathBuf>,
     pub(crate) primary_p2c: Option<ResolvedNeuralLanguage>,
@@ -239,6 +241,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
     let has_abbreviation_lexicon = manifest.files.contains_key(OPTIONAL_ABBREVIATION_LEXICON);
     let has_quantity_syntax = manifest.files.contains_key(OPTIONAL_QUANTITY_SYNTAX);
     let has_primary_language = manifest.files.contains_key(OPTIONAL_PRIMARY_LANGUAGE);
+    let has_lattice_lm = manifest.files.contains_key(OPTIONAL_LATTICE_LM);
     if has_exact_context != has_exact_context_index {
         return Err("engine-current exact-context runtime is incomplete".into());
     }
@@ -269,7 +272,8 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
         .filter(|path| manifest.files.contains_key(**path))
         .count();
     if primary_neural_count != 0
-        && (primary_neural_count != PRIMARY_NEURAL_FILES.len() || !has_primary_language)
+        && (primary_neural_count != PRIMARY_NEURAL_FILES.len()
+            || !(has_primary_language || has_lattice_lm))
     {
         return Err("engine-current neural language runtime is incomplete".into());
     }
@@ -283,7 +287,8 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
         .count();
     let has_p2c_reverse = manifest.files.contains_key(OPTIONAL_PRIMARY_P2C_REVERSE);
     if (primary_p2c_count != 0 || has_p2c_reverse)
-        && (primary_p2c_count != PRIMARY_P2C_FILES.len() || !has_primary_language)
+        && (primary_p2c_count != PRIMARY_P2C_FILES.len()
+            || !(has_primary_language || has_lattice_lm))
     {
         return Err("engine-current pinyin-to-character runtime is incomplete".into());
     }
@@ -300,6 +305,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
             + usize::from(has_abbreviation_lexicon)
             + usize::from(has_quantity_syntax)
             + usize::from(has_primary_language)
+            + usize::from(has_lattice_lm)
             + primary_neural_count
             + usize::from(has_phrase_plausibility)
             + primary_p2c_count
@@ -323,6 +329,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
                 && path != OPTIONAL_ABBREVIATION_LEXICON
                 && path != OPTIONAL_QUANTITY_SYNTAX
                 && path != OPTIONAL_PRIMARY_LANGUAGE
+                && path != OPTIONAL_LATTICE_LM
                 && !PRIMARY_NEURAL_FILES.contains(&path.as_str())
                 && path != OPTIONAL_PHRASE_PLAUSIBILITY
                 && !PRIMARY_P2C_FILES.contains(&path.as_str())
@@ -433,6 +440,13 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
             return Err("primary language model is outside the selected generation".into());
         }
         resolved.insert(OPTIONAL_PRIMARY_LANGUAGE, actual);
+    }
+    if let Some(identity) = manifest.files.get(OPTIONAL_LATTICE_LM) {
+        let actual = validate_file(&root, identity)?;
+        if !actual.starts_with(&expected_version) {
+            return Err("lattice language model is outside the selected generation".into());
+        }
+        resolved.insert(OPTIONAL_LATTICE_LM, actual);
     }
     for relative in PRIMARY_NEURAL_FILES {
         if let Some(identity) = manifest.files.get(relative) {
@@ -579,6 +593,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
         abbreviation_lexicon: resolved.remove(OPTIONAL_ABBREVIATION_LEXICON),
         quantity_syntax: resolved.remove(OPTIONAL_QUANTITY_SYNTAX),
         primary_language: resolved.remove(OPTIONAL_PRIMARY_LANGUAGE),
+        lattice_lm: resolved.remove(OPTIONAL_LATTICE_LM),
         primary_neural,
         phrase_plausibility: resolved.remove(OPTIONAL_PHRASE_PLAUSIBILITY),
         primary_p2c,

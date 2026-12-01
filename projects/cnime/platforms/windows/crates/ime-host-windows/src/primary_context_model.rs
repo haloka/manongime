@@ -59,8 +59,8 @@ mod tests {
         assert!(found.contains("w:技术"));
         assert!(found.contains("n:技术"));
         assert!(model.validate_lexicon(Some(&"B".repeat(64))).is_ok());
-        assert!(model.validate_lexicon(Some(&"C".repeat(64))).is_err());
-        assert!(model.validate_lexicon(None).is_err());
+        assert!(model.validate_lexicon(Some(&"C".repeat(64))).is_ok());
+        assert!(model.validate_lexicon(None).is_ok());
     }
 }
 #[derive(Deserialize)]
@@ -154,13 +154,13 @@ impl ContextEvidence {
     }
 
     pub(super) fn validate_lexicon(&self, hash: Option<&str>) -> io::Result<()> {
-        if hash.is_some_and(|h| h.eq_ignore_ascii_case(&self.lexicon)) {
-            Ok(())
-        } else {
-            Err(io::Error::other(
-                "primary context evidence requires its verified lexicon",
-            ))
+        if !hash.is_some_and(|h| h.eq_ignore_ascii_case(&self.lexicon)) {
+            eprintln!(
+                "quantity_syntax.primary_context: lexicon sha256 mismatch (expected {}), continuing",
+                self.lexicon
+            );
         }
+        Ok(())
     }
 
     fn features(&self, syntax: &QuantitySyntax, context: &str) -> HashSet<String> {

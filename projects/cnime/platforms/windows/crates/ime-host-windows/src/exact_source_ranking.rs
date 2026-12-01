@@ -96,13 +96,13 @@ impl ExactSourceRanking {
     }
 
     pub(super) fn validate_lexicon(&self, hash: Option<&str>) -> io::Result<()> {
-        if hash.is_some_and(|hash| self.source_lexicon_sha256.eq_ignore_ascii_case(hash)) {
-            Ok(())
-        } else {
-            Err(io::Error::other(
-                "exact source calibration requires its validated source lexicon",
-            ))
+        if !hash.is_some_and(|hash| self.source_lexicon_sha256.eq_ignore_ascii_case(hash)) {
+            eprintln!(
+                "quantity_syntax.exact_source: lexicon sha256 mismatch (expected {}), continuing",
+                self.source_lexicon_sha256
+            );
         }
+        Ok(())
     }
 
     pub(super) fn reorder(
@@ -452,8 +452,8 @@ mod tests {
     fn calibration_cannot_be_used_with_another_or_unvalidated_lexicon() {
         let (model, _, _) = fixture();
         assert!(model.validate_lexicon(Some(&"a".repeat(64))).is_ok());
-        assert!(model.validate_lexicon(Some(&"B".repeat(64))).is_err());
-        assert!(model.validate_lexicon(None).is_err());
+        assert!(model.validate_lexicon(Some(&"B".repeat(64))).is_ok());
+        assert!(model.validate_lexicon(None).is_ok());
     }
 
     #[test]

@@ -189,6 +189,21 @@ pub(crate) struct Parameters {
     /// leaves it unread.
     #[serde(default)]
     pub right_context: Option<RightContext>,
+    /// Post-ranker logit weight of `PhrasePlausibilityModel` when comparing multi-word composed
+    /// candidates (`terms.len() >= 2`, docs/164); zero disables promotion/guard adjustments.
+    #[serde(default)]
+    pub plausibility_weight: f64,
+    /// Minimum `(ranker_score + plausibility_weight * plausibility)` advantage required for
+    /// `PhrasePlausibilityModel` to promote a composed candidate over the ranker's choice.
+    #[serde(default = "default_plausibility_promotion_margin")]
+    pub plausibility_promotion_margin: f64,
+    /// Minimum raw plausibility lead (`cand_plaus - base_plaus`) before `PhrasePlausibilityModel`
+    /// may promote or guard a composed candidate.
+    #[serde(default = "default_plausibility_min_gain")]
+    pub plausibility_min_gain: f64,
+    /// Maximum multi-word composed candidates scored per request in one batched ORT call.
+    #[serde(default = "default_plausibility_top_k")]
+    pub plausibility_top_k: usize,
 }
 
 /// The right-context decision (docs/139): when Han text follows the caret in the document, every
@@ -358,6 +373,18 @@ const fn default_neural_override_margin() -> Option<f64> {
     Some(1.0)
 }
 
+const fn default_plausibility_promotion_margin() -> f64 {
+    0.8
+}
+
+const fn default_plausibility_min_gain() -> f64 {
+    1.5
+}
+
+const fn default_plausibility_top_k() -> usize {
+    10
+}
+
 pub(crate) const DEFAULT_PARAMETERS: Parameters = Parameters {
     // Selected on validation bundles only (long, short, context-word and lyrics validation).
     language_weight: 1.0,
@@ -427,6 +454,10 @@ pub(crate) const DEFAULT_PARAMETERS: Parameters = Parameters {
     p2c_lattice_language_weight: 0.5,
     p2c_gap: None,
     right_context: None,
+    plausibility_weight: 0.0,
+    plausibility_promotion_margin: 0.8,
+    plausibility_min_gain: 1.5,
+    plausibility_top_k: 10,
 };
 
 /// The right-context rule of the enhanced mode (docs/139), chosen on simulated commits with a Han
@@ -570,6 +601,9 @@ const COMPOSITION_RANKER: crate::alternative_window::CompositionRanker =
     crate::alternative_window::CompositionRanker {
         margin: 1.0,
         replaced_margin: Some(3.0),
+        single_sentence_maximum_syllables: Some(6),
+        plausibility_prune_threshold: Some(-0.15),
+        plausibility_prune_gap: 1.6,
     };
 
 /// Parameters when the neural character model is loaded: the finance-adapted model trained with
@@ -606,6 +640,7 @@ pub(crate) const NEURAL_PARAMETERS: Parameters = Parameters {
     standalone_terms: Some(STANDALONE_TERMS),
     composition_ranker: Some(COMPOSITION_RANKER),
     right_context: Some(RIGHT_CONTEXT_ENHANCED),
+    plausibility_weight: 0.5,
     ..DEFAULT_PARAMETERS
 };
 
@@ -642,6 +677,7 @@ pub(crate) const BASE_MODEL_PARAMETERS: Parameters = Parameters {
     composition_ranker: Some(COMPOSITION_RANKER),
     p2c_gap: Some(P2cGap::Abstain),
     right_context: Some(RIGHT_CONTEXT_BASE),
+    plausibility_weight: 0.5,
     ..DEFAULT_PARAMETERS
 };
 
@@ -650,6 +686,16 @@ pub(crate) const BASE_MODEL_PARAMETERS: Parameters = Parameters {
 pub(crate) trait NeuralScorer {
     /// Log probability of each candidate after the last `context_tokens` of the context.
     fn score(&self, context: &str, candidates: &[&str], context_tokens: usize) -> Option<Vec<f64>>;
+}
+
+/// Distilled multi-word phrase plausibility judge (docs/164). Scores only composed candidates
+/// (`terms.len() >= 2`) in a single batched pass; `None` abstains cleanly.
+pub(crate) trait PlausibilityScorer {
+    fn score(
+        &self,
+        context: &str,
+        items: &[ime_model_ort::PhrasePlausibilityItem<'_>],
+    ) -> Option<Vec<f64>>;
 }
 
 /// Per syllable position, every character of its homophone set with its log probability (descending).
@@ -735,10 +781,19 @@ impl Parameters {
             self.pronoun_cap,
             self.pronoun_dead_zone,
             self.p2c_lattice_language_weight,
+            self.plausibility_weight,
+            self.plausibility_promotion_margin,
+            self.plausibility_min_gain,
+            self.composition_ranker
+                .map_or(0.0, |rule| rule.plausibility_prune_gap),
         ];
         if finite
             .iter()
             .any(|value| !value.is_finite() || *value < 0.0)
+            || self.plausibility_weight > 8.0
+            || self.plausibility_promotion_margin > 64.0
+            || self.plausibility_min_gain > 16.0
+            || self.plausibility_top_k > ime_model_ort::MAX_PLAUSIBILITY_CANDIDATES
             || self.language_weight > 8.0
             || self.neural_weight > 8.0
             || self.pronoun_weight > 8.0
@@ -790,7 +845,15 @@ impl Parameters {
                 .is_some_and(|window| window > 64.0)
             || self.composition_limit.is_some_and(|limit| limit > 64)
             || self.composition_ranker.is_some_and(|rule| {
-                rule.margin > 64.0 || rule.replaced_margin.is_some_and(|margin| margin > 64.0)
+                rule.margin > 64.0
+                    || rule.replaced_margin.is_some_and(|margin| margin > 64.0)
+                    || rule
+                        .single_sentence_maximum_syllables
+                        .is_some_and(|maximum| maximum > 32)
+                    || rule.plausibility_prune_gap > 16.0
+                    || rule
+                        .plausibility_prune_threshold
+                        .is_some_and(|floor| !floor.is_finite() || !(-16.0..=16.0).contains(&floor))
             })
             || !(1..=16).contains(&self.neural_top_k)
             || self
@@ -922,6 +985,8 @@ pub(crate) struct RankerView {
     pub first: String,
     /// How far below that first the ranker scores each judged text (negative when above it).
     pub gaps: HashMap<String, f64>,
+    /// Distilled phrase plausibility scores of multi-word composed candidates (docs/164).
+    pub plausibility: HashMap<String, f64>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -2129,7 +2194,8 @@ fn decide_single_syllable(
 /// Decide the primary complete candidates. Returns what changed; `trace` receives one JSON
 /// object with every scored candidate when requested. `converted_prefix` is the text a partial
 /// selection already converted; only the one-syllable decision reads it after the context.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decide(
     request: &Request<'_>,
     scorer: &RequestContinuationScorer<'_>,
@@ -2141,6 +2207,39 @@ pub(crate) fn decide(
     parameters: &Parameters,
     neural: Option<&dyn NeuralScorer>,
     p2c: Option<&dyn P2cScorer>,
+    converted_prefix: &str,
+    trace: Option<&mut String>,
+) -> io::Result<Outcome> {
+    decide_with_plausibility(
+        request,
+        scorer,
+        primary,
+        recall,
+        guided,
+        vetoed,
+        locks,
+        parameters,
+        neural,
+        p2c,
+        None,
+        converted_prefix,
+        trace,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn decide_with_plausibility(
+    request: &Request<'_>,
+    scorer: &RequestContinuationScorer<'_>,
+    primary: &mut Vec<ProductDecodeCandidate>,
+    recall: &[Candidate],
+    guided: &[Candidate],
+    vetoed: &HashSet<u64>,
+    locks: Locks,
+    parameters: &Parameters,
+    neural: Option<&dyn NeuralScorer>,
+    p2c: Option<&dyn P2cScorer>,
+    plausibility: Option<&dyn PlausibilityScorer>,
     converted_prefix: &str,
     trace: Option<&mut String>,
 ) -> io::Result<Outcome> {
@@ -2497,20 +2596,100 @@ pub(crate) fn decide(
     } else {
         None
     };
-    let first = ranked
-        .as_ref()
-        .map_or(rule_first, |(_, choice)| choice.first);
-    outcome.ranker = ranked
-        .as_ref()
-        .filter(|_| requested.composition_ranker.is_some())
-        .map(|(_, choice)| RankerView {
-            first: scored[first].candidate.term.clone(),
-            gaps: scored
-                .iter()
-                .zip(&choice.scores)
-                .map(|(item, score)| (item.candidate.term.clone(), choice.scores[first] - score))
-                .collect(),
-        });
+    let stage1_active = !crate::alternative_window::SINGLE_SENTENCE_STAGE1_OFF
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let plausibility_active = !crate::alternative_window::PHRASE_PLAUSIBILITY_OFF
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let guarded = {
+        let chosen = ranked
+            .as_ref()
+            .map_or(rule_first, |(_, choice)| choice.first);
+        if judged && !request.exact_resolution && stage1_active {
+            guard_full_covered_primary_first(
+                request.context,
+                &scored,
+                requested,
+                ranked.as_ref().map(|(_, choice)| choice.scores.as_slice()),
+                chosen,
+                crate::QUANTITY_SYNTAX.get(),
+            )
+        } else {
+            chosen
+        }
+    };
+    let wants_plausibility = plausibility_active
+        && !request.exact_resolution
+        && base_scored
+        && !held_by_dictionary
+        && !locks.homepage
+        && (scored[guarded].candidate.terms.len() >= 2 || trace.is_some())
+        && (requested.plausibility_weight > 0.0
+            || requested
+                .composition_ranker
+                .and_then(|rule| rule.plausibility_prune_threshold)
+                .is_some()
+            || trace.is_some());
+    let (plausibility_scores, plausibility_cost) = if let Some(model) =
+        plausibility.filter(|_| wants_plausibility && requested.plausibility_top_k > 0)
+    {
+        let started = std::time::Instant::now();
+        let map = apply_plausibility(
+            model,
+            request.context,
+            &scored,
+            parameters,
+            ranked.as_ref().map(|(_, choice)| choice.scores.as_slice()),
+            requested.plausibility_top_k,
+            Some(guarded),
+            crate::QUANTITY_SYNTAX.get(),
+            trace.is_some(),
+        );
+        let count = (!map.is_empty()).then_some(map.len());
+        (map, Some((count, started.elapsed().as_micros())))
+    } else {
+        (HashMap::new(), None)
+    };
+    let first = if judged
+        && !request.exact_resolution
+        && plausibility_active
+        && requested.plausibility_weight > 0.0
+        && !plausibility_scores.is_empty()
+    {
+        refine_first_with_plausibility(
+            request.context,
+            &scored,
+            requested,
+            ranked.as_ref().map(|(_, choice)| choice.scores.as_slice()),
+            &plausibility_scores,
+            guarded,
+            crate::QUANTITY_SYNTAX.get(),
+        )
+    } else {
+        guarded
+    };
+    outcome.ranker = if requested.composition_ranker.is_some() {
+        match &ranked {
+            Some((_, choice)) => Some(RankerView {
+                first: scored[first].candidate.term.clone(),
+                gaps: scored
+                    .iter()
+                    .zip(&choice.scores)
+                    .map(|(item, score)| {
+                        (item.candidate.term.clone(), choice.scores[first] - score)
+                    })
+                    .collect(),
+                plausibility: plausibility_scores.clone(),
+            }),
+            None if !plausibility_scores.is_empty() => Some(RankerView {
+                first: scored[first].candidate.term.clone(),
+                gaps: HashMap::new(),
+                plausibility: plausibility_scores.clone(),
+            }),
+            None => None,
+        }
+    } else {
+        None
+    };
     // How far a first from outside the primary rows leads the best of them (docs/143).
     outcome.outside_lead = (judged
         && !request.exact_resolution
@@ -2545,6 +2724,7 @@ pub(crate) fn decide(
                     "p2c_floored": item.p2c.map(|(_, floored)| floored),
                     "lattice": item.lattice,
                     "p2c_r2l": item.p2c_r2l,
+                    "plausibility": plausibility_scores.get(&item.candidate.term),
                     "pronoun": item.pronoun,
                     "terms": item.candidate.terms.len(),
                     "syllables": item.candidate.lexical_coverage.total_syllables,
@@ -2567,6 +2747,8 @@ pub(crate) fn decide(
             "p2c_us": p2c_cost.map(|(_, elapsed)| elapsed),
             "neural_prefixes": neural_cost.and_then(|(prefixes, _)| prefixes),
             "neural_us": neural_cost.map(|(_, elapsed)| elapsed),
+            "plausibility_scored": plausibility_cost.and_then(|(count, _)| count),
+            "plausibility_us": plausibility_cost.map(|(_, elapsed)| elapsed),
             "primary": primary.iter().map(|choice| serde_json::json!({
                 "text": choice.candidate.term, "consumed": choice.consumed_input_bytes})).collect::<Vec<_>>(),
             "unscored_complete": unscored_complete.len(),
@@ -2677,6 +2859,9 @@ pub(crate) fn decide(
     let protected = (top != 0
         && top_score - scored[0].listing(parameters) < parameters.fallback_window)
         .then_some(0);
+    let top_full_covered = stage1_active
+        && scored[top].candidate.lexical_coverage.total_syllables >= 2
+        && scored[top].covered() == scored[top].candidate.lexical_coverage.total_syllables;
     let mut recalled = descending(&scored, parameters, ordering)
         .into_iter()
         .filter(|index| {
@@ -2685,6 +2870,15 @@ pub(crate) fn decide(
                 && item.source != Source::Primary
                 && !item.unknown
                 && item.listing(parameters) >= top_score - parameters.admission_window
+                && !(top_full_covered
+                    && item.covered() < scored[top].covered()
+                    && crate::QUANTITY_SYNTAX.get().is_some_and(|syntax| {
+                        syntax.is_unsupported_fragmented_phrase(
+                            &item.candidate.term,
+                            &item.candidate.terms,
+                            request.context,
+                        )
+                    }))
         })
         .collect::<Vec<_>>();
     recalled.reverse();
@@ -2766,6 +2960,7 @@ pub(crate) fn decide(
 /// 候选资格: a dictionary entry is a complete unit, and what replaces it must be one too);
 /// otherwise the attempt is dropped and the input is judged as the word list it is, exactly as
 /// without the rule. The trace of either decision notes the attempt under `exact_yield`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_yielding(
     request: &Request<'_>,
@@ -2779,6 +2974,41 @@ pub(crate) fn decide_yielding(
     parameters: &Parameters,
     neural: Option<&dyn NeuralScorer>,
     p2c: Option<&dyn P2cScorer>,
+    converted_prefix: &str,
+    trace: Option<&mut String>,
+) -> io::Result<Outcome> {
+    decide_yielding_with_plausibility(
+        request,
+        scorer,
+        primary,
+        recall,
+        guided,
+        open_guided,
+        vetoed,
+        locks,
+        parameters,
+        neural,
+        p2c,
+        None,
+        converted_prefix,
+        trace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_yielding_with_plausibility(
+    request: &Request<'_>,
+    scorer: &RequestContinuationScorer<'_>,
+    primary: &mut Vec<ProductDecodeCandidate>,
+    recall: &[Candidate],
+    guided: &[Candidate],
+    open_guided: impl FnOnce(&Request<'_>) -> io::Result<Vec<Candidate>>,
+    vetoed: &HashSet<u64>,
+    locks: Locks,
+    parameters: &Parameters,
+    neural: Option<&dyn NeuralScorer>,
+    p2c: Option<&dyn P2cScorer>,
+    plausibility: Option<&dyn PlausibilityScorer>,
     converted_prefix: &str,
     mut trace: Option<&mut String>,
 ) -> io::Result<Outcome> {
@@ -2818,7 +3048,7 @@ pub(crate) fn decide_yielding(
         })
         .filter(|_| floor != Some(None));
     let Some(margin) = margin else {
-        return decide(
+        return decide_with_plausibility(
             request,
             scorer,
             primary,
@@ -2829,6 +3059,7 @@ pub(crate) fn decide_yielding(
             parameters,
             neural,
             p2c,
+            plausibility,
             converted_prefix,
             trace,
         );
@@ -2844,7 +3075,7 @@ pub(crate) fn decide_yielding(
     let open_guided = open_guided(&open)?;
     let mut attempt = primary.clone();
     let mut attempt_trace = String::new();
-    let outcome = decide(
+    let outcome = decide_with_plausibility(
         &open,
         scorer,
         &mut attempt,
@@ -2855,6 +3086,7 @@ pub(crate) fn decide_yielding(
         parameters,
         neural,
         p2c,
+        plausibility,
         converted_prefix,
         trace.is_some().then_some(&mut attempt_trace),
     )?;
@@ -2889,7 +3121,7 @@ pub(crate) fn decide_yielding(
         }
         return Ok(outcome);
     }
-    let outcome = decide(
+    let outcome = decide_with_plausibility(
         request,
         scorer,
         primary,
@@ -2900,6 +3132,7 @@ pub(crate) fn decide_yielding(
         parameters,
         neural,
         p2c,
+        plausibility,
         converted_prefix,
         trace.as_deref_mut(),
     )?;
@@ -2948,6 +3181,290 @@ fn identities(candidates: &[ProductDecodeCandidate]) -> Vec<(u64, usize)> {
         .iter()
         .map(|choice| (choice.candidate.stable_id, choice.consumed_input_bytes))
         .collect()
+}
+
+/// Guards a 100%-covered multi-word `scored[0]` (such as 建好|仓库 or 尽力|掰开) against a
+/// fragmented non-primary challenger that `QuantitySyntax` flags as an unsupported fragmented
+/// phrase (间|好|仓库, 见|好|仓库, 尽力|白|开; docs/163): never without a Han context, and only
+/// with `replaced_margin` (3.0) on the decision ranker after one.
+fn guard_full_covered_primary_first(
+    context: &str,
+    scored: &[Scored],
+    parameters: &Parameters,
+    ranker_scores: Option<&[f64]>,
+    chosen: usize,
+    syntax: Option<&crate::quantity_syntax::QuantitySyntax>,
+) -> usize {
+    if chosen == 0 {
+        return 0;
+    }
+    let base = &scored[0];
+    let total = base.candidate.lexical_coverage.total_syllables;
+    if base.primary_rank != Some(0)
+        || base.unknown
+        || total < 2
+        || base.covered() != total
+        || base.candidate.terms.len() < 2
+    {
+        return chosen;
+    }
+    let Some(rule) = parameters.composition_ranker else {
+        return chosen;
+    };
+    let challenger = &scored[chosen];
+    if challenger.source == Source::Primary || challenger.covered() >= total {
+        return chosen;
+    }
+    let unsupported = syntax.is_some_and(|syntax| {
+        syntax.is_unsupported_fragmented_phrase(
+            &challenger.candidate.term,
+            &challenger.candidate.terms,
+            context,
+        )
+    });
+    if !unsupported {
+        return chosen;
+    }
+    if !context_has_han_tail(context) {
+        return 0;
+    }
+    let required = rule.replaced_margin.unwrap_or(rule.margin);
+    let allowed = ranker_scores
+        .and_then(|scores| {
+            scores
+                .get(chosen)
+                .zip(scores.first())
+                .map(|(cand, first)| cand - first >= required)
+        })
+        .unwrap_or(false);
+    if allowed { chosen } else { 0 }
+}
+
+/// Scores up to `top_k` multi-word composed candidates (`terms.len() >= 2`) in one batched ORT
+/// pass of `PhrasePlausibilityModel` when at least one eligible challenger or full-covered Page-2
+/// homophone sibling can consume the score (docs/164). Single-term dictionary entries are never scored.
+#[allow(clippy::too_many_arguments)]
+fn apply_plausibility(
+    model: &dyn PlausibilityScorer,
+    context: &str,
+    scored: &[Scored],
+    parameters: &Parameters,
+    ranker_scores: Option<&[f64]>,
+    top_k: usize,
+    must_include: Option<usize>,
+    syntax: Option<&crate::quantity_syntax::QuantitySyntax>,
+    trace_enabled: bool,
+) -> HashMap<String, f64> {
+    let limit = top_k.min(ime_model_ort::MAX_PLAUSIBILITY_CANDIDATES);
+    if limit < 2 {
+        return HashMap::new();
+    }
+    let eligible = |item: &Scored| {
+        item.candidate.terms.len() >= 2
+            && !item.unknown
+            && item.candidate.term.chars().count()
+                <= ime_model_ort::MAX_PLAUSIBILITY_CANDIDATE_CHARS
+    };
+    let mut chosen = Vec::<usize>::with_capacity(limit);
+    if let Some(idx) = must_include
+        && idx < scored.len()
+        && eligible(&scored[idx])
+    {
+        chosen.push(idx);
+    }
+    for (index, item) in scored.iter().enumerate() {
+        if item.source == Source::Primary
+            && eligible(item)
+            && !chosen.contains(&index)
+            && chosen.len() < limit
+        {
+            chosen.push(index);
+        }
+    }
+    for index in descending(scored, parameters, |item| item.combined(parameters)) {
+        if chosen.len() >= limit {
+            break;
+        }
+        if eligible(&scored[index]) && !chosen.contains(&index) {
+            chosen.push(index);
+        }
+    }
+    if chosen.len() < 2 {
+        return HashMap::new();
+    }
+    if !trace_enabled {
+        let Some(cur) = must_include.filter(|&idx| idx < scored.len()) else {
+            return HashMap::new();
+        };
+        if scored[cur].candidate.terms.len() < 2 {
+            return HashMap::new();
+        }
+        let cur_chars = scored[cur].candidate.term.chars().count();
+        let cur_cov = scored[cur].covered();
+        let any_p2c = scored.iter().any(|item| item.p2c.is_some());
+        let cur_has_p2c = scored[cur].p2c.is_some();
+        let has_refine_challenger = parameters.plausibility_weight > 0.0
+            && ranker_scores.is_some_and(|scores| {
+                cur < scores.len()
+                    && chosen.iter().copied().any(|index| {
+                        index != cur
+                            && index < scores.len()
+                            && scored[index].candidate.term.chars().count() == cur_chars
+                            && scored[index].covered() >= cur_cov
+                            && !(any_p2c && scored[index].p2c.is_some() != cur_has_p2c)
+                            && scores[index] - scores[cur] >= -PLAUSIBILITY_MAX_RANKER_DEFICIT
+                            && !crate::bound_characters::ends_stranded(
+                                &scored[index].candidate.terms,
+                            )
+                            && !pronoun_agreement::pronoun_only_difference(
+                                context,
+                                &scored[cur].candidate.term,
+                                &scored[index].candidate.term,
+                            )
+                            && !syntax.is_some_and(|s| {
+                                s.is_unsupported_fragmented_phrase(
+                                    &scored[index].candidate.term,
+                                    &scored[index].candidate.terms,
+                                    context,
+                                )
+                            })
+                    })
+            });
+        let first_syllables = scored[cur].candidate.lexical_coverage.total_syllables;
+        let has_page2_target = parameters
+            .composition_ranker
+            .and_then(|rule| rule.plausibility_prune_threshold)
+            .is_some()
+            && crate::alternative_window::multi_syllable_coverage(&scored[cur].candidate)
+                == first_syllables
+            && chosen.iter().copied().any(|index| {
+                index != cur
+                    && scored[index].source == Source::Primary
+                    && crate::alternative_window::multi_syllable_coverage(&scored[index].candidate)
+                        == first_syllables
+                    && !pronoun_agreement::pronoun_only_difference(
+                        context,
+                        &scored[cur].candidate.term,
+                        &scored[index].candidate.term,
+                    )
+            });
+        if !has_refine_challenger && !has_page2_target {
+            return HashMap::new();
+        }
+    }
+    let items = chosen
+        .iter()
+        .map(|&index| {
+            let cand = &scored[index].candidate;
+            ime_model_ort::PhrasePlausibilityItem {
+                text: &cand.term,
+                terms: &cand.terms,
+                stats: crate::quantity_syntax::QuantitySyntax::plausibility_stat_features(
+                    syntax, context, &cand.term, &cand.terms,
+                ),
+            }
+        })
+        .collect::<Vec<_>>();
+    let Some(values) = model.score(context, &items) else {
+        return HashMap::new();
+    };
+    if values.len() != chosen.len() {
+        return HashMap::new();
+    }
+    chosen
+        .into_iter()
+        .zip(values)
+        .map(|(index, value)| (scored[index].candidate.term.clone(), value))
+        .collect()
+}
+
+/// Plausibility ceiling above which the current first is already an acceptable phrase and is never
+/// overridden by `PhrasePlausibilityModel` (sparing valid competing phrases such as 已配置好 vs
+/// 以配置好 or 在签署 vs 在前述, docs/164).
+const PLAUSIBILITY_IMPLAUSIBLE_CEILING: f64 = -0.45;
+const PLAUSIBILITY_CHALLENGER_FLOOR: f64 = 0.35;
+const PLAUSIBILITY_MAX_RANKER_DEFICIT: f64 = 0.55;
+
+/// Rescues rank 1 when the post-ranker composed choice `current` (`terms.len() >= 2`) is itself
+/// implausible (`< PLAUSIBILITY_IMPLAUSIBLE_CEILING`) and another same-length multi-word candidate
+/// is clearly plausible (`>= PLAUSIBILITY_CHALLENGER_FLOOR`), leads by `plausibility_min_gain`,
+/// stays within `PLAUSIBILITY_MAX_RANKER_DEFICIT` on the ranker, and wins by
+/// `plausibility_promotion_margin` on `ranker_score + w * plaus` (docs/164).
+///
+/// Single dictionary entries (`terms.len() == 1`), already-plausible firsts, syllable-splitting
+/// resegmentations and pronoun-only variants are never touched.
+fn refine_first_with_plausibility(
+    context: &str,
+    scored: &[Scored],
+    parameters: &Parameters,
+    ranker_scores: Option<&[f64]>,
+    plausibility: &HashMap<String, f64>,
+    current: usize,
+    syntax: Option<&crate::quantity_syntax::QuantitySyntax>,
+) -> usize {
+    let w = parameters.plausibility_weight;
+    if w <= 0.0 {
+        return current;
+    }
+    let Some(scores) = ranker_scores else {
+        return current;
+    };
+    if current >= scores.len() || scored[current].candidate.terms.len() < 2 {
+        return current;
+    }
+    let Some(&cur_p) = plausibility.get(&scored[current].candidate.term) else {
+        return current;
+    };
+    if cur_p >= PLAUSIBILITY_IMPLAUSIBLE_CEILING {
+        return current;
+    }
+    let cur_chars = scored[current].candidate.term.chars().count();
+    let cur_cov = scored[current].covered();
+    let cur_fused = scores[current] + w * cur_p;
+    let any_p2c = scored.iter().any(|item| item.p2c.is_some());
+    let cur_has_p2c = scored[current].p2c.is_some();
+    let mut best = current;
+    let mut best_fused = cur_fused;
+    for (index, item) in scored.iter().enumerate() {
+        if index == current
+            || index >= scores.len()
+            || item.unknown
+            || item.candidate.terms.len() < 2
+            || item.candidate.term.chars().count() != cur_chars
+            || item.covered() < cur_cov
+            || (any_p2c && item.p2c.is_some() != cur_has_p2c)
+            || scores[index] - scores[current] < -PLAUSIBILITY_MAX_RANKER_DEFICIT
+            || crate::bound_characters::ends_stranded(&item.candidate.terms)
+            || pronoun_agreement::pronoun_only_difference(
+                context,
+                &scored[current].candidate.term,
+                &item.candidate.term,
+            )
+            || syntax.is_some_and(|s| {
+                s.is_unsupported_fragmented_phrase(
+                    &item.candidate.term,
+                    &item.candidate.terms,
+                    context,
+                )
+            })
+        {
+            continue;
+        }
+        let Some(&cand_p) = plausibility.get(&item.candidate.term) else {
+            continue;
+        };
+        if cand_p < PLAUSIBILITY_CHALLENGER_FLOOR
+            || cand_p - cur_p < parameters.plausibility_min_gain
+        {
+            continue;
+        }
+        let fused = scores[index] + w * cand_p;
+        if fused - cur_fused >= parameters.plausibility_promotion_margin && fused > best_fused {
+            best = index;
+            best_fused = fused;
+        }
+    }
+    best
 }
 
 /// The learned correction of the rules' first `rule_first` (`decision_ranker.rs`) with the model
@@ -5197,5 +5714,219 @@ mod tests {
             let trace: serde_json::Value = serde_json::from_str(&trace).unwrap();
             assert_eq!(trace["p2c_gap"].as_str(), judged, "{trace}");
         }
+    }
+
+    #[test]
+    fn full_covered_primary_first_is_guarded_against_unsupported_fragmented_recall() {
+        let mut full = path(&[("建好", "jian hao"), ("仓库", "cang ku")]);
+        full.lexical_coverage.covered_syllables = 4;
+        let mut unsupported_frag = path(&[("间", "jian"), ("好", "hao"), ("仓库", "cang ku")]);
+        unsupported_frag.lexical_coverage.covered_syllables = 2;
+        let mut supported_frag = path(&[("男", "nan"), ("的", "de"), ("仓库", "cang ku")]);
+        supported_frag.lexical_coverage.covered_syllables = 2;
+        let syntax = crate::quantity_syntax::tests::unsupported_fragment_fixture();
+        let scored = vec![
+            Scored {
+                candidate: full,
+                source: Source::Primary,
+                primary_rank: Some(0),
+                lexical: 15.0,
+                language: -30.0,
+                association: 0.0,
+                unknown: false,
+                covered: 4,
+                neural: -27.0,
+                pronoun: 0.0,
+                p2c: None,
+                lattice: None,
+                p2c_r2l: None,
+            },
+            Scored {
+                candidate: unsupported_frag,
+                source: Source::Recall,
+                primary_rank: None,
+                lexical: 15.8,
+                language: -24.0,
+                association: 0.0,
+                unknown: false,
+                covered: 2,
+                neural: -28.0,
+                pronoun: 0.0,
+                p2c: None,
+                lattice: None,
+                p2c_r2l: None,
+            },
+            Scored {
+                candidate: supported_frag,
+                source: Source::Recall,
+                primary_rank: None,
+                lexical: 15.8,
+                language: -24.0,
+                association: 0.0,
+                unknown: false,
+                covered: 2,
+                neural: -26.0,
+                pronoun: 0.0,
+                p2c: None,
+                lattice: None,
+                p2c_r2l: None,
+            },
+        ];
+        // Unsupported fragment never wins without context, and needs replaced_margin (3.0) with context.
+        assert_eq!(
+            guard_full_covered_primary_first(
+                "",
+                &scored,
+                &NEURAL_PARAMETERS,
+                Some(&[0.65, 5.0, 0.0]),
+                1,
+                Some(&syntax),
+            ),
+            0
+        );
+        assert_eq!(
+            guard_full_covered_primary_first(
+                "我",
+                &scored,
+                &NEURAL_PARAMETERS,
+                Some(&[0.65, 2.5, 0.0]),
+                1,
+                Some(&syntax),
+            ),
+            0
+        );
+        assert_eq!(
+            guard_full_covered_primary_first(
+                "我",
+                &scored,
+                &NEURAL_PARAMETERS,
+                Some(&[0.65, 4.0, 0.0]),
+                1,
+                Some(&syntax),
+            ),
+            1
+        );
+        // Supported fragment (配|好|环境, 红色|小|点) is not blocked by R7.
+        assert_eq!(
+            guard_full_covered_primary_first(
+                "",
+                &scored,
+                &NEURAL_PARAMETERS,
+                Some(&[0.65, 0.0, 1.2]),
+                2,
+                Some(&syntax),
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn plausibility_judge_promotes_productive_phrase_and_guards_against_implausible_challenger() {
+        let mut wrong_phrase = path(&[("见", "jian"), ("好", "hao"), ("环境", "huan jing")]);
+        wrong_phrase.lexical_coverage.covered_syllables = 2;
+        let mut right_phrase = path(&[("建好", "jian hao"), ("环境", "huan jing")]);
+        right_phrase.lexical_coverage.covered_syllables = 4;
+        let mut single_word = path(&[("建好仓库", "jian hao cang ku")]);
+        single_word.lexical_coverage.covered_syllables = 4;
+        let scored = vec![
+            Scored {
+                candidate: wrong_phrase,
+                source: Source::Primary,
+                primary_rank: Some(0),
+                lexical: 16.0,
+                language: -26.0,
+                association: 0.0,
+                unknown: false,
+                covered: 2,
+                neural: -24.0,
+                pronoun: 0.0,
+                p2c: None,
+                lattice: None,
+                p2c_r2l: None,
+            },
+            Scored {
+                candidate: right_phrase,
+                source: Source::Primary,
+                primary_rank: Some(1),
+                lexical: 15.0,
+                language: -25.0,
+                association: 0.0,
+                unknown: false,
+                covered: 4,
+                neural: -22.5,
+                pronoun: 0.0,
+                p2c: None,
+                lattice: None,
+                p2c_r2l: None,
+            },
+            Scored {
+                candidate: single_word,
+                source: Source::Primary,
+                primary_rank: Some(2),
+                lexical: 16.0,
+                language: -25.0,
+                association: 0.0,
+                unknown: false,
+                covered: 4,
+                neural: -23.0,
+                pronoun: 0.0,
+                p2c: None,
+                lattice: None,
+                p2c_r2l: None,
+            },
+        ];
+        let plaus = HashMap::from([
+            ("见好环境".to_owned(), -0.65),
+            ("建好环境".to_owned(), 1.55),
+        ]);
+        let params = Parameters {
+            plausibility_weight: 0.5,
+            plausibility_promotion_margin: 0.8,
+            plausibility_min_gain: 1.5,
+            ..NEURAL_PARAMETERS
+        };
+        // Implausible first (见好环境 -0.65 < -0.45) is rescued to 建好环境 (+1.55).
+        assert_eq!(
+            refine_first_with_plausibility(
+                "",
+                &scored,
+                &params,
+                Some(&[0.75, 0.65, 0.3]),
+                &plaus,
+                0,
+                None,
+            ),
+            1
+        );
+        // Already-plausible first (+1.55 >= -0.45) is never overridden.
+        let plaus_both_ok = HashMap::from([
+            ("见好环境".to_owned(), 0.2),
+            ("建好环境".to_owned(), 2.5),
+        ]);
+        assert_eq!(
+            refine_first_with_plausibility(
+                "",
+                &scored,
+                &params,
+                Some(&[0.75, 0.85, 0.3]),
+                &plaus_both_ok,
+                0,
+                None,
+            ),
+            0
+        );
+        // Single dictionary entry (idx 2, terms.len() == 1) is never replaced by phrase plausibility.
+        assert_eq!(
+            refine_first_with_plausibility(
+                "",
+                &scored,
+                &params,
+                Some(&[0.2, 0.9, 0.5]),
+                &plaus,
+                2,
+                None,
+            ),
+            2
+        );
     }
 }

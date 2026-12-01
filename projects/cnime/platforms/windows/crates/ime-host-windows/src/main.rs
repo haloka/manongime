@@ -178,7 +178,7 @@ const MAX_ABBREVIATION_PREFIX_INITIALS: usize = 3;
 /// Request ids of structured-ranking records traced for training (`CNIME_TRACE_STRUCTURED_DATASET`).
 /// The structured context model no longer runs in the service (docs/104).
 static NEXT_STRUCTURED_TRACE_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
-static QUANTITY_SYNTAX: std::sync::OnceLock<quantity_syntax::QuantitySyntax> =
+pub(crate) static QUANTITY_SYNTAX: std::sync::OnceLock<quantity_syntax::QuantitySyntax> =
     std::sync::OnceLock::new();
 /// Neural character language model for the primary decision (ONNX Runtime, one session).
 static PRIMARY_NEURAL: std::sync::OnceLock<Mutex<ime_model_ort::NeuralLanguageModel>> =
@@ -290,6 +290,9 @@ static SERVED_PREFIX_WORDS_OFF: std::sync::atomic::AtomicBool =
 const MAX_SERVED_PREFIX_WORD_LOOKUP: usize = 6;
 /// Conditional pinyin-to-character model for the decision ranker (docs/112).
 static PRIMARY_P2C: std::sync::OnceLock<Mutex<ime_model_ort::PinyinToCharacterModel>> =
+    std::sync::OnceLock::new();
+/// Distilled multi-word phrase plausibility judge (docs/164).
+static PHRASE_PLAUSIBILITY: std::sync::OnceLock<Mutex<ime_model_ort::PhrasePlausibilityModel>> =
     std::sync::OnceLock::new();
 static PRIMARY_LANGUAGE: std::sync::OnceLock<character_language::CharacterLanguageModel> =
     std::sync::OnceLock::new();
@@ -2255,6 +2258,57 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             Err(error) => println!("primary_p2c_error={error} activation={activation}"),
         }
     }
+    // Optional distilled multi-word phrase plausibility judge (docs/164); shares primary-neural-vocab.json.
+    let plausibility_paths = match options.phrase_plausibility_experiment.as_deref() {
+        Some(model_path) => {
+            let vocab = options
+                .primary_neural_experiment
+                .as_deref()
+                .map(|dir| dir.join("primary-neural-vocab.json"))
+                .or_else(|| {
+                    resolved_engine
+                        .as_ref()
+                        .and_then(|engine| engine.primary_neural.as_ref())
+                        .map(|neural| neural.vocabulary.clone())
+                })
+                .unwrap_or_else(|| model_path.with_file_name("primary-neural-vocab.json"));
+            Some((model_path.to_path_buf(), vocab, "scoped-experiment"))
+        }
+        None => resolved_engine.as_ref().and_then(|engine| {
+            Some((
+                engine.phrase_plausibility.clone()?,
+                engine.primary_neural.as_ref()?.vocabulary.clone(),
+                "validated-generation",
+            ))
+        }),
+    };
+    if let Some((model_path, vocabulary_path, activation)) = plausibility_paths {
+        let runtime = &resolved_engine
+            .as_ref()
+            .ok_or("the phrase plausibility model needs the engine's ONNX Runtime")?
+            .model_paths
+            .runtime;
+        match ime_model_ort::PhrasePlausibilityModel::load(
+            runtime,
+            &model_path,
+            &vocabulary_path,
+            1,
+        ) {
+            Ok(model) => {
+                PHRASE_PLAUSIBILITY
+                    .set(Mutex::new(model))
+                    .map_err(|_| "phrase plausibility model already initialized")?;
+                println!(
+                    "phrase_plausibility={} activation={activation} threads=1",
+                    model_path.display()
+                );
+            }
+            Err(error) if options.phrase_plausibility_experiment.is_some() => {
+                return Err(error.into());
+            }
+            Err(error) => println!("phrase_plausibility_error={error} activation={activation}"),
+        }
+    }
     // A generation with the enhanced model also ships the finance-adapted 4-gram, whose base-model
     // parameters apply while the user keeps the enhanced model off. An experiment file sets both.
     let (decision_parameters, base_parameters) =
@@ -2588,6 +2642,16 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     alternative_window::FALLBACK_RANKER_RESCUE_OFF.store(
         options.endpoint_scope.is_some()
             && std::env::var_os("CNIME_TEST_FALLBACK_RANKER_RESCUE_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    alternative_window::SINGLE_SENTENCE_STAGE1_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_SINGLE_SENTENCE_STAGE1_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    alternative_window::PHRASE_PLAUSIBILITY_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_PHRASE_PLAUSIBILITY_OFF").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
     if let (Some(lexicon), Some(runtime)) = (lexicon.as_mut(), nextword_runtime.as_ref())
@@ -7961,6 +8025,25 @@ impl language_decision::NeuralScorer for NeuralAdapter {
     }
 }
 
+struct PlausibilityAdapter(&'static Mutex<ime_model_ort::PhrasePlausibilityModel>);
+
+impl language_decision::PlausibilityScorer for PlausibilityAdapter {
+    fn score(
+        &self,
+        context: &str,
+        items: &[ime_model_ort::PhrasePlausibilityItem<'_>],
+    ) -> Option<Vec<f64>> {
+        let mut model = self.0.lock().ok()?;
+        match model.score(context, items) {
+            Ok(values) => Some(values.into_iter().map(f64::from).collect()),
+            Err(error) => {
+                eprintln!("phrase_plausibility_error={error}");
+                None
+            }
+        }
+    }
+}
+
 /// Decision parameters of this request and whether the enhanced (neural) model takes part. The
 /// enhanced model follows the user's switch, on by default; when off the base model decides alone.
 fn active_decision_parameters() -> (language_decision::Parameters, bool) {
@@ -8204,7 +8287,8 @@ fn apply_primary_language_decision(
     let neural = PRIMARY_NEURAL.get().filter(|_| enhanced).map(NeuralAdapter);
     // The parameters decide whether the model takes part (`p2c_top_k`), in either mode.
     let p2c = PRIMARY_P2C.get().map(P2cAdapter);
-    let decision = language_decision::decide_yielding(
+    let plausibility = PHRASE_PLAUSIBILITY.get().map(PlausibilityAdapter);
+    let decision = language_decision::decide_yielding_with_plausibility(
         &request,
         &scorer,
         primary,
@@ -8219,6 +8303,9 @@ fn apply_primary_language_decision(
             .map(|adapter| adapter as &dyn language_decision::NeuralScorer),
         p2c.as_ref()
             .map(|adapter| adapter as &dyn language_decision::P2cScorer),
+        plausibility
+            .as_ref()
+            .map(|adapter| adapter as &dyn language_decision::PlausibilityScorer),
         converted_prefix,
         tracing.then_some(&mut trace),
     )?;
@@ -8833,6 +8920,8 @@ struct Options {
     primary_neural_threads: Option<usize>,
     /// Directory with primary-p2c.onnx and primary-p2c-vocab.json (docs/112); test endpoints only.
     primary_p2c_experiment: Option<PathBuf>,
+    /// Path to phrase-plausibility.onnx (docs/164); test endpoints only.
+    phrase_plausibility_experiment: Option<PathBuf>,
     language_decision_experiment: Option<PathBuf>,
     expected_client_pid: Option<u32>,
     accept_timeout: Duration,
@@ -8863,6 +8952,7 @@ impl Options {
             primary_neural_experiment: None,
             primary_neural_threads: None,
             primary_p2c_experiment: None,
+            phrase_plausibility_experiment: None,
             language_decision_experiment: None,
             expected_client_pid: None,
             accept_timeout: Duration::from_secs(10),
@@ -8913,6 +9003,9 @@ impl Options {
                 "--primary-p2c-experiment" => {
                     options.primary_p2c_experiment = Some(PathBuf::from(value))
                 }
+                "--phrase-plausibility-experiment" => {
+                    options.phrase_plausibility_experiment = Some(PathBuf::from(value))
+                }
                 "--engine-current" => options.engine_current = Some(PathBuf::from(value)),
                 "--user-data-store" => options.user_data_store = Some(PathBuf::from(value)),
                 "--input-config" => options.input_config = Some(PathBuf::from(value)),
@@ -8950,6 +9043,7 @@ impl Options {
             || options.primary_neural_experiment.is_some()
             || options.primary_neural_threads.is_some()
             || options.primary_p2c_experiment.is_some()
+            || options.phrase_plausibility_experiment.is_some()
             || options.language_decision_experiment.is_some())
             && options.endpoint_scope.is_none()
         {

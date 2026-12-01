@@ -33,6 +33,7 @@ $script:CnimeM05OptionalInstallSetFiles = @(
     'model-runtime/primary-p2c.onnx',
     'model-runtime/primary-p2c-vocab.json',
     'model-runtime/primary-p2c-r2l.onnx',
+    'model-runtime/phrase-plausibility.onnx',
     'abbreviation.lexicon',
     'correction-ranker.ftrl',
     'composition-ranker.ftrl',
@@ -83,6 +84,8 @@ $script:CnimeM05PrimaryP2cInstallSetFiles = @(
 )
 # The optional right-to-left pinyin-to-character model; only with both files above.
 $script:CnimeM05PrimaryP2cReverseInstallSetFile = 'model-runtime/primary-p2c-r2l.onnx'
+# The optional distilled multi-word phrase plausibility judge (docs/164); shares primary-neural-vocab.json.
+$script:CnimeM05PhrasePlausibilityInstallSetFile = 'model-runtime/phrase-plausibility.onnx'
 $script:CnimeM05NextwordCoreInstallSetFiles = @(
     'nextword/phrase-index.cpi',
     'nextword/shortlist-int8.bin',
@@ -233,6 +236,7 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         $paths | Where-Object { $_ -in $script:CnimeM05PrimaryP2cInstallSetFiles }
     )
     $hasP2cReverse = $script:CnimeM05PrimaryP2cReverseInstallSetFile -in $paths
+    $hasPhrasePlausibility = $script:CnimeM05PhrasePlausibilityInstallSetFile -in $paths
     $appLocalRuntimePaths = @(
         $paths | Where-Object { $_ -in $script:CnimeM05AppLocalRuntimeInstallSetFiles }
     )
@@ -268,7 +272,8 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         0,
         $script:CnimeM05PrimaryNeuralInstallSetFiles.Count
     ) -or ($primaryNeuralPaths.Count -ne 0 -and
-        'model-runtime/primary-language.bin' -notin $paths)) {
+        'model-runtime/primary-language.bin' -notin $paths) -or
+        ($hasPhrasePlausibility -and $primaryNeuralPaths.Count -eq 0)) {
         throw "M0.5 install-set contains an incomplete neural language runtime: $root"
     }
     if ($primaryP2cPaths.Count -notin @(
@@ -579,6 +584,11 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
                 vocab = Join-Path $root 'model-runtime\primary-p2c-vocab.json'
                 reverse = if ($hasP2cReverse) { Join-Path $root 'model-runtime\primary-p2c-r2l.onnx' } else { $null }
             }
+        } else {
+            $null
+        }
+        phrase_plausibility = if ($hasPhrasePlausibility) {
+            Join-Path $root 'model-runtime\phrase-plausibility.onnx'
         } else {
             $null
         }

@@ -184,6 +184,8 @@ def replay(args):
         command += ["--primary-neural-experiment", str(Path(args.neural).resolve())]
     if getattr(args, "p2c", None):
         command += ["--primary-p2c-experiment", str(Path(args.p2c).resolve())]
+    if getattr(args, "phrase_plausibility", None):
+        command += ["--phrase-plausibility-experiment", str(Path(args.phrase_plausibility).resolve())]
     if args.enhanced_model:
         env["CNIME_TEST_ENHANCED_MODEL"] = "1"
     for switch in args.test_switch:
@@ -323,6 +325,7 @@ def main():
     run.add_argument("--parameters")
     run.add_argument("--neural", help="directory with primary-neural.onnx and primary-neural-vocab.json")
     run.add_argument("--p2c", help="directory with primary-p2c.onnx and primary-p2c-vocab.json (docs/112)")
+    run.add_argument("--phrase-plausibility", help="path to phrase-plausibility.onnx (docs/164)")
     run.add_argument("--enhanced-model", action="store_true",
                      help="use the generation's neural model regardless of the user preference (test endpoint only)")
     run.add_argument("--input-config", help="user input configuration (preferences) for the private Host")

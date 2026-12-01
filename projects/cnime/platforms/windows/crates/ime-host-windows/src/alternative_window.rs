@@ -48,6 +48,21 @@ use crate::product_candidates::ProductDecodeCandidate;
 pub(crate) static FALLBACK_RANKER_RESCUE_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// `CNIME_TEST_SINGLE_SENTENCE_STAGE1_OFF` on an isolated test endpoint: disables the Stage 1
+/// fragmented-recall guard, syntax-junk removal and short-phrase single-sentence page rule
+/// (docs/163 ablation).
+pub(crate) static SINGLE_SENTENCE_STAGE1_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// `CNIME_TEST_PHRASE_PLAUSIBILITY_OFF` on an isolated test endpoint: disables the Stage 2
+/// distilled multi-word phrase plausibility judge and Page-2 semantic junk pruning (docs/164).
+pub(crate) static PHRASE_PLAUSIBILITY_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+const fn default_plausibility_prune_gap() -> f64 {
+    1.0
+}
+
 /// How the complete alternatives that stay are ordered on the decision scale (docs/118).
 #[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +116,19 @@ pub(crate) struct CompositionRanker {
     /// this below the new first; `None` leaves that row to the fallback window.
     #[serde(default)]
     pub replaced_margin: Option<f64>,
+    /// Up to this many syllables, every surviving `Keep::Plausible` composed alternative moves to
+    /// the top of the second candidate page (docs/163), so a short input's first page holds one
+    /// composed sentence followed by prefix words and characters; `None` uses `margin` for every
+    /// length.
+    #[serde(default)]
+    pub single_sentence_maximum_syllables: Option<usize>,
+    /// Multi-word `Keep::Plausible` alternatives scored below this threshold by
+    /// `PhrasePlausibilityModel` AND at least `plausibility_prune_gap` below the first leave the
+    /// list altogether (`Action::Remove`, docs/164); `None` disables plausibility pruning.
+    #[serde(default)]
+    pub plausibility_prune_threshold: Option<f64>,
+    #[serde(default = "default_plausibility_prune_gap")]
+    pub plausibility_prune_gap: f64,
 }
 
 /// What the composed-row rule (docs/146) needs from outside the window.
@@ -177,6 +205,17 @@ pub(crate) struct Outcome {
 
 fn han(character: char) -> bool {
     ('\u{3400}'..='\u{4dbf}').contains(&character) || ('\u{4e00}'..='\u{9fff}').contains(&character)
+}
+
+pub(crate) fn multi_syllable_coverage(candidate: &Candidate) -> usize {
+    candidate.lexical_coverage.covered_syllables.max(
+        candidate
+            .term_pinyin
+            .iter()
+            .map(|reading| reading.split_ascii_whitespace().count())
+            .filter(|&count| count > 1)
+            .sum(),
+    )
 }
 
 /// How a complete candidate stands on the decision scale.
@@ -274,6 +313,35 @@ pub(crate) fn organize_complete_alternatives(
     confidence: Option<Confidence<'_>>,
     trace: Option<&mut String>,
 ) -> io::Result<Outcome> {
+    organize_complete_alternatives_with_syntax(
+        request,
+        scorer,
+        primary,
+        parameters,
+        fallback,
+        evidence,
+        learned,
+        converted_prefix,
+        confidence,
+        crate::QUANTITY_SYNTAX.get(),
+        trace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn organize_complete_alternatives_with_syntax(
+    request: &Request<'_>,
+    scorer: &RequestContinuationScorer<'_>,
+    primary: &mut Vec<ProductDecodeCandidate>,
+    parameters: &Parameters,
+    fallback: Option<u64>,
+    evidence: &HashSet<u64>,
+    learned: impl Fn(&Candidate) -> bool,
+    converted_prefix: &str,
+    confidence: Option<Confidence<'_>>,
+    syntax: Option<&crate::quantity_syntax::QuantitySyntax>,
+    trace: Option<&mut String>,
+) -> io::Result<Outcome> {
     let full = request.raw_pinyin.len();
     let Some(first) = primary.first() else {
         return Ok(Outcome::default());
@@ -294,14 +362,29 @@ pub(crate) fn organize_complete_alternatives(
         return Ok(Outcome::default());
     };
     let first_is_word = first.candidate.terms.len() == 1;
+    let first_syllables = first.candidate.lexical_coverage.total_syllables;
+    let first_full_covered = first_syllables >= 2
+        && multi_syllable_coverage(&first.candidate) == first_syllables;
+    let stage1_active = !SINGLE_SENTENCE_STAGE1_OFF.load(std::sync::atomic::Ordering::Relaxed);
+    let single_sentence_short = stage1_active
+        && first_full_covered
+        && !syntax.is_some_and(|syntax| syntax.starts_with_pronoun(&first.candidate.term))
+        && parameters
+            .composition_ranker
+            .and_then(|rule| rule.single_sentence_maximum_syllables)
+            .is_some_and(|maximum| first_syllables <= maximum);
     // A later layer (the user's learning) may have put another row first: the ranker's scores
     // were not taken against it.
     let ranker = confidence
         .map(|confidence| confidence.ranker)
         .filter(|view| view.first == first.candidate.term);
+    let plausibility_active =
+        !PHRASE_PLAUSIBILITY_OFF.load(std::sync::atomic::Ordering::Relaxed);
+    let first_plausibility = ranker
+        .and_then(|view| view.plausibility.get(&first.candidate.term).copied());
     let composition_window = parameters.alternative_window.map(|widest| {
         parameters.composition_window.map_or(widest, |rule| {
-            rule.within(widest, first.candidate.lexical_coverage.total_syllables)
+            rule.within(widest, first_syllables)
         })
     });
     let mut rows = Vec::new();
@@ -321,6 +404,8 @@ pub(crate) fn organize_complete_alternatives(
         };
         let gap = score.map(|score| first_score - score);
         let ranker_gap = ranker.and_then(|view| view.gaps.get(&candidate.term).copied());
+        let cand_plausibility =
+            ranker.and_then(|view| view.plausibility.get(&candidate.term).copied());
         let fallback_by_gap = fallback == Some(candidate.stable_id)
             && gap.is_none_or(|gap| gap < parameters.fallback_window);
         // A replaced composed first that the n-gram-only fallback window would drop (e.g. a
@@ -361,9 +446,64 @@ pub(crate) fn organize_complete_alternatives(
             Keep::Plausible if first_is_word && beyond(parameters.word_first_composition_window) => {
                 Action::Remove
             }
-            // Judged with the other compositions below, by the limit and the ranker's margin.
+            // A fragmented non-phrase (间|好|仓库, 见|好|仓库) leaves the list altogether when the
+            // first covers every syllable with multi-syllable dictionary words (docs/163).
+            Keep::Plausible
+                if stage1_active
+                    && first_full_covered
+                    && multi_syllable_coverage(candidate) < first_syllables
+                    && syntax.is_some_and(|syntax| {
+                        syntax.is_unsupported_fragmented_phrase(
+                            &candidate.term,
+                            &candidate.terms,
+                            request.context,
+                        )
+                    }) =>
+            {
+                Action::Remove
+            }
+            // Distilled phrase plausibility judge (docs/164): when `first` is 100%-covered by
+            // multi-syllable words, another 100%-covered multi-word homophone collision whose
+            // plausibility falls below `plausibility_prune_threshold` and trails `first` by at
+            // least `plausibility_prune_gap` (箭号|仓库, 剑豪|仓库) leaves the list rather than
+            // lingering on the second page.
+            Keep::Plausible
+                if plausibility_active
+                    && first_full_covered
+                    && candidate.terms.len() >= 2
+                    && multi_syllable_coverage(candidate) == first_syllables
+                    && !crate::pronoun_agreement::pronoun_only_difference(
+                        request.context,
+                        &first.candidate.term,
+                        &candidate.term,
+                    )
+                    && parameters
+                        .composition_ranker
+                        .and_then(|rule| {
+                            Some((
+                                rule.plausibility_prune_threshold?,
+                                rule.plausibility_prune_gap,
+                            ))
+                        })
+                        .zip(first_plausibility.zip(cand_plausibility))
+                        .is_some_and(|((floor, min_gap), (f_plaus, c_plaus))| {
+                            c_plaus < floor && f_plaus - c_plaus >= min_gap
+                        }) =>
+            {
+                Action::Remove
+            }
+            // Judged with the other compositions below, by the limit and the ranker's margin
+            // (and, on short full-covered inputs up to `single_sentence_maximum_syllables`, non-
+            // pronoun alternatives move to the second page so the first page holds one complete
+            // phrase, docs/163).
             Keep::Plausible => {
-                let far = below(parameters.composition_ranker.map(|rule| rule.margin));
+                let pronoun_variant = crate::pronoun_agreement::pronoun_only_difference(
+                    request.context,
+                    &first.candidate.term,
+                    &candidate.term,
+                );
+                let far = (single_sentence_short && !pronoun_variant)
+                    || below(parameters.composition_ranker.map(|rule| rule.margin));
                 compositions.push((rank, gap.unwrap_or(f64::INFINITY), far));
                 Action::Stay
             }
@@ -398,6 +538,7 @@ pub(crate) fn organize_complete_alternatives(
             candidate.terms.join("|"),
             keep,
             ranker_gap,
+            cand_plausibility,
         ));
     }
     // The compositions the windows admit, best first on the decision scale. The first
@@ -429,6 +570,7 @@ pub(crate) fn organize_complete_alternatives(
             "first": first.candidate.term,
             "first_terms": first.candidate.terms.join("|"),
             "first_score": first_score,
+            "first_plausibility": first_plausibility,
             "window": parameters.alternative_window,
             "composition_window": composition_window,
             "word_window": parameters.word_window,
@@ -436,11 +578,12 @@ pub(crate) fn organize_complete_alternatives(
             "word_first_composition_window": parameters.word_first_composition_window,
             "composition_ranker": parameters.composition_ranker,
             "page_size": confidence.map(|confidence| confidence.page_size),
-            "rows": rows.iter().map(|(rank, text, gap, terms, keep, ranker_gap)| serde_json::json!({
+            "rows": rows.iter().map(|(rank, text, gap, terms, keep, ranker_gap, plausibility)| serde_json::json!({
                 "text": text,
                 "rank": rank,
                 "gap": gap,
                 "ranker_gap": ranker_gap,
+                "plausibility": plausibility,
                 "terms": terms,
                 "keep": keep.label(),
                 "action": label(actions[*rank]),
@@ -873,6 +1016,7 @@ mod tests {
                 .iter()
                 .map(|(text, gap)| ((*text).to_owned(), *gap))
                 .collect(),
+            plausibility: Default::default(),
         };
         // The rows that moved and the list, with `page_size` rows on a candidate page.
         let run_paged = |rule: Option<CompositionRanker>,
@@ -928,6 +1072,9 @@ mod tests {
             let rule = margin.map(|margin| CompositionRanker {
                 margin,
                 replaced_margin: None,
+                single_sentence_maximum_syllables: None,
+                plausibility_prune_threshold: None,
+                plausibility_prune_gap: 1.0,
             });
             run_ranked(rule, ranker, None)
         };
@@ -954,6 +1101,9 @@ mod tests {
             Some(CompositionRanker {
                 margin: 1.0,
                 replaced_margin,
+                single_sentence_maximum_syllables: None,
+                plausibility_prune_threshold: None,
+                plausibility_prune_gap: 1.0,
             })
         };
         assert!(run_ranked(rule(None), Some(&partly), replaced).is_empty());
@@ -999,6 +1149,7 @@ mod tests {
                     .iter()
                     .map(|(text, gap)| ((*text).to_owned(), *gap))
                     .collect(),
+                plausibility: Default::default(),
             };
             let fixture = bigram_fixture("这个候选词后悬此", &[("候选", 0.9), ("后选", 0.9)]);
             let lexicon = lexicon();
@@ -1027,6 +1178,9 @@ mod tests {
                         composition_ranker: Some(CompositionRanker {
                             margin: 1.0,
                             replaced_margin: None,
+                            single_sentence_maximum_syllables: None,
+                            plausibility_prune_threshold: None,
+                            plausibility_prune_gap: 1.0,
                         }),
                         ..DEFAULT_PARAMETERS
                     },
@@ -1532,6 +1686,7 @@ mod tests {
                 .iter()
                 .map(|(text, gap)| ((*text).to_owned(), *gap))
                 .collect(),
+            plausibility: Default::default(),
         };
         with_file(&fixture, |file| {
             let model = CharacterLanguageModel::load(file).unwrap();
@@ -1558,6 +1713,9 @@ mod tests {
                     composition_ranker: Some(CompositionRanker {
                         margin: 1.0,
                         replaced_margin: Some(3.0),
+                        single_sentence_maximum_syllables: None,
+                        plausibility_prune_threshold: None,
+                        plausibility_prune_gap: 1.0,
                     }),
                     fallback_window: 6.0,
                     word_window: Some(20.0),
@@ -1657,6 +1815,7 @@ mod tests {
                 (primary[1].candidate.term.clone(), 0.2),
                 (primary[2].candidate.term.clone(), 1.8),
             ]),
+            plausibility: Default::default(),
         };
         let mut trace = String::new();
         let outcome = with_file(&fixture, |file| {
@@ -1683,6 +1842,9 @@ mod tests {
                     composition_ranker: Some(CompositionRanker {
                         margin: 1.0,
                         replaced_margin: Some(3.0),
+                        single_sentence_maximum_syllables: None,
+                        plausibility_prune_threshold: None,
+                        plausibility_prune_gap: 1.0,
                     }),
                     fallback_window: 1.0,
                     word_window: Some(25.0),
@@ -1704,5 +1866,191 @@ mod tests {
         assert!(outcome.moved.is_empty(), "{trace}");
         assert!(texts(&primary)[..3].contains(&"后悬此"), "{trace}");
         assert!(trace.contains("\"keep\":\"word\""), "{trace}");
+    }
+
+    #[test]
+    fn short_single_sentence_rule_moves_plausible_compositions_to_page_two_and_keeps_fallback_and_evidence() {
+        // Short input (5 syllables <= 6): plausible composed alternatives open the second page so
+        // the first page holds `[first, prefix_words, chars...]`, while a replaced fallback or an
+        // evidence-inserted row keeps its first-page slot (docs/163).
+        let fixture = bigram_fixture(
+            "这个候选词后悬此",
+            &[("候选", 0.9), ("后选", 0.9), ("选词", 0.8), ("后悬", 0.8), ("悬此", 0.8)],
+        );
+        let lexicon = lexicon();
+        let view = RankerView {
+            first: "这个候选词".to_owned(),
+            gaps: std::collections::HashMap::from([
+                ("这个候选词".to_owned(), 0.0),
+                ("这个后悬此".to_owned(), 0.3),
+                ("这个后选词".to_owned(), 0.4),
+            ]),
+            plausibility: Default::default(),
+        };
+        let run_case = |max_syllables: Option<usize>,
+                        fallback: Option<u64>,
+                        evidence: &HashSet<u64>| {
+            let mut primary = homepage();
+            let outcome = with_file(&fixture, |file| {
+                let model = CharacterLanguageModel::load(file).unwrap();
+                let scorer = RequestContinuationScorer::new(&model);
+                let request = Request {
+                    lexicon: &lexicon,
+                    raw_pinyin: RAW,
+                    context: "",
+                    exact_resolution: false,
+                    minimum_syllables: 0,
+                    product_limit: 9,
+                };
+                organize_complete_alternatives_with_syntax(
+                    &request,
+                    &scorer,
+                    &mut primary,
+                    &Parameters {
+                        alternative_window: Some(64.0),
+                        composition_window: None,
+                        composition_limit: Some(2),
+                        composition_ranker: Some(CompositionRanker {
+                            margin: 1.0,
+                            replaced_margin: Some(3.0),
+                            single_sentence_maximum_syllables: max_syllables,
+                            plausibility_prune_threshold: None,
+                            plausibility_prune_gap: 1.0,
+                        }),
+                        fallback_window: 64.0,
+                        word_window: Some(20.0),
+                        ..DEFAULT_PARAMETERS
+                    },
+                    fallback,
+                    evidence,
+                    |_| false,
+                    "",
+                    Some(Confidence {
+                        ranker: &view,
+                        page_size: 3,
+                    }),
+                    None,
+                    None,
+                )
+                .unwrap()
+            });
+            (
+                outcome,
+                primary
+                    .into_iter()
+                    .map(|choice| choice.candidate.term)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        // Both plausible alternatives move behind the 3-row first page `[这个候选词, 这个, 这]`.
+        let (outcome, list) = run_case(Some(6), None, &HashSet::new());
+        assert!(outcome.removed.is_empty());
+        assert_eq!(outcome.later.len(), 2);
+        assert_eq!(&list[..3], ["这个候选词", "这个", "这"]);
+        // Long-sentence cap below 5 syllables leaves rows within margin=1.0 on page 1.
+        let (outcome, list) = run_case(Some(4), None, &HashSet::new());
+        assert!(outcome.later.is_empty());
+        assert_eq!(&list[..3], ["这个候选词", "这个后悬此", "这个后选词"]);
+        // Replaced fallback keeps its homepage slot while the other plausible row moves to page 2.
+        let fb = Some(homepage()[2].candidate.stable_id);
+        let (outcome, list) = run_case(Some(6), fb, &HashSet::new());
+        assert_eq!(outcome.later, ["这个后悬此"]);
+        assert_eq!(&list[..3], ["这个候选词", "这个后选词", "这个"]);
+        // Evidence-inserted row also keeps its homepage slot.
+        let ev = HashSet::from([homepage()[2].candidate.stable_id]);
+        let (outcome, list) = run_case(Some(6), None, &ev);
+        assert_eq!(outcome.later, ["这个后悬此"]);
+        assert_eq!(&list[..3], ["这个候选词", "这个后选词", "这个"]);
+    }
+
+    #[test]
+    fn plausibility_judge_prunes_semantic_junk_compositions_and_spares_plausible_variants() {
+        let fixture = bigram_fixture(
+            "这个候选词后悬此",
+            &[("候选", 0.9), ("后选", 0.9), ("选词", 0.8), ("后悬", 0.8), ("悬此", 0.8)],
+        );
+        let entries = [
+            ("这个", "zhe ge", 900_000.0),
+            ("候选词", "hou xuan ci", 20_000.0),
+            ("后悬此", "hou xuan ci", 200.0),
+            ("后选词", "hou xuan ci", 2_000.0),
+            ("这", "zhe", 500_000.0),
+        ]
+        .map(|(term, pinyin, weight)| SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lexicon = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let mut primary = vec![
+            choice(path(&[("这个", "zhe ge"), ("候选词", "hou xuan ci")]), 14),
+            choice(path(&[("这个", "zhe ge"), ("后悬此", "hou xuan ci")]), 14),
+            choice(path(&[("这个", "zhe ge"), ("后选词", "hou xuan ci")]), 14),
+            choice(path(&[("这个", "zhe ge")]), 5),
+            choice(path(&[("这", "zhe")]), 3),
+        ];
+        let view = RankerView {
+            first: "这个候选词".to_owned(),
+            gaps: std::collections::HashMap::from([
+                ("这个候选词".to_owned(), 0.0),
+                ("这个后悬此".to_owned(), 1.4),
+                ("这个后选词".to_owned(), 1.2),
+            ]),
+            plausibility: std::collections::HashMap::from([
+                ("这个候选词".to_owned(), 1.7),
+                ("这个后悬此".to_owned(), -0.3),
+                ("这个后选词".to_owned(), 0.4),
+            ]),
+        };
+        let outcome = with_file(&fixture, |file| {
+            let model = CharacterLanguageModel::load(file).unwrap();
+            let scorer = RequestContinuationScorer::new(&model);
+            let request = Request {
+                lexicon: &lexicon,
+                raw_pinyin: RAW,
+                context: "",
+                exact_resolution: false,
+                minimum_syllables: 0,
+                product_limit: 9,
+            };
+            organize_complete_alternatives_with_syntax(
+                &request,
+                &scorer,
+                &mut primary,
+                &Parameters {
+                    alternative_window: Some(64.0),
+                    composition_window: None,
+                    composition_limit: Some(2),
+                    composition_ranker: Some(CompositionRanker {
+                        margin: 1.0,
+                        replaced_margin: Some(3.0),
+                        single_sentence_maximum_syllables: Some(6),
+                        plausibility_prune_threshold: Some(-0.15),
+                        plausibility_prune_gap: 1.6,
+                    }),
+                    fallback_window: 64.0,
+                    word_window: Some(20.0),
+                    ..DEFAULT_PARAMETERS
+                },
+                None,
+                &HashSet::new(),
+                |_| false,
+                "",
+                Some(Confidence {
+                    ranker: &view,
+                    page_size: 3,
+                }),
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        // 这个后悬此 (-0.3 < -0.15, gap 2.0 >= 1.6) is removed; 这个后选词 (+0.4) stays on Page 2.
+        assert_eq!(outcome.removed, ["这个后悬此"]);
+        assert_eq!(outcome.later, ["这个后选词"]);
+        assert_eq!(
+            texts(&primary),
+            ["这个候选词", "这个", "这", "这个后选词"]
+        );
     }
 }

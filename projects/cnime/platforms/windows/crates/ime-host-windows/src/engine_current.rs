@@ -45,6 +45,8 @@ const PRIMARY_NEURAL_FILES: [&str; 2] = [
     "model-runtime/primary-neural.onnx",
     "model-runtime/primary-neural-vocab.json",
 ];
+/// Distilled multi-word phrase plausibility judge (docs/164); shares `primary-neural-vocab.json`.
+const OPTIONAL_PHRASE_PLAUSIBILITY: &str = "model-runtime/phrase-plausibility.onnx";
 /// The conditional pinyin-to-character model feeds the primary-language decision ranker (docs/112).
 const PRIMARY_P2C_FILES: [&str; 2] = [
     "model-runtime/primary-p2c.onnx",
@@ -82,6 +84,7 @@ pub(crate) struct ResolvedEngineGeneration {
     pub(crate) quantity_syntax: Option<PathBuf>,
     pub(crate) primary_language: Option<PathBuf>,
     pub(crate) primary_neural: Option<ResolvedNeuralLanguage>,
+    pub(crate) phrase_plausibility: Option<PathBuf>,
     pub(crate) primary_p2c: Option<ResolvedNeuralLanguage>,
     /// The right-to-left pinyin-to-character model next to `primary_p2c`.
     pub(crate) primary_p2c_reverse: Option<PathBuf>,
@@ -265,6 +268,10 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
     {
         return Err("engine-current neural language runtime is incomplete".into());
     }
+    let has_phrase_plausibility = manifest.files.contains_key(OPTIONAL_PHRASE_PLAUSIBILITY);
+    if has_phrase_plausibility && primary_neural_count != PRIMARY_NEURAL_FILES.len() {
+        return Err("engine-current phrase plausibility runtime has no vocabulary".into());
+    }
     let primary_p2c_count = PRIMARY_P2C_FILES
         .iter()
         .filter(|path| manifest.files.contains_key(**path))
@@ -286,6 +293,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
             + usize::from(has_quantity_syntax)
             + usize::from(has_primary_language)
             + primary_neural_count
+            + usize::from(has_phrase_plausibility)
             + primary_p2c_count
             + usize::from(has_p2c_reverse)
             + nextword_count
@@ -305,6 +313,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
                 && path != OPTIONAL_QUANTITY_SYNTAX
                 && path != OPTIONAL_PRIMARY_LANGUAGE
                 && !PRIMARY_NEURAL_FILES.contains(&path.as_str())
+                && path != OPTIONAL_PHRASE_PLAUSIBILITY
                 && !PRIMARY_P2C_FILES.contains(&path.as_str())
                 && path != OPTIONAL_PRIMARY_P2C_REVERSE
                 && path != OPTIONAL_NEXTWORD_TOKENIZER
@@ -408,6 +417,13 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
             }
             resolved.insert(relative, actual);
         }
+    }
+    if let Some(identity) = manifest.files.get(OPTIONAL_PHRASE_PLAUSIBILITY) {
+        let actual = validate_file(&root, identity)?;
+        if !actual.starts_with(&expected_version) {
+            return Err("phrase plausibility model is outside the selected generation".into());
+        }
+        resolved.insert(OPTIONAL_PHRASE_PLAUSIBILITY, actual);
     }
     for relative in PRIMARY_P2C_FILES
         .into_iter()
@@ -550,6 +566,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
         quantity_syntax: resolved.remove(OPTIONAL_QUANTITY_SYNTAX),
         primary_language: resolved.remove(OPTIONAL_PRIMARY_LANGUAGE),
         primary_neural,
+        phrase_plausibility: resolved.remove(OPTIONAL_PHRASE_PLAUSIBILITY),
         primary_p2c,
         primary_p2c_reverse: resolved.remove(OPTIONAL_PRIMARY_P2C_REVERSE),
         model_paths: ModelPackagePaths {

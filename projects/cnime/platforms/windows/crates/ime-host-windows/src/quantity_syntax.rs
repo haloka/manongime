@@ -458,6 +458,105 @@ impl QuantitySyntax {
                         .is_some_and(|model| model.is_function_tag(token.tag))
             })
     }
+    pub(super) fn word_tag(&self, word: &str) -> Option<u16> {
+        self.words
+            .get(word)
+            .and_then(|entry| *entry)
+            .map(|(_, tag)| tag)
+    }
+
+    pub(crate) fn starts_with_pronoun(&self, text: &str) -> bool {
+        self.tokens(text)
+            .first()
+            .is_some_and(|token| token.tag == self.roles.pronoun)
+    }
+
+    /// Whether a multi-word path is a fragmented non-phrase that both its own segmentation and the
+    /// syntax tokenizer reject on sentence-initial bound characters or all-negative word-to-tag
+    /// transitions (docs/163). Requiring both segmentations to agree spares greedy dictionary
+    /// splits whose surface forms a valid phrase (男生|会在|意 vs 男生|会|在意).
+    pub(crate) fn is_unsupported_fragmented_phrase(
+        &self,
+        text: &str,
+        terms: &[String],
+        context: &str,
+    ) -> bool {
+        if terms.len() < 2 {
+            return false;
+        }
+        let Some(model) = &self.path_sequence else {
+            return false;
+        };
+        let has_context = !context.trim().is_empty();
+        let tokenized = self
+            .tokens(text)
+            .into_iter()
+            .map(|token| token.text)
+            .collect::<Vec<_>>();
+        (model.starts_stranded(terms, has_context)
+            && model.starts_stranded(&tokenized, has_context))
+            || (model.all_neg_char_pair(self, terms)
+                && model.all_neg_char_pair(self, &tokenized))
+    }
+
+    /// 8 statistical features fed alongside character & BMES embeddings into
+    /// `PhrasePlausibilityModel` (docs/164, matching `StatExtractor.encode` in training).
+    pub(crate) fn plausibility_stat_features(
+        syntax: Option<&Self>,
+        context: &str,
+        text: &str,
+        terms: &[String],
+    ) -> [f32; ime_model_ort::PLAUSIBILITY_STAT_DIM] {
+        let has_ctx = if context.trim().is_empty() { 0.0 } else { 1.0 };
+        let n_chars = text.chars().count().max(1) as f32;
+        let covered = terms
+            .iter()
+            .map(|term| term.chars().count())
+            .filter(|&len| len >= 2)
+            .sum::<usize>() as f32;
+        let n_terms = terms.len().max(1) as f32;
+        let n_single = terms
+            .iter()
+            .filter(|term| term.chars().count() == 1)
+            .count() as f32;
+        let (min_lift, mean_lift, init_rate_log) = match syntax.and_then(|s| s.path_sequence.as_ref().zip(Some(s))) {
+            Some((model, syntax)) => {
+                let (min_lift, mean_lift) = model.transition_lifts(syntax, terms);
+                let init_rate = if has_ctx == 0.0
+                    && let Some(first) = terms.first()
+                {
+                    model.initial_rate_log(first)
+                } else {
+                    0.0
+                };
+                (min_lift, mean_lift, init_rate)
+            }
+            None => (0.0, 0.0, 0.0),
+        };
+        let bound_no_ctx = if has_ctx == 0.0
+            && terms.first().is_some_and(|first| {
+                let mut chars = first.chars();
+                matches!(
+                    (chars.next(), chars.next()),
+                    (Some(only), None) if crate::bound_characters::is_bound(only)
+                )
+            }) {
+            1.0
+        } else {
+            0.0
+        };
+        [
+            has_ctx,
+            covered / n_chars,
+            n_single / n_terms,
+            n_terms / n_chars,
+            min_lift,
+            mean_lift,
+            init_rate_log,
+            bound_no_ctx,
+        ]
+    }
+
     fn tokens(&self, text: &str) -> Vec<Token> {
         let mut offsets = text
             .char_indices()
@@ -830,8 +929,9 @@ impl QuantitySyntax {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    pub(crate) use super::path_sequence::tests::unsupported_fragment_fixture;
     pub(super) fn model() -> QuantitySyntax {
         let mut words = HashMap::new();
         words.insert("份".to_owned(), Some((-1.0, 4)));

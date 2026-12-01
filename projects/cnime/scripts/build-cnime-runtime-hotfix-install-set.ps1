@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$BaseInstallSetPath,
@@ -20,6 +20,7 @@ param(
     # Directory with primary-p2c.onnx and primary-p2c-vocab.json (docs/112), and optionally
     # primary-p2c-r2l.onnx (the right-to-left model).
     [string]$PrimaryP2cDirectory,
+    [string]$PhrasePlausibilityPath,
     [string]$HostPath,
     [switch]$HostOnly,
     [switch]$SkipBuild
@@ -79,6 +80,9 @@ if (-not [string]::IsNullOrWhiteSpace($SyntaxFramePath)) {
 }
 if (-not [string]::IsNullOrWhiteSpace($PrimaryLanguagePath)) {
     $requiredInputs += $PrimaryLanguagePath
+}
+if (-not [string]::IsNullOrWhiteSpace($PhrasePlausibilityPath)) {
+    $requiredInputs += $PhrasePlausibilityPath
 }
 $primaryNeuralInputs = @()
 if (-not [string]::IsNullOrWhiteSpace($PrimaryNeuralDirectory)) {
@@ -140,6 +144,10 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($PrimaryLanguagePath)) {
         Copy-Item -LiteralPath $PrimaryLanguagePath `
             -Destination (Join-Path $staging 'model-runtime\primary-language.bin') -Force
+    }
+    if (-not [string]::IsNullOrWhiteSpace($PhrasePlausibilityPath)) {
+        Copy-Item -LiteralPath $PhrasePlausibilityPath `
+            -Destination (Join-Path $staging 'model-runtime\phrase-plausibility.onnx') -Force
     }
     foreach ($source in $primaryNeuralInputs + $primaryP2cInputs) {
         Copy-Item -LiteralPath $source `
@@ -290,6 +298,7 @@ try {
     if ($primaryNeuralInputs.Count -ne 0) { $neuralAssets += $script:CnimeM05PrimaryNeuralInstallSetFiles }
     if ($primaryP2cInputs.Count -ne 0) { $neuralAssets += $script:CnimeM05PrimaryP2cInstallSetFiles }
     if ($primaryP2cInputs.Count -eq 3) { $neuralAssets += $script:CnimeM05PrimaryP2cReverseInstallSetFile }
+    if (-not [string]::IsNullOrWhiteSpace($PhrasePlausibilityPath)) { $neuralAssets += $script:CnimeM05PhrasePlausibilityInstallSetFile }
     if ($neuralAssets.Count -ne 0) {
         foreach ($relative in $neuralAssets) {
             $full = Join-Path $staging $relative.Replace('/', '\')

@@ -471,6 +471,21 @@ impl PathSequence {
                                 &syntax.tokens(&candidate.term),
                                 &base_tokens,
                             ))));
+            // On a context-free short input whose first already covers every syllable with multi-
+            // syllable words (建好|仓库), do not insert a non-promoting fragmented split (渐|好|仓库)
+            // onto the first page as syntax evidence (docs/163).
+            if !promote
+                && !literal
+                && context.trim().is_empty()
+                && !crate::alternative_window::SINGLE_SENTENCE_STAGE1_OFF
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                && base.lexical_coverage.total_syllables <= 6
+                && base.lexical_coverage.covered_syllables == base.lexical_coverage.total_syllables
+                && verified.lexical_coverage.covered_syllables
+                    < base.lexical_coverage.total_syllables
+            {
+                continue;
+            }
             let decision = (verified, gain - gap.max(0.0), promote);
             if std::env::var_os("CNIME_TRACE_DECODE").as_deref() == Some(std::ffi::OsStr::new("1"))
             {
@@ -556,6 +571,77 @@ impl PathSequence {
     fn initial_support(&self, word: &str) -> Option<(u32, u32)> {
         let id = *self.ids.get(word)?;
         Some((*self.starts.get(id)?, *self.occurrences.get(id)?))
+    }
+
+    /// Whether `pieces` opens a context-free input with a one-character bound morpheme that almost
+    /// never starts a sentence in corpus text (docs/163: 间 in 间|好|仓库 has 26/5284 = 0.49%).
+    pub(super) fn starts_stranded(&self, pieces: &[String], has_context: bool) -> bool {
+        if has_context || pieces.len() < 2 {
+            return false;
+        }
+        let mut chars = pieces[0].chars();
+        let (Some(only), None) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        if !crate::bound_characters::is_bound(only) {
+            return false;
+        }
+        match self.initial_support(&pieces[0]) {
+            None => true,
+            Some((starts, occurrences)) => {
+                starts < 2
+                    || (occurrences >= 128
+                        && f64::from(starts) < 0.006 * f64::from(occurrences))
+            }
+        }
+    }
+
+    /// Whether `pieces` has three or more terms including an adjacent pair of single characters
+    /// and every adjacent word-to-tag transition lies below random tag chance even at its 95%
+    /// Wilson upper bound (docs/163: 间|好|仓库, 见|好|仓库, 剪|好|仓库, 尽力|白|开).
+    pub(super) fn all_neg_char_pair(&self, syntax: &QuantitySyntax, pieces: &[String]) -> bool {
+        if pieces.len() < 3
+            || !pieces
+                .windows(2)
+                .any(|pair| pair[0].chars().count() == 1 && pair[1].chars().count() == 1)
+        {
+            return false;
+        }
+        pieces.windows(2).all(|pair| {
+            syntax
+                .word_tag(&pair[1])
+                .and_then(|tag| self.bounds(&pair[0], tag))
+                .is_some_and(|(_, high)| high < 0.0)
+        })
+    }
+
+    pub(super) fn transition_lifts(&self, syntax: &QuantitySyntax, terms: &[String]) -> (f32, f32) {
+        let mut lifts = Vec::with_capacity(terms.len().saturating_sub(1));
+        for pair in terms.windows(2) {
+            if let Some(tag) = syntax.word_tag(&pair[1])
+                && let Some((_, high)) = self.bounds(&pair[0], tag)
+            {
+                lifts.push(high.clamp(-4.0, 4.0));
+            }
+        }
+        if lifts.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let min = lifts.iter().copied().fold(f64::INFINITY, f64::min) as f32;
+            let mean = (lifts.iter().sum::<f64>() / lifts.len() as f64) as f32;
+            (min, mean)
+        }
+    }
+
+    pub(super) fn initial_rate_log(&self, first_term: &str) -> f32 {
+        match self.ids.get(first_term) {
+            Some(&id) if id < self.starts.len() => {
+                let k = f64::from(self.starts[id]);
+                let n = f64::from(self.occurrences[id]);
+                ((k + 0.5) / (n + 50.0)).ln().clamp(-6.0, 0.0) as f32
+            }
+            _ => -3.0,
+        }
     }
 
     // Restrict sentence-initial promotion to an attested adverb + predicate
@@ -711,7 +797,7 @@ fn changed_span_has_lexical_support(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     fn data() -> Data {
         let words = ["直流", "只", "留", "最新", "了"];
@@ -989,6 +1075,85 @@ mod tests {
             )
             .unwrap()
         );
+    }
+    pub(crate) fn unsupported_fragment_fixture() -> QuantitySyntax {
+        let words = ["间", "见", "好", "仓库", "男", "的", "喜欢"];
+        let mut tag_counts = vec![10_000; 128];
+        tag_counts[9] = 100_000;
+        tag_counts[23] = 150_000;
+        tag_counts[48] = 120_000;
+        let seq_data = Data {
+            schema: "cnime-path-sequence-v1".into(),
+            source_lexicon_sha256: "A".repeat(64),
+            words: words.map(str::to_owned).into(),
+            totals: vec![5000, 5000, 5000, 1000, 5000, 5000, 1000],
+            rows: vec![
+                vec![9, 10],
+                vec![9, 10],
+                vec![23, 10],
+                vec![],
+                vec![9, 2500],
+                vec![48, 300],
+                vec![],
+            ],
+            left_totals: vec![1000; 7],
+            left_rows: vec![vec![]; 7],
+            starts: vec![20, 250, 400, 50, 800, 10, 100],
+            occurrences: vec![5200, 5200, 5200, 1100, 5200, 5200, 1100],
+            tag_counts,
+            bigrams: vec![],
+            trigrams: vec![],
+        };
+        let mut syntax = super::super::tests::model();
+        for (word, score, tag) in [
+            ("建好", -2.0, 48_u16),
+            ("间", -3.0, 23),
+            ("见", -3.0, 48),
+            ("好", -2.5, 9),
+            ("仓库", -2.0, 23),
+            ("男", -3.0, 23),
+            ("的", -1.5, 9),
+            ("喜欢", -2.0, 48),
+        ] {
+            let chars = word.chars().collect::<Vec<_>>();
+            for n in 1..chars.len() {
+                syntax.words.entry(chars[..n].iter().collect()).or_insert(None);
+            }
+            syntax.words.insert(word.into(), Some((score, tag)));
+        }
+        syntax.path_sequence = Some(PathSequence::from_data(seq_data).unwrap());
+        syntax
+    }
+
+    #[test]
+    fn unsupported_fragmented_phrases_are_detected_and_real_phrases_are_spared() {
+        let syntax = unsupported_fragment_fixture();
+        let pieces = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(syntax.is_unsupported_fragmented_phrase(
+            "间好仓库",
+            &pieces(&["间", "好", "仓库"]),
+            ""
+        ));
+        assert!(syntax.is_unsupported_fragmented_phrase(
+            "间好仓库",
+            &pieces(&["间", "好", "仓库"]),
+            "我"
+        ));
+        assert!(syntax.is_unsupported_fragmented_phrase(
+            "见好仓库",
+            &pieces(&["见", "好", "仓库"]),
+            ""
+        ));
+        assert!(!syntax.is_unsupported_fragmented_phrase(
+            "建好仓库",
+            &pieces(&["建好", "仓库"]),
+            ""
+        ));
+        assert!(!syntax.is_unsupported_fragmented_phrase(
+            "男的喜欢",
+            &pieces(&["男", "的", "喜欢"]),
+            ""
+        ));
     }
     #[test]
     #[ignore = "requires CNIME_PATH_SEQUENCE_ASSET_TEST with the final fixed syntax asset"]

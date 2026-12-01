@@ -77,6 +77,9 @@ function Get-CnimeM071EngineFiles([object]$Version) {
             $engineFiles.Add($script:CnimeM05PrimaryP2cReverseInstallSetFile)
         }
     }
+    if ($null -ne $version.PSObject.Properties['phrase_plausibility'] -and $null -ne $version.phrase_plausibility) {
+        $engineFiles.Add($script:CnimeM05PhrasePlausibilityInstallSetFile)
+    }
     if ($null -ne $version.abbreviation_lexicon) {
         $engineFiles.Add('abbreviation.lexicon')
     }

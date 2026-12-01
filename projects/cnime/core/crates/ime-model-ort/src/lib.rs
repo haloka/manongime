@@ -1,12 +1,17 @@
 #![forbid(unsafe_code)]
 
 mod neural_language;
+mod phrase_plausibility;
 mod pinyin_to_character;
 mod structured;
 
 pub use neural_language::{
     MAX_NEURAL_CANDIDATE_CHARACTERS, MAX_NEURAL_CANDIDATES, MAX_NEURAL_CONTEXT_TOKENS,
     NeuralLanguageModel,
+};
+pub use phrase_plausibility::{
+    MAX_PLAUSIBILITY_CANDIDATE_CHARS, MAX_PLAUSIBILITY_CANDIDATES, MAX_PLAUSIBILITY_CONTEXT_CHARS,
+    PLAUSIBILITY_STAT_DIM, PhrasePlausibilityItem, PhrasePlausibilityModel,
 };
 pub use pinyin_to_character::{
     MAX_P2C_CANDIDATES, MAX_P2C_CONTEXT_TOKENS, MAX_P2C_SYLLABLES, PinyinToCharacterLattice,

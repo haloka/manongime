@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    # Directory containing the compiled (or Round-1 SignPath-signed) first-party binaries:
+    # Directory containing the compiled first-party binaries:
     # MaNongImeTip.dll, MaNongImeHost.exe, MaNongImeLauncher.exe, MaNongIme.exe, MaNongImeControl.exe.
     [Parameter(Mandatory = $true)]
     [string]$BinariesDirectory,
@@ -19,8 +19,8 @@ param(
 )
 
 # Assembles a validated, content-addressed, app-local-runtime install set from:
-#   1) First-party binaries (compiled or Round-1 SignPath-signed), copying byte-identical internal
-#      compatibility aliases AFTER signing so timestamps and hashes always match;
+#   1) First-party binaries, copying byte-identical internal compatibility aliases so timestamps
+#      and hashes always match;
 #   2) SHA-256-verified data assets from fetch-build-assets.ps1;
 #   3) Microsoft-signed onnxruntime.dll and app-local VC++ runtime DLLs (never re-signed).
 $ErrorActionPreference = 'Stop'

@@ -22,7 +22,7 @@ PowerShell，也不另装 VC++ 运行库：安装器由 Windows 自带的 .NET F
 | 源文件 | 内容 |
 | --- | --- |
 | `Setup.cs` | 入口、界面、安装／卸载流程和失败回滚；构建时填入版本、哈希等常量 |
-| `Uninstaller.cs` | 独立无载荷卸载入口，不依赖 `PayloadId`，可与 Rust 二进制同批编译签名 |
+| `Uninstaller.cs` | 独立无载荷卸载入口，不依赖 `PayloadId`，可与 Rust 二进制同批独立编译 |
 | `Machine.cs` | 提权安装部分：Program Files 部署、TSF 注册、`install-state.json`、`engine-current.json` |
 | `MachineUninstall.cs` | 提权卸载与共享身份校验（由 `Setup.exe` 与 `Uninstaller.exe` 共用） |
 | `User.cs` | 当前用户部分：Host、登录任务、语言列表、开始菜单、个人数据目录 |
@@ -71,6 +71,4 @@ PowerShell，也不另装 VC++ 运行库：安装器由 Windows 自带的 .NET F
 
 提权安装、TSF 注册、语言列表增删只在真实安装时执行，验收不覆盖。
 
-发布时通过两轮 Authenticode 签名（SignPath Foundation）：先对自有编译的 Rust 二进制与独立
-`Uninstaller.exe` 签名，再打包生成 `Setup.exe` 并对其签名；第三方微软 DLL（`onnxruntime.dll` 与
-VC++ 运行库）保留原厂签名，不重签。
+打包时，第三方微软 DLL（`onnxruntime.dll` 与 VC++ 运行库）保留原厂微软 Authenticode 签名并做签名校验，不做修改或重签。

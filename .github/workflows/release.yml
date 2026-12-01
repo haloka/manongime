@@ -6,10 +6,6 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      enable_signing:
-        description: 'Submit first-party binaries and Setup.exe to SignPath Foundation'
-        type: boolean
-        default: false
       prerelease:
         description: 'Mark GitHub Release as pre-release'
         type: boolean
@@ -18,10 +14,6 @@ on:
 permissions:
   contents: write
 
-env:
-  SIGNPATH_PROJECT_SLUG: manongime
-  SIGNPATH_POLICY_SLUG: release-signing
-
 jobs:
   build-binaries:
     runs-on: windows-latest
@@ -29,21 +21,16 @@ jobs:
       run:
         shell: pwsh
     outputs:
-      signing_enabled: ${{ steps.mode.outputs.signing_enabled }}
       release_tag: ${{ steps.mode.outputs.release_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Determine release and signing mode
+      - name: Determine release mode
         id: mode
         run: |
           $isTag = '${{ github.ref_type }}' -eq 'tag'
-          $repoSignFlag = '${{ vars.SIGNPATH_ENABLED }}' -eq 'true'
-          $inputSignFlag = '${{ inputs.enable_signing }}' -eq 'true'
-          $sign = ($isTag -and $repoSignFlag) -or $inputSignFlag
           $tag = if ($isTag) { '${{ github.ref_name }}' } else { 'preview-' + (Get-Date -Format 'yyyyMMdd-HHmm') }
-          "signing_enabled=$($sign.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Install Rust toolchain
@@ -75,7 +62,7 @@ jobs:
           $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
           $references = @('System.Web.Extensions.dll', 'System.Core.dll', 'Microsoft.CSharp.dll', 'System.Xml.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll') | ForEach-Object { "/reference:$_" }
           $common = @('/nologo', '/codepage:65001', '/platform:x64', '/optimize+', '/warnaserror+') + $references
-          $outDir = Join-Path $env:RUNNER_TEMP 'unsigned-binaries'
+          $outDir = Join-Path $env:RUNNER_TEMP 'first-party-binaries'
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
           $manifest = Join-Path $env:RUNNER_TEMP 'uninstaller.manifest'
@@ -91,19 +78,19 @@ jobs:
           & $compiler @common /target:winexe /main:Uninstaller "/out:$(Join-Path $outDir 'MaNongIme-Uninstall.exe')" "/win32manifest:$manifest" "/win32icon:$icon" @uninstallerSources
           if ($LASTEXITCODE -ne 0) { throw 'Uninstaller compilation failed.' }
 
-          # Stage ONLY the 6 first-party PE files for Round 1 signing (zero third-party DLLs).
+          # Stage the 6 first-party PE files (zero third-party DLLs).
           Copy-Item 'projects\cnime\target\static-crt\release\ime_tip_windows.dll' (Join-Path $outDir 'MaNongImeTip.dll')
           Copy-Item 'projects\cnime\target\release\ime-host-windows.exe' (Join-Path $outDir 'MaNongImeHost.exe')
           Copy-Item 'projects\cnime\target\static-crt\release\manongime-launcher.exe' (Join-Path $outDir 'MaNongImeLauncher.exe')
           Copy-Item 'projects\cnime\target\release\cnime-settings.exe' (Join-Path $outDir 'MaNongIme.exe')
           Copy-Item 'projects\cnime\target\release\cnime-tipctl.exe' (Join-Path $outDir 'MaNongImeControl.exe')
 
-      - name: Upload unsigned first-party binaries (Round 1)
+      - name: Upload first-party binaries
         id: upload-binaries
         uses: actions/upload-artifact@v7
         with:
-          name: unsigned-binaries
-          path: ${{ runner.temp }}\unsigned-binaries\*
+          name: first-party-binaries
+          path: ${{ runner.temp }}\first-party-binaries\*
           if-no-files-found: error
 
       - name: Upload lexicon inspector tool (for Setup.exe --verify)
@@ -113,55 +100,20 @@ jobs:
           path: projects\cnime\target\static-crt\release\cnime-lexicon.exe
           if-no-files-found: error
 
-  sign-binaries:
-    needs: build-binaries
-    if: needs.build-binaries.outputs.signing_enabled == 'true'
-    runs-on: windows-latest
-    steps:
-      - name: Submit Round 1 first-party binaries to SignPath
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ env.SIGNPATH_POLICY_SLUG }}
-          artifact-configuration-slug: binaries
-          github-artifact-name: unsigned-binaries
-          wait-for-completion: true
-          output-artifact-directory: ${{ runner.temp }}\signed-binaries
-
-      - name: Upload signed first-party binaries
-        uses: actions/upload-artifact@v7
-        with:
-          name: signed-binaries
-          path: ${{ runner.temp }}\signed-binaries\*
-          if-no-files-found: error
-
   pack-installer:
-    needs: [build-binaries, sign-binaries]
-    if: always() && needs.build-binaries.result == 'success' && (needs.sign-binaries.result == 'success' || needs.sign-binaries.result == 'skipped')
+    needs: build-binaries
     runs-on: windows-latest
     defaults:
       run:
         shell: pwsh
-    outputs:
-      installer_name: ${{ steps.pack.outputs.installer_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Download signed first-party binaries
-        if: needs.build-binaries.outputs.signing_enabled == 'true'
+      - name: Download first-party binaries
         uses: actions/download-artifact@v7
         with:
-          name: signed-binaries
-          path: ${{ runner.temp }}\binaries
-
-      - name: Download unsigned first-party binaries (pre-SignPath build)
-        if: needs.build-binaries.outputs.signing_enabled != 'true'
-        uses: actions/download-artifact@v7
-        with:
-          name: unsigned-binaries
+          name: first-party-binaries
           path: ${{ runner.temp }}\binaries
 
       - name: Download lexicon inspector tool
@@ -183,14 +135,12 @@ jobs:
       - name: Assemble validated install set and build Setup.exe
         id: pack
         run: |
-          $requireSigned = '${{ needs.build-binaries.outputs.signing_enabled }}' -eq 'true'
           $assembleArgs = @{
             BinariesDirectory = (Join-Path $env:RUNNER_TEMP 'binaries')
             DataDirectory = '${{ steps.assets.outputs.data_dir }}'
             OnnxRuntimeRoot = '${{ steps.assets.outputs.onnx_root }}'
             OutputRoot = (Join-Path $env:RUNNER_TEMP 'install-sets')
           }
-          if ($requireSigned) { $assembleArgs.RequireSignedBinaries = $true }
           $installSet = & .\projects\cnime\scripts\assemble-release-install-set.ps1 @assembleArgs | ConvertFrom-Json
 
           $buildOut = Join-Path $env:RUNNER_TEMP 'installer-build'
@@ -204,96 +154,44 @@ jobs:
           $built = Get-Content -LiteralPath (Join-Path $buildOut 'build-result.json') -Raw | ConvertFrom-Json
 
           $installerFile = Get-Item -LiteralPath $built.installer
-          $stageDir = Join-Path $env:RUNNER_TEMP 'unsigned-installer'
-          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
-          # Stable name matches .signpath/artifact-configuration-installer.xml.
-          Copy-Item -LiteralPath $installerFile.FullName -Destination (Join-Path $stageDir 'MaNongIme-Setup.exe')
-          "installer_name=$($installerFile.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $outDir = Join-Path $env:RUNNER_TEMP 'release-out'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          $finalPath = Join-Path $outDir $installerFile.Name
+          Copy-Item -LiteralPath $installerFile.FullName -Destination $finalPath
 
-      - name: Upload unsigned installer (Round 2)
+          $hash = (Get-FileHash -LiteralPath $finalPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($installerFile.Name)" | Set-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Encoding ascii
+
+      - name: Upload Windows installer and checksums
         uses: actions/upload-artifact@v7
         with:
-          name: unsigned-installer
-          path: ${{ runner.temp }}\unsigned-installer\MaNongIme-Setup.exe
-          if-no-files-found: error
-
-  sign-installer:
-    needs: [build-binaries, pack-installer]
-    if: needs.build-binaries.outputs.signing_enabled == 'true'
-    runs-on: windows-latest
-    steps:
-      - name: Submit Round 2 Setup.exe to SignPath
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ env.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ env.SIGNPATH_POLICY_SLUG }}
-          artifact-configuration-slug: installer
-          github-artifact-name: unsigned-installer
-          wait-for-completion: true
-          output-artifact-directory: ${{ runner.temp }}\signed-installer
-
-      - name: Upload signed installer
-        uses: actions/upload-artifact@v7
-        with:
-          name: signed-installer
-          path: ${{ runner.temp }}\signed-installer\MaNongIme-Setup.exe
+          name: windows-installer
+          path: ${{ runner.temp }}\release-out\*
           if-no-files-found: error
 
   publish-release:
-    needs: [build-binaries, pack-installer, sign-installer]
-    if: always() && needs.pack-installer.result == 'success' && (needs.sign-installer.result == 'success' || needs.sign-installer.result == 'skipped')
+    needs: [build-binaries, pack-installer]
+    if: github.ref_type == 'tag'
     runs-on: windows-latest
     defaults:
       run:
         shell: pwsh
     steps:
-      - name: Download signed installer
-        if: needs.build-binaries.outputs.signing_enabled == 'true'
+      - name: Download release installer and checksums
         uses: actions/download-artifact@v7
         with:
-          name: signed-installer
-          path: ${{ runner.temp }}\release-in
-
-      - name: Download unsigned installer (pre-SignPath build)
-        if: needs.build-binaries.outputs.signing_enabled != 'true'
-        uses: actions/download-artifact@v7
-        with:
-          name: unsigned-installer
-          path: ${{ runner.temp }}\release-in
-
-      - name: Verify final signature and generate SHA256SUMS.txt
-        run: |
-          $outDir = Join-Path $env:RUNNER_TEMP 'release-out'
-          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-          $finalName = '${{ needs.pack-installer.outputs.installer_name }}'
-          $finalPath = Join-Path $outDir $finalName
-          Copy-Item (Join-Path $env:RUNNER_TEMP 'release-in\MaNongIme-Setup.exe') $finalPath
-
-          if ('${{ needs.build-binaries.outputs.signing_enabled }}' -eq 'true') {
-            $sig = Get-AuthenticodeSignature -LiteralPath $finalPath
-            if ($sig.Status -ne 'Valid') {
-              throw "Final installer Authenticode signature is invalid: $($sig.Status)"
-            }
-          }
-
-          $hash = (Get-FileHash -LiteralPath $finalPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $finalName" | Set-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Encoding ascii
+          name: windows-installer
+          path: ${{ runner.temp }}\release-out
 
       - name: Publish GitHub Release
-        if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-binaries.outputs.release_tag }}
           prerelease: ${{ inputs.prerelease == true }}
           generate_release_notes: true
           body: |
-            Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
             - **Website**: https://ime.socie.link
             - **Privacy**: [PRIVACY.md](https://github.com/haloka/manongime/blob/main/PRIVACY.md) (100% offline, zero telemetry)
-            - **Code Signing Policy**: [CODE_SIGNING_POLICY.md](https://github.com/haloka/manongime/blob/main/CODE_SIGNING_POLICY.md)
           files: |
             ${{ runner.temp }}\release-out\*.exe
             ${{ runner.temp }}\release-out\SHA256SUMS.txt

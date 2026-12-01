@@ -11,7 +11,6 @@ A **100% offline, privacy-first Chinese Pinyin Input Method Editor (IME)** for W
 - **Website**: <https://ime.socie.link>
 - **License**: [GNU General Public License v3.0](LICENSE)
 - **Privacy**: [PRIVACY.md](PRIVACY.md) — zero network requests, zero telemetry, local DPAPI-encrypted user learning
-- **Code Signing**: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md)
 - **Third-Party Notices**: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
 
 ---
@@ -43,7 +42,3 @@ cargo test -p ime-preferences-windows -p ime-ipc-protocol -p ime-host-windows -p
 # 2. Fetch SHA-256-verified data bundle & Microsoft ONNX Runtime
 pwsh -File .\scripts\fetch-build-assets.ps1
 ```
-
-## Code Signing / 代码签名致谢
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).

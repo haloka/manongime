@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 mod format;
+mod format_v5;
 mod storage;
 
 use std::cmp::Ordering;
@@ -18,8 +19,9 @@ pub use format::{
     COMPACT_FORMAT_VERSION, FORMAT_VERSION, MAX_ENTRIES, MAX_FILE_BYTES, MAX_KEY_BYTES, MAX_KEYS,
     MAX_TERM_BYTES,
 };
+pub use format_v5::COMPACT_V5_FORMAT_VERSION;
 
-use format::{EntryRecord, KeyRecord, Metadata};
+use format::{KeyRecord, Metadata};
 use storage::Storage;
 
 pub const MAX_TOP_K: usize = 64;
@@ -416,11 +418,24 @@ pub struct LexiconStatistics {
     pub pinyin_syllable_counts: BTreeMap<usize, usize>,
 }
 
+struct HitEntry<'a> {
+    term: &'a str,
+    weight: f32,
+    trusted_for_correction: bool,
+}
+
+enum KeyHit<'a> {
+    V4(KeyRecord),
+    V5Slice(&'a [format_v5::DecodedEntry]),
+    V5Owned(Vec<format_v5::DecodedEntry>),
+}
+
 pub struct Lexicon {
     storage: Storage,
     metadata: Metadata,
     pinyin: PinyinTable,
     key_lookup: KeyLookupIndex,
+    v5: Option<format_v5::V5Index>,
     word_transition_model: Option<Arc<dyn WordTransitionModel>>,
     /// See [`Lexicon::set_standalone_extension`].
     standalone_extension: Option<Arc<StandaloneExtension>>,
@@ -442,6 +457,13 @@ struct KeyLookupIndex {
 }
 
 impl KeyLookupIndex {
+    const fn empty() -> Self {
+        Self {
+            slots: Vec::new(),
+            mask: 0,
+        }
+    }
+
     fn build(storage: &Storage, metadata: &Metadata) -> io::Result<Self> {
         let capacity = metadata
             .key_count
@@ -2036,13 +2058,14 @@ impl IncrementalDecoder {
             .zip(&seed.candidate_ids)
             .zip(&seed.terms)
         {
-            let Some(record) = lexicon.find_key(reading)? else {
+            let Some(hit) = lexicon.find_key_hit(reading, MAX_PAIRWISE_ALTERNATES_PER_EDGE)?
+            else {
                 return Ok(Vec::new());
             };
-            let scan = record.entry_count.min(MAX_PAIRWISE_ALTERNATES_PER_EDGE);
-            let mut choices = Vec::with_capacity(scan);
-            for entry_index in record.first_entry..record.first_entry + scan {
-                let (candidate, role) = lexicon.candidate_at_with_role(entry_index, reading)?;
+            let entries = lexicon.hit_entries(&hit, MAX_PAIRWISE_ALTERNATES_PER_EDGE)?;
+            let mut choices = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let (candidate, role) = lexicon.hit_candidate(&entry, reading);
                 choices.push(RecallEdgeChoice { candidate, role });
             }
             let Some(base_index) = choices.iter().position(|choice| {
@@ -2228,6 +2251,35 @@ impl Lexicon {
     }
 
     fn from_storage(storage: Storage) -> io::Result<Self> {
+        if storage.bytes().starts_with(b"CNIMELX5") {
+            let v5 = format_v5::V5Index::parse_and_validate(storage.bytes())?;
+            let metadata = Metadata {
+                format_version: COMPACT_V5_FORMAT_VERSION,
+                file_bytes: v5.metadata.file_bytes,
+                entry_count: v5.metadata.entry_count,
+                key_count: v5.metadata.key_count,
+                syllable_count: v5.metadata.syllable_count,
+                max_key_syllables: v5.metadata.max_key_syllables,
+                key_table_offset: 0,
+                entry_table_offset: 0,
+                blob_offset: 0,
+            };
+            let pinyin = PinyinTable::new_full_pinyin(v5.syllables.clone())
+                .map_err(|error| invalid(format!("invalid syllable table: {error}")))?;
+            return Ok(Self {
+                storage,
+                metadata,
+                pinyin,
+                key_lookup: KeyLookupIndex::empty(),
+                v5: Some(v5),
+                word_transition_model: None,
+                standalone_extension: None,
+                #[cfg(feature = "calibration")]
+                multi_syllable_reward: MULTI_SYLLABLE_REWARD,
+                #[cfg(feature = "calibration")]
+                recall_only_long_term_penalty: 0.0,
+            });
+        }
         let validation = format::validate(storage.bytes())?;
         let pinyin = PinyinTable::new_full_pinyin(validation.syllables)
             .map_err(|error| invalid(format!("invalid syllable table: {error}")))?;
@@ -2237,6 +2289,7 @@ impl Lexicon {
             metadata: validation.metadata,
             pinyin,
             key_lookup,
+            v5: None,
             word_transition_model: None,
             standalone_extension: None,
             #[cfg(feature = "calibration")]
@@ -2276,20 +2329,17 @@ impl Lexicon {
             .map(Arc::new);
     }
 
-    /// The entries of the one-syllable key `record` that `extension` adds, best first.
-    fn standalone_extension_entries(
-        &self,
+    /// The entries of the one-syllable key `reading` that `extension` adds, best first.
+    fn standalone_extension_entries_for_key<'h>(
+        &'h self,
         extension: &StandaloneExtension,
-        record: KeyRecord,
-    ) -> io::Result<Vec<StandaloneEntry<'_>>> {
-        let scanned = record.entry_count.min(STANDALONE_EDGE_SCAN);
-        let bytes = self.storage.bytes();
-        let mut added = Vec::<StandaloneEntry<'_>>::new();
-        for entry_index in record.first_entry + extension.reach.min(scanned)
-            ..record.first_entry + scanned
-        {
-            let entry = format::entry_record(bytes, &self.metadata, entry_index)?;
-            let term = format::entry_term(bytes, &self.metadata, entry)?;
+        hit: &'h KeyHit<'h>,
+    ) -> io::Result<Vec<StandaloneEntry<'h>>> {
+        let all = self.hit_entries(hit, STANDALONE_EDGE_SCAN)?;
+        let scanned = all.len();
+        let mut added = Vec::<StandaloneEntry<'h>>::new();
+        for entry in all.iter().skip(extension.reach.min(scanned)) {
+            let term = entry.term;
             let mut characters = term.chars();
             let (Some(character), None) = (characters.next(), characters.next()) else {
                 continue;
@@ -2313,10 +2363,8 @@ impl Lexicon {
             return Ok(added);
         }
         // A character with an entry within reach is an edge already.
-        for entry_index in record.first_entry..record.first_entry + extension.reach.min(scanned) {
-            let entry = format::entry_record(bytes, &self.metadata, entry_index)?;
-            let term = format::entry_term(bytes, &self.metadata, entry)?;
-            added.retain(|seen| seen.term != term);
+        for entry in all.iter().take(extension.reach.min(scanned)) {
+            added.retain(|seen| seen.term != entry.term);
         }
         // Stable: equal changed weights keep the stored order.
         added.sort_by(|left, right| right.changed_weight_ln.total_cmp(&left.changed_weight_ln));
@@ -2338,11 +2386,11 @@ impl Lexicon {
         let Some(standalone) = extension.characters.get(&character) else {
             return Ok(0.0);
         };
-        let Some(record) = self.find_key(reading)? else {
+        let Some(hit) = self.find_key_hit(reading, STANDALONE_EDGE_SCAN)? else {
             return Ok(0.0);
         };
         let added = self
-            .standalone_extension_entries(extension, record)?
+            .standalone_extension_entries_for_key(extension, &hit)?
             .iter()
             .any(|entry| entry.term == term);
         Ok(if added { standalone.change } else { 0.0 })
@@ -2443,13 +2491,12 @@ impl Lexicon {
     /// The largest weight of `term` among the dictionary entries of `reading`, or `None` when the
     /// term is not an entry of that reading.
     pub fn term_weight(&self, term: &str, reading: &str) -> io::Result<Option<f32>> {
-        let Some(record) = self.find_key(reading)? else {
+        let Some(hit) = self.find_key_hit(reading, usize::MAX)? else {
             return Ok(None);
         };
         let mut weight = None::<f32>;
-        for entry_index in record.first_entry..record.first_entry + record.entry_count {
-            let entry = format::entry_record(self.storage.bytes(), &self.metadata, entry_index)?;
-            if format::entry_term(self.storage.bytes(), &self.metadata, entry)? == term {
+        for entry in self.hit_entries(&hit, usize::MAX)? {
+            if entry.term == term {
                 weight = Some(weight.map_or(entry.weight, |old: f32| old.max(entry.weight)));
             }
         }
@@ -2569,19 +2616,20 @@ impl Lexicon {
                     }
                     key.push_str(syllable);
                 }
-                let Some(record) = self.find_key(&key)? else {
+                let hit_limit = if extension.is_some() && end - start == 1 {
+                    STANDALONE_EDGE_SCAN
+                } else {
+                    options.edge_limit
+                };
+                let Some(hit) = self.find_key_hit(&key, hit_limit)? else {
                     continue;
                 };
-                let mut edges = Vec::new();
-                for entry_index in record.first_entry
-                    ..record.first_entry + record.entry_count.min(options.edge_limit)
-                {
-                    let entry =
-                        format::entry_record(self.storage.bytes(), &self.metadata, entry_index)?;
-                    let term = format::entry_term(self.storage.bytes(), &self.metadata, entry)?;
+                let entries = self.hit_entries(&hit, options.edge_limit)?;
+                let mut edges = Vec::with_capacity(entries.len());
+                for entry in entries {
                     edges.push(GuidedEdge {
-                        id: stable_candidate_id(term, &key),
-                        term: Arc::from(term),
+                        id: stable_candidate_id(entry.term, &key),
+                        term: Arc::from(entry.term),
                         score: entry.weight.max(0.0001).ln()
                             + reward * (end - start).saturating_sub(1) as f32
                             - WORD_COST,
@@ -2590,7 +2638,7 @@ impl Lexicon {
                 }
                 let mut added = Vec::new();
                 if let Some(extension) = extension.filter(|_| end - start == 1) {
-                    for entry in self.standalone_extension_entries(extension, record)? {
+                    for entry in self.standalone_extension_entries_for_key(extension, &hit)? {
                         added.push(GuidedEdge {
                             id: stable_candidate_id(entry.term, &key),
                             term: Arc::from(entry.term),
@@ -2815,7 +2863,11 @@ impl Lexicon {
 
     #[must_use]
     pub const fn key_lookup_bytes(&self) -> usize {
-        self.key_lookup.bytes()
+        if let Some(v5) = &self.v5 {
+            v5.lookup_bytes()
+        } else {
+            self.key_lookup.bytes()
+        }
     }
 
     pub fn segment(&self, input: &str, max_paths: usize) -> io::Result<Vec<Vec<String>>> {
@@ -2864,13 +2916,14 @@ impl Lexicon {
         let key = normalize_reading(input)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
             .join(" ");
-        let Some(record) = self.find_key(&key)? else {
+        let Some(hit) = self.find_key_hit(&key, top_k)? else {
             return Ok(Vec::new());
         };
-        let scan = record.entry_count.min(top_k);
-        (record.first_entry..record.first_entry + scan)
-            .map(|entry_index| self.candidate_at(entry_index, &key))
-            .collect()
+        let entries = self.hit_entries(&hit, top_k)?;
+        Ok(entries
+            .iter()
+            .map(|entry| self.hit_candidate(entry, &key).0)
+            .collect())
     }
 
     /// Returns abbreviation edges with their original complete reading restored.
@@ -2962,13 +3015,13 @@ impl Lexicon {
         let mut alternatives = Vec::<PrefixCandidate>::new();
         for syllable_count in (2..=maximum).rev() {
             let key = syllables[..syllable_count].join(" ");
-            let Some(record) = self.find_key(&key)? else {
+            let Some(hit) = self.find_key_hit(&key, MAX_TOP_K)? else {
                 continue;
             };
-            let scan = record.entry_count.min(MAX_TOP_K);
+            let entries = self.hit_entries(&hit, MAX_TOP_K)?;
             let mut candidates = Vec::<Candidate>::new();
-            for entry_index in record.first_entry..record.first_entry + scan {
-                let candidate = self.candidate_at(entry_index, &key)?;
+            for entry in entries {
+                let candidate = self.hit_candidate(&entry, &key).0;
                 if candidate.term.chars().count() == syllable_count {
                     candidates.push(candidate);
                 }
@@ -3048,12 +3101,11 @@ impl Lexicon {
 
         let mut result = Vec::<PrefixCandidate>::new();
         for reading in readings {
-            let Some(record) = self.find_key(&reading)? else {
+            let Some(hit) = self.find_key_hit(&reading, MAX_TOP_K)? else {
                 continue;
             };
-            let scan = record.entry_count.min(MAX_TOP_K);
-            for entry_index in record.first_entry..record.first_entry + scan {
-                let candidate = self.candidate_at(entry_index, &reading)?;
+            for entry in self.hit_entries(&hit, MAX_TOP_K)? {
+                let candidate = self.hit_candidate(&entry, &reading).0;
                 if candidate.term.chars().count() != 1
                     || result.iter().any(|current| {
                         current.candidate.stable_id == candidate.stable_id
@@ -3104,19 +3156,11 @@ impl Lexicon {
             for start in minimum_start..end.saturating_sub(1) {
                 let span = end - start;
                 let key = syllables[start..end].join(" ");
-                let Some(record) = self.find_key(&key)? else {
+                let Some(hit) = self.find_key_hit(&key, MAX_EDGE_CANDIDATES)? else {
                     continue;
                 };
-                let scan = record.entry_count.min(MAX_EDGE_CANDIDATES);
-                let matched = (record.first_entry..record.first_entry + scan).any(|entry_index| {
-                    self.candidate_at_with_role(entry_index, &key).is_ok_and(
-                        |(candidate, _role)| {
-                            candidate
-                                .term
-                                .chars()
-                                .eq(characters[start..end].iter().copied())
-                        },
-                    )
+                let matched = self.hit_entries(&hit, MAX_EDGE_CANDIDATES)?.iter().any(|entry| {
+                    entry.term.chars().eq(characters[start..end].iter().copied())
                 });
                 if matched {
                     best[end] = best[end].max(best[start] + span);
@@ -3132,19 +3176,17 @@ impl Lexicon {
     fn query_paths(&self, paths: &[Vec<String>], top_k: usize) -> io::Result<Vec<Candidate>> {
         let mut candidates = Vec::<Candidate>::new();
         let single_path = paths.len() == 1;
+        let limit = if single_path { top_k } else { MAX_TOP_K };
         for path in paths {
             let key = path.join(" ");
-            let Some(record) = self.find_key(&key)? else {
+            let Some(hit) = self.find_key_hit(&key, limit)? else {
                 continue;
             };
             // A single reading has no cross-segmentation duplicates, so its already sorted entry
             // prefix can stop at Top-K. Ambiguous readings still scan their bounded per-key
             // prefixes before merging so duplicate terms cannot leave the final pool underfilled.
-            let scan = record
-                .entry_count
-                .min(if single_path { top_k } else { MAX_TOP_K });
-            for entry_index in record.first_entry..record.first_entry + scan {
-                let candidate = self.candidate_at(entry_index, &key)?;
+            for entry in self.hit_entries(&hit, limit)? {
+                let candidate = self.hit_candidate(&entry, &key).0;
                 if let Some(current) = candidates
                     .iter_mut()
                     .find(|current| current.term == candidate.term)
@@ -3302,17 +3344,14 @@ impl Lexicon {
 
     pub fn pronunciations_checked(&self, term: &str) -> io::Result<Vec<Candidate>> {
         let mut result = Vec::new();
-        for key_index in 0..self.metadata.key_count {
-            let key_record = self.key_record(key_index)?;
-            let key = self.key_text(key_record)?;
-            let end = key_record.first_entry + key_record.entry_count;
-            for entry_index in key_record.first_entry..end {
-                let candidate = self.candidate_at(entry_index, key)?;
-                if candidate.term == term {
-                    result.push(candidate);
+        self.for_each_key_and_entries(&mut |key, entries| {
+            for entry in entries {
+                if entry.term == term {
+                    result.push(self.hit_candidate(entry, key).0);
                 }
             }
-        }
+            Ok(true)
+        })?;
         result.sort_by(compare_candidate);
         Ok(result)
     }
@@ -3325,18 +3364,16 @@ impl Lexicon {
     /// lexicon scan per token.
     pub fn pronunciation_index(&self) -> io::Result<BTreeMap<String, Vec<Candidate>>> {
         let mut result = BTreeMap::<String, Vec<Candidate>>::new();
-        for key_index in 0..self.metadata.key_count {
-            let key_record = self.key_record(key_index)?;
-            let key = self.key_text(key_record)?;
-            let end = key_record.first_entry + key_record.entry_count;
-            for entry_index in key_record.first_entry..end {
-                let candidate = self.candidate_at(entry_index, key)?;
+        self.for_each_key_and_entries(&mut |key, entries| {
+            for entry in entries {
+                let candidate = self.hit_candidate(entry, key).0;
                 result
                     .entry(candidate.term.clone())
                     .or_default()
                     .push(candidate);
             }
-        }
+            Ok(true)
+        })?;
         for values in result.values_mut() {
             values.sort_by(compare_candidate);
         }
@@ -3348,20 +3385,16 @@ impl Lexicon {
     pub fn statistics(&self) -> io::Result<LexiconStatistics> {
         let mut term_character_counts = BTreeMap::<usize, usize>::new();
         let mut pinyin_syllable_counts = BTreeMap::<usize, usize>::new();
-        for key_index in 0..self.metadata.key_count {
-            let key_record = self.key_record(key_index)?;
-            *pinyin_syllable_counts
-                .entry(key_record.syllable_count)
-                .or_default() += key_record.entry_count;
-            let key = self.key_text(key_record)?;
-            let end = key_record.first_entry + key_record.entry_count;
-            for entry_index in key_record.first_entry..end {
-                let candidate = self.candidate_at(entry_index, key)?;
+        self.for_each_key_and_entries(&mut |key, entries| {
+            let syl_cnt = key.split_ascii_whitespace().count();
+            *pinyin_syllable_counts.entry(syl_cnt).or_default() += entries.len();
+            for entry in entries {
                 *term_character_counts
-                    .entry(candidate.term.chars().count())
+                    .entry(entry.term.chars().count())
                     .or_default() += 1;
             }
-        }
+            Ok(true)
+        })?;
         Ok(LexiconStatistics {
             entries: self.metadata.entry_count,
             keys: self.metadata.key_count,
@@ -3402,12 +3435,10 @@ impl Lexicon {
         }
 
         let mut groups = BTreeMap::<String, Vec<SourceEntry>>::new();
-        for key_index in 0..self.metadata.key_count {
-            let record = self.key_record(key_index)?;
-            let key = self.key_text(record)?;
+        self.for_each_key_and_entries(&mut |key, entries| {
             let syllables = key.split_ascii_whitespace().collect::<Vec<_>>();
             if syllables.is_empty() || syllables.len() > max_word_syllables {
-                continue;
+                return Ok(true);
             }
             let abbreviation = syllables
                 .iter()
@@ -3416,23 +3447,22 @@ impl Lexicon {
                 .collect::<Vec<_>>()
                 .join(" ");
             if abbreviation.split_ascii_whitespace().count() != syllables.len() {
-                continue;
+                return Ok(true);
             }
             let values = groups.entry(abbreviation.clone()).or_default();
-            for entry_index in record.first_entry..record.first_entry + record.entry_count {
-                let (candidate, role) = self.candidate_at_with_role(entry_index, key)?;
-                if !role.is_trusted() {
+            for entry in entries {
+                if !entry.trusted_for_correction {
                     continue;
                 }
-                if candidate.term.chars().count() != syllables.len()
-                    || candidate.weight < minimum_weight
+                if entry.term.chars().count() != syllables.len()
+                    || entry.weight < minimum_weight
                 {
                     continue;
                 }
                 let incoming = SourceEntry {
-                    term: format!("{}{ABBREVIATION_METADATA_SEPARATOR}{key}", candidate.term),
+                    term: format!("{}{ABBREVIATION_METADATA_SEPARATOR}{key}", entry.term),
                     pinyin: abbreviation.clone(),
-                    weight: candidate.weight,
+                    weight: entry.weight,
                 };
                 if let Some(current) = values.iter_mut().find(|value| value.term == incoming.term) {
                     current.weight = current.weight.max(incoming.weight);
@@ -3442,7 +3472,8 @@ impl Lexicon {
                 values.sort_by(compare_source_entry);
                 values.truncate(top_per_key);
             }
-        }
+            Ok(true)
+        })?;
         Ok(groups.into_values().flatten().collect())
     }
 
@@ -3456,16 +3487,17 @@ impl Lexicon {
         if wanted.is_empty() {
             return Ok(found);
         }
-        for index in 0..self.metadata.entry_count {
-            let record = format::entry_record(self.storage.bytes(), &self.metadata, index)?;
-            let term = format::entry_term(self.storage.bytes(), &self.metadata, record)?;
-            if wanted.contains(term) {
-                found.insert(term.to_owned());
-                if found.len() == wanted.len() {
-                    break;
+        self.for_each_key_and_entries(&mut |_key, entries| {
+            for entry in entries {
+                if wanted.contains(entry.term) {
+                    found.insert(entry.term.to_owned());
+                    if found.len() == wanted.len() {
+                        return Ok(false);
+                    }
                 }
             }
-        }
+            Ok(true)
+        })?;
         Ok(found)
     }
 
@@ -3639,15 +3671,13 @@ impl Lexicon {
                     }
                     key.push_str(syllable);
                 }
-                let Some(record) = self.find_key(&key)? else {
+                let Some(hit) = self.find_key_hit(&key, edge_candidate_limit)? else {
                     continue;
                 };
-                let scan = record.entry_count.min(edge_candidate_limit);
-                let mut edges = Vec::with_capacity(scan);
-                for entry_index in record.first_entry..record.first_entry + scan {
-                    let record =
-                        format::entry_record(self.storage.bytes(), &self.metadata, entry_index)?;
-                    let text = format::entry_term(self.storage.bytes(), &self.metadata, record)?;
+                let entries = self.hit_entries(&hit, edge_candidate_limit)?;
+                let mut edges = Vec::with_capacity(entries.len());
+                for record in entries {
+                    let text = record.term;
                     let role = if record.trusted_for_correction {
                         LexiconLayerRole::Trusted
                     } else {
@@ -3774,6 +3804,116 @@ impl Lexicon {
         })
     }
 
+    fn find_key_hit(&self, wanted: &str, limit: usize) -> io::Result<Option<KeyHit<'_>>> {
+        if let Some(v5) = &self.v5 {
+            if let Some(slice) = v5.lookup_one_syllable_slice(wanted) {
+                return Ok(Some(KeyHit::V5Slice(slice)));
+            }
+            return v5
+                .lookup_key(self.storage.bytes(), wanted, limit)
+                .map(|opt| opt.map(KeyHit::V5Owned));
+        }
+        self.find_key(wanted).map(|opt| opt.map(KeyHit::V4))
+    }
+
+    fn hit_entries<'h>(&'h self, hit: &'h KeyHit<'_>, limit: usize) -> io::Result<Vec<HitEntry<'h>>> {
+        match hit {
+            KeyHit::V4(record) => {
+                let scan = record.entry_count.min(limit);
+                let bytes = self.storage.bytes();
+                let mut out = Vec::with_capacity(scan);
+                for index in record.first_entry..record.first_entry + scan {
+                    let rec = format::entry_record(bytes, &self.metadata, index)?;
+                    let term = format::entry_term(bytes, &self.metadata, rec)?;
+                    out.push(HitEntry {
+                        term,
+                        weight: rec.weight,
+                        trusted_for_correction: rec.trusted_for_correction,
+                    });
+                }
+                Ok(out)
+            }
+            KeyHit::V5Slice(slice) => Ok(slice
+                .iter()
+                .take(limit)
+                .map(|e| HitEntry {
+                    term: e.term.as_str(),
+                    weight: e.weight,
+                    trusted_for_correction: e.trusted_for_correction,
+                })
+                .collect()),
+            KeyHit::V5Owned(vec) => Ok(vec
+                .iter()
+                .take(limit)
+                .map(|e| HitEntry {
+                    term: e.term.as_str(),
+                    weight: e.weight,
+                    trusted_for_correction: e.trusted_for_correction,
+                })
+                .collect()),
+        }
+    }
+
+    fn hit_candidate(&self, record: &HitEntry<'_>, key: &str) -> (Candidate, LexiconLayerRole) {
+        let source_role = if record.trusted_for_correction {
+            LexiconLayerRole::Trusted
+        } else {
+            LexiconLayerRole::RecallOnly
+        };
+        (
+            Candidate {
+                stable_id: stable_candidate_id(record.term, key),
+                term: record.term.to_owned(),
+                pinyin: key.to_owned(),
+                weight: record.weight,
+                score_kind: CandidateScoreKind::LexiconFrequency,
+                source_role,
+                lexical_coverage: whole_lexical_coverage(key),
+                terms: vec![record.term.to_owned()],
+                term_pinyin: vec![key.to_owned()],
+            },
+            source_role,
+        )
+    }
+
+    fn for_each_key_and_entries(
+        &self,
+        f: &mut dyn FnMut(&str, &[HitEntry<'_>]) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        if let Some(v5) = &self.v5 {
+            return v5.for_each_key(self.storage.bytes(), &mut |key, slice| {
+                let views: Vec<HitEntry<'_>> = slice
+                    .iter()
+                    .map(|e| HitEntry {
+                        term: e.term.as_str(),
+                        weight: e.weight,
+                        trusted_for_correction: e.trusted_for_correction,
+                    })
+                    .collect();
+                f(key, &views)
+            });
+        }
+        let bytes = self.storage.bytes();
+        for key_index in 0..self.metadata.key_count {
+            let krec = self.key_record(key_index)?;
+            let key = self.key_text(krec)?;
+            let mut views = Vec::with_capacity(krec.entry_count);
+            for index in krec.first_entry..krec.first_entry + krec.entry_count {
+                let erec = format::entry_record(bytes, &self.metadata, index)?;
+                let term = format::entry_term(bytes, &self.metadata, erec)?;
+                views.push(HitEntry {
+                    term,
+                    weight: erec.weight,
+                    trusted_for_correction: erec.trusted_for_correction,
+                });
+            }
+            if !f(key, &views)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn find_key(&self, wanted: &str) -> io::Result<Option<KeyRecord>> {
         for index in self.key_lookup.candidate_indices(wanted) {
             let record = self.key_record(index)?;
@@ -3792,9 +3932,27 @@ impl Lexicon {
         format::key_text(self.storage.bytes(), &self.metadata, record)
     }
 
-    fn candidate_at(&self, index: usize, key: &str) -> io::Result<Candidate> {
-        self.candidate_at_with_role(index, key)
-            .map(|(candidate, _)| candidate)
+    pub fn export_tsv(&self, out_path: &Path) -> io::Result<usize> {
+        use std::io::Write;
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(out_path)?);
+        let mut count = 0_usize;
+        self.for_each_key_and_entries(&mut |key, entries| {
+            for entry in entries {
+                let role = if entry.trusted_for_correction {
+                    "trusted"
+                } else {
+                    "recall_only"
+                };
+                writeln!(writer, "{key}\t{}\t{}\t{role}", entry.term, entry.weight)?;
+                count += 1;
+            }
+            Ok(true)
+        })?;
+        writer.flush()?;
+        Ok(count)
     }
 
     /// Preserve a dictionary-supported relation across one attributive modifier.
@@ -3825,16 +3983,17 @@ impl Lexicon {
             return Ok(None);
         }
         let key = format!("{} {}", state.term_pinyin[head], state.term_pinyin[tail]);
-        let Some(pair_record) = self.find_key(&key)? else {
+        let Some(pair_hit) = self.find_key_hit(&key, 8)? else {
             return Ok(None);
         };
-        let Some(head_record) = self.find_key(&state.term_pinyin[head])? else {
+        let Some(head_hit) = self.find_key_hit(&state.term_pinyin[head], 16)? else {
             return Ok(None);
         };
-        let heads = (head_record.first_entry
-            ..head_record.first_entry + head_record.entry_count.min(16))
-            .map(|index| self.candidate_at_with_role(index, &state.term_pinyin[head]))
-            .collect::<io::Result<Vec<_>>>()?;
+        let heads = self
+            .hit_entries(&head_hit, 16)?
+            .into_iter()
+            .map(|entry| self.hit_candidate(&entry, &state.term_pinyin[head]))
+            .collect::<Vec<_>>();
         let Some((old, old_role)) = heads
             .iter()
             .find(|(entry, _)| entry.term == state.terms[head].as_ref())
@@ -3844,10 +4003,8 @@ impl Lexicon {
         if !old_role.is_trusted() {
             return Ok(None);
         }
-        for index in
-            pair_record.first_entry..pair_record.first_entry + pair_record.entry_count.min(8)
-        {
-            let (pair, role) = self.candidate_at_with_role(index, &key)?;
+        for pair_entry in self.hit_entries(&pair_hit, 8)? {
+            let (pair, role) = self.hit_candidate(&pair_entry, &key);
             if !role.is_trusted()
                 || pair.term.chars().count() != head_syllables + tail_syllables
                 || !pair.term.ends_with(state.terms[tail].as_ref())
@@ -3882,34 +4039,6 @@ impl Lexicon {
         Ok(None)
     }
 
-    fn candidate_at_with_role(
-        &self,
-        index: usize,
-        key: &str,
-    ) -> io::Result<(Candidate, LexiconLayerRole)> {
-        let record: EntryRecord =
-            format::entry_record(self.storage.bytes(), &self.metadata, index)?;
-        let term = format::entry_term(self.storage.bytes(), &self.metadata, record)?;
-        let source_role = if record.trusted_for_correction {
-            LexiconLayerRole::Trusted
-        } else {
-            LexiconLayerRole::RecallOnly
-        };
-        Ok((
-            Candidate {
-                stable_id: stable_candidate_id(term, key),
-                term: term.to_owned(),
-                pinyin: key.to_owned(),
-                weight: record.weight,
-                score_kind: CandidateScoreKind::LexiconFrequency,
-                source_role,
-                lexical_coverage: whole_lexical_coverage(key),
-                terms: vec![term.to_owned()],
-                term_pinyin: vec![key.to_owned()],
-            },
-            source_role,
-        ))
-    }
 }
 
 fn common_syllable_prefix(left: &[String], right: &[String]) -> usize {
@@ -3963,37 +4092,34 @@ fn repeated_progressive_recall(
         if path.len() != 4 || path[0] != path[2] || path[1] != "zhe" || path[3] != "zhe" {
             continue;
         }
-        let Some(head_record) = lexicon.find_key(&path[0])? else {
+        let Some(head_hit) =
+            lexicon.find_key_hit(&path[0], MAX_REPEATED_PROGRESSIVE_HEAD_CANDIDATES)?
+        else {
             continue;
         };
-        let Some(particle_record) = lexicon.find_key("zhe")? else {
+        let Some(particle_hit) = lexicon.find_key_hit("zhe", MAX_TOP_K)? else {
             continue;
         };
-        let particle = (particle_record.first_entry
-            ..particle_record.first_entry + particle_record.entry_count.min(MAX_TOP_K))
-            .filter_map(|entry_index| lexicon.candidate_at_with_role(entry_index, "zhe").ok())
+        let particle = lexicon
+            .hit_entries(&particle_hit, MAX_TOP_K)?
+            .into_iter()
+            .map(|e| lexicon.hit_candidate(&e, "zhe"))
             .find(|(candidate, role)| candidate.term == "着" && role.is_trusted());
         let Some((particle, particle_role)) = particle else {
             continue;
         };
         let evidence_key = format!("{} mei {}", path[0], path[0]);
-        let Some(evidence_record) = lexicon.find_key(&evidence_key)? else {
+        let Some(evidence_hit) = lexicon.find_key_hit(&evidence_key, MAX_TOP_K)? else {
             continue;
         };
-        let evidence = (evidence_record.first_entry
-            ..evidence_record.first_entry + evidence_record.entry_count.min(MAX_TOP_K))
-            .filter_map(|entry_index| {
-                lexicon
-                    .candidate_at_with_role(entry_index, &evidence_key)
-                    .ok()
-            })
+        let evidence = lexicon
+            .hit_entries(&evidence_hit, MAX_TOP_K)?
+            .into_iter()
+            .map(|e| lexicon.hit_candidate(&e, &evidence_key))
             .filter(|(_, role)| role.is_trusted())
             .collect::<Vec<_>>();
-        let scan = head_record
-            .entry_count
-            .min(MAX_REPEATED_PROGRESSIVE_HEAD_CANDIDATES);
-        for entry_index in head_record.first_entry..head_record.first_entry + scan {
-            let (head, head_role) = lexicon.candidate_at_with_role(entry_index, &path[0])?;
+        for entry in lexicon.hit_entries(&head_hit, MAX_REPEATED_PROGRESSIVE_HEAD_CANDIDATES)? {
+            let (head, head_role) = lexicon.hit_candidate(&entry, &path[0]);
             if head.term.chars().count() != 1 || !head_role.is_trusted() {
                 continue;
             }
@@ -4449,6 +4575,21 @@ pub fn encode_layered(entries: &[LayeredSourceEntry]) -> io::Result<Vec<u8>> {
 /// Re-encodes a compiled lexicon in the compact version-4 layout; see [`COMPACT_FORMAT_VERSION`].
 pub fn compact(bytes: &[u8]) -> io::Result<Vec<u8>> {
     format::compact(bytes)
+}
+
+/// Encodes entries directly in the homophone-Huffman version-5 layout (`CNIMELX5`).
+pub fn encode_v5(entries: &[SourceEntry]) -> io::Result<Vec<u8>> {
+    format_v5::encode_v5(entries)
+}
+
+/// Encodes layered entries directly in the homophone-Huffman version-5 layout (`CNIMELX5`).
+pub fn encode_layered_v5(entries: &[LayeredSourceEntry]) -> io::Result<Vec<u8>> {
+    format_v5::encode_layered_v5(entries)
+}
+
+/// Re-encodes any v2/v3/v4 lexicon into the homophone-Huffman version-5 layout (`CNIMELX5`).
+pub fn compact_v5(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    format_v5::compact_to_v5(bytes)
 }
 
 fn pinyin_key_hash(key: &str) -> u64 {

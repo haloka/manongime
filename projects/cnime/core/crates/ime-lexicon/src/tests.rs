@@ -1402,6 +1402,56 @@ fn compact_v4_reads_back_the_same_candidates_and_ids() {
 }
 
 #[test]
+fn compact_v5_roundtrips_queries_decoding_roles_and_rejects_corruption() {
+    let layered = ["胜理", "声力"]
+        .into_iter()
+        .zip([
+            (10.0, LexiconLayerRole::RecallOnly),
+            (2.0, LexiconLayerRole::Trusted),
+        ])
+        .map(|(term, (weight, role))| LayeredSourceEntry {
+            entry: SourceEntry {
+                term: term.to_owned(),
+                pinyin: "sheng li".to_owned(),
+                weight,
+            },
+            role,
+        })
+        .collect::<Vec<_>>();
+    for (bytes, inputs) in [
+        (
+            encode(&entries()).unwrap(),
+            &["xianjin", "nihao", "shiyongmoxing", "xian"][..],
+        ),
+        (encode_layered(&layered).unwrap(), &["shengli"][..]),
+    ] {
+        let v5_bytes = compact_v5(&bytes).unwrap();
+        assert!(compact_v5(&v5_bytes).is_err());
+        let full = Lexicon::from_bytes(bytes).unwrap();
+        let v5 = Lexicon::from_bytes(v5_bytes.clone()).unwrap();
+        assert_eq!(v5.format_version(), COMPACT_V5_FORMAT_VERSION);
+        assert_eq!(v5.entry_count(), full.entry_count());
+        assert_eq!(v5.key_count(), full.key_count());
+        for input in inputs {
+            let full_q: Vec<String> = full.query(input, 8).unwrap().into_iter().map(|c| c.term).collect();
+            let v5_q: Vec<String> = v5.query(input, 8).unwrap().into_iter().map(|c| c.term).collect();
+            assert_eq!(v5_q, full_q);
+            let full_d: Vec<String> = full.decode(input, 8, 16).unwrap().into_iter().map(|d| d.text).collect();
+            let v5_d: Vec<String> = v5.decode(input, 8, 16).unwrap().into_iter().map(|d| d.text).collect();
+            assert_eq!(v5_d, full_d);
+            if let Some(first) = full.decode(input, 1, 16).unwrap().into_iter().next() {
+                assert!(v5.term_weight(&first.terms[0], &first.term_pinyin[0]).unwrap().is_some());
+                assert!(v5.path_lexical_score(&first.terms, &first.term_pinyin, 1).unwrap().is_some());
+            }
+        }
+        let mut tampered = v5_bytes;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(Lexicon::from_bytes(tampered).is_err());
+    }
+}
+
+#[test]
 fn decodes_a_whole_sentence_with_bounded_beam() {
     let results = lexicon().decode("shiyongmoxing", 5, 16).unwrap();
     assert_eq!(results[0].text, "使用模型");

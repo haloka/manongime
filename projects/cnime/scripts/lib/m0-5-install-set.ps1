@@ -156,13 +156,13 @@ function Test-CnimeLexiconSourceManifest(
         'cnime-m0-4-lexicon-source-v1',
         'cnime-lex-xl-source-v1'
     )
-    # Version 4 is the same lexicon in narrower records (docs/127).
+    # Version 4/5 store the same lexicon in narrower/Huffman-packed records.
     if ([string]$Manifest.schema -notin $supportedSchemas -or
-        [int]$Manifest.format_version -notin @(2, 3, 4)) {
+        [int]$Manifest.format_version -notin @(2, 3, 4, 5)) {
         return $false
     }
     if ([string]$Manifest.schema -eq 'cnime-lex-xl-source-v1' -and
-        ([int]$Manifest.format_version -notin @(3, 4) -or
+        ([int]$Manifest.format_version -notin @(3, 4, 5) -or
          [string]$Manifest.policy.runtime_layout -ne 'single-compact-mmap' -or
          [bool]$Manifest.policy.raw_source_excerpt_embedded)) {
         return $false

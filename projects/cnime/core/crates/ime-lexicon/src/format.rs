@@ -798,7 +798,7 @@ pub(crate) fn candidate_order(
         .then_with(|| left_term.cmp(right_term))
 }
 
-fn validate_term(term: &str) -> io::Result<()> {
+pub(crate) fn validate_term(term: &str) -> io::Result<()> {
     if term.is_empty()
         || term.len() > MAX_TERM_BYTES
         || term.encode_utf16().count() > MAX_TERM_UTF16
@@ -944,7 +944,7 @@ fn pinyin_invalid(error: impl std::fmt::Display) -> io::Error {
     invalid(format!("invalid pinyin: {error}"))
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 

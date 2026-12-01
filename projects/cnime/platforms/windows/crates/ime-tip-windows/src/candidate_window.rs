@@ -1910,6 +1910,7 @@ mod tests {
 
     #[test]
     fn comparison_column_reserves_five_rows_and_never_hits_baseline_candidates() {
+        let _counter_guard = crate::counter::test_counter_guard();
         let mut skin = CandidateSkin::default();
         skin.show_diagnostics = true;
         for dpi in [96, 144, 192] {
@@ -2051,6 +2052,7 @@ mod tests {
 
     #[test]
     fn reported_buyizhangka_paging_keeps_painted_rows_and_candidate_identity() {
+        let _counter_guard = crate::counter::test_counter_guard();
         let entries = [
             "不一张卡",
             "不一",
@@ -2131,6 +2133,7 @@ mod tests {
 
     #[test]
     fn partial_marker_tracks_raw_input_bytes_across_mixed_ascii_and_fallbacks() {
+        let _counter_guard = crate::counter::test_counter_guard();
         let snapshot = CandidateSnapshot::new(
             ContextId(1),
             ContextEpoch(2),
@@ -2353,6 +2356,23 @@ mod tests {
         let _counter_guard = crate::counter::test_counter_guard();
         let owner = ComObject::new(TextService::new());
         let snapshot = test_snapshot();
+
+        // Warm up one window lifecycle so one-time Win32 GUI/GDI subsystem initialization
+        // on a cold test process does not masquerade as per-window handle drift.
+        let warmup = CandidateWindow::create(
+            &snapshot,
+            "nihao".to_owned(),
+            "nihao".len(),
+            CandidateSkin::default(),
+            owner.clone(),
+            None,
+        )?;
+        assert!(!warmup.is_shown());
+        assert_eq!(crate::counter::counts().candidate_windows, 1);
+        drop(warmup);
+        assert_eq!(crate::counter::counts().candidate_windows, 0);
+        assert_eq!(crate::counter::counts().pointer_captures, 0);
+
         // SAFETY: pseudo process handles are valid for GetGuiResources and need not be closed.
         let process = unsafe { GetCurrentProcess() };
         let gdi_before = unsafe { GetGuiResources(process, GR_GDIOBJECTS) };
@@ -2376,8 +2396,16 @@ mod tests {
         // SAFETY: the same process handle remains valid for the duration of the test. Other tests
         // may release a transient GUI object concurrently, so a lower final count is harmless;
         // only positive drift is a leak signal.
-        assert!(unsafe { GetGuiResources(process, GR_GDIOBJECTS) } <= gdi_before);
-        assert!(unsafe { GetGuiResources(process, GR_USEROBJECTS) } <= user_before);
+        let gdi_after = unsafe { GetGuiResources(process, GR_GDIOBJECTS) };
+        let user_after = unsafe { GetGuiResources(process, GR_USEROBJECTS) };
+        assert!(
+            gdi_after <= gdi_before,
+            "GDI handle drift after 100 hidden candidate windows: before={gdi_before}, after={gdi_after}"
+        );
+        assert!(
+            user_after <= user_before,
+            "USER handle drift after 100 hidden candidate windows: before={user_before}, after={user_after}"
+        );
         Ok(())
     }
 
@@ -2650,6 +2678,7 @@ mod tests {
 
     #[test]
     fn dpi_adjusted_outer_size_preserves_requested_client_area() {
+        let _counter_guard = crate::counter::test_counter_guard();
         for dpi in [96, 120, 144, 192] {
             let metrics = CandidateMetrics::for_rows(3, dpi);
             let (width, height) =

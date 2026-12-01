@@ -1055,6 +1055,7 @@ mod tests {
 
     #[test]
     fn partial_rows_paint_muted_dots_after_candidate_text() {
+        let _counter_guard = crate::counter::test_counter_guard();
         let skin = CandidateSkin::default();
         let dpi = 96;
         let fonts = FontSet::new(&skin, dpi).expect("fonts");

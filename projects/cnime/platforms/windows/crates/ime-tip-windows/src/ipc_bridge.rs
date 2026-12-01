@@ -1402,6 +1402,7 @@ mod tests {
 
     #[test]
     fn worker_notification_crosses_threads_through_private_message() -> Result<()> {
+        let _counter_guard = counter::test_counter_guard();
         let callbacks = AtomicU64::new(0);
         let callback = NotificationCallback::new(
             std::ptr::from_ref(&callbacks).cast::<c_void>(),

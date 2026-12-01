@@ -385,6 +385,7 @@ const fn rgb_ref(red: u8, green: u8, blue: u8) -> COLORREF {
 #[test]
 #[ignore = "manual visual gallery (offscreen)"]
 fn candidate_window_offscreen_gallery() -> Result<()> {
+    let _counter_guard = crate::counter::test_counter_guard();
     let directory = std::path::PathBuf::from(
         std::env::var("CNIME_GALLERY_DIR").expect("CNIME_GALLERY_DIR output directory"),
     );

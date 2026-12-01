@@ -430,33 +430,38 @@ impl HybridLanguageModel {
         bo2 + bi_or_uni
     }
 
-    /// Forward max-match tokenizer over clean editor context strings -> last word IDs.
+    /// Forward max-match tokenizer over UTF-8 text slices with zero intermediate String allocs.
     pub fn tokenize_words(&self, text: &str) -> Vec<u16> {
-        let chars: Vec<char> = text.chars().collect();
-        let mut ids = Vec::new();
-        let mut i = 0;
-        let mut buf = String::with_capacity(16);
-        while i < chars.len() {
-            let max_len = (chars.len() - i).min(self.max_word_chars);
-            let mut matched = None;
-            for l in (2..=max_len).rev() {
-                buf.clear();
-                for &c in &chars[i..i + l] {
-                    buf.push(c);
-                }
-                if let Some(&id) = self.word_to_id.get(&buf) {
-                    matched = Some((id, l));
+        let mut ids = Vec::with_capacity(8);
+        let mut offset = 0_usize;
+        while offset < text.len() {
+            let rem = &text[offset..];
+            // Collect up to max_word_chars character boundary end offsets on stack
+            let mut ends = [0_usize; 16];
+            let cap = self.max_word_chars.min(ends.len());
+            let mut count = 0_usize;
+            for (idx, ch) in rem.char_indices() {
+                ends[count] = idx + ch.len_utf8();
+                count += 1;
+                if count == cap {
                     break;
                 }
             }
-            if let Some((id, l)) = matched {
+            let mut matched = None;
+            for l in (2..=count).rev() {
+                let end_byte = ends[l - 1];
+                if let Some(&id) = self.word_to_id.get(&rem[..end_byte]) {
+                    matched = Some((id, end_byte));
+                    break;
+                }
+            }
+            if let Some((id, adv)) = matched {
                 ids.push(id);
-                i += l;
+                offset += adv;
             } else {
-                let mut single = [0_u8; 4];
-                let s = chars[i].encode_utf8(&mut single);
-                ids.push(self.word_id(s));
-                i += 1;
+                let first_len = ends[0];
+                ids.push(self.word_id(&rem[..first_len]));
+                offset += first_len;
             }
         }
         ids
@@ -479,6 +484,145 @@ impl HybridLanguageModel {
         }
         total
     }
+
+    fn trailing_han_slice(history: &str, limit: usize) -> &str {
+        let mut start = history.len();
+        for (taken, (idx, ch)) in history.char_indices().rev().enumerate() {
+            if !is_han(ch) || taken >= limit {
+                break;
+            }
+            start = idx;
+        }
+        &history[start..]
+    }
+
+    /// Precomputes `(c1, c2)` char MKN state from trailing Han clause in `history`.
+    pub fn char_context_state(&self, history: &str) -> (u16, u16) {
+        let clause = Self::trailing_han_slice(history, 4);
+        let mut rev = clause.chars().rev();
+        let c2 = rev.next().map_or(BOS_ID, |c| self.char_id(c));
+        let c1 = rev.next().map_or(BOS_ID, |c| self.char_id(c));
+        (c1, c2)
+    }
+
+    /// Precomputes `(w1, w2)` word MKN state from trailing Han clause in `history`.
+    pub fn word_context_state(&self, history: &str) -> (Option<u16>, u16) {
+        let clause = Self::trailing_han_slice(history, 24);
+        if clause.is_empty() {
+            return (Some(BOS_ID), BOS_ID);
+        }
+        let hist_words = self.tokenize_words(clause);
+        let w1 = hist_words
+            .len()
+            .checked_sub(2)
+            .and_then(|i| hist_words.get(i))
+            .copied()
+            .or(Some(BOS_ID));
+        let w2 = hist_words.last().copied().unwrap_or(BOS_ID);
+        (w1, w2)
+    }
+
+    /// Fast char continuation score using precomputed `(c1, c2)` state.
+    pub fn score_char_with_state(&self, mut c1: u16, mut c2: u16, text: &str) -> (f32, bool) {
+        if text.is_empty() {
+            return (-16.0, true);
+        }
+        let mut char_lp = 0.0_f32;
+        let mut unknown_chars = false;
+        for ch in text.chars() {
+            let c3 = self.char_id(ch);
+            if c3 == UNK_ID {
+                unknown_chars = true;
+                char_lp += -16.0;
+            } else {
+                char_lp += self.char_log_prob(c1, c2, c3);
+            }
+            c1 = c2;
+            c2 = c3;
+        }
+        (char_lp, unknown_chars)
+    }
+
+    fn direct_word_log_prob(&self, w1: Option<u16>, w2: u16, w3: u16) -> Option<f32> {
+        if w3 == UNK_ID || usize::from(w2) >= self.word_vocab_size {
+            return None;
+        }
+        if let Some(prev2) = w1
+            && usize::from(prev2) < self.word_vocab_size
+            && let Some(lp) = self.lookup_trigram(self.wtri_dir, self.wtri_recs, prev2, w2, w3)
+        {
+            return Some(lp);
+        }
+        self.lookup_bigram(self.wbi_dir, self.wbi_recs, w2, w3)
+            .map(|(lp, _)| lp)
+    }
+
+    /// Fast word-collocation PMI using precomputed `(w1, w2)` state.
+    pub fn score_word_pmi_with_state(
+        &self,
+        mut w1: Option<u16>,
+        mut w2: u16,
+        terms: &[String],
+    ) -> f32 {
+        if terms.is_empty() {
+            return 0.0;
+        }
+        let mut pmi = 0.0_f32;
+        for term in terms {
+            if let Some(&id) = self.word_to_id.get(term.as_str()) {
+                if w2 != BOS_ID
+                    && w2 != UNK_ID
+                    && id != UNK_ID
+                    && let Some(cond) = self.direct_word_log_prob(w1, w2, id)
+                {
+                    let uni = self
+                        .word_uni_ln
+                        .get(usize::from(id))
+                        .copied()
+                        .unwrap_or(-12.0);
+                    pmi += (cond - uni).clamp(-2.0, 4.5);
+                }
+                w1 = Some(w2);
+                w2 = id;
+            } else {
+                for w3 in self.tokenize_words(term) {
+                    if w2 != BOS_ID
+                        && w2 != UNK_ID
+                        && w3 != UNK_ID
+                        && let Some(cond) = self.direct_word_log_prob(w1, w2, w3)
+                    {
+                        let uni = self
+                            .word_uni_ln
+                            .get(usize::from(w3))
+                            .copied()
+                            .unwrap_or(-12.0);
+                        pmi += (cond - uni).clamp(-2.0, 4.5);
+                    }
+                    w1 = Some(w2);
+                    w2 = w3;
+                }
+            }
+        }
+        pmi
+    }
+
+    /// Character-level MKN 3-gram continuation score after trailing Han clause in `history`,
+    /// returning `(log_probability, unknown_characters)` without word-count bias.
+    pub fn char_continuation_score(&self, history: &str, text: &str) -> (f32, bool) {
+        let (c1, c2) = self.char_context_state(history);
+        self.score_char_with_state(c1, c2, text)
+    }
+
+    /// Length-neutral MKN word-collocation PMI across adjacent word transitions in
+    /// `[trailing_han_slice(history), terms...]`.
+    pub fn word_collocation_pmi(&self, history: &str, terms: &[String]) -> f32 {
+        let (w1, w2) = self.word_context_state(history);
+        self.score_word_pmi_with_state(w1, w2, terms)
+    }
+}
+
+fn is_han(c: char) -> bool {
+    ('\u{3400}'..='\u{4dbf}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 
 impl WordTransitionModel for HybridLanguageModel {
@@ -502,15 +646,14 @@ impl WordTransitionModel for HybridLanguageModel {
         let w3 = self.word_id(next);
         let w1 = prev2.map(|p| self.word_id(p));
 
-        let word_pmi = if w2 != UNK_ID && w3 != UNK_ID {
-            let cond = self.word_log_prob(w1, w2, w3);
+        let word_pmi = if let Some(cond) = self.direct_word_log_prob(w1, w2, w3) {
             let uni = self.word_uni_ln.get(usize::from(w3)).copied().unwrap_or(-12.0);
-            (cond - 0.85 * uni).clamp(-4.0, 5.0)
+            (cond - 0.90 * uni).clamp(-3.0, 5.0)
         } else {
             0.0
         };
         let char_pmi = self.boundary_char_pmi(p1_str, next);
-        if w2 != UNK_ID && w3 != UNK_ID {
+        if word_pmi != 0.0 {
             (0.65 * word_pmi + 0.35 * char_pmi).clamp(-3.5, 5.0)
         } else {
             (0.65 * char_pmi).clamp(-3.0, 3.5)
@@ -520,39 +663,11 @@ impl WordTransitionModel for HybridLanguageModel {
 
 impl ContinuationScorer for HybridLanguageModel {
     fn continuation_log_probability(&self, history: &str, text: &str) -> f32 {
-        // Hybrid word + char MKN log probability for ContinuationScorer compatibility
-        let hist_chars: Vec<char> = history.chars().collect();
-        let h_start = hist_chars.len().saturating_sub(24);
-        let hist_tail: String = hist_chars[h_start..].iter().collect();
-
-        // 1. Word-level continuation (segmented tail + segmented candidate)
-        let hist_words = self.tokenize_words(&hist_tail);
-        let cand_words = self.tokenize_words(text);
-        let mut w1 = hist_words.len().checked_sub(2).and_then(|i| hist_words.get(i)).copied().or(Some(BOS_ID));
-        let mut w2 = hist_words.last().copied().unwrap_or(BOS_ID);
-        let mut word_lp = 0.0_f32;
-        for &w3 in &cand_words {
-            word_lp += self.word_log_prob(w1, w2, w3);
-            w1 = Some(w2);
-            w2 = w3;
-        }
-
-        // 2. Character-level continuation MKN 3-gram
-        let mut c1 = hist_chars.len().checked_sub(2).and_then(|i| hist_chars.get(i)).map_or(BOS_ID, |&c| self.char_id(c));
-        let mut c2 = hist_chars.last().map_or(BOS_ID, |&c| self.char_id(c));
-        let mut char_lp = 0.0_f32;
-        for ch in text.chars() {
-            let c3 = self.char_id(ch);
-            char_lp += self.char_log_prob(c1, c2, c3);
-            c1 = c2;
-            c2 = c3;
-        }
-
-        0.55 * word_lp + 0.45 * char_lp
+        self.char_continuation_score(history, text).0
     }
 
     fn history_characters(&self) -> usize {
-        24
+        2
     }
 }
 

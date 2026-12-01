@@ -70,16 +70,21 @@ def make_dirty_checker(known_simp: set[str]):
 
 
 def load_tsv_counts(path: Path) -> dict[str, int]:
-    counts: dict[str, int] = {}
     if not path.is_file():
-        return counts
+        raise FileNotFoundError(f"seg-counts file not found: {path}")
+    counts: dict[str, int] = {}
     with path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.rstrip("\r\n")
             if not line:
                 continue
             parts = line.split("\t")
-            if len(parts) >= 2:
+            if len(parts) >= 3 and parts[0].isdigit():
+                try:
+                    counts[parts[1]] = int(parts[2])
+                except ValueError:
+                    pass
+            elif len(parts) >= 2:
                 try:
                     counts[parts[0]] = int(parts[1])
                 except ValueError:
@@ -92,11 +97,24 @@ def scan_clean_corpora(
     train_xz_path: Path,
     lexicon_words: set[str],
     one_char_verbs: set[str],
+    tok_freqs: dict[str, int],
 ) -> tuple[Counter[str], Counter[str]]:
     """Count exact lexicon word occurrences in domain units-train.txt and V+好 pairs
-    in train.sentences.txt.xz (fast single streaming pass)."""
+    in train.sentences.txt.xz with left/right boundary checks."""
     units_counts: Counter[str] = Counter()
     vhao_counts: Counter[str] = Counter()
+
+    def count_vhao_in_text(body: str, delta: int) -> None:
+        for m in VHAO_RE.finditer(body):
+            v = m.group(1)
+            if v not in one_char_verbs:
+                continue
+            i = m.start()
+            if i > 0 and tok_freqs.get(body[i - 1 : i + 1], 0) >= 200:
+                continue
+            if i + 2 < len(body) and tok_freqs.get(body[i + 1 : i + 3], 0) >= 200:
+                continue
+            vhao_counts[v + "好"] += delta
 
     # Pre-split multi-char lexicon words by length (2..=4) for fast O(N) sliding window in units-train
     targets_by_len: dict[int, set[str]] = {2: set(), 3: set(), 4: set()}
@@ -117,19 +135,13 @@ def scan_clean_corpora(
                     sub = run[i : i + n]
                     if sub in tset:
                         units_counts[sub] += 1
-        for m in VHAO_RE.finditer(text):
-            v = m.group(1)
-            if v in one_char_verbs:
-                vhao_counts[v + "好"] += 3  # software/doc domain weight
+        count_vhao_in_text(text, 3)
 
     if train_xz_path.is_file():
         with lzma.open(train_xz_path, "rt", encoding="utf-8", errors="ignore") as f:
             for idx, line in enumerate(f):
                 if "好" in line:
-                    for m in VHAO_RE.finditer(line):
-                        v = m.group(1)
-                        if v in one_char_verbs:
-                            vhao_counts[v + "好"] += 1
+                    count_vhao_in_text(line, 1)
                 if idx >= 1_500_000:
                     break
 
@@ -145,7 +157,12 @@ def main() -> None:
     parser.add_argument("--train-xz", required=True, type=Path)
     parser.add_argument("--syntax-json", required=True, type=Path)
     parser.add_argument("--vocab", required=True, type=Path)
+    parser.add_argument("--trim-long-below", type=float, default=0.0)
     args = parser.parse_args()
+
+    for req_p in (args.raw_tsv, args.units_train, args.train_xz, args.syntax_json, args.vocab):
+        if not req_p.is_file():
+            raise FileNotFoundError(f"required input file not found: {req_p}")
 
     known_simp = load_known_simp_chars(args.vocab)
     is_dirty = make_dirty_checker(known_simp)
@@ -153,7 +170,7 @@ def main() -> None:
 
     syn = json.loads(args.syntax_json.read_text(encoding="utf-8"))
     verb_tags = set(syn["roles"]["verbs"])
-    one_char_verbs = {
+    verb_tagged_1char = {
         w
         for w, f, t in syn["tokenizer"]
         if len(w) == 1 and t in verb_tags and f >= 300 and w not in AUX_OR_SKIP_HEADS
@@ -167,6 +184,8 @@ def main() -> None:
     one_char_best_py: dict[str, str] = {}
     two_to_four_max_w: dict[str, float] = {}
     existing_pairs: set[tuple[str, str]] = set()
+    res_counts: Counter[str] = Counter()
+    res_suffixes = set("上下出进开住成完走掉")
 
     stats = Counter()
     with args.raw_tsv.open("r", encoding="utf-8") as f:
@@ -182,6 +201,9 @@ def main() -> None:
                 stats["dropped_dirty"] += 1
                 continue
 
+            if len(term) == 2 and term[1] in res_suffixes and weight >= 500.0:
+                res_counts[term[0]] += 1
+
             syl_cnt = pinyin.count(" ") + 1
             # Prune non-lexical long Web/scrape fragments (>8 chars unless very common, or 5..=8 weak unverified noise)
             if syl_cnt > 8 and weight < 20_000.0 and role != "trusted":
@@ -191,6 +213,12 @@ def main() -> None:
                 stats["dropped_long_noise"] += 1
                 continue
             if syl_cnt >= 5 and weight < 200.0 and term not in tok_freqs and role != "trusted":
+                stats["dropped_long_noise"] += 1
+                continue
+            if syl_cnt >= 6 and weight <= 100.0 and term not in tok_freqs:
+                stats["dropped_long_noise"] += 1
+                continue
+            if args.trim_long_below > 0.0 and syl_cnt >= 5 and weight < args.trim_long_below and role != "trusted":
                 stats["dropped_long_noise"] += 1
                 continue
 
@@ -205,6 +233,13 @@ def main() -> None:
             elif 2 <= len(term) <= 4:
                 if weight > two_to_four_max_w.get(term, 0.0):
                     two_to_four_max_w[term] = weight
+
+    one_char_verbs = {
+        ch
+        for ch in known_simp
+        if ch not in AUX_OR_SKIP_HEADS
+        and ((ch in verb_tagged_1char and res_counts[ch] >= 2) or res_counts[ch] >= 3)
+    }
 
     # Compute calibration constants from core lexicon anchors vs seg_counts
     ratios_1 = [
@@ -224,7 +259,7 @@ def main() -> None:
     print(f"Loaded clean entries={len(entries)} (from {stats['raw_total']}), alpha_1={alpha_1:.2f}, alpha_2={alpha_2:.2f}")
     print("Scanning units-train.txt and train.sentences.txt.xz for corpus frequencies...")
     units_counts, vhao_counts = scan_clean_corpora(
-        args.units_train, args.train_xz, lexicon_words, one_char_verbs
+        args.units_train, args.train_xz, lexicon_words, one_char_verbs, tok_freqs
     )
 
     # Keep existing 1-char standalone weights intact so STANDALONE_EXTENSION tolerance
@@ -250,8 +285,8 @@ def main() -> None:
                 target_floor = max(target_floor, min(60_000.0, 15_000.0 + 1_200.0 * uc))
             if sc >= 5:
                 target_floor = max(target_floor, min(80_000.0, alpha_2 * sc))
-        if len(term) == 2 and term[1] == "好" and term[0] in one_char_verbs and (vc >= 2 or (role == "trusted" and weight < 80_000.0)):
-            vhao_floor = min(220_000.0, 95_000.0 + 3_000.0 * vc)
+        if len(term) == 2 and term[1] == "好" and term[0] in one_char_verbs and vc >= 2:
+            vhao_floor = min(220_000.0, 95_000.0 + 4_000.0 * vc)
             target_floor = max(target_floor, vhao_floor)
             if target_floor > weight:
                 vhao_boosted += 1
@@ -268,7 +303,7 @@ def main() -> None:
         if vc >= 2 and v in one_char_best_py:
             py = f"{one_char_best_py[v]} hao"
             if (py, term) not in existing_pairs:
-                w = min(200_000.0, 95_000.0 + 3_000.0 * vc)
+                w = min(220_000.0, 95_000.0 + 4_000.0 * vc)
                 entries.append([py, term, w, "trusted"])
                 existing_pairs.add((py, term))
                 added_vhao += 1

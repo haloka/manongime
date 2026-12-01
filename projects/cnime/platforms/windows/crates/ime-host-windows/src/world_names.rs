@@ -4,7 +4,6 @@
 //! onto Page 1 without overriding strong literal/personal/model #1 winners, and rescues
 //! 3+ syllable weak fragmented `Decoded` Top-1s under strict fluency gating.
 
-use crate::character_language::CharacterLanguageModel;
 use crate::language_decision::context_has_han_tail;
 use crate::primary_personalization::Promotion;
 use crate::product_candidates::ProductDecodeCandidate;
@@ -13,7 +12,6 @@ use ime_lexicon::{
     Candidate, CandidateResolutionKind, CandidateScoreKind, DecodedLexicalCoverage,
     LexiconLayerRole, stable_candidate_id,
 };
-use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -295,7 +293,7 @@ pub(crate) fn apply(
     decision_locked: bool,
     primary_promotion: Promotion,
     learned: impl Fn(&Candidate) -> bool,
-    language_model: Option<&CharacterLanguageModel>,
+    mut language_scorer: Option<&mut dyn FnMut(&str, &str) -> (f64, bool)>,
     product_limit: usize,
     page_size: usize,
     primary: &mut Vec<ProductDecodeCandidate>,
@@ -356,21 +354,19 @@ pub(crate) fn apply(
             || (n_syl >= 3
                 && primary[0].candidate.terms.len() >= 2
                 && entry.views >= MIN_PROMOTE_VIEWS
-                && language_model.is_some_and(|model| {
-                    let mut cache = HashMap::new();
-                    let s_top0 = model.score_after(context, &primary[0].candidate.term, &mut cache);
-                    let s_name = model.score_after(context, entry.term, &mut cache);
+                && language_scorer.as_deref_mut().is_some_and(|scorer| {
+                    let (top0_lp, top0_unk) = scorer(context, &primary[0].candidate.term);
+                    let (name_lp, name_unk) = scorer(context, entry.term);
                     // A first the model cannot score is no weaker for it (character_language.rs).
-                    if s_name.unknown_characters || s_top0.unknown_characters {
+                    if name_unk || top0_unk {
                         return false;
                     }
                     let top0_chars = primary[0].candidate.term.chars().count().max(1) as f64;
                     if context_has_han_tail(context) {
-                        s_name.log_probability - s_top0.log_probability >= WORLD_NAME_CONTEXT_MARGIN
+                        name_lp - top0_lp >= WORLD_NAME_CONTEXT_MARGIN
                     } else {
-                        s_top0.log_probability / top0_chars <= WORLD_NAME_WEAK_TOP1_LP_PER_CHAR
-                            && s_name.log_probability
-                                >= s_top0.log_probability - WORLD_NAME_NOCTX_FLOOR_OFFSET
+                        top0_lp / top0_chars <= WORLD_NAME_WEAK_TOP1_LP_PER_CHAR
+                            && name_lp >= top0_lp - WORLD_NAME_NOCTX_FLOOR_OFFSET
                     }
                 }));
         if promotes {

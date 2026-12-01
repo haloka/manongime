@@ -66,8 +66,8 @@ impl CanonicalHuffman {
         }
         // Verify Kraft inequality equals 1 (or strictly <= 1 for valid prefix tree).
         let mut kraft: u32 = 0;
-        for bits in 1..=MAX_HUFFMAN_BITS {
-            kraft += u32::from(counts[bits]) << (MAX_HUFFMAN_BITS - bits);
+        for (bits, &count) in counts.iter().enumerate().take(MAX_HUFFMAN_BITS + 1).skip(1) {
+            kraft += u32::from(count) << (MAX_HUFFMAN_BITS - bits);
         }
         if kraft > (1_u32 << MAX_HUFFMAN_BITS) {
             return Err(invalid("v5 huffman violates Kraft inequality"));
@@ -842,9 +842,10 @@ pub(crate) fn encode_v5_impl<'a>(
         .map(|(i, s)| (s.as_str(), i as u16))
         .collect();
 
+    type KeyedEntries = Vec<(Vec<u16>, Vec<(String, f32, bool)>)>;
     // Re-index groups by &[u16] syllable IDs and compute character statistics per syllable
     let mut char_freqs: Vec<HashMap<char, u64>> = vec![HashMap::new(); syllables.len()];
-    let mut keys_vec: Vec<(Vec<u16>, Vec<(String, f32, bool)>)> = Vec::with_capacity(raw_groups.len());
+    let mut keys_vec: KeyedEntries = Vec::with_capacity(raw_groups.len());
     let mut entry_count = 0_usize;
 
     for (reading, mut vals) in raw_groups {

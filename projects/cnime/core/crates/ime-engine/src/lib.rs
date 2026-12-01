@@ -1,0 +1,1378 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::Mutex;
+
+use ime_context::ContextFeaturesV2;
+use ime_lexicon::hybrid_lm::HybridLanguageModel;
+use ime_lexicon::{
+    Candidate, CandidateResolution, CandidateResolutionKind, CandidateScoreKind, DecodeResult,
+    LanguageGuidedOptions, Lexicon, LexiconLayerRole, stable_candidate_id,
+};
+use ime_model_ort::{MAX_NEURAL_CANDIDATE_CHARACTERS, MAX_NEURAL_CANDIDATES, NeuralLanguageModel};
+use ime_user_data::UserData;
+
+/// Static fusion weights calibrated for the unified 3-stage IME ranking pipeline.
+/// All stages share a monotonic log-probability scale without dynamic gate overrides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineWeights {
+    pub lm_weight: f32,
+    pub collocation_weight: f32,
+    pub association_weight: f32,
+    pub right_context_weight: f32,
+    pub neural_weight: f32,
+    pub user_weight: f32,
+    pub guided_language_weight: f32,
+    pub neural_top_k: usize,
+    pub neural_edge_budget: usize,
+    pub promotion_margin: f32,
+    pub fragmentation_margin: f32,
+    pub fallback_window: f32,
+    pub word_window: f32,
+    pub max_composed_alternatives: usize,
+    pub single_syllable_margin: f32,
+    pub held_exact_margin: f32,
+    pub exact_yield_margin: f32,
+    pub exact_yield_fluency_per_syl: f32,
+    pub right_context_margin: f32,
+}
+
+impl Default for EngineWeights {
+    fn default() -> Self {
+        Self {
+            lm_weight: 0.70,
+            collocation_weight: 0.50,
+            association_weight: 1.0,
+            right_context_weight: 1.0,
+            neural_weight: 1.15,
+            user_weight: 2.0,
+            guided_language_weight: 0.90,
+            neural_top_k: 8,
+            neural_edge_budget: 128,
+            promotion_margin: 1.6,
+            fragmentation_margin: 3.0,
+            fallback_window: 6.0,
+            word_window: 20.0,
+            max_composed_alternatives: 2,
+            single_syllable_margin: 5.0,
+            held_exact_margin: 8.0,
+            exact_yield_margin: 6.0,
+            exact_yield_fluency_per_syl: -5.5,
+            right_context_margin: 5.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CandidateSource {
+    Primary,
+    Recall,
+    Guided,
+    Substitution,
+}
+
+#[derive(Clone, Debug)]
+struct RankedCandidate {
+    candidate: Candidate,
+    source: CandidateSource,
+    primary_rank: Option<usize>,
+    lexical_score: f32,
+    char_lp: f32,
+    unknown_chars: bool,
+    covered_syllables: usize,
+    stage1_score: f32,
+    neural_score: f32,
+    user_score: f32,
+    final_score: f32,
+    is_personal: bool,
+}
+
+/// Optional long-range semantic association scoring closure `(context, candidate) -> score`.
+pub type AssociationScorer<'a> = &'a dyn Fn(&str, &str) -> f32;
+
+pub struct EngineRequest<'a> {
+    pub lexicon: &'a Lexicon,
+    pub hybrid_lm: &'a HybridLanguageModel,
+    pub neural: Option<&'a Mutex<NeuralLanguageModel>>,
+    pub user_data: Option<&'a UserData>,
+    pub time_bucket: u32,
+    pub personal_term_ids: &'a HashSet<u64>,
+    pub raw_pinyin: &'a str,
+    pub context: &'a str,
+    pub converted_prefix: &'a str,
+    pub document_right_context: &'a str,
+    pub baseline: &'a CandidateResolution,
+    pub recall_candidates: &'a [Candidate],
+    pub baseline_rows: &'a [(Candidate, usize)],
+    pub limit: usize,
+    pub weights: EngineWeights,
+    pub locks_first: bool,
+    pub locks_homepage: bool,
+    pub association_scorer: Option<AssociationScorer<'a>>,
+    pub explicit_literal_in_context: bool,
+}
+
+/// Executes the unified 3-stage IME decoding and ranking pipeline:
+/// 1. Tolerant lattice + pruned Hybrid Word/Char MKN 3-gram scoring (`Unified Exact/Decoded`)
+/// 2. Single static-weight contextual neural scorer + `ime-user-data` personalization
+/// 3. Deterministic unified-score tiered candidate window formatting
+pub fn rank_and_format(req: EngineRequest<'_>) -> io::Result<Vec<(Candidate, usize)>> {
+    if req.limit == 0 || req.baseline_rows.is_empty() {
+        return Ok(req.baseline_rows.iter().take(req.limit).cloned().collect());
+    }
+    let full = req.raw_pinyin.len();
+    let complete_rows: Vec<(usize, &Candidate)> = req
+        .baseline_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, (c, cons))| *cons == full && c.term.chars().all(han))
+        .map(|(idx, (c, _))| (idx, c))
+        .collect();
+
+    if complete_rows.first().is_none_or(|(idx, _)| *idx != 0) {
+        return Ok(req.baseline_rows.iter().take(req.limit).cloned().collect());
+    }
+
+    let syllables = complete_rows[0]
+        .1
+        .pinyin
+        .split_ascii_whitespace()
+        .count()
+        .max(1);
+    let combined_ctx = format!("{}{}", req.context, req.converted_prefix);
+    let han_ctx = context_has_han_tail(&combined_ctx);
+
+    if syllables < 2 {
+        return rank_single_syllable(&req, &complete_rows, &combined_ctx, han_ctx);
+    }
+
+    let (mut ranked, whole_trusted) =
+        stage1_collect_and_score(&req, &complete_rows, &combined_ctx, han_ctx, syllables)?;
+    if ranked.is_empty() {
+        return Ok(req.baseline_rows.iter().take(req.limit).cloned().collect());
+    }
+
+    stage2_score_contextual(&req, &mut ranked, &combined_ctx, syllables, han_ctx);
+    let top_idx = select_top_candidate(&req, &ranked, &whole_trusted, &combined_ctx, han_ctx, syllables);
+    let top_idx = apply_document_right_context(
+        &req,
+        &ranked,
+        &whole_trusted,
+        &combined_ctx,
+        han_ctx,
+        syllables,
+        top_idx,
+    );
+
+    stage3_format_window(&req, ranked, &whole_trusted, top_idx, syllables)
+}
+
+fn han(ch: char) -> bool {
+    ('\u{3400}'..='\u{4dbf}').contains(&ch) || ('\u{4e00}'..='\u{9fff}').contains(&ch)
+}
+
+fn context_has_han_tail(context: &str) -> bool {
+    context.chars().next_back().is_some_and(han)
+}
+
+fn association_clause(context: &str) -> String {
+    let clause = context
+        .rsplit(['。', '！', '？', '；', '!', '?', ';', '\n', '\r'])
+        .next()
+        .unwrap_or("");
+    let chars: Vec<char> = clause.chars().collect();
+    chars[chars.len().saturating_sub(24)..].iter().collect()
+}
+
+const BOUND_CHARS: &str = "\
+     哈国天子生学发成分家行定们自作现度法方化面电同动机理主合体应部明性经公物间样工实\
+     关进什力量然业数种位次民十特结安文重制期系觉知政意通代谢情产直气平海形感员入利果\
+     喜乐计场己怎建提程设立常欢接影管教世反门保候品件流身运解些活统质战色口务友几空院\
+     试构示级规交目认料记格模界据校研布标导展资准收始油司服节持师术联传具复演温究视题\
+     义测府广列备调造技社香士增论效参证确速验权办响显音思注首观议整根存决专容必游眼告\
+     置赛素阳续支朋曲积京商湾领材失境命望步采许害息致际限象况降历推纪密言委价例域施育\
+     护职精营呵艺划射功终识农击引居客织嘿消析围案优医控移适济吸孩责般粒举附预征创检防\
+     争午助协律评简幸括继念衣止承企嘻绝监异录似洲独势婚陆众落述航突稳诉紧印担察毕溶批\
+     径皇严遇宣习肯督昨估颗户序典激污险执择慕讨劳审坚销沉警财扩损浓筑束舍策免央频革探\
+     遗努闻释予尺厉裂逐羡临益训概弃符申购渐竟虑误阻刻旋否络辑盟股暴拥售植漂乎拟餐迎鲜\
+     授判顾疗缩答触描阴违亡阵础默献玻呼融恭惜途综摄凝貌庭挥燃婆衡寸漫塑轨址秘操璃危陷\
+     汽恐幕娘促迹循享障罚疑避映竞睛妇徒访殖税讯隙螺刑趣侵腐迫蚀涉措伙媒耗励援械梯忆龄\
+     递壤毫眠荐稀扰匀趋姨倾绩肚暂夺驱贡怜册偿殊辐辈厦恢爵刊捕繁鉴肤贸垃疫圾俗圳逝愉炼\
+     衍详谋忽糕萄纤灾幻纠彼欺暑患颁腊览誉诞诱旦抑疾碍杭奋绪袖宵遵慰烷苹矩浙悔篮妒啡谐\
+     疆跃询娱阅宙履乳嫉滋辩擦矿怖畜棉羞筹乏株荧悉纷厘瞬谅疲胁逻舶燥狱悠揭诊尴厨侦叛陕\
+     荡隧寂骤胀厕禽涯践踪缴饺拾淀掘歉萃搅郊寞榴媳泄膨悄擅惑勉歧驳账丈侣溃讼姻噪饲恼蜗\
+     橡拘乾咨脾漠憾潇巾焚晰粹蔽惧氛愤俯骄掩唤谊矫谣玫凰斥耦瑰擎膀厢慨惩俘辱募讽蔬孢茫\
+     愧汰牲鄙缔蹈耻肪唧贷寓汕厥嘲琐纺阐簧倡馈拯稣奠椭奢姥葩酵酬牺菩浏匆匙溯柠祷馏翌谎\
+     摧哺骚睫犀锚弛翡蕉猥啮檬腺沦腓伺恍葫缆顷菠衷嗓蝴妨昧馒柬瑚蠕噩烛莞惚僚";
+
+fn is_bound_han(ch: char) -> bool {
+    BOUND_CHARS.contains(ch)
+}
+
+fn ends_stranded(terms: &[String]) -> bool {
+    terms.len() >= 2
+        && terms.last().is_some_and(|last| {
+            let mut chars = last.chars();
+            matches!((chars.next(), chars.next()), (Some(only), None) if is_bound_han(only))
+        })
+}
+
+fn whole_entry(candidate: &Candidate) -> bool {
+    candidate.terms.len() == 1 && candidate.terms[0] == candidate.term
+}
+
+fn is_lone_pronoun(term: &str) -> bool {
+    matches!(term, "他" | "她" | "它")
+}
+
+fn candidate_matches_raw_pinyin(candidate: &Candidate, raw_pinyin: &str) -> bool {
+    let mut expected = raw_pinyin.bytes();
+    for syllable in candidate.pinyin.split_ascii_whitespace() {
+        for b in syllable.bytes() {
+            if expected.next() != Some(b) {
+                return false;
+            }
+        }
+    }
+    expected.next().is_none()
+}
+
+fn decode_result_to_candidate(result: DecodeResult, pinyin_joined: String) -> Candidate {
+    Candidate {
+        stable_id: stable_candidate_id(&result.text, &pinyin_joined),
+        term: result.text,
+        pinyin: pinyin_joined,
+        weight: result.score,
+        score_kind: CandidateScoreKind::DecoderLogScore,
+        source_role: LexiconLayerRole::Trusted,
+        terms: result.terms,
+        term_pinyin: result.term_pinyin,
+        lexical_coverage: result.lexical_coverage,
+    }
+}
+
+fn representation_score(
+    lexicon: &Lexicon,
+    candidate: &Candidate,
+    min_syllables: usize,
+) -> io::Result<Option<f32>> {
+    if candidate.term.is_empty()
+        || !candidate.term.chars().all(han)
+        || candidate.terms.concat() != candidate.term
+        || candidate.terms.is_empty()
+        || candidate.terms.len() != candidate.term_pinyin.len()
+    {
+        return Ok(None);
+    }
+    lexicon.path_lexical_score(&candidate.terms, &candidate.term_pinyin, min_syllables)
+}
+
+fn run_neural_tree(
+    neural_opt: Option<&Mutex<NeuralLanguageModel>>,
+    context: &str,
+    candidates: &mut [RankedCandidate],
+    stage1_order: &[usize],
+    top_k: usize,
+    edge_budget: usize,
+    _syllables: usize,
+) -> bool {
+    if candidates.len() < 2 {
+        return false;
+    }
+    let Some(neural_mutex) = neural_opt else {
+        return false;
+    };
+    let effective_top_k = top_k.min(MAX_NEURAL_CANDIDATES);
+    let mut chosen = Vec::with_capacity(effective_top_k + 1);
+    if let Some(r0) = candidates.iter().position(|c| c.primary_rank == Some(0)) {
+        let n = candidates[r0].candidate.term.chars().count();
+        if n > 0 && n <= MAX_NEURAL_CANDIDATE_CHARACTERS {
+            chosen.push(r0);
+        }
+    }
+    for &i in stage1_order {
+        if chosen.len() >= effective_top_k {
+            break;
+        }
+        if !chosen.contains(&i) {
+            let n = candidates[i].candidate.term.chars().count();
+            if n > 0 && n <= MAX_NEURAL_CANDIDATE_CHARACTERS {
+                chosen.push(i);
+            }
+        }
+    }
+    if chosen.len() < 2 {
+        return false;
+    }
+
+    let mut nodes = HashSet::<&str>::new();
+    let mut accepted = Vec::<usize>::with_capacity(chosen.len());
+    for (pos, &idx) in chosen.iter().enumerate() {
+        let text = candidates[idx].candidate.term.as_str();
+        let added: Vec<&str> = text
+            .char_indices()
+            .map(|(at, ch)| &text[..at + ch.len_utf8()])
+            .filter(|p| !nodes.contains(p))
+            .collect();
+        if pos == 0 && nodes.len() + added.len() > edge_budget {
+            return false;
+        }
+        if nodes.len() + added.len() <= edge_budget {
+            nodes.extend(added);
+            accepted.push(idx);
+        }
+    }
+    if accepted.len() < 2 {
+        return false;
+    }
+    accepted.sort_unstable();
+    let strs: Vec<&str> = accepted
+        .iter()
+        .map(|&i| candidates[i].candidate.term.as_str())
+        .collect();
+    let Ok(mut guard) = neural_mutex.lock() else {
+        return false;
+    };
+    let Ok(scores) = guard.score(context, &strs, 48) else {
+        return false;
+    };
+    if scores.len() != accepted.len() || scores.iter().any(|s| !s.is_finite()) {
+        return false;
+    }
+    let floor = scores.iter().copied().fold(f32::INFINITY, f32::min);
+    if !floor.is_finite() {
+        return false;
+    }
+    for rc in candidates.iter_mut() {
+        rc.neural_score = floor;
+    }
+    for (&idx, val) in accepted.iter().zip(scores) {
+        candidates[idx].neural_score = val;
+    }
+    true
+}
+
+fn rank_single_syllable(
+    req: &EngineRequest<'_>,
+    complete_rows: &[(usize, &Candidate)],
+    combined_ctx: &str,
+    han_ctx: bool,
+) -> io::Result<Vec<(Candidate, usize)>> {
+    if !han_ctx
+        || req.locks_first
+        || req.locks_homepage
+        || req.explicit_literal_in_context
+        || complete_rows.len() < 2
+    {
+        return Ok(req.baseline_rows.iter().take(req.limit).cloned().collect());
+    }
+
+    let first_cand = complete_rows[0].1;
+    let first_is_personal = req.personal_term_ids.contains(&first_cand.stable_id);
+    if is_lone_pronoun(&first_cand.term) && !first_is_personal {
+        return Ok(req.baseline_rows.iter().take(req.limit).cloned().collect());
+    }
+
+    let clause = association_clause(combined_ctx);
+    let (c1, c2) = req.hybrid_lm.char_context_state(combined_ctx);
+    let ctx_tokens: Vec<String> = if req.user_data.is_some() {
+        ContextFeaturesV2::extract(req.context).units().to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let mut scored = Vec::<RankedCandidate>::with_capacity(complete_rows.len());
+    for (rank, cand) in complete_rows {
+        let lex = representation_score(req.lexicon, cand, 1)?.unwrap_or(0.0);
+        let (char_lp, unknown) = req.hybrid_lm.score_char_with_state(c1, c2, &cand.term);
+        let assoc = req
+            .association_scorer
+            .map_or(0.0, |scorer| scorer(&cand.term, &clause));
+        let user_boost = req.user_data.map_or(0.0, |ud| {
+            let g = ud.candidate_boost(cand.stable_id, false);
+            let c = ud.contextual_candidate_boost_with_tokens(
+                req.time_bucket,
+                req.context,
+                &ctx_tokens,
+                req.raw_pinyin,
+                &cand.term,
+                false,
+            );
+            (g + c).clamp(0.0, 4.0)
+        });
+        let stage1 = lex + req.weights.lm_weight * char_lp + req.weights.association_weight * assoc;
+        scored.push(RankedCandidate {
+            candidate: (*cand).clone(),
+            source: CandidateSource::Primary,
+            primary_rank: Some(*rank),
+            lexical_score: lex,
+            char_lp,
+            unknown_chars: unknown,
+            covered_syllables: 0,
+            stage1_score: stage1,
+            neural_score: 0.0,
+            user_score: user_boost,
+            final_score: stage1,
+            is_personal: req.personal_term_ids.contains(&cand.stable_id),
+        });
+    }
+
+    let mut stage1_order: Vec<usize> = (0..scored.len()).collect();
+    stage1_order.sort_by(|&a, &b| {
+        scored[b]
+            .stage1_score
+            .total_cmp(&scored[a].stage1_score)
+            .then_with(|| a.cmp(&b))
+    });
+    if req.weights.neural_weight > 0.0 {
+        run_neural_tree(
+            req.neural,
+            combined_ctx,
+            &mut scored,
+            &stage1_order,
+            req.weights.neural_top_k,
+            req.weights.neural_edge_budget,
+            1,
+        );
+    }
+
+    for rc in &mut scored {
+        rc.final_score = rc.stage1_score
+            + req.weights.neural_weight * rc.neural_score
+            + req.weights.user_weight * rc.user_score;
+    }
+
+    let rank0_unknown = scored[0].unknown_chars;
+    let rank0_score = scored[0].final_score;
+    let promoted_pos = if !rank0_unknown && !first_is_personal {
+        (1..scored.len())
+            .filter(|&i| !scored[i].unknown_chars)
+            .max_by(|&a, &b| {
+                scored[a]
+                    .final_score
+                    .total_cmp(&scored[b].final_score)
+                    .then_with(|| b.cmp(&a))
+            })
+            .filter(|&i| {
+                scored[i].is_personal
+                    || (scored[i].final_score - rank0_score) >= req.weights.single_syllable_margin
+            })
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(req.limit);
+    if let Some(pos) = promoted_pos {
+        let orig_idx = complete_rows[pos].0;
+        out.push(req.baseline_rows[orig_idx].clone());
+        for (idx, row) in req.baseline_rows.iter().enumerate() {
+            if out.len() >= req.limit {
+                break;
+            }
+            if idx != orig_idx {
+                out.push(row.clone());
+            }
+        }
+    } else {
+        out.extend(req.baseline_rows.iter().take(req.limit).cloned());
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_pool_cand(
+    lexicon: &Lexicon,
+    raw_pinyin: &str,
+    min_syls: usize,
+    pool: &mut Vec<(Candidate, CandidateSource, Option<usize>, f32)>,
+    best_idx_by_term: &mut HashMap<String, usize>,
+    cand: Candidate,
+    source: CandidateSource,
+    primary_rank: Option<usize>,
+) -> io::Result<()> {
+    if cand.term.is_empty()
+        || !cand.term.chars().all(han)
+        || !candidate_matches_raw_pinyin(&cand, raw_pinyin)
+    {
+        return Ok(());
+    }
+    let Some(lex_score) = representation_score(lexicon, &cand, min_syls)? else {
+        return Ok(());
+    };
+    if let Some(&existing_idx) = best_idx_by_term.get(&cand.term) {
+        if lex_score > pool[existing_idx].3 {
+            let keep_rank = pool[existing_idx].2.or(primary_rank);
+            let keep_source = if pool[existing_idx].1 == CandidateSource::Primary
+                || source == CandidateSource::Primary
+            {
+                CandidateSource::Primary
+            } else {
+                source
+            };
+            pool[existing_idx] = (cand, keep_source, keep_rank, lex_score);
+        }
+    } else {
+        let idx = pool.len();
+        best_idx_by_term.insert(cand.term.clone(), idx);
+        pool.push((cand, source, primary_rank, lex_score));
+    }
+    Ok(())
+}
+
+fn stage1_collect_and_score(
+    req: &EngineRequest<'_>,
+    complete_rows: &[(usize, &Candidate)],
+    combined_ctx: &str,
+    han_ctx: bool,
+    syllables: usize,
+) -> io::Result<(Vec<RankedCandidate>, HashMap<String, bool>)> {
+    let min_syls = req
+        .lexicon
+        .segment(req.raw_pinyin, ime_lexicon::MAX_SEGMENTATION_PATHS)
+        .ok()
+        .and_then(|paths| paths.iter().map(Vec::len).min())
+        .unwrap_or(syllables);
+
+    let exact_res = req.baseline.kind == CandidateResolutionKind::Exact;
+    let held_by_dictionary = exact_res && !han_ctx && syllables < 3;
+    let use_pools = !held_by_dictionary && !exact_res && !req.locks_homepage;
+
+    let mut whole_trusted = HashMap::<String, bool>::new();
+    if (exact_res || syllables >= 4)
+        && !complete_rows.is_empty()
+        && let Ok(entries) = req
+            .lexicon
+            .query_dictionary_key(&complete_rows[0].1.pinyin, 16)
+    {
+        for (_, c) in complete_rows {
+                if !candidate_matches_raw_pinyin(c, req.raw_pinyin) {
+                    continue;
+                }
+                if let Some(entry) = entries
+                    .iter()
+                    .find(|e| e.term == c.term && e.pinyin == c.pinyin)
+                {
+                    whole_trusted.entry(c.term.clone()).or_insert_with(|| {
+                        entry.source_role.is_trusted() && (entry.weight > 200.0 || syllables >= 4)
+                    });
+                }
+        }
+    }
+
+    let mut pool = Vec::<(Candidate, CandidateSource, Option<usize>, f32)>::new();
+    let mut best_idx_by_term = HashMap::<String, usize>::new();
+
+    for &(rank, cand) in complete_rows {
+        insert_pool_cand(
+            req.lexicon,
+            req.raw_pinyin,
+            min_syls,
+            &mut pool,
+            &mut best_idx_by_term,
+            cand.clone(),
+            CandidateSource::Primary,
+            Some(rank),
+        )?;
+    }
+
+    if use_pools || (exact_res && !held_by_dictionary && !req.locks_homepage) {
+        for cand in req.recall_candidates {
+            insert_pool_cand(
+                req.lexicon,
+                req.raw_pinyin,
+                min_syls,
+                &mut pool,
+                &mut best_idx_by_term,
+                cand.clone(),
+                CandidateSource::Recall,
+                None,
+            )?;
+        }
+    }
+
+    let run_guided = (use_pools
+        || (exact_res
+            && !held_by_dictionary
+            && !req.locks_homepage
+            && (han_ctx || !whole_trusted.values().any(|&t| t))))
+        && (3..=24).contains(&syllables);
+    if run_guided {
+        let syl_vec: Vec<String> = complete_rows[0]
+            .1
+            .pinyin
+            .split_ascii_whitespace()
+            .map(str::to_owned)
+            .collect();
+        if let Ok(guided) = req.lexicon.decode_language_guided(
+            &syl_vec,
+            combined_ctx,
+            req.hybrid_lm,
+            LanguageGuidedOptions {
+                beam_width: if syllables >= 10 { 12 } else { 16 },
+                edge_limit: 12,
+                language_weight: req.weights.guided_language_weight,
+                top_k: 8,
+            },
+        ) {
+            for res in guided {
+                let py = res.pinyin.clone();
+                let cand = decode_result_to_candidate(res, py);
+                insert_pool_cand(
+                    req.lexicon,
+                    req.raw_pinyin,
+                    min_syls,
+                    &mut pool,
+                    &mut best_idx_by_term,
+                    cand,
+                    CandidateSource::Guided,
+                    None,
+                )?;
+            }
+        }
+    }
+
+    // 1-word homophone substitution recall over top-2 pool candidates (excluding unsplit single entries)
+    if use_pools && pool.len() < 32 {
+        let base_count = pool.len().min(2);
+        let bases: Vec<Candidate> = pool[..base_count].iter().map(|p| p.0.clone()).collect();
+        for base in &bases {
+            if base.terms.len() <= 1 || base.terms.len() != base.term_pinyin.len() {
+                continue;
+            }
+            for (slot, reading) in base.term_pinyin.iter().enumerate() {
+                if let Ok(alts) = req.lexicon.query_dictionary_key(reading, 7) {
+                    let expected_syls = reading.split_ascii_whitespace().count();
+                    for alt in alts {
+                        if alt.term == base.terms[slot]
+                            || alt.term.chars().count() != expected_syls
+                            || !alt.term.chars().all(han)
+                        {
+                            continue;
+                        }
+                        let mut new_terms = base.terms.clone();
+                        new_terms[slot] = alt.term;
+                        if let Ok(Some(rebuilt)) =
+                            req.lexicon.compose_exact_path(&new_terms, &base.term_pinyin)
+                        {
+                            insert_pool_cand(
+                                req.lexicon,
+                                req.raw_pinyin,
+                                min_syls,
+                                &mut pool,
+                                &mut best_idx_by_term,
+                                rebuilt,
+                                CandidateSource::Substitution,
+                                None,
+                            )?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let clause = association_clause(combined_ctx);
+    let (c1, c2) = req.hybrid_lm.char_context_state(combined_ctx);
+    let (w1, w2) = req.hybrid_lm.word_context_state(combined_ctx);
+    let mut ranked = Vec::with_capacity(pool.len());
+    for (cand, source, primary_rank, lex_score) in pool {
+        let (char_lp, unknown_chars) = req
+            .hybrid_lm
+            .score_char_with_state(c1, c2, &cand.term);
+        let word_pmi = req
+            .hybrid_lm
+            .score_word_pmi_with_state(w1, w2, &cand.terms);
+        let assoc = req
+            .association_scorer
+            .map_or(0.0, |scorer| scorer(&cand.term, &clause));
+        let stage1 = lex_score
+            + req.weights.lm_weight * char_lp
+            + req.weights.collocation_weight * word_pmi
+            + req.weights.association_weight * assoc;
+        let is_personal = req.personal_term_ids.contains(&cand.stable_id);
+        let covered_syllables = cand.lexical_coverage.covered_syllables;
+
+        ranked.push(RankedCandidate {
+            candidate: cand,
+            source,
+            primary_rank,
+            lexical_score: lex_score,
+            char_lp,
+            unknown_chars,
+            covered_syllables,
+            stage1_score: stage1,
+            neural_score: 0.0,
+            user_score: 0.0,
+            final_score: stage1,
+            is_personal,
+        });
+    }
+
+    Ok((ranked, whole_trusted))
+}
+
+fn stage2_score_contextual(
+    req: &EngineRequest<'_>,
+    candidates: &mut [RankedCandidate],
+    combined_ctx: &str,
+    syllables: usize,
+    han_ctx: bool,
+) {
+    let mut stage1_order: Vec<usize> = (0..candidates.len()).collect();
+    stage1_order.sort_by(|&a, &b| {
+        candidates[b]
+            .stage1_score
+            .total_cmp(&candidates[a].stage1_score)
+            .then_with(|| a.cmp(&b))
+    });
+
+    if req.weights.neural_weight > 0.0 {
+        run_neural_tree(
+            req.neural,
+            combined_ctx,
+            candidates,
+            &stage1_order,
+            req.weights.neural_top_k,
+            req.weights.neural_edge_budget,
+            syllables,
+        );
+    }
+
+    let ctx_tokens: Vec<String> = if req.user_data.is_some() {
+        ContextFeaturesV2::extract(req.context).units().to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let held_by_dictionary =
+        req.baseline.kind == CandidateResolutionKind::Exact && !han_ctx && syllables < 3;
+
+    for rc in candidates.iter_mut() {
+        let user_boost = if let Some(ud) = req.user_data {
+            let g = ud.candidate_boost(rc.candidate.stable_id, false);
+            let c = ud.contextual_candidate_boost_with_tokens(
+                req.time_bucket,
+                req.context,
+                &ctx_tokens,
+                req.raw_pinyin,
+                &rc.candidate.term,
+                false,
+            );
+            (g + c).clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        rc.user_score = user_boost;
+        let base_score = if held_by_dictionary {
+            rc.lexical_score + 1.25 * rc.char_lp + 0.25 * rc.neural_score
+        } else {
+            rc.stage1_score + req.weights.neural_weight * rc.neural_score
+        };
+        rc.final_score = base_score + req.weights.user_weight * user_boost;
+    }
+}
+
+fn entry_holds(
+    han_ctx: bool,
+    rank0: &RankedCandidate,
+    challenger: &RankedCandidate,
+    whole_trusted: &HashMap<String, bool>,
+    exact_res: bool,
+    syllables: usize,
+    weights: &EngineWeights,
+) -> bool {
+    if !(exact_res || syllables >= 4) {
+        return false;
+    }
+    let Some(&rank0_trusted) = whole_trusted.get(&rank0.candidate.term) else {
+        return false;
+    };
+    if whole_trusted.contains_key(&challenger.candidate.term)
+        || (challenger.candidate.terms.len() <= 1 && whole_entry(&challenger.candidate))
+    {
+        return false;
+    }
+    let lead = challenger.final_score - rank0.final_score;
+    let per_syl_lp = challenger.char_lp / (syllables.max(1) as f32);
+    if !han_ctx {
+        if rank0_trusted {
+            return true;
+        }
+        return !(exact_res && syllables >= 3 && lead >= 8.0 && per_syl_lp >= -6.5);
+    }
+    let fluent = !rank0_trusted || per_syl_lp >= weights.exact_yield_fluency_per_syl;
+    !(lead >= weights.exact_yield_margin && fluent)
+}
+
+fn select_top_candidate(
+    req: &EngineRequest<'_>,
+    candidates: &[RankedCandidate],
+    whole_trusted: &HashMap<String, bool>,
+    _combined_ctx: &str,
+    han_ctx: bool,
+    syllables: usize,
+) -> usize {
+    let rank0_idx = candidates
+        .iter()
+        .position(|c| c.primary_rank == Some(0))
+        .unwrap_or(0);
+
+    if req.locks_first {
+        return rank0_idx;
+    }
+
+    if let Some(personal_idx) = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_personal)
+        .max_by(|(ia, a), (ib, b)| a.final_score.total_cmp(&b.final_score).then_with(|| ib.cmp(ia)))
+        .map(|(i, _)| i)
+    {
+        return personal_idx;
+    }
+
+    if req.locks_homepage || req.explicit_literal_in_context {
+        return rank0_idx;
+    }
+
+    let rank0 = &candidates[rank0_idx];
+    if rank0.unknown_chars {
+        return rank0_idx;
+    }
+
+    let exact_res = req.baseline.kind == CandidateResolutionKind::Exact;
+    let held_by_dictionary = exact_res && !han_ctx && syllables < 3;
+
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| {
+        candidates[b]
+            .final_score
+            .total_cmp(&candidates[a].final_score)
+            .then_with(|| a.cmp(&b))
+    });
+
+    if held_by_dictionary {
+        for idx in order {
+            if idx == rank0_idx {
+                break;
+            }
+            let cand = &candidates[idx];
+            if cand.source == CandidateSource::Primary
+                && whole_entry(&cand.candidate)
+                && !cand.unknown_chars
+                && (cand.final_score - rank0.final_score) >= req.weights.held_exact_margin
+            {
+                return idx;
+            }
+        }
+        return rank0_idx;
+    }
+
+    let max_primary_whole = candidates
+        .iter()
+        .filter(|other| other.source == CandidateSource::Primary && !other.unknown_chars)
+        .map(|other| other.final_score)
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    for idx in order {
+        if idx == rank0_idx {
+            break;
+        }
+        let cand = &candidates[idx];
+        if cand.unknown_chars {
+            continue;
+        }
+        if cand.source != CandidateSource::Primary && ends_stranded(&cand.candidate.terms) {
+            continue;
+        }
+        let lead = cand.final_score - rank0.final_score;
+        let mut required = if exact_res {
+            2.0
+        } else {
+            req.weights.promotion_margin
+        };
+        if cand.covered_syllables < rank0.covered_syllables {
+            required += req.weights.fragmentation_margin;
+        }
+        if lead < required {
+            continue;
+        }
+
+        if exact_res && cand.source != CandidateSource::Primary {
+            let rank0_trusted = whole_trusted
+                .get(&rank0.candidate.term)
+                .copied()
+                .unwrap_or(false);
+            let yield_ok = if han_ctx {
+                let whole_req = if rank0_trusted {
+                    req.weights.exact_yield_margin
+                } else {
+                    2.0
+                };
+                lead >= req.weights.exact_yield_margin
+                    && (cand.final_score - max_primary_whole) >= whole_req
+            } else {
+                syllables >= 3
+                    && !rank0_trusted
+                    && lead >= 8.0
+                    && (cand.final_score - max_primary_whole) >= 2.0
+                    && (cand.char_lp / syllables.max(1) as f32) >= -6.5
+            };
+            if !yield_ok {
+                continue;
+            }
+        } else if cand.source != CandidateSource::Primary {
+            // Non-exact recalled candidate must dominate every better-covered Primary candidate
+            let dominates_primary = candidates.iter().all(|other| {
+                other.source != CandidateSource::Primary
+                    || other.covered_syllables <= cand.covered_syllables
+                    || (cand.final_score - other.final_score) >= req.weights.fragmentation_margin
+            });
+            if !dominates_primary {
+                continue;
+            }
+        }
+
+        if entry_holds(
+            han_ctx,
+            rank0,
+            cand,
+            whole_trusted,
+            exact_res,
+            syllables,
+            &req.weights,
+        ) {
+            continue;
+        }
+
+        return idx;
+    }
+
+    rank0_idx
+}
+
+fn apply_document_right_context(
+    req: &EngineRequest<'_>,
+    candidates: &[RankedCandidate],
+    whole_trusted: &HashMap<String, bool>,
+    combined_ctx: &str,
+    han_ctx: bool,
+    syllables: usize,
+    current_top: usize,
+) -> usize {
+    let right_head: String = req
+        .document_right_context
+        .chars()
+        .take_while(|&c| han(c))
+        .take(4)
+        .collect();
+    if right_head.is_empty()
+        || req.locks_first
+        || req.locks_homepage
+        || req.explicit_literal_in_context
+        || candidates[current_top].is_personal
+    {
+        return current_top;
+    }
+    let exact_res = req.baseline.kind == CandidateResolutionKind::Exact;
+    let held_by_dictionary = exact_res && !han_ctx && syllables < 3;
+    if held_by_dictionary {
+        return current_top;
+    }
+
+    let score_with_right = |rc: &RankedCandidate| -> Option<f32> {
+        if rc.unknown_chars {
+            return None;
+        }
+        let after = format!("{combined_ctx}{}", rc.candidate.term);
+        let (r_lp, r_unk) = req.hybrid_lm.char_continuation_score(&after, &right_head);
+        if r_unk {
+            return None;
+        }
+        Some(rc.final_score + req.weights.right_context_weight * r_lp)
+    };
+
+    let Some(base_total) = score_with_right(&candidates[current_top]) else {
+        return current_top;
+    };
+    let mut best_idx = current_top;
+    let mut best_total = base_total;
+
+    for (idx, cand) in candidates.iter().enumerate() {
+        if idx == current_top || cand.source != CandidateSource::Primary {
+            continue;
+        }
+        if ends_stranded(&cand.candidate.terms) {
+            continue;
+        }
+        if entry_holds(
+            han_ctx,
+            &candidates[current_top],
+            cand,
+            whole_trusted,
+            exact_res,
+            syllables,
+            &req.weights,
+        ) {
+            continue;
+        }
+        if let Some(total) = score_with_right(cand)
+            && (total - base_total) >= req.weights.right_context_margin
+            && total > best_total
+        {
+            best_idx = idx;
+            best_total = total;
+        }
+    }
+
+    best_idx
+}
+
+fn stage3_format_window(
+    req: &EngineRequest<'_>,
+    candidates: Vec<RankedCandidate>,
+    whole_trusted: &HashMap<String, bool>,
+    top_idx: usize,
+    syllables: usize,
+) -> io::Result<Vec<(Candidate, usize)>> {
+    let mut out = Vec::<(Candidate, usize)>::with_capacity(req.limit);
+    let mut seen_terms = HashSet::<String>::new();
+    let mut seen_ids = HashSet::<u64>::new();
+    let full = req.raw_pinyin.len();
+
+    let push_complete = |rc: &RankedCandidate,
+                         out: &mut Vec<(Candidate, usize)>,
+                         seen_terms: &mut HashSet<String>,
+                         seen_ids: &mut HashSet<u64>| {
+        if seen_terms.insert(rc.candidate.term.clone())
+            && seen_ids.insert(rc.candidate.stable_id)
+        {
+            let mut cand = rc.candidate.clone();
+            cand.weight = rc.final_score;
+            cand.score_kind = CandidateScoreKind::DecoderLogScore;
+            out.push((cand, full));
+            true
+        } else {
+            false
+        }
+    };
+
+    if req.locks_homepage {
+        push_complete(&candidates[top_idx], &mut out, &mut seen_terms, &mut seen_ids);
+        for (cand, consumed) in req.baseline_rows {
+            if out.len() >= req.limit {
+                break;
+            }
+            if seen_terms.insert(cand.term.clone()) && seen_ids.insert(cand.stable_id) {
+                out.push((cand.clone(), *consumed));
+            }
+        }
+        return Ok(out);
+    }
+
+    let top = &candidates[top_idx];
+    let top_score = top.final_score;
+    push_complete(top, &mut out, &mut seen_terms, &mut seen_ids);
+
+    let rank0_idx = candidates
+        .iter()
+        .position(|c| c.primary_rank == Some(0))
+        .unwrap_or(0);
+    let mut composed_alts = 0_usize;
+    let exact_res = req.baseline.kind == CandidateResolutionKind::Exact;
+
+    if rank0_idx != top_idx {
+        let rank0 = &candidates[rank0_idx];
+        let keep_displaced = (top_score - rank0.final_score) <= req.weights.fallback_window
+            || whole_trusted.contains_key(&rank0.candidate.term);
+        if keep_displaced
+            && out.len() < req.limit
+            && push_complete(rank0, &mut out, &mut seen_terms, &mut seen_ids)
+            && rank0.candidate.terms.len() >= 2
+        {
+            composed_alts += 1;
+        }
+    }
+
+    let top_is_word = whole_entry(&top.candidate) && !whole_trusted.is_empty();
+    let comp_window = if top_is_word {
+        1.5_f32
+    } else {
+        (1.5 * syllables as f32).clamp(6.0, 13.0)
+    };
+    let max_complete_total = if exact_res { req.limit } else { 4.min(req.limit) };
+
+    let mut order: Vec<usize> = (0..candidates.len()).collect();
+    order.sort_by(|&a, &b| {
+        candidates[b]
+            .final_score
+            .total_cmp(&candidates[a].final_score)
+            .then_with(|| a.cmp(&b))
+    });
+
+    for idx in order {
+        if out.len() >= max_complete_total {
+            break;
+        }
+        if idx == top_idx || idx == rank0_idx {
+            continue;
+        }
+        let rc = &candidates[idx];
+        if rc.unknown_chars {
+            continue;
+        }
+        if rc.source != CandidateSource::Primary && ends_stranded(&rc.candidate.terms) {
+            continue;
+        }
+        let gap = top_score - rc.final_score;
+        let is_whole = whole_entry(&rc.candidate);
+        if is_whole {
+            if !rc.is_personal && gap > req.weights.word_window {
+                continue;
+            }
+        } else {
+            if composed_alts >= req.weights.max_composed_alternatives {
+                continue;
+            }
+            if !rc.is_personal && gap > comp_window {
+                continue;
+            }
+        }
+        if push_complete(rc, &mut out, &mut seen_terms, &mut seen_ids) && !is_whole {
+            composed_alts += 1;
+        }
+    }
+
+    // Preserve/refresh partial word prefixes matching the top winner + baseline partials
+    if top_idx != rank0_idx && req.baseline.kind == CandidateResolutionKind::Decoded && syllables > 2
+    {
+        let max_prefix_syls = (syllables - 1).min(ime_lexicon::MAX_PREFIX_WORD_SYLLABLES);
+        if max_prefix_syls >= 2
+            && let Ok(prefixes) = req.lexicon.query_decoded_prefix_terms(
+                &top.candidate.term,
+                &top.candidate.pinyin,
+                max_prefix_syls,
+                req.limit,
+            )
+        {
+            for p in prefixes {
+                if out.len() >= req.limit {
+                    break;
+                }
+                if seen_terms.insert(p.candidate.term.clone())
+                    && seen_ids.insert(p.candidate.stable_id)
+                {
+                    out.push((p.candidate, p.consumed_input_bytes));
+                }
+            }
+        }
+    }
+
+    for (cand, consumed) in req.baseline_rows {
+        if out.len() >= req.limit {
+            break;
+        }
+        if *consumed < full
+            && seen_terms.insert(cand.term.clone())
+            && seen_ids.insert(cand.stable_id)
+        {
+            out.push((cand.clone(), *consumed));
+        }
+    }
+
+    if out.len() < req.limit
+        && let Ok(singles) = req
+            .lexicon
+            .query_leading_single_characters(req.raw_pinyin, req.limit)
+    {
+        for s in singles {
+            if out.len() >= req.limit {
+                break;
+            }
+            if seen_terms.insert(s.candidate.term.clone())
+                && seen_ids.insert(s.candidate.stable_id)
+            {
+                out.push((s.candidate, s.consumed_input_bytes));
+            }
+        }
+    }
+
+    out.truncate(req.limit);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ime_lexicon::hybrid_lm::{HybridLmBuildInput, encode_hybrid_lm};
+    use ime_lexicon::{IncrementalDecoder, SourceEntry, TolerancePolicy, encode};
+
+    fn test_lexicon_and_lm() -> (Lexicon, HybridLanguageModel) {
+        let entries = vec![
+            SourceEntry { term: "建".into(), pinyin: "jian".into(), weight: 200.0 },
+            SourceEntry { term: "见".into(), pinyin: "jian".into(), weight: 5000.0 },
+            SourceEntry { term: "好".into(), pinyin: "hao".into(), weight: 8000.0 },
+            SourceEntry { term: "建好".into(), pinyin: "jian hao".into(), weight: 1500.0 },
+            SourceEntry { term: "仓库".into(), pinyin: "cang ku".into(), weight: 9000.0 },
+            SourceEntry { term: "仓".into(), pinyin: "cang".into(), weight: 100.0 },
+            SourceEntry { term: "库".into(), pinyin: "ku".into(), weight: 100.0 },
+            SourceEntry { term: "即使".into(), pinyin: "ji shi".into(), weight: 50_000.0 },
+            SourceEntry { term: "及时".into(), pinyin: "ji shi".into(), weight: 40_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("建好".into(), 0.02, 0.5),
+                ("仓库".into(), 0.03, 0.5),
+                ("见".into(), 0.02, 0.5),
+                ("好".into(), 0.02, 0.5),
+            ],
+            chars: vec![
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('建', 0.02, 0.5),
+                ('好', 0.05, 0.5),
+                ('见', 0.02, 0.5),
+                ('仓', 0.02, 0.5),
+                ('库', 0.02, 0.5),
+                ('即', 0.02, 0.5),
+                ('时', 0.04, 0.5),
+                ('及', 0.01, 0.5),
+                ('使', 0.01, 0.5),
+            ],
+            word_bigrams: vec![(2, 3, 0.60, 0.4), (5, 3, 0.005, 0.8)],
+            word_trigrams: vec![(1, 2, 3, 0.65)],
+            char_bigrams: vec![(2, 3, 0.45, 0.4), (3, 5, 0.30, 0.5), (5, 6, 0.85, 0.3)],
+            char_trigrams: vec![(2, 3, 5, 0.40)],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        (lexicon, lm)
+    }
+
+    fn base_request<'a>(
+        lexicon: &'a Lexicon,
+        hybrid_lm: &'a HybridLanguageModel,
+        personal: &'a HashSet<u64>,
+        raw_pinyin: &'a str,
+        baseline: &'a CandidateResolution,
+        baseline_rows: &'a [(Candidate, usize)],
+    ) -> EngineRequest<'a> {
+        EngineRequest {
+            lexicon,
+            hybrid_lm,
+            neural: None,
+            user_data: None,
+            time_bucket: 0,
+            personal_term_ids: personal,
+            raw_pinyin,
+            context: "",
+            converted_prefix: "",
+            document_right_context: "",
+            baseline,
+            recall_candidates: &[],
+            baseline_rows,
+            limit: 8,
+            weights: EngineWeights::default(),
+            locks_first: false,
+            locks_homepage: false,
+            association_scorer: None,
+            explicit_literal_in_context: false,
+        }
+    }
+
+    #[test]
+    fn three_stage_pipeline_promotes_fluent_vr_composition_over_single_char_noise() {
+        let (lexicon, lm) = test_lexicon_and_lm();
+        let mut decoder = IncrementalDecoder::default();
+        let baseline = decoder
+            .resolve_with_policy(&lexicon, "jianhaocangku", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let mut baseline_rows: Vec<(Candidate, usize)> = baseline
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), baseline.consumed_input_bytes))
+            .collect();
+        if let Ok(prefixes) = lexicon.query_decoded_prefix_terms("建好仓库", "jian hao cang ku", 2, 4)
+        {
+            for p in prefixes {
+                baseline_rows.push((p.candidate, p.consumed_input_bytes));
+            }
+        }
+        let personal = HashSet::new();
+        let out = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "jianhaocangku",
+            &baseline,
+            &baseline_rows,
+        ))
+        .unwrap();
+        assert_eq!(out[0].0.term, "建好仓库");
+        assert!(out.iter().any(|(c, bytes)| c.term == "建好" && *bytes == 7));
+    }
+
+    #[test]
+    fn three_stage_pipeline_respects_user_personal_preference() {
+        let (lexicon, lm) = test_lexicon_and_lm();
+        let mut decoder = IncrementalDecoder::default();
+        let baseline = decoder
+            .resolve_with_policy(&lexicon, "jianhaocangku", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let baseline_rows: Vec<(Candidate, usize)> = baseline
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), baseline.consumed_input_bytes))
+            .collect();
+        let alt = baseline
+            .candidates
+            .iter()
+            .find(|c| c.term == "见好仓库")
+            .cloned()
+            .unwrap();
+        let mut personal = HashSet::new();
+        personal.insert(alt.stable_id);
+        let out = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "jianhaocangku",
+            &baseline,
+            &baseline_rows,
+        ))
+        .unwrap();
+        assert_eq!(out[0].0.term, "见好仓库");
+    }
+
+    #[test]
+    fn held_exact_two_syllable_without_context_requires_strong_margin() {
+        let (lexicon, lm) = test_lexicon_and_lm();
+        let mut decoder = IncrementalDecoder::default();
+        let baseline = decoder
+            .resolve_with_policy(&lexicon, "jishi", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let baseline_rows: Vec<(Candidate, usize)> = baseline
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), baseline.consumed_input_bytes))
+            .collect();
+        let personal = HashSet::new();
+        let out = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "jishi",
+            &baseline,
+            &baseline_rows,
+        ))
+        .unwrap();
+        assert_eq!(out[0].0.term, "即使");
+    }
+}

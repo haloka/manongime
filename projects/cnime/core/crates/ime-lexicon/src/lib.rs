@@ -3626,6 +3626,7 @@ impl Lexicon {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn extend_path_cache_scored(
         &self,
         previous: Option<&PathDecodeCache>,

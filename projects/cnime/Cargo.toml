@@ -2,6 +2,7 @@
 members = [
     "core/crates/ime-context",
     "core/crates/ime-core",
+    "core/crates/ime-engine",
     "core/crates/ime-lexicon",
     "core/crates/ime-model-api",
     "core/crates/ime-model-ort",

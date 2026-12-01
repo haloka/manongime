@@ -336,11 +336,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ime-engine"
+version = "0.1.0"
+dependencies = [
+ "ime-context",
+ "ime-lexicon",
+ "ime-model-ort",
+ "ime-pinyin",
+ "ime-types",
+ "ime-user-data",
+]
+
+[[package]]
 name = "ime-host-windows"
 version = "0.1.0"
 dependencies = [
  "cnime-ftrl",
  "ime-context",
+ "ime-engine",
  "ime-ipc-protocol",
  "ime-ipc-windows",
  "ime-lexicon",

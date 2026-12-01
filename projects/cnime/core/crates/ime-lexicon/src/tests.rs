@@ -1482,6 +1482,12 @@ fn hybrid_lm_roundtrips_and_scores_word_and_char_transitions() {
     let s_bad = lm.transition_score(Some("见"), Some("好"), "仓库");
     assert!(s_good > s_bad);
     assert!(lm.continuation_log_probability("", "建好仓库") > lm.continuation_log_probability("", "见好仓库"));
+    assert_eq!(
+        lm.char_continuation_score("", "建好仓库"),
+        lm.char_continuation_score("推荐：", "建好仓库")
+    );
+    let collocation_terms = vec!["建好".to_owned(), "仓库".to_owned()];
+    assert!(lm.word_collocation_pmi("", &collocation_terms) > 0.0);
     let mut tampered = bytes;
     let last = tampered.len() - 1;
     tampered[last] ^= 1;

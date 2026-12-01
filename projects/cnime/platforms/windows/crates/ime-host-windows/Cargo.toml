@@ -30,6 +30,7 @@ path = "src/settings_launcher.rs"
 ime-preferences-windows = { path = "../ime-preferences-windows" }
 cnime-ftrl = { path = "../../../../tools/cnime-ftrl" }
 ime-context = { path = "../../../../core/crates/ime-context" }
+ime-engine = { path = "../../../../core/crates/ime-engine" }
 ime-lexicon = { path = "../../../../core/crates/ime-lexicon" }
 ime-model-api = { path = "../../../../core/crates/ime-model-api" }
 ime-model-ort = { path = "../../../../core/crates/ime-model-ort" }

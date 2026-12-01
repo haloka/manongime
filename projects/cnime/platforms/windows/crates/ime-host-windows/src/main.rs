@@ -289,6 +289,28 @@ static PHRASE_PLAUSIBILITY: std::sync::OnceLock<Mutex<ime_model_ort::PhrasePlaus
     std::sync::OnceLock::new();
 static PRIMARY_LANGUAGE: std::sync::OnceLock<character_language::CharacterLanguageModel> =
     std::sync::OnceLock::new();
+
+fn has_host_language_model() -> bool {
+    PRIMARY_LANGUAGE.get().is_some() || LATTICE_LM.get().is_some()
+}
+
+fn score_host_text(
+    context: &str,
+    text: &str,
+    _cache: &mut std::collections::HashMap<u64, f64>,
+) -> Option<character_language::TextScore> {
+    if let Some(model) = PRIMARY_LANGUAGE.get() {
+        return Some(model.score_after(context, text, _cache));
+    }
+    if let Some(lm) = LATTICE_LM.get() {
+        let (lp, unknown) = lm.char_continuation_score(context, text);
+        return Some(character_language::TextScore {
+            log_probability: f64::from(lp),
+            unknown_characters: unknown,
+        });
+    }
+    None
+}
 static LANGUAGE_DECISION_PARAMETERS: std::sync::OnceLock<language_decision::Parameters> =
     std::sync::OnceLock::new();
 /// Decision parameters while the enhanced (neural) model is off.
@@ -2170,7 +2192,9 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             .as_ref()
             .ok_or("the neural language model needs the engine's ONNX Runtime")?
             .onnx_runtime;
-        let threads = options.primary_neural_threads.unwrap_or(2);
+        let threads = options
+            .primary_neural_threads
+            .unwrap_or(if PRIMARY_LANGUAGE.get().is_none() { 1 } else { 2 });
         match ime_model_ort::NeuralLanguageModel::load(
             runtime,
             &model_path,
@@ -2228,7 +2252,9 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             .as_ref()
             .ok_or("the pinyin-to-character model needs the engine's ONNX Runtime")?
             .onnx_runtime;
-        let threads = options.primary_neural_threads.unwrap_or(2);
+        let threads = options
+            .primary_neural_threads
+            .unwrap_or(if PRIMARY_LANGUAGE.get().is_none() { 1 } else { 2 });
         match ime_model_ort::PinyinToCharacterModel::load(
             runtime,
             &model_path,
@@ -4459,15 +4485,18 @@ fn typo_repair_view(
     {
         return Ok(None);
     }
-    let Some(model) = PRIMARY_LANGUAGE.get() else {
+    if !has_host_language_model() {
         return Ok(None);
-    };
+    }
     let repairs = typo_repair::repairs(lexicon, raw);
     if repairs.is_empty() {
         return Ok(None);
     }
     let mut cache = std::collections::HashMap::new();
-    let mut language = |text: &str| model.score_after(context, text, &mut cache).log_probability;
+    let mut language = |text: &str| {
+        score_host_text(context, text, &mut cache)
+            .map_or(-64.0, |s| s.log_probability)
+    };
     let mut scored = repairs
         .iter()
         .filter_map(|repair| {
@@ -4526,10 +4555,10 @@ fn typo_repair_view(
         }
         // Either reading outside the model's characters leaves nothing to compare.
         let mut unknown_cache = std::collections::HashMap::new();
-        if [&lit_text, &rep_text]
-            .iter()
-            .any(|text| model.score_after(context, text, &mut unknown_cache).unknown_characters)
-        {
+        if [&lit_text, &rep_text].iter().any(|text| {
+            score_host_text(context, text, &mut unknown_cache)
+                .is_none_or(|s| s.unknown_characters)
+        }) {
             return Ok(None);
         }
         const MIXED_VS_TYPO_INIT_PENALTY: f64 = 7.5;
@@ -4615,15 +4644,22 @@ fn soft_typo_repair_view(
     if total_syls < 3 || lit_single_terms < 2 {
         return Ok(None);
     }
-    let Some(model) = PRIMARY_LANGUAGE.get() else {
+    if !has_host_language_model() {
+        return Ok(None);
+    }
+    let mut cache = std::collections::HashMap::new();
+    let Some(lit_score) = score_host_text(context, &first_reading.text, &mut cache) else {
         return Ok(None);
     };
-    let mut cache = std::collections::HashMap::new();
-    let lit_score = model.score_after(context, &first_reading.text, &mut cache);
+    let max_per_char_lp = if PRIMARY_LANGUAGE.get().is_some() {
+        SOFT_TYPO_MAX_PER_CHAR_LP
+    } else {
+        -5.8
+    };
     let lit_chars = first_reading.text.chars().count().max(1) as f64;
     // A literal the model cannot score is not implausible for it (character_language.rs).
     if lit_score.unknown_characters
-        || lit_score.log_probability / lit_chars > SOFT_TYPO_MAX_PER_CHAR_LP
+        || lit_score.log_probability / lit_chars > max_per_char_lp
     {
         return Ok(None);
     }
@@ -4666,7 +4702,9 @@ fn soft_typo_repair_view(
         if rep_single_terms >= lit_single_terms {
             continue;
         }
-        let s = model.score_after(context, &best.text, &mut cache);
+        let Some(s) = score_host_text(context, &best.text, &mut cache) else {
+            continue;
+        };
         if s.unknown_characters {
             continue;
         }
@@ -4697,18 +4735,25 @@ fn soft_typo_repair_view(
     );
     let rep_chars = rep_first.text.chars().count();
     let short_empty_ctx = context.trim().is_empty() && lit_chars <= 4.0;
+    let lattice_extra = if PRIMARY_LANGUAGE.get().is_some() {
+        0.0
+    } else {
+        1.5
+    };
     let required_margin = if short_empty_ctx {
         if rep_chars == 3 && rep_single_full > 0 {
             return Ok(None);
         }
-        SOFT_TYPO_EMPTY_SHORT_PROMOTE_MARGIN
+        SOFT_TYPO_EMPTY_SHORT_PROMOTE_MARGIN + lattice_extra
     } else {
-        SOFT_TYPO_PROMOTE_MARGIN
+        SOFT_TYPO_PROMOTE_MARGIN + lattice_extra
     };
     if rep_single_full >= lit_single_terms {
         return Ok(None);
     }
-    let full_score = model.score_after(context, &rep_first.text, &mut cache);
+    let Some(full_score) = score_host_text(context, &rep_first.text, &mut cache) else {
+        return Ok(None);
+    };
     if full_score.unknown_characters
         || typo_repair::score(full_score.log_probability, repair.edit) - lit_score.log_probability
             < required_margin
@@ -5005,7 +5050,7 @@ fn decode_view(
             if !sensitive_base_only
                 && !ABBREVIATION_ORDER_OFF.load(std::sync::atomic::Ordering::Relaxed)
                 && abbreviation.consumed_input_bytes == payload.raw_pinyin.len()
-                && let Some(model) = PRIMARY_LANGUAGE.get()
+                && has_host_language_model()
             {
                 let context = format!("{immediate_context}{}", payload.converted_prefix);
                 if language_decision::context_has_han_tail(&context) {
@@ -5014,9 +5059,8 @@ fn decode_view(
                         .candidates
                         .iter()
                         .map(|candidate| {
-                            model
-                                .score_after(&context, &candidate.term, &mut cache)
-                                .log_probability
+                            score_host_text(&context, &candidate.term, &mut cache)
+                                .map_or(-64.0, |s| s.log_probability)
                         })
                         .collect::<Vec<_>>();
                     abbreviation_order::order(&mut abbreviation.candidates, &language);
@@ -5060,6 +5104,11 @@ fn decode_view(
                 && resolution.as_ref().is_some_and(|r| {
                     r.consumed_input_bytes == payload.raw_pinyin.len() && r.correction_count >= 2
                 });
+            let mut mixed_score_cache = std::collections::HashMap::new();
+            let mut mixed_scorer = |ctx: &str, text: &str| -> (f64, bool) {
+                score_host_text(ctx, text, &mut mixed_score_cache)
+                    .map_or((-64.0, true), |s| (s.log_probability, s.unknown_characters))
+            };
             if incomplete_or_missing
                 && !has_complete_mixed_english
                 && let Some(mut mixed) = mixed_abbreviation::resolve(
@@ -5067,7 +5116,7 @@ fn decode_view(
                     abbreviation_lexicon,
                     &payload.raw_pinyin,
                     &mixed_context,
-                    PRIMARY_LANGUAGE.get(),
+                    has_host_language_model().then_some(&mut mixed_scorer),
                     product_limit,
                 )?
             {
@@ -5100,7 +5149,7 @@ fn decode_view(
                     abbreviation_lexicon,
                     &payload.raw_pinyin,
                     &mixed_context,
-                    PRIMARY_LANGUAGE.get(),
+                    has_host_language_model().then_some(&mut mixed_scorer),
                     product_limit,
                 )?
                 && let Some(prev) = resolution.as_ref()
@@ -5111,17 +5160,18 @@ fn decode_view(
                 const MULTICORR_EDIT_COST: f64 = 2.5;
                 // Only a character model that can score both readings may overturn the
                 // corrected one; a reading it cannot score is no evidence either way.
-                let accept = PRIMARY_LANGUAGE.get().is_some_and(|model| {
+                let accept = has_host_language_model() && {
                     let mut cache = std::collections::HashMap::new();
-                    let s_mixed = model.score_after(&mixed_context, &mixed_top.term, &mut cache);
-                    let s_tol = model.score_after(&mixed_context, &tol_top.term, &mut cache);
-                    !s_mixed.unknown_characters
-                        && !s_tol.unknown_characters
-                        && s_mixed.log_probability
-                            - MIXED_VS_MULTICORR_INIT_COST * (mixed.abbr_tokens as f64)
-                            > s_tol.log_probability
-                                - MULTICORR_EDIT_COST * (prev.correction_count as f64)
-                });
+                    let s_mixed = score_host_text(&mixed_context, &mixed_top.term, &mut cache);
+                    let s_tol = score_host_text(&mixed_context, &tol_top.term, &mut cache);
+                    matches!((s_mixed, s_tol), (Some(sm), Some(st))
+                        if !sm.unknown_characters
+                            && !st.unknown_characters
+                            && sm.log_probability
+                                - MIXED_VS_MULTICORR_INIT_COST * (mixed.abbr_tokens as f64)
+                                > st.log_probability
+                                    - MULTICORR_EDIT_COST * (prev.correction_count as f64))
+                };
                 if accept {
                     let has_partials = !mixed.prefix_candidates.is_empty();
                     mixed.resolution.candidates.truncate(if has_partials {
@@ -5204,10 +5254,8 @@ fn decode_view(
                             &mut own,
                             OWN_TERM_SPANS.load(std::sync::atomic::Ordering::Relaxed),
                             &mut |text| {
-                                PRIMARY_LANGUAGE.get().map(|model| {
-                                    model.score_after(&context, text, &mut cache).log_probability
-                                        as f32
-                                })
+                                score_host_text(&context, text, &mut cache)
+                                    .map(|s| s.log_probability as f32)
                             },
                         )?;
                         own
@@ -5754,6 +5802,9 @@ fn decode_view(
                     .map(|choice| choice.candidate.stable_id)
                     .collect::<HashSet<_>>();
                 let mut display_admission_acted = false;
+                let mut decision_locked = true;
+                let primary_context_tokens = tokenize_context_units(immediate_context);
+                let primary_user = user_data.clone().unwrap_or_default();
                 let syntax_promoted = !sensitive_base_only
                     && !is_abbreviation_resolution
                     && baseline_resolution.correction_count <= 1
@@ -5804,19 +5855,20 @@ fn decode_view(
                         !COMPLETION_CONTEXT_ORDER_OFF.load(std::sync::atomic::Ordering::Relaxed)
                             && language_decision::context_has_han_tail(&completion_context);
                     let mut completion_lang_cache = std::collections::HashMap::new();
-                    let completion_model = use_completion_context
-                        .then(|| PRIMARY_LANGUAGE.get())
-                        .flatten();
-                    let mut completion_scorer = completion_model.map(|model| {
-                        move |text: &str| {
-                            let score = model.score_after(
-                                &completion_context,
-                                text,
-                                &mut completion_lang_cache,
-                            );
-                            (score.log_probability, usize::from(score.unknown_characters))
-                        }
-                    });
+                    let mut completion_scorer = (use_completion_context && has_host_language_model())
+                        .then_some(())
+                        .map(|()| {
+                            move |text: &str| {
+                                score_host_text(
+                                    &completion_context,
+                                    text,
+                                    &mut completion_lang_cache,
+                                )
+                                .map_or((-64.0, 1usize), |score| {
+                                    (score.log_probability, usize::from(score.unknown_characters))
+                                })
+                            }
+                        });
                     let completion_applied = if let Some(associations) = QUANTITY_SYNTAX
                         .get()
                         .and_then(|syntax| syntax.word_associations())
@@ -5960,7 +6012,6 @@ fn decode_view(
                 let mut ranker_view = None;
                 // Whether an earlier layer fixed the first or the page; stays set when the
                 // language decision does not judge this request at all.
-                let mut decision_locked = true;
                 if !sensitive_base_only
                     && !is_abbreviation_resolution
                     && resolution_kind != DecodeResolutionKind::Completion
@@ -5998,11 +6049,71 @@ fn decode_view(
                         frame.header.request_id,
                         &mut primary_candidates,
                     )?;
+                } else if !sensitive_base_only
+                    && !is_abbreviation_resolution
+                    && resolution_kind != DecodeResolutionKind::Completion
+                    && baseline_resolution.correction_count == 0
+                    && baseline_resolution.consumed_input_bytes == payload.raw_pinyin.len()
+                    && matches!(
+                        baseline_resolution.kind,
+                        CandidateResolutionKind::Decoded | CandidateResolutionKind::Exact
+                    )
+                    && PRIMARY_LANGUAGE.get().is_none()
+                    && let Some(hybrid_lm) = LATTICE_LM.get()
+                {
+                    let before_engine_first = primary_identity(&primary_candidates);
+                    let personal_first = primary_candidates.first().is_some_and(|choice| {
+                        choice.consumed_input_bytes == payload.raw_pinyin.len()
+                            && personal_term_ids.contains(&choice.candidate.stable_id)
+                    });
+                    let locks = language_decision::Locks {
+                        first: before_engine_first != baseline_first || personal_first,
+                        homepage: display_admission_acted,
+                    };
+                    decision_locked = locks.first || locks.homepage;
+                    let explicit_literal_in_context = primary_candidates.iter().any(|choice| {
+                        choice.consumed_input_bytes == payload.raw_pinyin.len()
+                            && quantity_syntax::explicit_reference(
+                                immediate_context,
+                                &choice.candidate.term,
+                            )
+                    });
+                    let baseline_pairs: Vec<(Candidate, usize)> = primary_candidates
+                        .iter()
+                        .map(|c| (c.candidate.clone(), c.consumed_input_bytes))
+                        .collect();
+                    let ranked_rows = ime_engine::rank_and_format(ime_engine::EngineRequest {
+                        lexicon,
+                        hybrid_lm: hybrid_lm.as_ref(),
+                        neural: PRIMARY_NEURAL.get(),
+                        user_data: user_data.as_deref(),
+                        time_bucket: current_learning_time_bucket(),
+                        personal_term_ids: &personal_term_ids,
+                        raw_pinyin: &payload.raw_pinyin,
+                        context: immediate_context,
+                        converted_prefix: &payload.converted_prefix,
+                        document_right_context: &payload.document_right_context,
+                        baseline: &baseline_resolution,
+                        recall_candidates: &recall_candidates,
+                        baseline_rows: &baseline_pairs,
+                        limit: product_limit,
+                        weights: ime_engine::EngineWeights::default(),
+                        locks_first: locks.first,
+                        locks_homepage: locks.homepage,
+                        association_scorer: None,
+                        explicit_literal_in_context,
+                    })?;
+                    primary_candidates = ranked_rows
+                        .into_iter()
+                        .map(|(candidate, consumed_input_bytes)| ProductDecodeCandidate {
+                            candidate,
+                            consumed_input_bytes,
+                        })
+                        .collect();
+                    evidence_first = primary_identity(&primary_candidates) != before_engine_first;
                 }
                 selection_phase!("primary-language-decision");
                 let before_primary_personalization = product_candidate_top1(&primary_candidates);
-                let primary_context_tokens = tokenize_context_units(immediate_context);
-                let primary_user = user_data.clone().unwrap_or_default();
                 let primary_promotion = if !sensitive_base_only && !is_abbreviation_resolution {
                     // The exact-context ranker does not read the converted prefix or the decision
                     // scale, so it does not override a character or held word first chosen from
@@ -6150,14 +6261,10 @@ fn decode_view(
                     format!("{immediate_context}{}", payload.converted_prefix);
                 let mut ascii_language_cache = std::collections::HashMap::new();
                 let mut ascii_language = |text: &str| {
-                    PRIMARY_LANGUAGE.get().and_then(|model| {
-                        let score = model.score_after(
-                            &ascii_language_context,
-                            text,
-                            &mut ascii_language_cache,
-                        );
-                        (!score.unknown_characters).then_some(score.log_probability as f32)
-                    })
+                    score_host_text(&ascii_language_context, text, &mut ascii_language_cache)
+                        .and_then(|score| {
+                            (!score.unknown_characters).then_some(score.log_probability as f32)
+                        })
                 };
                 if !sensitive_base_only
                     && promote_ascii_neighbor(
@@ -6177,6 +6284,11 @@ fn decode_view(
                     let world_index = world_names::global_index();
                     let world_context = format!("{immediate_context}{}", payload.converted_prefix);
                     let bucket = current_learning_time_bucket();
+                    let mut world_score_cache = std::collections::HashMap::new();
+                    let mut world_scorer = |ctx: &str, text: &str| -> (f64, bool) {
+                        score_host_text(ctx, text, &mut world_score_cache)
+                            .map_or((-64.0, true), |s| (s.log_probability, s.unknown_characters))
+                    };
                     let outcome = world_names::apply(
                         world_index,
                         &payload.raw_pinyin,
@@ -6201,7 +6313,7 @@ fn decode_view(
                                     false,
                                 ) > 0.0
                         },
-                        PRIMARY_LANGUAGE.get(),
+                        has_host_language_model().then_some(&mut world_scorer),
                         product_limit,
                         candidate_page_size(),
                         &mut primary_candidates,

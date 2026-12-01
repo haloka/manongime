@@ -5,7 +5,6 @@
 //! `wmen` -> 我们, `zgren` -> 中国人, `nihaosj` / `nhsj` -> 你好世界). Activated only when
 //! exact whole-input decoding and whole-key abbreviation lookup fail or stall.
 
-use crate::character_language::CharacterLanguageModel;
 use ime_lexicon::{
     Candidate, CandidateResolution, CandidateResolutionKind, CandidateScoreKind,
     DecodedLexicalCoverage, Lexicon, LexiconLayerRole, MAX_ABBREVIATION_KEY_CANDIDATES,
@@ -485,9 +484,9 @@ fn decode_token_path(
     raw: &str,
     tokens: &[TokenSpan],
     context: &str,
-    language_model: Option<&CharacterLanguageModel>,
+    language_scorer: &mut Option<&mut dyn FnMut(&str, &str) -> (f64, bool)>,
     single_cache: &mut HashMap<String, Vec<Edge>>,
-    lm_cache: &mut HashMap<u64, f64>,
+    lm_cache: &mut HashMap<String, f64>,
     beam_out: &mut Vec<BeamState>,
     prefix_out: &mut Vec<(Candidate, usize)>,
 ) -> io::Result<()> {
@@ -552,9 +551,18 @@ fn decode_token_path(
                     let mut term_pinyin = prev.term_pinyin.clone();
                     term_pinyin.push(edge.pinyin.clone());
                     let lex_sum = prev.lex_sum + edge_lex_score(edge, *span_abbr);
-                    let lm_score = language_model.map_or(0.0, |model| {
-                        model.score_after(context, &text, lm_cache).log_probability * LM_WEIGHT
-                    });
+                    let lm_score = if let Some(scorer) = language_scorer.as_mut() {
+                        let cached = if let Some(&v) = lm_cache.get(&text) {
+                            v
+                        } else {
+                            let v = scorer(context, &text).0 * LM_WEIGHT;
+                            lm_cache.insert(text.clone(), v);
+                            v
+                        };
+                        cached
+                    } else {
+                        0.0
+                    };
                     let total_score = lex_sum + lm_score;
                     let abbreviated_word = *span_abbr > 0 && edge.span_len >= 2;
                     let lone_initial = *span_abbr > 0 && edge.span_len == 1;
@@ -591,13 +599,13 @@ fn prune_beam(beam: &mut Vec<BeamState>) {
 }
 
 /// Decodes mixed Quanpin/Jianpin and multi-word Jianpin inputs against `lexicon` + optional
-/// `abbreviation_lexicon`, ranked with `language_model` in `context`.
+/// `abbreviation_lexicon`, ranked with `language_scorer` in `context`.
 pub(crate) fn resolve(
     lexicon: &Lexicon,
     abbreviation_lexicon: Option<&Lexicon>,
     raw: &str,
     context: &str,
-    language_model: Option<&CharacterLanguageModel>,
+    mut language_scorer: Option<&mut dyn FnMut(&str, &str) -> (f64, bool)>,
     top_k: usize,
 ) -> io::Result<Option<MixedResolution>> {
     if !(MIN_INPUT_BYTES..=MAX_INPUT_BYTES).contains(&raw.len())
@@ -622,7 +630,7 @@ pub(crate) fn resolve(
             raw,
             &path.tokens,
             context,
-            language_model,
+            &mut language_scorer,
             &mut single_cache,
             &mut lm_cache,
             &mut all_states,

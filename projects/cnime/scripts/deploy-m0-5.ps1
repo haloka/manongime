@@ -274,7 +274,8 @@ try {
         [string]$stateAfter.current_engine_generation_id -ne [string]$installSet.payload_id -or
         [string]::IsNullOrWhiteSpace([string]$stateAfter.current_engine_manifest) -or
         [string]::IsNullOrWhiteSpace([string]$stateAfter.current_model_host) -or
-        [string]::IsNullOrWhiteSpace([string]$stateAfter.current_model_manifest)) {
+        (-not [string]::IsNullOrWhiteSpace([string]$installSet.model_manifest) -and
+            [string]::IsNullOrWhiteSpace([string]$stateAfter.current_model_manifest))) {
         throw 'M0.5 deployment returned success, but the installed state is incomplete.'
     }
     $installedVersion = Split-Path -Parent ([string]$stateAfter.current_dll)

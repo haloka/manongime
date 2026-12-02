@@ -38,22 +38,39 @@ function Get-CnimeM071InstallSetEntry(
 # The engine-current.json file set of a validated install set. The Windows installer build
 # compiles the same list into Setup.exe (docs/124).
 function Get-CnimeM071EngineFiles([object]$Version) {
+    $versionPaths = @($Version.files | ForEach-Object { [string]$_.path })
     $engineFiles = [System.Collections.Generic.List[string]]::new()
     foreach ($relative in @(
         'candidate-skin.json',
         'system.lexicon',
-        'model-runtime/ime-host-windows.exe',
         'model-runtime/onnxruntime.dll',
-        'model-runtime/model/ranker.int8.onnx',
-        'model-runtime/model/config.json',
-        'model-runtime/model/vocab.json',
-        'model-runtime/model-package-manifest.json',
         'model-runtime/cnime-english-tokens.tsv',
         'model-runtime/cnime-english-token-associations.tsv',
         'model-runtime/cnime-ascii-adjacency.tsv',
         'model-runtime/cnime-world-names.bin'
     )) {
         $engineFiles.Add($relative)
+    }
+    $hasHostPrimary = 'model-runtime/MaNongImeHost.exe' -in $versionPaths
+    $hasHostAlias = 'model-runtime/ime-host-windows.exe' -in $versionPaths
+    if (-not $hasHostPrimary -and -not $hasHostAlias) {
+        throw 'Install set is missing required model-host executable.'
+    }
+    if ($hasHostPrimary) {
+        $engineFiles.Add('model-runtime/MaNongImeHost.exe')
+    }
+    if ($hasHostAlias) {
+        $engineFiles.Add('model-runtime/ime-host-windows.exe')
+    }
+    foreach ($legacy in @(
+        'model-runtime/model/ranker.int8.onnx',
+        'model-runtime/model/config.json',
+        'model-runtime/model/vocab.json',
+        'model-runtime/model-package-manifest.json'
+    )) {
+        if ($legacy -in $versionPaths) {
+            $engineFiles.Add($legacy)
+        }
     }
     if ($null -ne $version.correction_ranker) {
         $engineFiles.Add('correction-ranker.ftrl')
@@ -63,6 +80,9 @@ function Get-CnimeM071EngineFiles([object]$Version) {
     }
     if ($null -ne $version.PSObject.Properties['primary_language'] -and $null -ne $version.primary_language) {
         $engineFiles.Add('model-runtime/primary-language.bin')
+    }
+    if ($null -ne $version.PSObject.Properties['lattice_lm'] -and $null -ne $version.lattice_lm) {
+        $engineFiles.Add('model-runtime/lattice-lm.bin')
     }
     if ($null -ne $version.PSObject.Properties['primary_neural'] -and $null -ne $version.primary_neural) {
         foreach ($relative in $script:CnimeM05PrimaryNeuralInstallSetFiles) {

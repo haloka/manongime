@@ -427,7 +427,7 @@ $installedModelHost = if ($null -ne $validatedInstallSet) {
 } else {
     $null
 }
-$installedModelManifest = if ($null -ne $validatedInstallSet) {
+$installedModelManifest = if ($null -ne $validatedInstallSet -and -not [string]::IsNullOrWhiteSpace([string]$validatedInstallSet.model_manifest)) {
     Join-Path $versionDirectory 'model-runtime\model-package-manifest.json'
 } else {
     $null

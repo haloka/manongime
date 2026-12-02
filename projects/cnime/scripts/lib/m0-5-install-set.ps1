@@ -28,6 +28,7 @@ $script:CnimeM05OptionalInstallSetFiles = @(
     'licenses/opencc/NOTICE.txt',
     'model-runtime/quantity-syntax.json',
     'model-runtime/primary-language.bin',
+    'model-runtime/lattice-lm.bin',
     'model-runtime/primary-neural.onnx',
     'model-runtime/primary-neural-vocab.json',
     'model-runtime/primary-p2c.onnx',
@@ -277,7 +278,8 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         0,
         $script:CnimeM05PrimaryNeuralInstallSetFiles.Count
     ) -or ($primaryNeuralPaths.Count -ne 0 -and
-        'model-runtime/primary-language.bin' -notin $paths) -or
+        'model-runtime/primary-language.bin' -notin $paths -and
+        'model-runtime/lattice-lm.bin' -notin $paths) -or
         ($hasPhrasePlausibility -and $primaryNeuralPaths.Count -eq 0)) {
         throw "M0.5 install-set contains an incomplete neural language runtime: $root"
     }
@@ -285,7 +287,8 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         0,
         $script:CnimeM05PrimaryP2cInstallSetFiles.Count
     ) -or ($primaryP2cPaths.Count -ne 0 -and
-        'model-runtime/primary-language.bin' -notin $paths) -or
+        'model-runtime/primary-language.bin' -notin $paths -and
+        'model-runtime/lattice-lm.bin' -notin $paths) -or
         ($hasP2cReverse -and $primaryP2cPaths.Count -eq 0)) {
         throw "M0.5 install-set contains an incomplete pinyin-to-character runtime: $root"
     }
@@ -343,6 +346,7 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         throw "M0.5 install-set payload ID is not content-addressed: $root"
     }
 
+    $modelIpcMinorMax = 10
     $modelManifestPath = Join-Path $root 'model-runtime\model-package-manifest.json'
     if (Test-Path -LiteralPath $modelManifestPath -PathType Leaf) {
         $modelManifest = Get-Content -LiteralPath $modelManifestPath -Raw | ConvertFrom-Json
@@ -560,7 +564,7 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         }
         lexicon_manifest = $lexiconManifestPath
         model_host = Join-Path $root $(if ('model-runtime/MaNongImeHost.exe' -in $paths) { 'model-runtime\MaNongImeHost.exe' } else { 'model-runtime\ime-host-windows.exe' })
-        model_manifest = $modelManifestPath
+        model_manifest = if (Test-Path -LiteralPath $modelManifestPath -PathType Leaf) { $modelManifestPath } else { $null }
         launcher = if ($script:CnimeM05LauncherInstallSetFile -in $paths) {
             Join-Path $root 'model-runtime\MaNongImeLauncher.exe'
         } else {
@@ -574,6 +578,11 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         }
         primary_language = if ('model-runtime/primary-language.bin' -in $paths) {
             Join-Path $root 'model-runtime\primary-language.bin'
+        } else {
+            $null
+        }
+        lattice_lm = if ('model-runtime/lattice-lm.bin' -in $paths) {
+            Join-Path $root 'model-runtime\lattice-lm.bin'
         } else {
             $null
         }

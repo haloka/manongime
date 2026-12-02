@@ -146,7 +146,7 @@ a {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: clamp(36px, 4.5vw, 64px);
+  gap: clamp(32px, 4vw, 52px);
   padding: clamp(36px, 4.4vw, 60px) clamp(28px, 3.8vw, 54px) 0 0;
   border-right: 1px solid var(--rule);
 }
@@ -168,6 +168,12 @@ a {
   line-height: 1.62;
   color: var(--ink-soft);
   text-wrap: pretty;
+}
+
+.cta {
+  display: flex;
+  flex-direction: column;
+  gap: clamp(12px, 1.3vw, 16px);
 }
 
 .actions {
@@ -227,6 +233,15 @@ a {
 .sub-links a:focus-visible {
   color: var(--accent);
   outline: none;
+}
+
+.update-note {
+  margin: 0;
+  max-width: 29em;
+  font-size: clamp(13px, 1.12vw, 15px);
+  line-height: 1.58;
+  color: var(--muted);
+  text-wrap: pretty;
 }
 
 /* ---------- Right Showcase Column ---------- */

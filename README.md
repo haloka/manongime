@@ -9,9 +9,13 @@
 A **100% offline, privacy-first Chinese Pinyin Input Method Editor (IME)** for Windows 11 x64, written in Rust.
 
 - **Website**: <https://ime.socie.link>
+- **Download**: [GitHub Releases](https://github.com/haloka/manongime/releases)
 - **License**: [GNU General Public License v3.0](LICENSE)
 - **Privacy**: [PRIVACY.md](PRIVACY.md) — zero network requests, zero telemetry, local DPAPI-encrypted user learning
 - **Third-Party Notices**: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
+
+> **关于更新 / Updates**：由于真的一点网都不联，它甚至不会自动检查更新——连弹窗催你升级的本事都没有，记得隔段时间回 [Releases](https://github.com/haloka/manongime/releases) 或[官网](https://ime.socie.link)看看，手动给它升个级～  
+> *Because MaNongIme has zero internet access, it won't even check for updates behind your back (let alone nag you) — please swing by [Releases](https://github.com/haloka/manongime/releases) every now and then to update manually!*
 
 ---
 

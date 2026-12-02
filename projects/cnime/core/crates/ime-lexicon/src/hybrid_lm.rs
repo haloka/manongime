@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
-use crate::format::{crc32, invalid};
+use crate::format_v5::{crc32, invalid};
 use crate::storage::Storage;
 use crate::{ContinuationScorer, WordTransitionModel};
 

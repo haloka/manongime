@@ -53,7 +53,7 @@ $constants = [ordered]@{
     '__PAYLOAD_ID__' = [string]$package.payload_id
     '__INSTALL_SET_MANIFEST_SHA256__' = Get-CnimeM05FileSha256 $package.manifest_path
     '__BRIDGE_PROTOCOL_MINOR__' = [string][int]$package.model_ipc_minor_max
-    '__NEXTWORD_SCHEMA__' = if ($null -ne $package.nextword_runtime) { '1' } else { '0' }
+    '__NEXTWORD_SCHEMA__' = '0'
     '__ENGINE_FILES__' = (@($engineFiles | ForEach-Object { '"' + $_ + '"' }) -join ', ')
 }
 

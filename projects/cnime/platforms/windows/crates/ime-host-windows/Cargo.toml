@@ -11,10 +11,6 @@ name = "ime-host-windows"
 path = "src/main.rs"
 
 [[bin]]
-name = "cnime-language-probe"
-path = "src/language_probe.rs"
-
-[[bin]]
 name = "cnime-status-bar-preview"
 path = "src/status_bar_preview.rs"
 
@@ -28,7 +24,6 @@ path = "src/settings_launcher.rs"
 
 [dependencies]
 ime-preferences-windows = { path = "../ime-preferences-windows" }
-cnime-ftrl = { path = "../../../../tools/cnime-ftrl" }
 ime-context = { path = "../../../../core/crates/ime-context" }
 ime-engine = { path = "../../../../core/crates/ime-engine" }
 ime-lexicon = { path = "../../../../core/crates/ime-lexicon" }

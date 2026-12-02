@@ -16,6 +16,7 @@ $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 . (Join-Path $PSScriptRoot 'lib\m0-5-install-set.ps1')
 $tipSource = Join-Path $projectRoot 'target\release\ime_tip_windows.dll'
 $tipctlSource = Join-Path $projectRoot 'target\release\cnime-tipctl.exe'
+$hostSource = Join-Path $projectRoot 'target\release\ime-host-windows.exe'
 $lexiconTool = Join-Path $projectRoot 'target\release\cnime-lexicon.exe'
 
 function Get-Sha256([string]$Path) {
@@ -28,7 +29,7 @@ function Get-Sha256([string]$Path) {
 if (-not $SkipBuild) {
     Push-Location $projectRoot
     try {
-        cargo build --release -p ime-tip-windows -p cnime-tipctl -p cnime-lexicon --offline
+        cargo build --release -p ime-tip-windows -p cnime-tipctl -p cnime-lexicon -p ime-host-windows --offline
         if ($LASTEXITCODE -ne 0) {
             throw 'M0.5 install-set base release build failed.'
         }
@@ -40,6 +41,7 @@ if (-not $SkipBuild) {
 foreach ($required in @(
     $tipSource,
     $tipctlSource,
+    $hostSource,
     $lexiconTool,
     $LexiconPath,
     $LexiconManifestPath,
@@ -67,17 +69,7 @@ if (-not (Test-CnimeLexiconSourceManifest $lexiconManifest $LexiconPath)) {
     throw 'Install-set lexicon manifest does not match the source lexicon.'
 }
 
-$modelBuildArguments = @{}
-if ($SkipBuild) {
-    $modelBuildArguments.SkipBuild = $true
-}
-$modelPackage = & (Join-Path $PSScriptRoot 'build-m0-5-model-package.ps1') @modelBuildArguments |
-    ConvertFrom-Json
-$modelManifest = Get-Content -LiteralPath ([string]$modelPackage.manifest) -Raw | ConvertFrom-Json
-if (-not $modelPackage.passed -or
-    [string]$modelManifest.payload_id -ne [string]$modelPackage.payload_id) {
-    throw 'Install-set model package validation failed.'
-}
+$runtime = & (Join-Path $PSScriptRoot 'fetch-m0-5-runtime.ps1') | ConvertFrom-Json
 
 $sourceFiles = [System.Collections.Generic.List[object]]::new()
 foreach ($item in @(
@@ -86,6 +78,10 @@ foreach ($item in @(
     @{ relative = 'candidate-skin.json'; source = [IO.Path]::GetFullPath($SkinPath) },
     @{ relative = 'system.lexicon'; source = [IO.Path]::GetFullPath($LexiconPath) },
     @{ relative = 'lexicon-source-manifest.json'; source = [IO.Path]::GetFullPath($LexiconManifestPath) },
+    @{ relative = 'model-runtime/ime-host-windows.exe'; source = $hostSource },
+    @{ relative = 'model-runtime/onnxruntime.dll'; source = [string]$runtime.runtime_dll },
+    @{ relative = 'model-runtime/licenses/onnxruntime/LICENSE'; source = [string]$runtime.license },
+    @{ relative = 'model-runtime/licenses/onnxruntime/ThirdPartyNotices.txt'; source = [string]$runtime.notices },
     @{ relative = 'model-runtime/cnime-english-tokens.tsv'; source = [IO.Path]::GetFullPath($EnglishTokensPath) },
     @{ relative = 'model-runtime/cnime-english-token-associations.tsv'; source = [IO.Path]::GetFullPath($EnglishAssociationsPath) },
     @{ relative = 'model-runtime/cnime-ascii-adjacency.tsv'; source = [IO.Path]::GetFullPath($AsciiAdjacencyPath) },
@@ -98,21 +94,12 @@ foreach ($item in @(
         sha256 = Get-Sha256 ([string]$item.source)
     })
 }
-foreach ($file in Get-ChildItem -LiteralPath ([string]$modelPackage.package_directory) -Recurse -File) {
-    $modelRelative = [IO.Path]::GetRelativePath(
-        [string]$modelPackage.package_directory,
-        $file.FullName
-    ).Replace('\', '/')
-    $sourceFiles.Add([pscustomobject][ordered]@{
-        path = "model-runtime/$modelRelative"
-        source = $file.FullName
-        bytes = $file.Length
-        sha256 = Get-Sha256 $file.FullName
-    })
-}
 $sourceFiles = @($sourceFiles | Sort-Object path)
+$hostHash = @($sourceFiles | Where-Object path -eq 'model-runtime/ime-host-windows.exe')[0].sha256
+$ortHash = @($sourceFiles | Where-Object path -eq 'model-runtime/onnxruntime.dll')[0].sha256
+$modelPayloadId = Get-CnimeM05TextSha256 (@('cnime-phase5-model-v1', $hostHash, $ortHash) -join "`n")
 $payloadId = Get-CnimeM05InstallSetPayloadId `
-    -ModelPayloadId ([string]$modelPackage.payload_id) `
+    -ModelPayloadId $modelPayloadId `
     -Files $sourceFiles
 $outputRootFull = [IO.Path]::GetFullPath($OutputRoot)
 $payloadDirectory = Join-Path $outputRootFull $payloadId
@@ -125,7 +112,7 @@ function Test-ExistingSet {
     $existing = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     if ([string]$existing.schema -ne 'cnime-m0-5-install-set-v1' -or
         [string]$existing.payload_id -ne $payloadId -or
-        [string]$existing.model_payload_id -ne [string]$modelPackage.payload_id) {
+        [string]$existing.model_payload_id -ne $modelPayloadId) {
         throw "Immutable install-set manifest is inconsistent: $payloadDirectory"
     }
     $manifestFiles = @($existing.files)
@@ -172,7 +159,7 @@ if (Test-Path -LiteralPath $payloadDirectory -PathType Container) {
         payload_id = $payloadId
         package_directory = $payloadDirectory
         manifest = $manifestPath
-        model_payload_id = [string]$modelPackage.payload_id
+        model_payload_id = $modelPayloadId
         reused = $true
         passed = $true
     } | ConvertTo-Json -Depth 4
@@ -208,7 +195,7 @@ try {
         distribution_status = 'engineering-only'
         windows_arch = 'x86_64'
         lexicon_format_version = [int]$lexiconManifest.format_version
-        model_payload_id = [string]$modelPackage.payload_id
+        model_payload_id = $modelPayloadId
         files = @($sourceFiles | ForEach-Object {
             [ordered]@{
                 path = $_.path
@@ -239,7 +226,7 @@ finally {
     payload_id = $payloadId
     package_directory = $payloadDirectory
     manifest = (Join-Path $payloadDirectory 'install-set-manifest.json')
-    model_payload_id = [string]$modelPackage.payload_id
+    model_payload_id = $modelPayloadId
     reused = $false
     passed = $true
 } | ConvertTo-Json -Depth 4

@@ -189,14 +189,6 @@ function Get-CnimeM05ModelHostLaunch([string]$VersionDirectory) {
             '--input-config', $inputConfig
         )
     }
-    if ($null -ne $version.structured_shadow) {
-        $arguments += @(
-            '--structured-runtime', (Join-Path $runtimeRoot 'onnxruntime.dll'),
-            '--structured-model', ([string]$version.structured_shadow.model),
-            '--structured-config', ([string]$version.structured_shadow.config),
-            '--structured-vocab', ([string]$version.structured_shadow.vocab)
-        )
-    }
     $argumentLine = @(
         $arguments | ForEach-Object {
             ConvertTo-CnimeM05ProcessArgument ([string]$_)
@@ -212,7 +204,6 @@ function Get-CnimeM05ModelHostLaunch([string]$VersionDirectory) {
         input_config = $inputConfig
         daily_use_log = $dailyUseLog
         personalization_learning = $false
-        structured_shadow = $version.structured_shadow
         arguments = $arguments
         argument_line = $argumentLine
     }

@@ -1,5 +1,6 @@
 use super::*;
-use cnime_ftrl::{FtrlConfig, Row, train};
+use ime_ipc_protocol::CAPABILITY_RANK;
+use ime_lexicon::{CorrectionKind, PinyinCorrection};
 use std::fs;
 use std::time::Instant;
 
@@ -135,7 +136,6 @@ fn handshake(client: &PipeClient, capabilities: u64) -> HelloAck {
 fn expected_client_pid_is_optional_and_rejects_zero() {
     let defaults = Options::parse(std::iter::empty()).expect("default options");
     assert_eq!(defaults.expected_client_pid, None);
-    assert!(defaults.model_paths.is_none());
     assert!(!defaults.persistent);
     assert!(!defaults.shutdown_existing);
     assert!(defaults.endpoint_scope.is_none());
@@ -222,14 +222,6 @@ fn expected_client_pid_is_optional_and_rejects_zero() {
     assert!(
         Options::parse(
             ["--expected-client-pid", "0"]
-                .into_iter()
-                .map(str::to_owned)
-        )
-        .is_err()
-    );
-    assert!(
-        Options::parse(
-            ["--runtime", "onnxruntime.dll"]
                 .into_iter()
                 .map(str::to_owned)
         )
@@ -2076,23 +2068,6 @@ fn split_particle_boundary_regression_lexicon() -> Lexicon {
     .expect("open split-particle regression lexicon")
 }
 
-fn product_choice(
-    term: &str,
-    pinyin: &str,
-    weight: f32,
-    consumed_input_bytes: usize,
-) -> ProductDecodeCandidate {
-    ProductDecodeCandidate {
-        candidate: product_candidate(
-            term,
-            pinyin,
-            weight,
-            pinyin.split_ascii_whitespace().count(),
-        ),
-        consumed_input_bytes,
-    }
-}
-
 #[test]
 fn product_decode_tiers_keep_real_wholes_then_raw_single_characters() {
     let lexicon = product_selection_lexicon();
@@ -2364,7 +2339,6 @@ fn product_exact_tier_prefers_trusted_composition_over_recall_only_decoder_whole
         16,
         None,
         Some(direct_stable_id),
-        None,
     )
     .expect("recall-only exact tiers");
     assert_eq!(selected[0].candidate.term, "单选的");
@@ -2436,7 +2410,6 @@ fn product_exact_tier_keeps_a_recall_whole_backed_by_a_complete_trusted_composit
         16,
         None,
         Some(direct_stable_id),
-        None,
     )
     .expect("composition-backed exact tiers");
     assert_eq!(selected[0].candidate.term, "没有提示");
@@ -2452,7 +2425,6 @@ fn product_exact_tier_keeps_a_recall_whole_backed_by_a_complete_trusted_composit
         16,
         None,
         Some(direct_stable_id),
-        None,
     )
     .expect("unsupported recall-only exact tiers");
     assert_eq!(
@@ -2555,7 +2527,6 @@ fn product_exact_tier_rejects_a_partially_covered_pseudoword_decoder_winner() {
         16,
         None,
         Some(protected_decoder_winner),
-        None,
     )
     .expect("partially covered pseudoword tiers");
     assert_eq!(selected[0].candidate.term, "千叶县");
@@ -2621,7 +2592,6 @@ fn product_exact_tier_preserves_a_qualified_decoder_scale_whole_winner() {
         16,
         None,
         Some(decoder_winner),
-        None,
     )
     .expect("decoder-scale exact tiers");
     assert_eq!(selected[0].candidate.term, "有线鼠标");
@@ -2766,86 +2736,6 @@ fn product_exact_tier_restores_a_strong_same_surface_whole_in_decoder_position()
 }
 
 #[test]
-fn global_domain_profile_reranks_existing_wholes_without_bypassing_quality_tiers() {
-    let fresh_user_data = UserData::default();
-    let mut contextual = vec![
-        product_choice("对像", "dui xiang", 67_850.0, "duixiang".len()),
-        product_choice("对象", "dui xiang", 43_605.0, "duixiang".len()),
-    ];
-    rerank_personalized_candidates(
-        &fresh_user_data,
-        "duixiang".len(),
-        10,
-        "软件开发",
-        &[],
-        "duixiang",
-        &mut contextual,
-    );
-    assert_eq!(contextual[0].candidate.term, "对象");
-
-    let mut lexical_echo = vec![
-        product_choice("悬疑", "xuan yi", 24_235.0, "xuanyi".len()),
-        product_choice("选一", "xuan yi", 6_385.0, "xuanyi".len()),
-    ];
-    rerank_personalized_candidates(
-        &fresh_user_data,
-        "xuanyi".len(),
-        10,
-        "这个选项",
-        &[],
-        "xuanyi",
-        &mut lexical_echo,
-    );
-    assert_eq!(lexical_echo[0].candidate.term, "选一");
-
-    let mut user_data = UserData::default();
-    for selected in ["编译代码", "线程调试", "数据库接口"] {
-        assert_eq!(
-            user_data.record_global_domain_selection(10, selected, false),
-            LearningOutcome::Updated
-        );
-    }
-
-    let mut candidates = vec![
-        product_choice("借口", "jie kou", 100.0, "jiekou".len()),
-        product_choice("接口", "jie kou", 90.0, "jiekou".len()),
-    ];
-    rerank_personalized_candidates(
-        &user_data,
-        "jiekou".len(),
-        10,
-        "",
-        &[],
-        "jiekou",
-        &mut candidates,
-    );
-    assert_eq!(candidates[0].candidate.term, "接口");
-
-    let mut gated = vec![
-        product_choice("借口", "jie kou", 100.0, "jiekou".len()),
-        product_choice("借", "jie", 1_000.0, "jie".len()),
-        product_choice("接口", "jie kou", 90.0, "jiekou".len()),
-    ];
-    rerank_personalized_candidates(
-        &user_data,
-        "jiekou".len(),
-        10,
-        "",
-        &[],
-        "jiekou",
-        &mut gated,
-    );
-    assert_eq!(
-        gated
-            .iter()
-            .map(|choice| choice.candidate.term.as_str())
-            .collect::<Vec<_>>(),
-        ["借口", "借", "接口"],
-        "global domain evidence must not lift a deferred whole across an escape hatch"
-    );
-}
-
-#[test]
 fn product_homepage_defers_weak_or_recall_only_wholes_but_keeps_them_selectable() {
     let word_entries = [
         ("胜利", 434_465.0, LexiconLayerRole::Trusted),
@@ -2898,7 +2788,7 @@ fn product_homepage_defers_weak_or_recall_only_wholes_but_keeps_them_selectable(
         .expect("resolve homepage candidates")
         .expect("exact homepage candidates");
 
-    let mut selected =
+    let selected =
         product_decode_candidates(&lexicon, "shengli", &exact, 16).expect("homepage tiers");
     let terms = selected
         .iter()
@@ -2919,50 +2809,6 @@ fn product_homepage_defers_weak_or_recall_only_wholes_but_keeps_them_selectable(
             "{deferred} should remain reachable on a later page"
         );
     }
-    drop(terms);
-
-    rerank_personalized_candidates(
-        &UserData::default(),
-        "shengli".len(),
-        0,
-        "",
-        &[],
-        "shengli",
-        &mut selected,
-    );
-    assert!(
-        selected[..CANDIDATE_PAGE_SIZE]
-            .iter()
-            .all(|choice| !["生力", "生梨"].contains(&choice.candidate.term.as_str()))
-    );
-
-    let mut personalized = UserData::default();
-    assert_eq!(
-        personalized.record_candidate_selection(
-            ime_lexicon::stable_candidate_id("生力", "sheng li"),
-            0,
-            false,
-        ),
-        LearningOutcome::Updated
-    );
-    assert_eq!(
-        personalized.record_candidate_selection(
-            ime_lexicon::stable_candidate_id("生力", "sheng li"),
-            1,
-            false,
-        ),
-        LearningOutcome::Updated
-    );
-    rerank_personalized_candidates(
-        &personalized,
-        "shengli".len(),
-        0,
-        "",
-        &[],
-        "shengli",
-        &mut selected,
-    );
-    assert_eq!(selected[0].candidate.term, "生力");
 
     let mut contextual = exact.clone();
     let promoted = contextual
@@ -3658,119 +3504,6 @@ fn interior_recall_preserves_word_anchors_and_rejects_embedded_particles() {
 }
 
 #[test]
-fn composition_relation_can_promote_a_trusted_same_head_tail() {
-    let mut base = product_candidate("太救援", "tai jiu yuan", 11.15, 2);
-    base.lexical_coverage.total_syllables = 3;
-    base.terms = ["太", "救援"].into_iter().map(str::to_owned).collect();
-    base.term_pinyin = ["tai", "jiu yuan"].into_iter().map(str::to_owned).collect();
-    let mut associated = product_candidate("太久远", "tai jiu yuan", 8.96, 2);
-    associated.lexical_coverage.total_syllables = 3;
-    associated.terms = ["太", "久远"].into_iter().map(str::to_owned).collect();
-    associated.term_pinyin = ["tai", "jiu yuan"].into_iter().map(str::to_owned).collect();
-
-    let base_components = CompositionScoreComponents {
-        word: -0.02,
-        character: Some(0.0),
-    };
-    let associated_components = CompositionScoreComponents {
-        word: 0.26,
-        character: Some(0.0),
-    };
-    assert!(
-        association_supported_same_head_alternate(
-            &associated,
-            &base,
-            associated_components,
-            base_components,
-            true,
-        )
-        .is_some()
-    );
-
-    assert!(
-        association_supported_same_head_alternate(
-            &associated,
-            &base,
-            associated_components,
-            base_components,
-            false,
-        )
-        .is_none()
-    );
-
-    associated.terms[0] = "台".to_owned();
-    assert!(
-        association_supported_same_head_alternate(
-            &associated,
-            &base,
-            associated_components,
-            base_components,
-            true,
-        )
-        .is_none()
-    );
-}
-
-#[test]
-fn positive_word_association_qualifies_only_a_bounded_same_boundary_homepage_head() {
-    let mut base = product_candidate("提不平", "ti bu ping", 8.980_269, 2);
-    base.terms = ["提", "不平"].into_iter().map(str::to_owned).collect();
-    base.term_pinyin = ["ti", "bu ping"].into_iter().map(str::to_owned).collect();
-    let mut kick = product_candidate("踢不平", "ti bu ping", 6.799_478, 2);
-    kick.terms = ["踢", "不平"].into_iter().map(str::to_owned).collect();
-    kick.term_pinyin = ["ti", "bu ping"].into_iter().map(str::to_owned).collect();
-    let supported = CompositionScoreComponents {
-        word: COMPOSITION_FTRL_MIN_FUSED_DELTA + 0.001,
-        character: None,
-    };
-    assert!(
-        association_supported_homepage_head_candidate(&kick, &base, supported, "tibuping")
-            .is_some()
-    );
-
-    let unsupported = CompositionScoreComponents {
-        word: COMPOSITION_FTRL_MIN_FUSED_DELTA - 0.001,
-        character: None,
-    };
-    assert!(
-        association_supported_homepage_head_candidate(&kick, &base, unsupported, "tibuping")
-            .is_none()
-    );
-
-    let mut cross_boundary = product_candidate("替补平", "ti bu ping", 8.944_494, 2);
-    cross_boundary.terms = ["替补", "平"].into_iter().map(str::to_owned).collect();
-    cross_boundary.term_pinyin = ["ti bu", "ping"].into_iter().map(str::to_owned).collect();
-    assert!(
-        association_supported_homepage_head_candidate(
-            &cross_boundary,
-            &base,
-            supported,
-            "tibuping"
-        )
-        .is_none()
-    );
-
-    let mut transform = product_candidate("请改造", "qing gai zao", 13.086, 2);
-    transform.terms = ["请", "改造"].into_iter().map(str::to_owned).collect();
-    transform.term_pinyin = ["qing", "gai zao"].into_iter().map(str::to_owned).collect();
-    let mut word_salad = product_candidate("清改造", "qing gai zao", 11.389, 2);
-    word_salad.terms = ["清", "改造"].into_iter().map(str::to_owned).collect();
-    word_salad.term_pinyin = ["qing", "gai zao"].into_iter().map(str::to_owned).collect();
-    assert!(
-        association_supported_homepage_head_candidate(
-            &word_salad,
-            &transform,
-            CompositionScoreComponents {
-                word: -0.001,
-                character: None,
-            },
-            "qinggaizao"
-        )
-        .is_none()
-    );
-}
-
-#[test]
 fn decoded_homepage_keeps_three_complete_compositions_then_partial_selection() {
     let complete = |text: &str, stable_id: u64| ProductDecodeCandidate {
         candidate: Candidate {
@@ -4403,7 +4136,6 @@ fn contextual_pool_preserves_full_homophone_chains_before_product_truncation() {
 #[test]
 fn contextual_pool_keeps_a_high_coverage_productive_split_for_real_context() {
     let (productive, complete) = split_particle_boundary_regression_candidates();
-    let productive_id = productive.stable_id;
     let pool = contextual_full_candidate_pool(
         &[complete, productive],
         "jixuchigua",
@@ -4415,10 +4147,6 @@ fn contextual_pool_keeps_a_high_coverage_productive_split_for_real_context() {
             .map(|candidate| candidate.term.as_str())
             .collect::<Vec<_>>(),
         ["继续吃瓜", "继续持股啊"]
-    );
-    assert_eq!(
-        select_recurrent_context_candidate(&pool, "前文已经选择过继续持股啊，接下来"),
-        Some(productive_id)
     );
 }
 
@@ -4444,7 +4172,6 @@ fn product_decode_keeps_both_complete_split_boundaries_before_prefix_fallbacks()
         16,
         Some(complete_id),
         Some(productive_id),
-        None,
     )
     .expect("less-fragmented complete boundary tiers");
     assert_eq!(
@@ -4469,7 +4196,6 @@ fn product_decode_keeps_both_complete_split_boundaries_before_prefix_fallbacks()
         16,
         Some(productive_id),
         Some(productive_id),
-        None,
     )
     .expect("contextual productive split tiers");
     assert_eq!(
@@ -4479,56 +4205,6 @@ fn product_decode_keeps_both_complete_split_boundaries_before_prefix_fallbacks()
             .map(|choice| choice.candidate.term.as_str())
             .collect::<Vec<_>>(),
         ["继续持股啊", "继续吃瓜"]
-    );
-}
-
-#[test]
-fn recurrent_context_selection_uses_surface_evidence_without_a_phrase_table() {
-    let acne_model = product_candidate("粉刺模型", "fen ci mo xing", 15.66, 4);
-    let tokenizer_model = product_candidate("分词模型", "fen ci mo xing", 14.60, 4);
-    let candidates = [acne_model, tokenizer_model.clone()];
-
-    assert_eq!(
-        select_recurrent_context_candidate(
-            &candidates,
-            "现有的分词模型足够好吗？继续讨论输入法自带的",
-        ),
-        Some(tokenizer_model.stable_id)
-    );
-    assert_eq!(
-        select_recurrent_context_candidate(&candidates, "医学图像里的粉刺模型"),
-        None
-    );
-    assert_eq!(
-        select_recurrent_context_candidate(&candidates, "没有出现过任何候选"),
-        None
-    );
-
-    let repeated = |head: &str, stable_offset: f32| {
-        let mut candidate = product_candidate(
-            &format!("{head}着{head}着"),
-            "shu zhe shu zhe",
-            16.0 - stable_offset,
-            0,
-        );
-        candidate.terms = [head, "着", head, "着"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        candidate.term_pinyin = ["shu", "zhe", "shu", "zhe"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        candidate
-    };
-    let familiar = repeated("熟", 0.0);
-    let input = repeated("输", 1.0);
-    assert_eq!(
-        select_recurrent_context_candidate(
-            &[familiar, input.clone()],
-            "输入法总是出现各种莫名其妙的问题，要不就是",
-        ),
-        Some(input.stable_id)
     );
 }
 
@@ -5037,7 +4713,6 @@ fn product_decode_protects_decoder_productive_suffix_from_semantic_head_substitu
         16,
         Some(semantic_id),
         Some(decoder_id),
-        None,
     )
     .expect("semantic head-substitution tiers");
     assert_eq!(selected[0].candidate.term, "属于少数人的");
@@ -5182,168 +4857,6 @@ fn product_decode_keeps_strong_long_anchor_before_unrelated_complete_chain() {
             .iter()
             .all(|choice| choice.candidate.term != "全选吧出来")
     );
-}
-
-#[test]
-fn product_decode_uses_composition_end_evidence_for_one_complete_homophone_alternate() {
-    let lexicon = product_selection_lexicon();
-    let index = EndBoundaryIndex::from_counts([
-        (
-            '毛',
-            cnime_ftrl::EndBoundaryCounts {
-                standalone: 6_366,
-                continuation_start: 9_697,
-            },
-        ),
-        (
-            '猫',
-            cnime_ftrl::EndBoundaryCounts {
-                standalone: 3_785,
-                continuation_start: 1_536,
-            },
-        ),
-        (
-            '冒',
-            cnime_ftrl::EndBoundaryCounts {
-                standalone: 9_280,
-                continuation_start: 10_293,
-            },
-        ),
-        (
-            '貌',
-            cnime_ftrl::EndBoundaryCounts {
-                standalone: 107,
-                continuation_start: 1_206,
-            },
-        ),
-    ]);
-    let candidate = |term: &str, weight: f32| {
-        let mut candidate = product_candidate(term, "bu tong de mao", weight, 3);
-        candidate.terms = vec![
-            "不同".to_owned(),
-            "的".to_owned(),
-            term.chars().last().unwrap().to_string(),
-        ];
-        candidate.term_pinyin = ["bu tong", "de", "mao"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        candidate
-    };
-    let decoded = CandidateResolution {
-        consumed_input_bytes: "butongdemao".len(),
-        candidates: vec![
-            candidate("不同的毛", 18.183_762),
-            candidate("不同的冒", 17.586_803),
-            candidate("不同的貌", 17.137_314),
-            candidate("不同的猫", 16.952_934),
-        ],
-        kind: CandidateResolutionKind::Decoded,
-        correction: None,
-        correction_cost: 0,
-        correction_count: 0,
-    };
-
-    let selected = product_decode_candidates_with_semantic_winner(
-        &lexicon,
-        "butongdemao",
-        &decoded,
-        16,
-        None,
-        None,
-        Some(&index),
-    )
-    .expect("composition-end candidate tiers");
-
-    assert_eq!(selected[0].candidate.term, "不同的毛");
-    assert_eq!(selected[1].candidate.term, "不同的猫");
-    assert_eq!(selected[2].candidate.term, "不同的");
-    assert!(
-        selected
-            .iter()
-            .all(|choice| choice.candidate.term != "不同的冒")
-    );
-    assert!(
-        selected
-            .iter()
-            .all(|choice| choice.candidate.term != "不同的貌")
-    );
-}
-
-#[test]
-fn product_decode_rejects_a_rare_head_substitution_with_the_same_sentence_particle() {
-    let entries = [
-        ("全选", "quan xuan", 30_540.0),
-        ("铨选", "quan xuan", 4_701.8),
-        ("吧", "ba", 2_403_165.0),
-        ("把", "ba", 3_798_288.0),
-        ("全", "quan", 1_000.0),
-    ]
-    .into_iter()
-    .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
-        term: term.into(),
-        pinyin: pinyin.into(),
-        weight,
-    })
-    .collect::<Vec<_>>();
-    let lexicon =
-        Lexicon::from_bytes(ime_lexicon::encode(&entries).expect("encode particle lexicon"))
-            .expect("open particle lexicon");
-    let index = EndBoundaryIndex::from_counts([
-        (
-            '吧',
-            cnime_ftrl::EndBoundaryCounts {
-                standalone: 1_000,
-                continuation_start: 10,
-            },
-        ),
-        (
-            '把',
-            cnime_ftrl::EndBoundaryCounts {
-                standalone: 1_000,
-                continuation_start: 10,
-            },
-        ),
-    ]);
-    let candidate = |term: &str, head: &str, weight: f32| {
-        let mut candidate = product_candidate(term, "quan xuan ba", weight, 2);
-        candidate.terms = [head, "吧"].into_iter().map(str::to_owned).collect();
-        candidate.term_pinyin = ["quan xuan", "ba"].into_iter().map(str::to_owned).collect();
-        candidate
-    };
-    let decoded = CandidateResolution {
-        consumed_input_bytes: "quanxuanba".len(),
-        candidates: vec![
-            candidate("全选吧", "全选", 11.019_091),
-            candidate("全选把", "全选", 9.476_854),
-            candidate("铨选吧", "铨选", 9.148_001),
-        ],
-        kind: CandidateResolutionKind::Decoded,
-        correction: None,
-        correction_cost: 0,
-        correction_count: 0,
-    };
-
-    let selected = product_decode_candidates_with_semantic_winner(
-        &lexicon,
-        "quanxuanba",
-        &decoded,
-        16,
-        None,
-        None,
-        Some(&index),
-    )
-    .expect("particle candidate tiers");
-    let terms = selected
-        .iter()
-        .map(|choice| choice.candidate.term.as_str())
-        .collect::<Vec<_>>();
-
-    assert_eq!(terms[0], "全选吧");
-    assert!(terms.contains(&"全选"));
-    assert!(!terms.contains(&"全选把"));
-    assert!(!terms.contains(&"铨选吧"));
-    assert!(!terms.contains(&"铨选"));
 }
 
 #[test]
@@ -5606,7 +5119,6 @@ fn product_decode_keeps_the_original_decoder_winner_after_semantic_resegmentatio
         16,
         Some(semantic_id),
         Some(decoder_id),
-        None,
     )
     .expect("protected decoder winner");
     let terms = selected
@@ -5628,7 +5140,6 @@ fn product_decode_keeps_the_original_decoder_winner_after_semantic_resegmentatio
         16,
         Some(semantic_id),
         Some(decoder_id),
-        None,
     )
     .expect("weaker decoder winner");
     assert!(
@@ -5646,7 +5157,6 @@ fn product_decode_keeps_the_original_decoder_winner_after_semantic_resegmentatio
         16,
         Some(semantic_id),
         Some(decoder_id),
-        None,
     )
     .expect("small base gap");
     assert!(
@@ -5746,227 +5256,6 @@ fn product_decode_tiers_drop_low_score_same_boundary_word_salad() {
     assert!(!terms.contains(&"青改造"));
     assert!(!terms.contains(&"情改造"));
     assert!(terms.contains(&"请"));
-}
-
-#[test]
-fn exact_context_ranking_promotes_a_trained_next_character() {
-    let mut rows = Vec::new();
-    for repetition in 0..24 {
-        for (context, target) in [("这明显不是", "词"), ("事情到此", "此")] {
-            for (rank, candidate) in ["此", "词"].into_iter().enumerate() {
-                rows.push(Row {
-                    case_id: format!("{target}-{repetition}"),
-                    split: "train".to_owned(),
-                    domain: "unknown".to_owned(),
-                    source_group: "phrase-boundary-fixture".to_owned(),
-                    context: context.to_owned(),
-                    pinyin: "ci".to_owned(),
-                    target: target.to_owned(),
-                    candidate: candidate.to_owned(),
-                    stable_id: (rank + 1) as u64,
-                    base_weight: 1.0,
-                    base_rank: rank + 1,
-                    source_class: "synthetic".to_owned(),
-                    input_mode: "exact".to_owned(),
-                    correction_kind: "none".to_owned(),
-                    correction_cost: 0,
-                    correction_count: 0,
-                    segment_count: 1,
-                    ngram_scores: [0.0; 5],
-                });
-            }
-        }
-    }
-    let (ranker, _) = train(
-        &rows,
-        &FtrlConfig {
-            dimension: 1 << 14,
-            epochs: 24,
-            l1: 0.0,
-            ..FtrlConfig::default()
-        },
-    )
-    .expect("train exact-context fixture");
-    let mut resolution = CandidateResolution {
-        consumed_input_bytes: 2,
-        candidates: vec![
-            product_candidate("此", "ci", 100.0, 1),
-            product_candidate("词", "ci", 8.0, 1),
-        ],
-        kind: CandidateResolutionKind::Exact,
-        correction: None,
-        correction_cost: 0,
-        correction_count: 0,
-    };
-    let context_index = ExactContextIndex::from_phrases(["不是词"]);
-    rerank_exact_context(
-        &ranker,
-        None,
-        Some(&context_index),
-        "很多都不是",
-        "ci",
-        &mut resolution,
-    );
-    assert_eq!(resolution.candidates[0].term, "词");
-
-    // The same real reranker must now affect only the comparison column.
-    let lexicon = Lexicon::from_bytes(
-        ime_lexicon::encode(&[
-            ime_lexicon::SourceEntry {
-                term: "此".into(),
-                pinyin: "ci".into(),
-                weight: 100.0,
-            },
-            ime_lexicon::SourceEntry {
-                term: "词".into(),
-                pinyin: "ci".into(),
-                weight: 8.0,
-            },
-        ])
-        .unwrap(),
-    )
-    .unwrap();
-    let request = DecodeRequestPayload {
-        context_epoch: 3,
-        deadline_ms: 45,
-        max_candidates: 16,
-        raw_pinyin: "ci".into(),
-        left_context: "很多都不是".into(),
-        converted_prefix: String::new(),
-        right_context: String::new(),
-        document_right_context: String::new(),
-        expected_engine_generation_id: None,
-    };
-    let frame = Frame::new_with_minor(
-        PROTOCOL_MINOR,
-        MessageKind::DecodeRequest,
-        request.encode().unwrap(),
-        7,
-        1,
-        11,
-        13,
-    )
-    .unwrap();
-    let response = process_decode_request(
-        &frame,
-        7,
-        PROTOCOL_MINOR,
-        &lexicon,
-        None,
-        &mut IncrementalDecoder::default(),
-        DecodeModels {
-            exact_context_ranker: Some(&ranker),
-            exact_context_index: Some(&context_index),
-            ..DecodeModels::empty([1; 32])
-        },
-    )
-    .unwrap();
-    let response = DecodeResponsePayload::decode(&response.payload).unwrap();
-    assert_eq!(
-        response.candidates[0].text, "此",
-        "trained context must not rewrite the primary list"
-    );
-    let preview = response.rerank_preview.unwrap();
-    assert_eq!(preview.candidates[0].text, "词");
-    assert_eq!(preview.primary_ranks[0], 2);
-
-    let mut unindexed = CandidateResolution {
-        consumed_input_bytes: 2,
-        candidates: vec![
-            product_candidate("此", "ci", 100.0, 1),
-            product_candidate("词", "ci", 8.0, 1),
-        ],
-        kind: CandidateResolutionKind::Exact,
-        correction: None,
-        correction_cost: 0,
-        correction_count: 0,
-    };
-    rerank_exact_context(&ranker, None, None, "很多都不是", "ci", &mut unindexed);
-    assert_eq!(unindexed.candidates[0].term, "此");
-}
-
-#[test]
-fn exact_context_guard_uses_conditional_gain_without_a_phrase_index() {
-    let candidates = vec![
-        product_candidate("甲词", "jia ci", 12_640.0, 2),
-        product_candidate("乙词", "jia ci", 6_845.0, 2),
-        product_candidate("丙词", "jia ci", 6_280.0, 2),
-    ];
-    assert_eq!(
-        select_contextual_exact_guard_from_evidence(
-            &candidates,
-            &[
-                Some(ContextualExactGuardEvidence {
-                    gain: 0.02,
-                    guard_probability: 0.29,
-                    primary_probability: 0.014,
-                }),
-                Some(ContextualExactGuardEvidence {
-                    gain: 0.37,
-                    guard_probability: 0.38,
-                    primary_probability: 0.016,
-                }),
-                Some(ContextualExactGuardEvidence {
-                    gain: 0.01,
-                    guard_probability: 0.20,
-                    primary_probability: 0.010,
-                }),
-            ],
-        ),
-        Some(1)
-    );
-    assert_eq!(
-        select_contextual_exact_guard_from_evidence(
-            &candidates,
-            &[
-                Some(ContextualExactGuardEvidence {
-                    gain: -0.34,
-                    guard_probability: 0.33,
-                    primary_probability: 0.066,
-                }),
-                Some(ContextualExactGuardEvidence {
-                    gain: 0.45,
-                    guard_probability: 0.10,
-                    primary_probability: 0.017,
-                }),
-                Some(ContextualExactGuardEvidence {
-                    gain: 0.01,
-                    guard_probability: 0.20,
-                    primary_probability: 0.010,
-                }),
-            ],
-        ),
-        None
-    );
-}
-
-#[test]
-fn exact_context_guard_compares_frequency_and_composition_on_one_log_scale() {
-    let direct = product_candidate("甲乙丙", "jia yi bing", 5000.0, 3);
-    let mut composed = product_candidate("甲已丙", "jia yi bing", 0.0, 2);
-    composed.weight = direct.base_log_score() as f32 - 0.5;
-    composed.score_kind = ime_lexicon::CandidateScoreKind::DecoderLogScore;
-    let evidence = [
-        Some(ContextualExactGuardEvidence {
-            gain: 0.0,
-            guard_probability: 0.2,
-            primary_probability: 0.2,
-        }),
-        Some(ContextualExactGuardEvidence {
-            gain: 1.0,
-            guard_probability: 0.6,
-            primary_probability: 0.6,
-        }),
-    ];
-    assert_eq!(
-        select_contextual_exact_guard_from_evidence(&[direct.clone(), composed.clone()], &evidence),
-        Some(1)
-    );
-    composed.weight = direct.base_log_score() as f32 - 10.0;
-    assert_eq!(
-        select_contextual_exact_guard_from_evidence(&[direct, composed], &evidence),
-        None
-    );
 }
 
 #[test]
@@ -6231,226 +5520,6 @@ fn engine_decode_returns_candidates_and_explicit_generation_unavailable() {
 }
 
 #[test]
-fn head_boundary_shadow_uses_conditional_context_gain_instead_of_global_frequency() {
-    let mut rows = Vec::new();
-    for repetition in 0..48 {
-        for (context, target) in [("于是", "又发现了新问题"), ("当前", "有发现了新问题")]
-        {
-            for (base_rank, candidate) in
-                ["有发现了新问题", "又发现了新问题"].into_iter().enumerate()
-            {
-                rows.push(Row {
-                    case_id: format!("head-{context}-{repetition}"),
-                    split: "train".to_owned(),
-                    domain: "unknown".to_owned(),
-                    source_group: "head-boundary-fixture".to_owned(),
-                    context: context.to_owned(),
-                    pinyin: "you fa xian le xin wen ti".to_owned(),
-                    target: target.to_owned(),
-                    candidate: candidate.to_owned(),
-                    stable_id: (base_rank + 1) as u64,
-                    base_weight: if base_rank == 0 { 10.0 } else { 1.0 },
-                    base_rank: base_rank + 1,
-                    source_class: "synthetic".to_owned(),
-                    input_mode: "exact".to_owned(),
-                    correction_kind: "none".to_owned(),
-                    correction_cost: 0,
-                    correction_count: 0,
-                    segment_count: 7,
-                    ngram_scores: [0.0; 5],
-                });
-            }
-        }
-    }
-    let (ranker, _) = train(
-        &rows,
-        &FtrlConfig {
-            dimension: 1 << 14,
-            epochs: 24,
-            l1: 0.0,
-            ..FtrlConfig::default()
-        },
-    )
-    .expect("train head-boundary fixture");
-    let candidates = vec![
-        product_candidate("有发现了新问题", "you fa xian le xin wen ti", 10.0, 7),
-        product_candidate("又发现了新问题", "you fa xian le xin wen ti", 9.8, 7),
-    ];
-
-    let ranking = rank_head_boundary_candidates(&ranker, "于是", &candidates);
-    assert_eq!(ranking[0].stable_id, candidates[1].stable_id);
-    let index = ExactContextIndex::from_phrases(["于是又"]);
-    assert_eq!(
-        select_head_boundary_promotion(&candidates, &ranking, Some(&index), "于是"),
-        Some(candidates[1].stable_id)
-    );
-    assert_eq!(
-        select_head_boundary_promotion(
-            &candidates,
-            &ranking,
-            Some(&ExactContextIndex::from_phrases(["于是有"])),
-            "于是",
-        ),
-        None,
-        "unobserved context-to-head boundaries stay shadow-only"
-    );
-
-    let mut weak = ranking.clone();
-    weak[0].gain = weak
-        .iter()
-        .find(|score| score.base_index == 0)
-        .unwrap()
-        .gain
-        + HEAD_BOUNDARY_MIN_GAIN_ADVANTAGE / 2.0;
-    assert_eq!(
-        select_head_boundary_promotion(&candidates, &weak, Some(&index), "于是"),
-        None,
-        "a weak conditional margin cannot change production Top-1"
-    );
-
-    let unrelated = vec![
-        candidates[0].clone(),
-        product_candidate("又开始检查问题", "you fa xian le xin wen ti", 9.8, 7),
-    ];
-    assert_eq!(
-        select_head_boundary_promotion(&unrelated, &ranking, Some(&index), "于是"),
-        None,
-        "head evidence cannot cross into a different sentence suffix"
-    );
-}
-
-#[test]
-fn correction_ftrl_reranks_only_the_corrected_generation_pool() {
-    let lexicon = Lexicon::from_bytes(
-        ime_lexicon::encode(&[
-            ime_lexicon::SourceEntry {
-                term: "你好".to_owned(),
-                pinyin: "ni hao".to_owned(),
-                weight: 300.0,
-            },
-            ime_lexicon::SourceEntry {
-                term: "拟好".to_owned(),
-                pinyin: "ni hao".to_owned(),
-                weight: 200.0,
-            },
-        ])
-        .expect("encode lexicon"),
-    )
-    .expect("open lexicon");
-    let mut rows = Vec::new();
-    for case_index in 0..24 {
-        for (base_rank, (candidate, weight)) in [("你好", 300.0_f32), ("拟好", 200.0_f32)]
-            .into_iter()
-            .enumerate()
-        {
-            rows.push(Row {
-                case_id: format!("corrected-{case_index}"),
-                split: "train".to_owned(),
-                domain: "unknown".to_owned(),
-                source_group: "corrected-generation-fixture".to_owned(),
-                context: "测试".to_owned(),
-                pinyin: "nijhao".to_owned(),
-                target: "拟好".to_owned(),
-                candidate: candidate.to_owned(),
-                stable_id: (base_rank + 1) as u64,
-                base_weight: weight,
-                base_rank: base_rank + 1,
-                source_class: "synthetic".to_owned(),
-                input_mode: "typo".to_owned(),
-                correction_kind: "extra-letter".to_owned(),
-                correction_cost: 180,
-                correction_count: 1,
-                segment_count: 2,
-                ngram_scores: [0.0; 5],
-            });
-        }
-    }
-    let (ranker, _) = train(
-        &rows,
-        &FtrlConfig {
-            dimension: 4096,
-            epochs: 30,
-            l1: 0.0,
-            ..FtrlConfig::default()
-        },
-    )
-    .expect("train correction fixture");
-    let generation = [0xBC; 32];
-    let request = DecodeRequestPayload {
-        context_epoch: 3,
-        deadline_ms: 45,
-        max_candidates: 8,
-        raw_pinyin: "nijhao".to_owned(),
-        left_context: "测试".to_owned(),
-        converted_prefix: String::new(),
-        right_context: String::new(),
-        document_right_context: String::new(),
-        expected_engine_generation_id: None,
-    };
-    let frame = Frame::new_with_minor(
-        PROTOCOL_MINOR,
-        MessageKind::DecodeRequest,
-        request.encode().expect("encode request"),
-        9,
-        1,
-        12,
-        14,
-    )
-    .expect("build request");
-    let response = process_decode_request(
-        &frame,
-        9,
-        PROTOCOL_MINOR,
-        &lexicon,
-        None,
-        &mut IncrementalDecoder::default(),
-        DecodeModels {
-            correction_ranker: Some(&ranker),
-            ..DecodeModels::empty(generation)
-        },
-    )
-    .expect("corrected decode");
-    let payload = DecodeResponsePayload::decode(&response.payload).expect("decode payload");
-    assert_eq!(payload.correction, DecodeCorrectionKind::MissingLetter);
-    assert_eq!(payload.candidates[0].text, "你好");
-    assert_eq!(
-        payload.rerank_preview.as_ref().unwrap().candidates[0].text,
-        "拟好"
-    );
-
-    let exact = DecodeRequestPayload {
-        raw_pinyin: "nihao".to_owned(),
-        ..request
-    };
-    let frame = Frame::new_with_minor(
-        PROTOCOL_MINOR,
-        MessageKind::DecodeRequest,
-        exact.encode().expect("encode exact request"),
-        9,
-        2,
-        12,
-        15,
-    )
-    .expect("build exact request");
-    let response = process_decode_request(
-        &frame,
-        9,
-        PROTOCOL_MINOR,
-        &lexicon,
-        None,
-        &mut IncrementalDecoder::default(),
-        DecodeModels {
-            correction_ranker: Some(&ranker),
-            ..DecodeModels::empty(generation)
-        },
-    )
-    .expect("exact decode");
-    let payload = DecodeResponsePayload::decode(&response.payload).expect("decode exact payload");
-    assert_eq!(payload.correction, DecodeCorrectionKind::None);
-    assert_eq!(payload.candidates[0].text, "你好");
-}
-
-#[test]
 fn repeated_letter_fast_correction_protects_the_decoder_winner() {
     let repeated = PinyinCorrection {
         kind: CorrectionKind::ExtraLetter,
@@ -6460,20 +5529,20 @@ fn repeated_letter_fast_correction_protects_the_decoder_winner() {
         corrected_syllable: "jiu".to_owned(),
         cost: CorrectionKind::ExtraLetter.cost(),
     };
-    assert!(is_repeated_letter_fast_correction(&repeated));
+    assert!(product_candidates::is_repeated_letter_fast_correction(&repeated));
 
     let adjacent = PinyinCorrection {
         typed: "jivu".to_owned(),
         ..repeated
     };
-    assert!(!is_repeated_letter_fast_correction(&adjacent));
+    assert!(!product_candidates::is_repeated_letter_fast_correction(&adjacent));
 }
 
 #[test]
-fn syntax_frame_experiment_cannot_open_the_production_endpoint() {
+fn language_experiment_cannot_open_the_production_endpoint() {
     assert!(
         Options::parse(
-            ["--syntax-frame-experiment", "fixture.json"]
+            ["--primary-neural-experiment", "fixture-dir"]
                 .map(str::to_owned)
                 .into_iter()
         )
@@ -6483,9 +5552,9 @@ fn syntax_frame_experiment_cannot_open_the_production_endpoint() {
         Options::parse(
             [
                 "--test-endpoint-scope",
-                "syntax-test",
-                "--syntax-frame-experiment",
-                "fixture.json"
+                "neural-test",
+                "--primary-neural-experiment",
+                "fixture-dir"
             ]
             .map(str::to_owned)
             .into_iter()
@@ -6559,7 +5628,6 @@ fn repeated_key_preserves_selectable_sentences_and_original_prefix_spans() {
                 64,
                 None,
                 Some(resolution.candidates[0].stable_id),
-                None,
             )
             .unwrap();
             assert!(
@@ -6872,287 +5940,6 @@ fn a_prefix_word_a_complete_row_already_gives_yields_its_row_to_the_next_word() 
 }
 
 #[test]
-fn admitted_prefix_uses_a_real_decode_and_preserves_original_typo_bytes() {
-    let entries = [
-        ("我", "wo", 100_000.0),
-        ("导出", "dao chu", 30_000.0),
-        ("到处", "dao chu", 20_000.0),
-        ("一份", "yi fen", 10_000.0),
-        // The active-tail cases must also be able to decode their already-typed prefix.
-        ("一", "yi", 1_000_000.0),
-    ]
-    .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
-        term: term.into(),
-        pinyin: pinyin.into(),
-        weight,
-    });
-    let lexicon = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
-    for (raw, bytes, leftover) in [
-        ("wodaochuyifen", 8, "yifen"),
-        ("wodaochuyyifen", 8, "yyifen"),
-        ("wwodaochuyifen", 9, "yifen"),
-        ("woddaochuyifen", 9, "yifen"),
-        ("wodaochuyife", 8, "yife"),
-        ("wodaochuyyife", 8, "yyife"),
-        ("wwodaochuyife", 9, "yife"),
-    ] {
-        let resolution = IncrementalDecoder::default()
-            .resolve_with_policy(&lexicon, raw, 64, 32, TolerancePolicy::joint_v1())
-            .unwrap()
-            .unwrap();
-        let winner = resolution
-            .candidates
-            .iter()
-            .find(|c| c.term == "我导出一份" && c.terms == ["我", "导出", "一份"])
-            .unwrap()
-            .clone();
-        let mut choices = vec![ProductDecodeCandidate {
-            candidate: winner,
-            consumed_input_bytes: raw.len(),
-        }];
-        assert!(
-            !product_candidates::insert_admitted_sentence_prefix(
-                &lexicon,
-                raw,
-                &resolution,
-                &mut choices,
-                1
-            )
-            .unwrap()
-        );
-        assert!(
-            product_candidates::insert_admitted_sentence_prefix(
-                &lexicon,
-                raw,
-                &resolution,
-                &mut choices,
-                64
-            )
-            .unwrap(),
-            "{raw}: {resolution:?}"
-        );
-        assert_eq!(choices[1].candidate.term, "我导出");
-        assert_eq!(choices[1].consumed_input_bytes, bytes);
-        assert_eq!(&raw[bytes..], leftover);
-        let real = lexicon
-            .decode("wo dao chu", 32, 32)
-            .unwrap()
-            .into_iter()
-            .find(|r| r.text == "我导出")
-            .unwrap();
-        assert_eq!(choices[1].candidate.weight, real.score);
-        assert_eq!(choices[1].candidate.term_pinyin, real.term_pinyin);
-        let id = choices[1].candidate.stable_id;
-        assert!(
-            product_candidates::insert_admitted_sentence_prefix(
-                &lexicon,
-                raw,
-                &resolution,
-                &mut choices,
-                64
-            )
-            .unwrap()
-        );
-        assert_eq!(choices.len(), 2);
-        assert_eq!(choices[1].candidate.stable_id, id);
-        if resolution.correction_count == 1 {
-            let mut unverified = resolution.clone();
-            unverified.correction_count = 2;
-            assert!(
-                !product_candidates::insert_admitted_sentence_prefix(
-                    &lexicon,
-                    raw,
-                    &unverified,
-                    &mut choices,
-                    64
-                )
-                .unwrap()
-            );
-        }
-    }
-}
-
-#[test]
-fn composition_ftrl_uses_internal_context_without_global_homophone_bias() {
-    let mut rows = Vec::new();
-    for case_index in 0..32 {
-        for (context, target, base) in [
-            ("系统需要重启", "机器", ["极其", "机器"]),
-            ("这个方法", "极其", ["机器", "极其"]),
-        ] {
-            for (base_index, candidate) in base.into_iter().enumerate() {
-                rows.push(Row {
-                    case_id: format!("{target}-{case_index}"),
-                    split: "train".to_owned(),
-                    domain: "unknown".to_owned(),
-                    source_group: format!("composition-{target}"),
-                    context: context.to_owned(),
-                    pinyin: "ji qi".to_owned(),
-                    target: target.to_owned(),
-                    candidate: candidate.to_owned(),
-                    stable_id: (base_index + 1) as u64,
-                    base_weight: 1.0,
-                    base_rank: base_index + 1,
-                    source_class: "synthetic".to_owned(),
-                    input_mode: "exact".to_owned(),
-                    correction_kind: "none".to_owned(),
-                    correction_cost: 0,
-                    correction_count: 0,
-                    segment_count: 1,
-                    ngram_scores: [0.0; 5],
-                });
-            }
-        }
-    }
-    let (ranker, _) = train(
-        &rows,
-        &FtrlConfig {
-            dimension: 4096,
-            epochs: 24,
-            l1: 0.0,
-            ..FtrlConfig::default()
-        },
-    )
-    .expect("train composition fixture");
-    let decoded = |text: &str, terms: &[&str], readings: &[&str]| {
-        let pinyin = readings.join(" ");
-        Candidate {
-            stable_id: ime_lexicon::stable_candidate_id(text, &pinyin),
-            term: text.to_owned(),
-            pinyin,
-            weight: 1.0,
-            score_kind: ime_lexicon::CandidateScoreKind::LexiconFrequency,
-            source_role: LexiconLayerRole::Trusted,
-            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
-                covered_syllables: readings
-                    .iter()
-                    .map(|reading| reading.split_ascii_whitespace().count())
-                    .sum(),
-                total_syllables: readings
-                    .iter()
-                    .map(|reading| reading.split_ascii_whitespace().count())
-                    .sum(),
-            },
-            terms: terms.iter().map(|value| (*value).to_owned()).collect(),
-            term_pinyin: readings.iter().map(|value| (*value).to_owned()).collect(),
-        }
-    };
-    let mut resolution = CandidateResolution {
-        consumed_input_bytes: "xitongxuyaochongqijiqi".len(),
-        candidates: vec![
-            decoded(
-                "系统需要重启极其",
-                &["系统", "需要", "重启", "极其"],
-                &["xi tong", "xu yao", "chong qi", "ji qi"],
-            ),
-            decoded(
-                "系统需要重启机器",
-                &["系统", "需要", "重启", "机器"],
-                &["xi tong", "xu yao", "chong qi", "ji qi"],
-            ),
-        ],
-        kind: CandidateResolutionKind::Decoded,
-        correction: None,
-        correction_cost: 0,
-        correction_count: 0,
-    };
-    rerank_decoded_compositions(&ranker, &mut resolution);
-    assert_eq!(resolution.candidates[0].term, "系统需要重启机器");
-
-    let method_extremely = decoded(
-        "这个方法极其",
-        &["这个", "方法", "极其"],
-        &["zhe ge", "fang fa", "ji qi"],
-    );
-    let method_machine = decoded(
-        "这个方法机器",
-        &["这个", "方法", "机器"],
-        &["zhe ge", "fang fa", "ji qi"],
-    );
-    assert!(
-        contextual_composition_score(&ranker, &method_extremely)
-            > contextual_composition_score(&ranker, &method_machine)
-    );
-}
-
-#[test]
-fn composition_ftrl_can_promote_a_short_cross_boundary_sentence() {
-    let mut rows = Vec::new();
-    for repetition in 0..48 {
-        for (fixture, context, pinyin, target, candidates) in [
-            ("please-word", "请", "xi shuo", "细说", ["细说", "洗说"]),
-            ("please-char", "请", "xi", "细", ["细", "晰"]),
-            ("please-tail", "请细", "shuo", "说", ["说", "硕"]),
-            ("clear-char", "清", "xi", "洗", ["晰", "洗"]),
-            ("clear-tail", "清晰", "shuo", "硕", ["说", "硕"]),
-        ] {
-            for (base_index, candidate) in candidates.into_iter().enumerate() {
-                rows.push(Row {
-                    case_id: format!("{fixture}-{repetition}"),
-                    split: "train".to_owned(),
-                    domain: "unknown".to_owned(),
-                    source_group: "composition-boundary-fixture".to_owned(),
-                    context: context.to_owned(),
-                    pinyin: pinyin.to_owned(),
-                    target: target.to_owned(),
-                    candidate: candidate.to_owned(),
-                    stable_id: (base_index + 1) as u64,
-                    base_weight: 1.0,
-                    base_rank: base_index + 1,
-                    source_class: "synthetic".to_owned(),
-                    input_mode: "exact".to_owned(),
-                    correction_kind: "none".to_owned(),
-                    correction_cost: 0,
-                    correction_count: 0,
-                    segment_count: 1,
-                    ngram_scores: [0.0; 5],
-                });
-            }
-        }
-    }
-    let (ranker, _) = train(
-        &rows,
-        &FtrlConfig {
-            dimension: 1 << 14,
-            epochs: 32,
-            l1: 0.0,
-            ..FtrlConfig::default()
-        },
-    )
-    .expect("train boundary fixture");
-    let decoded = |text: &str, terms: &[&str], readings: &[&str], weight: f32| Candidate {
-        stable_id: ime_lexicon::stable_candidate_id(text, "qing xi shuo"),
-        term: text.to_owned(),
-        pinyin: "qing xi shuo".to_owned(),
-        weight,
-        score_kind: ime_lexicon::CandidateScoreKind::LexiconFrequency,
-        source_role: LexiconLayerRole::Trusted,
-        lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
-            covered_syllables: 2,
-            total_syllables: 3,
-        },
-        terms: terms.iter().map(|value| (*value).to_owned()).collect(),
-        term_pinyin: readings.iter().map(|value| (*value).to_owned()).collect(),
-    };
-    let mut resolution = CandidateResolution {
-        consumed_input_bytes: "qingxishuo".len(),
-        candidates: vec![
-            decoded("清晰说", &["清晰", "说"], &["qing xi", "shuo"], 13.2),
-            decoded("请细说", &["请", "细说"], &["qing", "xi shuo"], 9.54),
-        ],
-        kind: CandidateResolutionKind::Decoded,
-        correction: None,
-        correction_cost: 0,
-        correction_count: 0,
-    };
-
-    rerank_decoded_compositions(&ranker, &mut resolution);
-
-    assert_eq!(resolution.candidates[0].term, "请细说");
-    assert_eq!(resolution.candidates[0].term_pinyin, ["qing", "xi shuo"]);
-}
-
-#[test]
 fn composition_fragmentation_guard_rejects_weaker_split_syllables_only() {
     let candidate = |text: &str, pinyin: &str, covered_syllables: usize| Candidate {
         stable_id: ime_lexicon::stable_candidate_id(text, pinyin),
@@ -7192,416 +5979,6 @@ fn composition_fragmentation_guard_rejects_weaker_split_syllables_only() {
 }
 
 #[test]
-fn composition_fusion_protects_base_and_requires_cross_boundary_character_evidence() {
-    let base = CompositionScoreComponents {
-        word: -0.40,
-        character: Some(-0.39),
-    };
-    let weak = CompositionScoreComponents {
-        word: -0.14,
-        character: Some(0.02),
-    };
-    assert!(
-        calibrated_composition_delta(base, weak, true, true, false, 1.605)
-            .is_some_and(|delta| delta < COMPOSITION_FTRL_MIN_FUSED_DELTA)
-    );
-
-    let phrase_base = CompositionScoreComponents {
-        word: -0.55,
-        character: Some(1.01),
-    };
-    let same_boundaries = CompositionScoreComponents {
-        word: -0.16,
-        character: Some(-0.74),
-    };
-    assert!(
-        calibrated_composition_delta(phrase_base, same_boundaries, true, true, true, 1.157)
-            .is_some_and(|delta| delta >= COMPOSITION_FTRL_MIN_FUSED_DELTA)
-    );
-
-    let word_only_cross_boundary = CompositionScoreComponents {
-        word: 0.31,
-        character: Some(-0.49),
-    };
-    assert_eq!(
-        calibrated_composition_delta(
-            phrase_base,
-            word_only_cross_boundary,
-            false,
-            true,
-            true,
-            1.44,
-        ),
-        None
-    );
-
-    let character_supported_cross_boundary = CompositionScoreComponents {
-        word: -0.05,
-        character: Some(2.37),
-    };
-    assert!(
-        calibrated_composition_delta(
-            CompositionScoreComponents {
-                word: -1.71,
-                character: Some(-0.20),
-            },
-            character_supported_cross_boundary,
-            false,
-            true,
-            true,
-            0.922,
-        )
-        .is_some_and(|delta| delta >= COMPOSITION_FTRL_MIN_FUSED_DELTA)
-    );
-
-    let decoded = |text: &str, syllables: usize| Candidate {
-        stable_id: ime_lexicon::stable_candidate_id(text, "zhe hou xuan ci jin xing"),
-        term: text.to_owned(),
-        pinyin: "zhe hou xuan ci jin xing".to_owned(),
-        weight: 1.0,
-        score_kind: ime_lexicon::CandidateScoreKind::LexiconFrequency,
-        source_role: LexiconLayerRole::Trusted,
-        lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
-            covered_syllables: syllables,
-            total_syllables: syllables,
-        },
-        terms: vec![text.to_owned()],
-        term_pinyin: vec!["zhe hou xuan ci jin xing".to_owned()],
-    };
-    assert!(preserves_long_leading_anchor(
-        &decoded("这候选词进行", 6),
-        &decoded("这后续按此进行", 7),
-    ));
-    assert!(!preserves_long_leading_anchor(
-        &decoded("这候选词进行", 6),
-        &decoded("着候选词进行", 6),
-    ));
-    assert!(preserves_long_leading_anchor(
-        &decoded("清晰说", 3),
-        &decoded("请细说", 3),
-    ));
-
-    let mut choose = product_candidate("那就选", "na jiu xuan", 10.09, 2);
-    choose.terms = ["那就", "选"].into_iter().map(str::to_owned).collect();
-    choose.term_pinyin = ["na jiu", "xuan"].into_iter().map(str::to_owned).collect();
-    let mut xuan = product_candidate("那就轩", "na jiu xuan", 8.95, 2);
-    xuan.terms = ["那就", "轩"].into_iter().map(str::to_owned).collect();
-    xuan.term_pinyin = ["na jiu", "xuan"].into_iter().map(str::to_owned).collect();
-    assert!(is_same_boundary_single_character_substitution(
-        &xuan, &choose
-    ));
-
-    let mut have_option = product_candidate("之前有选项", "zhi qian you xuan xiang", 22.944, 3);
-    have_option.terms = ["之前", "有", "选项"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    have_option.term_pinyin = ["zhi qian", "you", "xuan xiang"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let mut again_option = product_candidate("之前又选项", "zhi qian you xuan xiang", 21.374, 3);
-    again_option.terms = ["之前", "又", "选项"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    again_option.term_pinyin = ["zhi qian", "you", "xuan xiang"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    assert!(is_same_boundary_single_character_substitution(
-        &again_option,
-        &have_option
-    ));
-
-    let mut inference_process = product_candidate("推演过程", "tui yan guo cheng", 14.36, 4);
-    inference_process.terms = ["推演", "过程"].into_iter().map(str::to_owned).collect();
-    inference_process.term_pinyin = ["tui yan", "guo cheng"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let mut postpone_process = product_candidate("推延过程", "tui yan guo cheng", 13.16, 4);
-    postpone_process.terms = ["推延", "过程"].into_iter().map(str::to_owned).collect();
-    postpone_process.term_pinyin = ["tui yan", "guo cheng"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    assert!(is_same_boundary_leading_lexical_substitution(
-        &postpone_process,
-        &inference_process
-    ));
-}
-
-#[test]
-fn composition_rerank_does_not_apply_the_general_gate_to_weak_cross_boundary_scores() {
-    let mut decoder = product_candidate("这指标", "zhe zhi biao", 13.81, 2);
-    decoder.terms = ["这", "指标"].into_iter().map(str::to_owned).collect();
-    decoder.term_pinyin = ["zhe", "zhi biao"].into_iter().map(str::to_owned).collect();
-    let mut weak_cross_boundary = product_candidate("这只表", "zhe zhi biao", 10.48, 2);
-    weak_cross_boundary.terms = ["这只", "表"].into_iter().map(str::to_owned).collect();
-    weak_cross_boundary.term_pinyin = ["zhe zhi", "biao"].into_iter().map(str::to_owned).collect();
-    let candidates = vec![decoder, weak_cross_boundary];
-
-    assert_eq!(
-        select_composition_rerank_candidate(&candidates, &[Some(0.0), Some(0.454_534)], 0),
-        Some((0, 0.0))
-    );
-    assert_eq!(
-        select_composition_rerank_candidate(&candidates, &[Some(0.0), Some(1.05)], 0),
-        Some((1, 1.05))
-    );
-
-    let mut especially_have = product_candidate("尤其有", "you qi you", 13.82, 2);
-    especially_have.terms = ["尤其", "有"].into_iter().map(str::to_owned).collect();
-    especially_have.term_pinyin = ["you qi", "you"].into_iter().map(str::to_owned).collect();
-    let mut have_gasoline = product_candidate("有汽油", "you qi you", 12.84, 2);
-    have_gasoline.terms = ["有", "汽油"].into_iter().map(str::to_owned).collect();
-    have_gasoline.term_pinyin = ["you", "qi you"].into_iter().map(str::to_owned).collect();
-    assert_eq!(
-        select_composition_rerank_candidate(
-            &[especially_have, have_gasoline],
-            &[Some(0.0), Some(0.930_544)],
-            0,
-        ),
-        Some((0, 0.0))
-    );
-
-    let mut alternate_head = product_candidate("又汽油", "you qi you", 11.27, 2);
-    alternate_head.terms = ["又", "汽油"].into_iter().map(str::to_owned).collect();
-    alternate_head.term_pinyin = ["you", "qi you"].into_iter().map(str::to_owned).collect();
-    let mut especially_have = product_candidate("尤其有", "you qi you", 13.82, 2);
-    especially_have.terms = ["尤其", "有"].into_iter().map(str::to_owned).collect();
-    especially_have.term_pinyin = ["you qi", "you"].into_iter().map(str::to_owned).collect();
-    let mut have_gasoline = product_candidate("有汽油", "you qi you", 12.84, 2);
-    have_gasoline.terms = ["有", "汽油"].into_iter().map(str::to_owned).collect();
-    have_gasoline.term_pinyin = ["you", "qi you"].into_iter().map(str::to_owned).collect();
-    assert_eq!(
-        select_composition_rerank_candidate(
-            &[especially_have, have_gasoline, alternate_head],
-            &[Some(0.0), Some(0.930_544), Some(1.667_233)],
-            0,
-        ),
-        Some((0, 0.0))
-    );
-
-    let mut clear_say = product_candidate("清晰说", "qing xi shuo", 13.21, 2);
-    clear_say.terms = ["清晰", "说"].into_iter().map(str::to_owned).collect();
-    clear_say.term_pinyin = ["qing xi", "shuo"].into_iter().map(str::to_owned).collect();
-    let mut please_explain = product_candidate("请细说", "qing xi shuo", 9.54, 2);
-    please_explain.terms = ["请", "细说"].into_iter().map(str::to_owned).collect();
-    please_explain.term_pinyin = ["qing", "xi shuo"].into_iter().map(str::to_owned).collect();
-    assert_eq!(
-        select_composition_rerank_candidate(
-            &[clear_say, please_explain],
-            &[Some(0.0), Some(0.351_280)],
-            0,
-        ),
-        Some((1, 0.351_280))
-    );
-}
-
-#[test]
-fn composition_rerank_anchors_to_full_coverage_before_partial_score_winners() {
-    let mut partial = product_candidate("那九选一", "na jiu xuan yi", 16.79, 3);
-    partial.lexical_coverage.total_syllables = 4;
-    let mut full = product_candidate("那就悬疑", "na jiu xuan yi", 15.06, 4);
-    full.lexical_coverage.total_syllables = 4;
-    let mut fragmented = product_candidate("那就选一", "na jiu xuan yi", 15.46, 2);
-    fragmented.lexical_coverage.total_syllables = 4;
-
-    assert_eq!(
-        composition_rerank_base_index(&[partial, fragmented, full]),
-        2
-    );
-}
-
-#[test]
-fn composition_rerank_anchors_a_productive_terminal_particle() {
-    let mut lexical_word = product_candidate("全选拔", "quan xuan ba", 10.92, 2);
-    lexical_word.terms = ["全", "选拔"].into_iter().map(str::to_owned).collect();
-    lexical_word.term_pinyin = ["quan", "xuan ba"].into_iter().map(str::to_owned).collect();
-    let mut terminal_particle = product_candidate("全选吧", "quan xuan ba", 9.02, 2);
-    terminal_particle.terms = ["全选", "吧"].into_iter().map(str::to_owned).collect();
-    terminal_particle.term_pinyin = ["quan xuan", "ba"].into_iter().map(str::to_owned).collect();
-
-    assert!(decoded_candidate_has_productive_suffix_frame(
-        &terminal_particle
-    ));
-    assert_eq!(
-        composition_rerank_base_index(&[lexical_word, terminal_particle]),
-        1
-    );
-
-    let mut subject_predicate = product_candidate("我满意了", "wo man yi le", 19.38, 2);
-    subject_predicate.terms = ["我", "满意", "了"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    subject_predicate.term_pinyin = ["wo", "man yi", "le"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let mut false_long_word = product_candidate("握满意了", "wo man yi le", 14.92, 3);
-    false_long_word.terms = ["握", "满意了"].into_iter().map(str::to_owned).collect();
-    false_long_word.term_pinyin = ["wo", "man yi le"].into_iter().map(str::to_owned).collect();
-
-    assert!(decoded_candidate_has_productive_suffix_frame(
-        &subject_predicate
-    ));
-    assert!(!decoded_candidate_has_productive_suffix_frame(
-        &false_long_word
-    ));
-    assert!(
-        decoded_candidate_folds_terminal_particle_after_head_substitution(
-            &false_long_word,
-            &subject_predicate,
-        )
-    );
-    assert_eq!(
-        composition_rerank_base_index(&[subject_predicate, false_long_word]),
-        0
-    );
-
-    let mut intended = product_candidate("对比下", "dui bi xia", 13.08, 2);
-    intended.terms = ["对比", "下"].into_iter().map(str::to_owned).collect();
-    intended.term_pinyin = ["dui bi", "xia"].into_iter().map(str::to_owned).collect();
-    let mut split_before_particle = product_candidate("对比洗啊", "dui bi xi a", 10.26, 2);
-    split_before_particle.terms = ["对比", "洗", "啊"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    split_before_particle.term_pinyin = ["dui bi", "xi", "a"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    assert!(!decoded_candidate_has_productive_suffix_frame(
-        &split_before_particle
-    ));
-    assert_eq!(
-        composition_rerank_base_index(&[intended, split_before_particle]),
-        0
-    );
-}
-
-#[test]
-fn composition_rerank_prefers_an_intact_complete_chain_over_a_split_particle() {
-    let (productive, complete) = split_particle_boundary_regression_candidates();
-
-    assert!(decoded_candidate_has_productive_suffix_frame(&productive));
-    assert!(decoded_candidate_is_less_fragmented_complete_chain(
-        &complete,
-        &productive,
-    ));
-    assert_eq!(composition_rerank_base_index(&[productive, complete]), 1);
-
-    let (productive, mut unrelated_complete) = split_particle_boundary_regression_candidates();
-    unrelated_complete.term = "急须吃瓜".to_owned();
-    unrelated_complete.stable_id =
-        ime_lexicon::stable_candidate_id(&unrelated_complete.term, &unrelated_complete.pinyin);
-    unrelated_complete.terms[0] = "急须".to_owned();
-    assert!(!decoded_candidate_is_less_fragmented_complete_chain(
-        &unrelated_complete,
-        &productive,
-    ));
-    assert_eq!(
-        composition_rerank_base_index(&[productive, unrelated_complete]),
-        0
-    );
-}
-
-#[test]
-fn composition_rerank_keeps_a_strong_long_decoder_anchor() {
-    let mut intended = product_candidate("全选拔出来", "quan xuan ba chu lai", 20.04, 4);
-    intended.terms = ["全", "选拔", "出来"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    intended.term_pinyin = ["quan", "xuan ba", "chu lai"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let mut unrelated_full = product_candidate("全选扒出来", "quan xuan ba chu lai", 18.56, 5);
-    unrelated_full.terms = ["全选", "扒出来"].into_iter().map(str::to_owned).collect();
-    unrelated_full.term_pinyin = ["quan xuan", "ba chu lai"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let mut nonterminal_particle =
-        product_candidate("全选吧出来", "quan xuan ba chu lai", 18.14, 4);
-    nonterminal_particle.terms = ["全选", "吧", "出来"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    nonterminal_particle.term_pinyin = ["quan xuan", "ba", "chu lai"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-    assert_eq!(
-        composition_rerank_base_index(&[intended, unrelated_full]),
-        0
-    );
-    assert!(decoded_candidate_has_nonterminal_sentence_particle(
-        &nonterminal_particle
-    ));
-
-    let mut lexical_leading_word =
-        product_candidate("比赛大屏上", "bi sai da ping shang", 18.95, 5);
-    lexical_leading_word.terms = ["比赛", "大屏上"].into_iter().map(str::to_owned).collect();
-    lexical_leading_word.term_pinyin = ["bi sai", "da ping shang"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let mut replaced_leading_word =
-        product_candidate("比塞大评上", "bi sai da ping shang", 17.60, 5);
-    replaced_leading_word.terms = ["比塞大", "评上"].into_iter().map(str::to_owned).collect();
-    replaced_leading_word.term_pinyin = ["bi sai da", "ping shang"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    assert!(!preserves_long_leading_anchor(
-        &lexical_leading_word,
-        &replaced_leading_word
-    ));
-}
-
-#[test]
-fn composition_rerank_does_not_anchor_to_a_longer_fragmented_syllable_path() {
-    let mut intended = product_candidate("那就选", "na jiu xuan", 10.09, 2);
-    intended.lexical_coverage.total_syllables = 3;
-    let mut fragmented = product_candidate("那就须按", "na jiu xu an", 6.69, 4);
-    fragmented.lexical_coverage.total_syllables = 4;
-
-    assert_eq!(composition_rerank_base_index(&[intended, fragmented]), 0);
-}
-
-#[test]
-fn composition_rerank_preserves_a_closed_class_grammatical_anchor() {
-    let mut grammatical = product_candidate("不组装了", "bu zu zhuang le", 18.61, 2);
-    grammatical.lexical_coverage.total_syllables = 4;
-    grammatical.terms = ["不", "组装", "了"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    grammatical.term_pinyin = ["bu", "zu zhuang", "le"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let mut fully_covered = product_candidate("不足装了", "bu zu zhuang le", 16.11, 4);
-    fully_covered.lexical_coverage.total_syllables = 4;
-    fully_covered.terms = ["不足", "装了"].into_iter().map(str::to_owned).collect();
-    fully_covered.term_pinyin = ["bu zu", "zhuang le"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-    assert_eq!(
-        composition_rerank_base_index(&[grammatical, fully_covered]),
-        0
-    );
-}
-
-#[test]
 fn persistent_host_survives_clients_that_disconnect_before_handshake() {
     let scope = format!(
         "m071-pre-handshake-disconnect-{}",
@@ -7625,14 +6002,8 @@ fn persistent_host_survives_clients_that_disconnect_before_handshake() {
         let result = run_persistent(
             host_options,
             PersistentRuntime {
-                ranker: None,
                 lexicon: None,
                 abbreviation_lexicon: None,
-                correction_ranker: None,
-                composition_ranker: None,
-                exact_context_ranker: None,
-                exact_context_index: None,
-                end_boundary_index: None,
                 personalization: None,
                 input_config: None,
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
@@ -7727,14 +6098,8 @@ fn persistent_host_survives_clients_that_give_no_identity() {
         let result = run_persistent(
             host_options,
             PersistentRuntime {
-                ranker: None,
                 lexicon: None,
                 abbreviation_lexicon: None,
-                correction_ranker: None,
-                composition_ranker: None,
-                exact_context_ranker: None,
-                exact_context_index: None,
-                end_boundary_index: None,
                 personalization: None,
                 input_config: None,
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
@@ -7821,14 +6186,8 @@ fn data_acceptance_exceeds_the_legacy_gate_and_management_stays_independent() {
         let result = run_persistent(
             host_options,
             PersistentRuntime {
-                ranker: None,
                 lexicon: None,
                 abbreviation_lexicon: None,
-                correction_ranker: None,
-                composition_ranker: None,
-                exact_context_ranker: None,
-                exact_context_index: None,
-                end_boundary_index: None,
                 personalization: None,
                 input_config: Some(input_config),
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
@@ -8164,7 +6523,6 @@ fn product_exact_tier_keeps_a_long_trusted_entry_that_wins_the_decoder() {
         16,
         None,
         Some(direct_stable_id),
-        None,
     )
     .expect("long entry tiers");
     assert_eq!(DECODER_ENTRY_MINIMUM_SYLLABLES, 4);
@@ -8708,14 +7066,8 @@ fn app_container_endpoints_serve_any_client_but_never_shut_the_host_down() {
         let result = run_persistent(
             host_options,
             PersistentRuntime {
-                ranker: None,
                 lexicon: None,
                 abbreviation_lexicon: None,
-                correction_ranker: None,
-                composition_ranker: None,
-                exact_context_ranker: None,
-                exact_context_index: None,
-                end_boundary_index: None,
                 personalization: None,
                 input_config: None,
                 supported_capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,

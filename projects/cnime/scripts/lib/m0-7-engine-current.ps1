@@ -62,25 +62,6 @@ function Get-CnimeM071EngineFiles([object]$Version) {
     if ($hasHostAlias) {
         $engineFiles.Add('model-runtime/ime-host-windows.exe')
     }
-    foreach ($legacy in @(
-        'model-runtime/model/ranker.int8.onnx',
-        'model-runtime/model/config.json',
-        'model-runtime/model/vocab.json',
-        'model-runtime/model-package-manifest.json'
-    )) {
-        if ($legacy -in $versionPaths) {
-            $engineFiles.Add($legacy)
-        }
-    }
-    if ($null -ne $version.correction_ranker) {
-        $engineFiles.Add('correction-ranker.ftrl')
-    }
-    if ($null -ne $version.quantity_syntax) {
-        $engineFiles.Add('model-runtime/quantity-syntax.json')
-    }
-    if ($null -ne $version.PSObject.Properties['primary_language'] -and $null -ne $version.primary_language) {
-        $engineFiles.Add('model-runtime/primary-language.bin')
-    }
     if ($null -ne $version.PSObject.Properties['lattice_lm'] -and $null -ne $version.lattice_lm) {
         $engineFiles.Add('model-runtime/lattice-lm.bin')
     }
@@ -89,39 +70,8 @@ function Get-CnimeM071EngineFiles([object]$Version) {
             $engineFiles.Add($relative)
         }
     }
-    if ($null -ne $version.PSObject.Properties['primary_p2c'] -and $null -ne $version.primary_p2c) {
-        foreach ($relative in $script:CnimeM05PrimaryP2cInstallSetFiles) {
-            $engineFiles.Add($relative)
-        }
-        if ($null -ne $version.primary_p2c.PSObject.Properties['reverse'] -and $null -ne $version.primary_p2c.reverse) {
-            $engineFiles.Add($script:CnimeM05PrimaryP2cReverseInstallSetFile)
-        }
-    }
-    if ($null -ne $version.PSObject.Properties['phrase_plausibility'] -and $null -ne $version.phrase_plausibility) {
-        $engineFiles.Add($script:CnimeM05PhrasePlausibilityInstallSetFile)
-    }
     if ($null -ne $version.abbreviation_lexicon) {
         $engineFiles.Add('abbreviation.lexicon')
-    }
-    if ($null -ne $version.composition_ranker) {
-        $engineFiles.Add('composition-ranker.ftrl')
-    }
-    if ($null -ne $version.exact_context_ranker) {
-        $engineFiles.Add('exact-context-ranker.ftrl')
-        $engineFiles.Add('exact-context-index.bin')
-    }
-    if ($null -ne $version.end_boundary_index) {
-        $engineFiles.Add('end-boundary-index.bin')
-    }
-    if ($null -ne $version.nextword_runtime) {
-        foreach ($relative in @($version.nextword_runtime.files)) {
-            $engineFiles.Add($relative)
-        }
-    }
-    if ($null -ne $version.structured_shadow) {
-        foreach ($relative in $script:CnimeM05StructuredShadowInstallSetFiles) {
-            $engineFiles.Add($relative)
-        }
     }
     return $engineFiles
 }
@@ -183,7 +133,7 @@ function New-CnimeM071EngineCurrentManifest(
             decoder_schema = 1
             rank_schema = 1
             skin_schema = 2
-            nextword_schema = if ($null -ne $version.nextword_runtime) { 1 } else { 0 }
+            nextword_schema = 0
         }
         version_directory = $versionRelative
         install_set_manifest = $installSetManifestIdentity
@@ -217,7 +167,7 @@ function Get-CnimeM071ValidatedEngineCurrent(
         [int]$manifest.compatibility.decoder_schema -ne 1 -or
         [int]$manifest.compatibility.rank_schema -ne 1 -or
         [int]$manifest.compatibility.skin_schema -ne 2 -or
-        [int]$manifest.compatibility.nextword_schema -notin @(0, 1)) {
+        [int]$manifest.compatibility.nextword_schema -ne 0) {
         throw "Engine current manifest policy is invalid: $manifestFull"
     }
 
@@ -247,10 +197,6 @@ function Get-CnimeM071ValidatedEngineCurrent(
     }
 
     $required = @(Get-CnimeM071EngineFiles $version)
-    if (($null -ne $version.nextword_runtime) -ne
-        ([int]$manifest.compatibility.nextword_schema -eq 1)) {
-        throw "Engine current nextword compatibility does not match its files: $manifestFull"
-    }
     $manifestFileNames = @($manifest.files.psobject.Properties.Name)
     if ($manifestFileNames.Count -ne $required.Count -or
         @($manifestFileNames | Where-Object { $_ -notin $required }).Count -ne 0 -or

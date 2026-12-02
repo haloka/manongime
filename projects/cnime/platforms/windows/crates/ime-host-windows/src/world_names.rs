@@ -4,9 +4,9 @@
 //! onto Page 1 without overriding strong literal/personal/model #1 winners, and rescues
 //! 3+ syllable weak fragmented `Decoded` Top-1s under strict fluency gating.
 
-use crate::language_decision::context_has_han_tail;
 use crate::primary_personalization::Promotion;
 use crate::product_candidates::ProductDecodeCandidate;
+use crate::standalone_characters::context_has_han_tail;
 use ime_ipc_protocol::DecodeResolutionKind;
 use ime_lexicon::{
     Candidate, CandidateResolutionKind, CandidateScoreKind, DecodedLexicalCoverage,

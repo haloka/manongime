@@ -265,7 +265,6 @@ function Invoke-CnimeM05InstallStoreTransaction(
         current_tool = [string]$installed.tool
         current_lexicon = [string]$installed.lexicon
         current_model_host = [string]$installed.model_host
-        current_model_manifest = [string]$installed.model_manifest
     }
     Write-CnimeM05StoreJsonAtomically $store.layout.state $state
     if ($FailPoint -eq 'AfterStateWrite') {
@@ -297,7 +296,6 @@ function Invoke-CnimeM05InstallStoreRollback([string]$StoreRoot) {
         current_tool = [string]$before.previous.tool
         current_lexicon = [string]$before.previous.lexicon
         current_model_host = [string]$before.previous.model_host
-        current_model_manifest = [string]$before.previous.model_manifest
     }
     Write-CnimeM05StoreJsonAtomically $store.layout.state $state
     return Get-CnimeM05InstallState `

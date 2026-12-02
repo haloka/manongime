@@ -661,7 +661,7 @@ fn baseline_product_candidates_base(
         .first()
         .map(|candidate| candidate.stable_id);
     let mut candidates = product_decode_candidates_with_semantic_winner(
-        lexicon, raw_pinyin, resolution, limit, None, winner, None,
+        lexicon, raw_pinyin, resolution, limit, None, winner,
     )?;
     // Rule D (docs/132): an abbreviation is a list of whole entries, not a composition followed by
     // its prefix words and characters, so it keeps every entry instead of the homepage's three.
@@ -791,6 +791,23 @@ fn repeated_key_product_projection(
     Some((reading, removed_at, canonical))
 }
 
+pub(super) fn is_repeated_letter_fast_correction(correction: &ime_lexicon::PinyinCorrection) -> bool {
+    if correction.kind != ime_lexicon::CorrectionKind::ExtraLetter
+        || correction.typed.len() != correction.corrected_syllable.len() + 1
+    {
+        return false;
+    }
+    let typed = correction.typed.as_bytes();
+    (1..typed.len()).any(|index| {
+        if typed[index] != typed[index - 1] {
+            return false;
+        }
+        let mut corrected = typed.to_vec();
+        corrected.remove(index);
+        corrected == correction.corrected_syllable.as_bytes()
+    })
+}
+
 fn verified_repeated_key_reading(
     raw: &str,
     resolution: &CandidateResolution,
@@ -838,100 +855,6 @@ fn restore_repeated_key_consumption(candidates: &mut [ProductDecodeCandidate], r
             candidate.consumed_input_bytes += 1;
         }
     }
-}
-
-/// Offer at most one coherent prefix of an admitted complete candidate. Its score and word
-/// boundaries come from a real bounded exact decode, never from a sliced full-sentence score.
-pub(super) fn insert_admitted_sentence_prefix(
-    lexicon: &Lexicon,
-    raw: &str,
-    resolution: &CandidateResolution,
-    choices: &mut Vec<ProductDecodeCandidate>,
-    limit: usize,
-) -> io::Result<bool> {
-    let Some(winner) = choices
-        .first()
-        .filter(|choice| choice.consumed_input_bytes == raw.len())
-        .map(|choice| choice.candidate.clone())
-    else {
-        return Ok(false);
-    };
-    if winner.terms.len() < 3
-        || winner.terms.len() != winner.term_pinyin.len()
-        || winner.terms.concat() != winner.term
-        || winner.term_pinyin.join(" ") != winner.pinyin
-        || winner.score_kind != ime_lexicon::CandidateScoreKind::DecoderLogScore
-    {
-        return Ok(false);
-    }
-    let position = choices
-        .iter()
-        .take_while(|choice| choice.consumed_input_bytes == raw.len())
-        .count();
-    if position >= limit {
-        return Ok(false);
-    }
-    let normalized = winner.pinyin.replace(' ', "");
-    let removed = if resolution.correction_count == 0 && normalized.starts_with(raw) {
-        None
-    } else if let Some((reading, removed)) = verified_repeated_key_reading(raw, resolution) {
-        if !normalized.starts_with(&reading) {
-            return Ok(false);
-        }
-        Some(removed)
-    } else {
-        return Ok(false);
-    };
-    let count = winner.terms.len() - 1;
-    let text = winner.terms[..count].concat();
-    let pinyin = winner.term_pinyin[..count].join(" ");
-    let reading = pinyin.replace(' ', "");
-    if !(3..=8).contains(&pinyin.split_ascii_whitespace().count()) {
-        return Ok(false);
-    }
-    let consumed = reading.len() + usize::from(removed.is_some_and(|at| reading.len() >= at));
-    if consumed >= raw.len() {
-        return Ok(false);
-    }
-    let existing = choices.iter().position(|choice| {
-        choice.candidate.term == text
-            && choice.candidate.pinyin == pinyin
-            && choice.consumed_input_bytes == consumed
-    });
-    let prefix = if let Some(index) = existing {
-        choices.remove(index)
-    } else {
-        let Some(decoded) = lexicon
-            .decode(&pinyin, 32, 32)?
-            .into_iter()
-            .find(|decoded| {
-                decoded.text == text
-                    && decoded.pinyin == pinyin
-                    && decoded.terms == winner.terms[..count]
-                    && decoded.term_pinyin == winner.term_pinyin[..count]
-                    && decoded.trusted_lexical_coverage.covered_syllables >= 2
-            })
-        else {
-            return Ok(false);
-        };
-        ProductDecodeCandidate {
-            candidate: Candidate {
-                stable_id: stable_candidate_id(&decoded.text, &decoded.pinyin),
-                term: decoded.text,
-                pinyin: decoded.pinyin,
-                weight: decoded.score,
-                score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
-                source_role: LexiconLayerRole::Trusted,
-                lexical_coverage: decoded.trusted_lexical_coverage,
-                terms: decoded.terms,
-                term_pinyin: decoded.term_pinyin,
-            },
-            consumed_input_bytes: consumed,
-        }
-    };
-    choices.insert(position, prefix);
-    choices.truncate(limit);
-    Ok(true)
 }
 
 /// The prefix words and the matching leading character are built from the decoder's first complete
@@ -1480,13 +1403,6 @@ pub(super) fn structural_choice_is_bounded(
     })
 }
 
-pub(super) fn decoded_candidate_allows_pairwise_recall(candidate: &Candidate) -> bool {
-    let coverage = candidate.lexical_coverage;
-    coverage.total_syllables >= 5
-        && coverage.covered_syllables * MIN_DECODED_LEXICAL_COVERAGE_DENOMINATOR
-            <= coverage.total_syllables * MIN_DECODED_LEXICAL_COVERAGE_NUMERATOR
-}
-
 pub(super) fn decoded_candidate_has_strong_lexical_coverage(candidate: &Candidate) -> bool {
     let coverage = candidate.lexical_coverage;
     coverage.total_syllables > 0
@@ -1935,85 +1851,6 @@ pub(super) fn contextual_full_candidate_pool(
     output
 }
 
-pub(super) fn is_same_boundary_single_character_substitution(
-    candidate: &Candidate,
-    reference: &Candidate,
-) -> bool {
-    if candidate.term_pinyin != reference.term_pinyin
-        || candidate.terms.len() < 2
-        || candidate.terms.len() != reference.terms.len()
-    {
-        return false;
-    }
-
-    let mut substitutions = candidate
-        .terms
-        .iter()
-        .zip(&reference.terms)
-        .filter(|(candidate_term, reference_term)| candidate_term != reference_term);
-    substitutions
-        .next()
-        .is_some_and(|(candidate_term, reference_term)| {
-            candidate_term.chars().count() == 1
-                && reference_term.chars().count() == 1
-                && substitutions.next().is_none()
-        })
-}
-
-pub(super) fn is_same_boundary_leading_lexical_substitution(
-    candidate: &Candidate,
-    reference: &Candidate,
-) -> bool {
-    candidate.term_pinyin == reference.term_pinyin
-        && candidate.terms.len() >= 2
-        && candidate.terms.len() == reference.terms.len()
-        && candidate.term_pinyin[0].split_ascii_whitespace().count() >= 2
-        && candidate.terms[0] != reference.terms[0]
-        && candidate.terms[1..] == reference.terms[1..]
-}
-
-pub(super) fn is_same_boundary_pairwise_term_substitution(
-    candidate: &Candidate,
-    reference: &Candidate,
-) -> bool {
-    if candidate.term_pinyin != reference.term_pinyin
-        || candidate.terms.len() < 3
-        || candidate.terms.len() != reference.terms.len()
-    {
-        return false;
-    }
-    let mut substitutions = candidate
-        .terms
-        .iter()
-        .zip(&reference.terms)
-        .filter(|(candidate_term, reference_term)| candidate_term != reference_term);
-    substitutions.next().is_some()
-        && substitutions.next().is_some()
-        && substitutions.next().is_none()
-}
-
-pub(super) fn preserves_long_leading_anchor(base: &Candidate, candidate: &Candidate) -> bool {
-    if base.lexical_coverage.total_syllables <= 4 {
-        return true;
-    }
-    let leading_word_is_multi_syllable = base.terms.len() >= 2
-        && base
-            .term_pinyin
-            .first()
-            .is_some_and(|reading| reading.split_ascii_whitespace().count() >= 2);
-    if leading_word_is_multi_syllable {
-        return base.terms.first() == candidate.terms.first()
-            && base.term_pinyin.first() == candidate.term_pinyin.first();
-    }
-    base.term.chars().next().is_some_and(|leading| {
-        candidate
-            .term
-            .chars()
-            .next()
-            .is_some_and(|candidate_leading| candidate_leading == leading)
-    })
-}
-
 pub(super) fn trace_candidate_stage(stage: &str, raw_pinyin: &str, candidates: &[Candidate]) {
     if std::env::var_os("CNIME_TRACE_BOUNDARIES").as_deref() != Some(std::ffi::OsStr::new("1")) {
         return;
@@ -2030,26 +1867,6 @@ pub(super) fn trace_candidate_stage(stage: &str, raw_pinyin: &str, candidates: &
             candidate.lexical_coverage.total_syllables,
             candidate.score_kind,
             candidate.base_log_score(),
-        );
-    }
-}
-
-pub(super) fn trace_product_candidate_stage(
-    stage: &str,
-    raw_pinyin: &str,
-    candidates: &[ProductDecodeCandidate],
-) {
-    if std::env::var_os("CNIME_TRACE_BOUNDARIES").as_deref() != Some(std::ffi::OsStr::new("1")) {
-        return;
-    }
-    for (rank, choice) in candidates.iter().enumerate() {
-        println!(
-            "trace=boundaries stage={stage} raw={raw_pinyin} rank={} candidate={} terms={} readings={} consumed={}",
-            rank + 1,
-            choice.candidate.term,
-            choice.candidate.terms.join("|"),
-            choice.candidate.term_pinyin.join("|"),
-            choice.consumed_input_bytes,
         );
     }
 }
@@ -2150,50 +1967,6 @@ pub(super) fn decoded_candidate_has_weaker_fragmented_syllable_path(
         && !lexical_coverage_is_not_worse(candidate, reference)
 }
 
-pub(super) fn end_boundary_completion_score(
-    index: &EndBoundaryIndex,
-    candidate: &Candidate,
-) -> Option<f64> {
-    index.completion_log_odds(candidate.terms.last()?)
-}
-
-pub(super) fn select_same_boundary_completion_alternate<'a>(
-    index: &EndBoundaryIndex,
-    preferred: &Candidate,
-    candidates: &'a [Candidate],
-) -> Option<&'a Candidate> {
-    candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.stable_id != preferred.stable_id
-                && candidate.pinyin == preferred.pinyin
-                && candidate.term_pinyin == preferred.term_pinyin
-                && candidate.terms.len() == preferred.terms.len()
-                // The completion index scores only the final term. When that term is identical,
-                // it provides no evidence for replacing an earlier homophone inside the same
-                // boundary family; exposing that path merely turns a rare head substitution into
-                // a second sentence candidate.
-                && candidate.terms.last() != preferred.terms.last()
-                && candidate.lexical_coverage == preferred.lexical_coverage
-                && preferred.weight - candidate.weight
-                    <= END_BOUNDARY_ALTERNATE_MAX_BASE_LOG_SCORE_GAP
-        })
-        .filter_map(|candidate| {
-            let completion = end_boundary_completion_score(index, candidate)?;
-            (completion >= END_BOUNDARY_ALTERNATE_MIN_LOG_ODDS).then_some((
-                candidate,
-                f64::from(candidate.weight) + END_BOUNDARY_ALTERNATE_LOG_ODDS_WEIGHT * completion,
-            ))
-        })
-        .max_by(|left, right| {
-            left.1
-                .total_cmp(&right.1)
-                .then_with(|| left.0.weight.total_cmp(&right.0.weight))
-                .then_with(|| right.0.stable_id.cmp(&left.0.stable_id))
-        })
-        .map(|(candidate, _)| candidate)
-}
-
 pub(super) fn semantic_leading_character(
     lexicon: &Lexicon,
     raw_pinyin: &str,
@@ -2226,9 +1999,7 @@ pub(super) fn product_decode_candidates(
     resolution: &CandidateResolution,
     limit: usize,
 ) -> io::Result<Vec<ProductDecodeCandidate>> {
-    product_decode_candidates_with_semantic_winner(
-        lexicon, raw_pinyin, resolution, limit, None, None, None,
-    )
+    product_decode_candidates_with_semantic_winner(lexicon, raw_pinyin, resolution, limit, None, None)
 }
 
 pub(super) fn product_decode_candidates_with_semantic_winner(
@@ -2238,7 +2009,6 @@ pub(super) fn product_decode_candidates_with_semantic_winner(
     limit: usize,
     semantic_winner: Option<u64>,
     protected_decoder_winner: Option<u64>,
-    end_boundary_index: Option<&EndBoundaryIndex>,
 ) -> io::Result<Vec<ProductDecodeCandidate>> {
     if let Some((reading, removed_at, canonical)) =
         repeated_key_product_projection(raw_pinyin, resolution)
@@ -2250,7 +2020,6 @@ pub(super) fn product_decode_candidates_with_semantic_winner(
             limit,
             semantic_winner,
             protected_decoder_winner,
-            end_boundary_index,
         )?;
         let mut alternate_ids = Vec::new();
         append_same_frame_middle_words(
@@ -2736,20 +2505,6 @@ pub(super) fn product_decode_candidates_with_semantic_winner(
             {
                 whole.push(candidate.clone());
             }
-            if is_full_input
-                && !decoded_candidate_has_productive_suffix_frame(preferred)
-                && !decoded_candidate_has_grammatical_frame(preferred)
-                && let Some(index) = end_boundary_index
-                && let Some(alternate) = select_same_boundary_completion_alternate(
-                    index,
-                    preferred,
-                    &resolution.candidates,
-                )
-            {
-                whole.push(alternate.clone());
-            }
-            // Keep bounded homophonic final-character alternates reachable only after stronger
-            // semantic and composition-end evidence has had a chance to reserve early ranks.
             if is_full_input && resolution.correction_count == 0 {
                 let mut same_boundary_tail_alternates = 0_usize;
                 for candidate in &resolution.candidates {

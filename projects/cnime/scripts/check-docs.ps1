@@ -1,83 +1,16 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $requiredFiles = @(
     'README.md',
-    'docs/README.md',
-    'docs/00-product-scope.md',
-    'docs/01-functional-spec.md',
-    'docs/02-input-state-machine.md',
-    'docs/03-architecture.md',
-    'docs/04-windows-tsf-design.md',
-    'docs/05-model-and-dictionary.md',
-    'docs/06-data-and-personalization.md',
-    'docs/07-privacy-and-threat-model.md',
-    'docs/08-performance-budget.md',
-    'docs/09-test-and-compatibility.md',
-    'docs/10-packaging-update.md',
-    'docs/11-roadmap-and-dod.md',
-    'docs/12-open-decisions.md',
-    'docs/13-evaluation-toolchain.md',
-    'docs/14-corpus-governance-and-audit.md',
-    'docs/15-local-ngram-baseline.md',
-    'docs/16-p0-p1-tooling.md',
-    'docs/17-m0-1-tsf-lifeline.md',
-    'docs/18-m0-2-candidate-ui.md',
-    'docs/19-iteration-smoke-gate.md',
-    'docs/20-m0-3-local-ipc.md',
-    'docs/21-m0-4-system-lexicon.md',
-    'docs/22-m0-5-rerank-runtime.md',
-    'docs/23-data-update-and-long-context.md',
-    'docs/24-decoder-and-novel-lexicon-selection.md',
-    'docs/25-g2pw-novel-lexicon-mkn-results.md',
-    'docs/26-m0-6-incremental-decoder.md',
-    'docs/27-m0-7-tolerant-input.md',
-    'docs/28-m0-7-1-hot-swap-engine.md',
-    'docs/29-candidate-skin-framework.md',
-    'docs/30-quality-first-self-research.md',
-    'docs/31-nextword-teacher-distillation.md',
-    'docs/32-nextword-phrase-retrieval.md',
-    'docs/33-rime-wanxiang-horizontal.md',
-    'docs/34-huggingface-jobs-training.md',
-    'docs/35-data-model-lifecycle.md',
-    'docs/reviews/document-review.md',
-    'docs/adr/ADR-001-windows11-x64-tsf.md',
-    'docs/adr/ADR-002-platform-core-boundary.md',
-    'docs/adr/ADR-003-deterministic-fast-path.md',
-    'docs/adr/ADR-004-lexicon-required.md',
-    'docs/adr/ADR-005-optional-experimental-pack.md',
-    'docs/adr/ADR-006-rime-ice-evaluation-source.md',
-    'docs/adr/ADR-007-candidate-ui-hosting.md',
-    'docs/adr/ADR-008-m0-1-diagnostic-shared-memory.md',
-    'docs/adr/ADR-009-product-name-lingpin.md',
-    'docs/adr/ADR-010-bounded-hybrid-decoder.md',
-    'docs/adr/ADR-011-stable-tip-bridge-and-hot-swappable-engine.md',
-    'docs/adr/ADR-012-quality-evidence-and-joint-decoder.md',
-    'docs/adr/ADR-013-rime-lmdg-wanxiang-external-evaluation.md',
     'benchmarks/m0-5-runtime.lock.tsv',
-    'benchmarks/m0-5-model.lock.tsv',
-    'scripts/build-m0-5-model-package.ps1',
     'scripts/build-m0-5-install-set.ps1',
-    'scripts/check-m0-5-model-package.ps1',
     'scripts/check-m0-5-install-set.ps1',
-    'scripts/check-m0-5-host-rank.ps1',
-    'scripts/check-m0-5-host-shutdown.ps1',
-    'scripts/check-m0-5-persistent-host.ps1',
-    'scripts/check-m0-5-persistent-idle.ps1',
     'scripts/check-m0-6-incremental.ps1',
     'scripts/check-m0-7-tolerance.ps1',
-    'scripts/run-q0-quality-baseline.ps1',
-    'scripts/run-q0-ranker-baseline.ps1',
-    'scripts/run-q0-user-data-check.ps1',
-    'scripts/prepare-q0-competitor-blackbox.ps1',
-    'scripts/run-q0-generation-boundary.ps1',
     'scripts/run-cnime-data-pipeline.ps1',
-    'scripts/run-cnime-product-data-pipeline.ps1',
-    'scripts/update-cnime-latest.ps1',
-    'scripts/build-nextword-product-generation.ps1',
-    'scripts/check-nextword-product-generation.ps1',
     'scripts/check-release-content-policy.py',
     'scripts/build-restricted-entity-hashes.py',
     'config/restricted-training-output-policy.json',
@@ -141,11 +74,14 @@ foreach ($file in $markdownFiles) {
     }
 }
 
-$adrFiles = Get-ChildItem -LiteralPath (Join-Path $projectRoot 'docs/adr') -File -Filter '*.md'
-foreach ($adrFile in $adrFiles) {
-    $content = Get-Content -LiteralPath $adrFile.FullName -Raw
-    if ($content -notmatch '状态：Accepted') {
-        $errors.Add("ADR 未标记 Accepted: $($adrFile.Name)")
+$adrPath = Join-Path $projectRoot 'docs/adr'
+if (Test-Path -LiteralPath $adrPath -PathType Container) {
+    $adrFiles = Get-ChildItem -LiteralPath $adrPath -File -Filter '*.md'
+    foreach ($adrFile in $adrFiles) {
+        $content = Get-Content -LiteralPath $adrFile.FullName -Raw
+        if ($content -notmatch '状态：Accepted') {
+            $errors.Add("ADR 未标记 Accepted: $($adrFile.Name)")
+        }
     }
 }
 

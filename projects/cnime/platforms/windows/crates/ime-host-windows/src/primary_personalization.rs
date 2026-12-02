@@ -6,8 +6,6 @@ pub(super) enum Promotion {
     #[default]
     None,
     Literal,
-    ContextModel,
-    CorpusContext,
     ContextLearning,
     GlobalLearning,
 }
@@ -18,78 +16,38 @@ impl Promotion {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Evidence {
-    gain: f64,
-    guard_gain: f64,
-    base_gap: f64,
-}
-
-fn supported_model_choice(evidence: &[Option<Evidence>]) -> Option<usize> {
-    let base = evidence.first().copied().flatten()?;
-    let alternate = evidence
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter_map(|(index, row)| {
-            let row = (*row)?;
-            let delta =
-                (row.gain - base.gain).min(row.guard_gain - base.guard_gain) - 0.15 * row.base_gap;
-            (row.gain.is_finite()
-                && row.guard_gain.is_finite()
-                && row.base_gap <= 1.75
-                && row.gain >= 0.85
-                && row.guard_gain >= 0.85
-                && delta >= 0.62)
-                .then_some((index, delta))
+pub(crate) fn explicit_reference(context: &str, term: &str) -> bool {
+    context
+        .rmatch_indices(term)
+        .find_map(|(start, _)| {
+            let end = start + term.len();
+            let left = &context[..start];
+            let right = &context[end..];
+            let boundary = |c: char| !c.is_alphanumeric();
+            if !left.chars().next_back().is_none_or(boundary)
+                || !right.chars().next().is_none_or(boundary)
+            {
+                return None;
+            }
+            let clause_boundary = |c: &char| {
+                matches!(
+                    *c,
+                    ',' | '，' | ';' | '；' | '.' | '。' | '!' | '！' | '?' | '？' | '\n' | '\r'
+                )
+            };
+            let nearby = left
+                .chars()
+                .rev()
+                .take_while(|c| !clause_boundary(c))
+                .take(8)
+                .chain(right.chars().take_while(|c| !clause_boundary(c)).take(8));
+            Some(
+                !nearby
+                    .into_iter()
+                    .any(|c| matches!(c, '不' | '没' | '未' | '非' | '别' | '勿' | '无' | '错')),
+            )
         })
-        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-        .map(|(i, _)| i);
-    alternate.or_else(|| {
-        (base.gain >= 0.85
-            && base.guard_gain >= 0.85
-            && evidence.iter().skip(1).flatten().all(|other| {
-                base.gain - other.gain >= 0.62 && base.guard_gain - other.guard_gain >= 0.62
-            }))
-        .then_some(0)
-    })
-}
-
-fn model_choice(
-    candidates: &[ProductDecodeCandidate],
-    raw: &str,
-    context: &str,
-    primary: Option<&FtrlModel>,
-    guard: Option<&FtrlModel>,
-) -> Option<usize> {
-    let (primary, guard) = (primary?, guard?);
-    let first = &candidates.first()?.candidate;
-    let eligible = |c: &Candidate| {
-        c.source_role == LexiconLayerRole::Trusted
-            && c.score_kind == ime_lexicon::CandidateScoreKind::LexiconFrequency
-            && candidate_is_direct_dictionary_term(c)
-            && candidate_reading_matches_raw_pinyin(c, raw)
-    };
-    if context.is_empty() || !eligible(first) {
-        return None;
-    }
-    let gain = |model: &FtrlModel, c: &Candidate| {
-        probability_logit(generation_probability(model, context, raw, &c.term))
-            - probability_logit(generation_probability(model, "", raw, &c.term))
-    };
-    let evidence = candidates
-        .iter()
-        .take(MAX_COMPOSITION_RERANK_CANDIDATES)
-        .map(|choice| {
-            let c = &choice.candidate;
-            eligible(c).then(|| Evidence {
-                gain: gain(primary, c),
-                guard_gain: gain(guard, c),
-                base_gap: (first.base_log_score() - c.base_log_score()).max(0.0),
-            })
-        })
-        .collect::<Vec<_>>();
-    supported_model_choice(&evidence)
+        .unwrap_or(false)
 }
 
 /// The user's own choices among these complete candidates, counted apart with and without text
@@ -124,18 +82,13 @@ fn long_term_choice(
 /// Two choices within about two and a half weeks, after the 90-day decay.
 const LONG_TERM_MIN_CHOICES: f32 = 1.75;
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     choices: &mut Vec<ProductDecodeCandidate>,
-    resolution: &CandidateResolution,
     raw: &str,
     context: &str,
     semantic_tokens: &[String],
     user: &UserData,
     time_bucket: u32,
-    primary: Option<&FtrlModel>,
-    guard: Option<&FtrlModel>,
-    syntax: Option<&quantity_syntax::QuantitySyntax>,
 ) -> Promotion {
     if choices
         .first()
@@ -177,7 +130,7 @@ pub(super) fn apply(
             ]
             .iter()
             .any(|(left, right)| context.contains(&format!("{left}{term}{right}")));
-            (quoted && quantity_syntax::explicit_reference(context, term)).then_some(i)
+            (quoted && explicit_reference(context, term)).then_some(i)
         })
         .collect::<Vec<_>>();
     let mut selected = None;
@@ -208,21 +161,6 @@ pub(super) fn apply(
             if *score - local[0] >= 0.20 {
                 selected = Some((pool[index], Promotion::ContextLearning));
             }
-        }
-        if selected.is_none()
-            && resolution.kind == CandidateResolutionKind::Exact
-            && resolution.correction_count == 0
-            && let Some(index) =
-                syntax.and_then(|model| model.context_choice(choices, raw, context))
-        {
-            selected = Some((index, Promotion::CorpusContext));
-        }
-        if selected.is_none()
-            && resolution.kind == CandidateResolutionKind::Exact
-            && resolution.correction_count == 0
-            && let Some(index) = model_choice(&choices[..front_count], raw, context, primary, guard)
-        {
-            selected = Some((index, Promotion::ContextModel));
         }
         if selected.is_none() {
             selected = long_term_choice(choices, &pool, user, !context.is_empty(), time_bucket)
@@ -258,23 +196,17 @@ pub(super) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[allow(clippy::too_many_arguments)]
     fn apply(
         choices: &mut Vec<ProductDecodeCandidate>,
-        resolution: &CandidateResolution,
         raw: &str,
         context: &str,
         tokens: &[String],
         user: &UserData,
         bucket: u32,
-        primary: Option<&FtrlModel>,
-        guard: Option<&FtrlModel>,
     ) -> Promotion {
-        super::apply(
-            choices, resolution, raw, context, tokens, user, bucket, primary, guard, None,
-        )
+        super::apply(choices, raw, context, tokens, user, bucket)
     }
-    fn choices() -> (Vec<ProductDecodeCandidate>, CandidateResolution) {
+    fn choices() -> Vec<ProductDecodeCandidate> {
         let candidates = [("甲乙", 300.0), ("甲衣", 200.0), ("甲", 100.0)]
             .into_iter()
             .map(|(term, weight)| Candidate {
@@ -300,44 +232,25 @@ mod tests {
                 }],
             })
             .collect::<Vec<_>>();
-        let choices = candidates
+        candidates
             .iter()
             .enumerate()
             .map(|(i, c)| ProductDecodeCandidate {
                 candidate: c.clone(),
                 consumed_input_bytes: if i == 2 { 3 } else { 5 },
             })
-            .collect();
-        let resolution = CandidateResolution {
-            candidates,
-            consumed_input_bytes: 5,
-            kind: CandidateResolutionKind::Exact,
-            correction: None,
-            correction_count: 0,
-            correction_cost: 0,
-        };
-        (choices, resolution)
+            .collect()
     }
     #[test]
     fn learned_primary_keeps_ids_scores_bytes_and_never_adds_rejected_or_partial_rows() {
-        let (mut candidates, resolution) = choices();
+        let mut candidates = choices();
         let before = candidates.clone();
         let mut user = UserData::default();
         for _ in 0..2 {
             user.record_candidate_choice(before[1].candidate.stable_id, false, 1, false);
         }
         assert_eq!(
-            apply(
-                &mut candidates,
-                &resolution,
-                "jiayi",
-                "",
-                &[],
-                &user,
-                1,
-                None,
-                None
-            ),
+            apply(&mut candidates, "jiayi", "", &[], &user, 1),
             Promotion::GlobalLearning
         );
         assert_eq!(candidates[0].candidate, before[1].candidate);
@@ -348,17 +261,7 @@ mod tests {
             user.record_candidate_choice(before[2].candidate.stable_id, false, 1, false);
         }
         assert_eq!(
-            apply(
-                &mut candidates,
-                &resolution,
-                "jiayi",
-                "",
-                &[],
-                &user,
-                1,
-                None,
-                None
-            ),
+            apply(&mut candidates, "jiayi", "", &[], &user, 1),
             Promotion::None
         );
         assert_eq!(candidates.len(), 2);
@@ -366,24 +269,14 @@ mod tests {
     }
     #[test]
     fn long_term_choices_lead_within_their_context_class_and_decay() {
-        let (base, resolution) = choices();
+        let base = choices();
         let ids = base
             .iter()
             .map(|c| c.candidate.stable_id)
             .collect::<Vec<_>>();
         let first = |user: &UserData, context: &str, bucket: u32| {
             let mut candidates = base.clone();
-            let promotion = apply(
-                &mut candidates,
-                &resolution,
-                "jiayi",
-                context,
-                &[],
-                user,
-                bucket,
-                None,
-                None,
-            );
+            let promotion = apply(&mut candidates, "jiayi", context, &[], user, bucket);
             (promotion, candidates[0].candidate.term.clone())
         };
         let mut user = UserData::default();
@@ -417,40 +310,20 @@ mod tests {
     }
     #[test]
     fn literal_intent_and_unknown_context_preserve_correct_baseline() {
-        let (mut candidates, resolution) = choices();
+        let mut candidates = choices();
         let before = candidates.clone();
         let mut user = UserData::default();
         for _ in 0..3 {
             user.record_candidate_selection(before[0].candidate.stable_id, 1, false);
         }
         assert_eq!(
-            apply(
-                &mut candidates,
-                &resolution,
-                "jiayi",
-                "请照录“甲衣”。",
-                &[],
-                &user,
-                1,
-                None,
-                None
-            ),
+            apply(&mut candidates, "jiayi", "请照录“甲衣”。", &[], &user, 1),
             Promotion::Literal
         );
         assert_eq!(candidates[0].candidate, before[1].candidate);
         candidates = before.clone();
         assert_eq!(
-            apply(
-                &mut candidates,
-                &resolution,
-                "jiayi",
-                "一个无关的句子",
-                &[],
-                &UserData::default(),
-                1,
-                None,
-                None
-            ),
+            apply(&mut candidates, "jiayi", "一个无关的句子", &[], &UserData::default(), 1),
             Promotion::None
         );
         assert!(
@@ -460,59 +333,5 @@ mod tests {
                 .all(|(a, b)| a.candidate == b.candidate
                     && a.consumed_input_bytes == b.consumed_input_bytes)
         );
-    }
-    #[test]
-    fn both_context_models_need_positive_separated_evidence() {
-        let base = Some(Evidence {
-            gain: 0.0,
-            guard_gain: 0.0,
-            base_gap: 0.0,
-        });
-        assert_eq!(
-            supported_model_choice(&[
-                base,
-                Some(Evidence {
-                    gain: 2.0,
-                    guard_gain: 1.8,
-                    base_gap: 0.5
-                })
-            ]),
-            Some(1)
-        );
-        assert_eq!(
-            supported_model_choice(&[
-                Some(Evidence {
-                    gain: 2.0,
-                    guard_gain: 2.0,
-                    base_gap: 0.0
-                }),
-                base
-            ]),
-            Some(0)
-        );
-        for row in [
-            Evidence {
-                gain: 2.0,
-                guard_gain: 0.0,
-                base_gap: 0.5,
-            },
-            Evidence {
-                gain: 0.5,
-                guard_gain: 2.0,
-                base_gap: 0.0,
-            },
-            Evidence {
-                gain: 3.0,
-                guard_gain: 3.0,
-                base_gap: 2.0,
-            },
-            Evidence {
-                gain: f64::NAN,
-                guard_gain: 3.0,
-                base_gap: 0.0,
-            },
-        ] {
-            assert_eq!(supported_model_choice(&[base, Some(row)]), None);
-        }
     }
 }

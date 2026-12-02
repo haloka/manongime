@@ -6,7 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-ime-model-api = { path = "../ime-model-api" }
 ort.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,27 +1,17 @@
 mod abbreviation_order;
-mod alternative_window;
 mod app_container;
 mod ascii_adjacency;
-mod bound_characters;
 mod candidate_path;
-mod character_language;
 mod completion_policy;
 mod context_session;
 mod daily_use_log;
-mod decision_ranker;
 mod engine_current;
 mod input_config_store;
-mod language_decision;
 mod mixed_abbreviation;
 mod mixed_english;
-mod packed_asset;
 mod primary_personalization;
 mod product_candidates;
-mod pronoun_agreement;
-mod quantity_syntax;
 mod repeated_key;
-mod right_context;
-mod sentence_language;
 mod settings_window;
 mod speed_readout;
 mod standalone_characters;
@@ -29,7 +19,6 @@ mod status_bar;
 mod supervisor;
 mod typing_speed;
 mod typo_repair;
-mod word_associations;
 mod world_names;
 
 use product_candidates::*;
@@ -51,17 +40,13 @@ use ascii_adjacency::promote_ascii_neighbor;
 use candidate_path::{
     ACTIVE_DECODER_RECALL_BUDGET, CandidateCorrectionPath, CandidateRecallLedger,
 };
-use cnime_ftrl::{
-    CandidateGenerationFeatures, EndBoundaryIndex, ExactContextCandidate, ExactContextIndex,
-    Model as FtrlModel, read_model, select_exact_context_candidate,
-};
 use context_session::{ContextSessionStore, ContextSessionView};
 use daily_use_log::{DailyUseCandidatePath, DailyUseObservation, DailyUseRecorder};
-use ime_context::{ContextFeaturesV2, surface_recency_distance};
+use ime_context::ContextFeaturesV2;
 use ime_ipc_protocol::{
     CANDIDATE_FEEDBACK_PROTOCOL_MINOR, CAPABILITY_CANDIDATE_FEEDBACK, CAPABILITY_CONTEXT_SESSION,
     CAPABILITY_DECODE, CAPABILITY_FRONTEND_STATUS, CAPABILITY_HEALTH, CAPABILITY_INPUT_CONFIG,
-    CAPABILITY_PARTIAL_DECODE_CANDIDATES, CAPABILITY_RANK, CAPABILITY_SHUTDOWN,
+    CAPABILITY_PARTIAL_DECODE_CANDIDATES, CAPABILITY_SHUTDOWN,
     CAPABILITY_TYPING_STATS, CONTEXT_SESSION_PROTOCOL_MINOR, CandidateFeedbackOutcome,
     CandidateFeedbackRequestPayload, CandidateFeedbackResponsePayload, ContextSnapshotPayload,
     ContextSnapshotSource, DECODER_SCHEMA_VERSION, DecodeCandidatePayload, DecodeCorrectionKind,
@@ -69,8 +54,7 @@ use ime_ipc_protocol::{
     FRONTEND_STATUS_PROTOCOL_MINOR, Frame, FrontendCommandPayload, FrontendStatusPayload, Health,
     Hello, HelloAck, INPUT_CONFIG_PROTOCOL_MINOR, InputConfigCommand, InputConfigSnapshot,
     LEXICON_SCHEMA_VERSION, MAX_FRAME_BYTES, MIN_COMPATIBLE_PROTOCOL_MINOR, MessageKind,
-    PARTIAL_DECODE_CANDIDATES_PROTOCOL_MINOR, PROTOCOL_MINOR, RankRequestPayload,
-    RankResponsePayload, RankScorePayload, RequestSequence,
+    PARTIAL_DECODE_CANDIDATES_PROTOCOL_MINOR, PROTOCOL_MINOR, RequestSequence,
 };
 use ime_ipc_windows::{
     ClientIdentity, MAX_PIPE_INSTANCES, PipeClient, PipeServer, TransportError,
@@ -78,44 +62,22 @@ use ime_ipc_windows::{
 };
 use ime_lexicon::{
     Candidate, CandidateResolution, CandidateResolutionKind, CorrectionKind, DEFAULT_BEAM_WIDTH,
-    IncrementalDecoder, Lexicon, LexiconLayerRole, PinyinCorrection, TolerancePolicy,
-    stable_candidate_id,
+    IncrementalDecoder, Lexicon, LexiconLayerRole, TolerancePolicy, stable_candidate_id,
 };
-use ime_model_api::{
-    CandidateScore, MAX_RANK_DEADLINE_MS, PoolIdentity, RankCandidate, RankRequest,
-    WholeCandidatePool,
-};
-use ime_model_ort::{ModelIdentity, ModelPackagePaths, OrtRanker};
-use ime_types::{
-    CANDIDATE_PAGE_SIZE, CandidateId, ContextEpoch, ContextId, Generation,
-    MAX_CANDIDATES as MAX_UI_CANDIDATES,
-};
+use ime_types::{CANDIDATE_PAGE_SIZE, MAX_CANDIDATES as MAX_UI_CANDIDATES};
 use ime_user_data::{LearningOutcome, UserData};
 use input_config_store::InputConfigStore;
 use user_data_store::UserDataStore;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
-const HOST_BUILD_ID: [u8; 16] = *b"CNIME-M04-HOST01";
+const HOST_BUILD_ID: [u8; 16] = *b"CNIME-M05-HOST01";
 const PERSISTENT_WAIT: Duration = Duration::from_millis(u32::MAX as u64);
 const PERSISTENT_CONNECTION_POLL: Duration = Duration::from_millis(200);
-const CORRECTION_FTRL_MIN_CONFIDENCE: f64 = 0.90;
-const CORRECTION_FTRL_MIN_DELTA: f64 = 0.50;
 const COMPOSITION_FTRL_MIN_FUSED_DELTA: f64 = 0.05;
-const COMPOSITION_FTRL_MIN_CROSS_BOUNDARY_PRIORITY_DELTA: f64 = 1.0;
 const COMPOSITION_FTRL_MAX_BASE_LOG_SCORE_GAP: f32 = 1.75;
-const COMPOSITION_FTRL_MAX_ALTERNATE_BOUNDARY_BASE_LOG_SCORE_GAP: f32 = 5.0;
-const COMPOSITION_FTRL_MAX_PAIRWISE_RECALL_BASE_LOG_SCORE_GAP: f32 = 8.0;
-const COMPOSITION_PAIRWISE_TAIL_MIN_PROBABILITY: f64 = 0.55;
-const COMPOSITION_PAIRWISE_TAIL_MIN_MARGIN: f64 = 0.001;
-const COMPOSITION_FTRL_BASE_GAP_PENALTY: f64 = 0.25;
 const MAX_COMPOSITION_RERANK_CANDIDATES: usize = 16;
 const MAX_CONTEXTUAL_FULL_CANDIDATES: usize = 32;
-const MAX_HEAD_BOUNDARY_SHADOW_CANDIDATES: usize = 16;
-const MAX_HEAD_BOUNDARY_PROMOTED_POOL_INDEX: usize = 3;
-const HEAD_BOUNDARY_MIN_GAIN: f64 = 0.0;
-const HEAD_BOUNDARY_MIN_GAIN_ADVANTAGE: f64 = 0.30;
 const HEAD_BOUNDARY_MAX_BASE_SCORE_GAP: f32 = 0.75;
-const MAX_COMPOSITION_FULL_COVERAGE_ANCHOR_RANK: usize = 4;
 const MAX_PRODUCT_WHOLE_CANDIDATES: usize = 8;
 const MIN_PRODUCT_TRUSTED_EXACT_WHOLES: usize = 3;
 const MAX_PRODUCT_QUALIFIED_EXACT_TAIL_WHOLES: usize = 3;
@@ -133,8 +95,6 @@ const MAX_PRODUCT_SEMANTIC_SINGLE_LOOKUP: usize = 64;
 // selection candidates. Independently learned positive word-transition evidence may qualify a
 // lower-frequency same-boundary head, but never replaces the protected homepage winner.
 const MAX_PRODUCT_HOMEPAGE_COMPOSITION_CANDIDATES: usize = 3;
-const MAX_PRODUCT_ASSOCIATION_HOMEPAGE_CANDIDATES: usize = 2;
-const MAX_PRODUCT_ASSOCIATION_HOMEPAGE_BASE_LOG_SCORE_GAP: f32 = 2.5;
 // A dictionary hit is a recall fact, not automatically a first-page recommendation. Multi-syllable
 // homophones need both modern-frequency evidence and support relative to the strongest exact word.
 // The current semantic/context winner is exempt so document context can recover a niche term.
@@ -161,19 +121,11 @@ const MAX_PRODUCT_DECODED_FULL_WORD_ALTERNATE_LOG_SCORE_GAP: f32 = 1.0;
 const MAX_PRODUCT_COMPLETE_PARTICLE_BOUNDARY_LOG_SCORE_GAP: f32 = 1.25;
 const MAX_PRODUCT_SAME_BOUNDARY_FINAL_SINGLE_ALTERNATES: usize = 3;
 const MAX_PRODUCT_SAME_BOUNDARY_FINAL_SINGLE_ALTERNATE_LOG_SCORE_GAP: f32 = 2.0;
-const END_BOUNDARY_ALTERNATE_LOG_ODDS_WEIGHT: f64 = 0.72;
-const END_BOUNDARY_ALTERNATE_MIN_LOG_ODDS: f64 = 0.0;
-const END_BOUNDARY_ALTERNATE_MAX_BASE_LOG_SCORE_GAP: f32 = 2.0;
 const RECENT_DAILY_USE_DECODES: usize = 256;
 const MAX_ABBREVIATION_INPUT_BYTES: usize = 32;
 const MAX_ABBREVIATION_FINAL_CANDIDATES: usize = 32;
 const MAX_ABBREVIATION_PREFIX_INITIALS: usize = 3;
 
-/// Request ids of structured-ranking records traced for training (`CNIME_TRACE_STRUCTURED_DATASET`).
-/// The structured context model no longer runs in the service (docs/104).
-static NEXT_STRUCTURED_TRACE_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
-pub(crate) static QUANTITY_SYNTAX: std::sync::OnceLock<quantity_syntax::QuantitySyntax> =
-    std::sync::OnceLock::new();
 /// Neural character language model for the primary decision (ONNX Runtime, one session).
 static PRIMARY_NEURAL: std::sync::OnceLock<Mutex<ime_model_ort::NeuralLanguageModel>> =
     std::sync::OnceLock::new();
@@ -281,41 +233,29 @@ static SERVED_PREFIX_WORDS_OFF: std::sync::atomic::AtomicBool =
 /// replaced composed first via `ranker_gap` past `fallback_window`, as before docs/161 (an ablation).
 /// Words of the reading looked up past the first page's two for such a row (docs/159).
 const MAX_SERVED_PREFIX_WORD_LOOKUP: usize = 6;
-/// Conditional pinyin-to-character model for the decision ranker (docs/112).
-static PRIMARY_P2C: std::sync::OnceLock<Mutex<ime_model_ort::PinyinToCharacterModel>> =
-    std::sync::OnceLock::new();
-/// Distilled multi-word phrase plausibility judge (docs/164).
-static PHRASE_PLAUSIBILITY: std::sync::OnceLock<Mutex<ime_model_ort::PhrasePlausibilityModel>> =
-    std::sync::OnceLock::new();
-static PRIMARY_LANGUAGE: std::sync::OnceLock<character_language::CharacterLanguageModel> =
-    std::sync::OnceLock::new();
+
+#[derive(Clone, Copy, Debug)]
+struct HostTextScore {
+    log_probability: f64,
+    unknown_characters: bool,
+}
 
 fn has_host_language_model() -> bool {
-    PRIMARY_LANGUAGE.get().is_some() || LATTICE_LM.get().is_some()
+    LATTICE_LM.get().is_some()
 }
 
 fn score_host_text(
     context: &str,
     text: &str,
     _cache: &mut std::collections::HashMap<u64, f64>,
-) -> Option<character_language::TextScore> {
-    if let Some(model) = PRIMARY_LANGUAGE.get() {
-        return Some(model.score_after(context, text, _cache));
-    }
-    if let Some(lm) = LATTICE_LM.get() {
-        let (lp, unknown) = lm.char_continuation_score(context, text);
-        return Some(character_language::TextScore {
-            log_probability: f64::from(lp),
-            unknown_characters: unknown,
-        });
-    }
-    None
+) -> Option<HostTextScore> {
+    let lm = LATTICE_LM.get()?;
+    let (lp, unknown) = lm.char_continuation_score(context, text);
+    Some(HostTextScore {
+        log_probability: f64::from(lp),
+        unknown_characters: unknown,
+    })
 }
-static LANGUAGE_DECISION_PARAMETERS: std::sync::OnceLock<language_decision::Parameters> =
-    std::sync::OnceLock::new();
-/// Decision parameters while the enhanced (neural) model is off.
-static BASE_DECISION_PARAMETERS: std::sync::OnceLock<language_decision::Parameters> =
-    std::sync::OnceLock::new();
 
 #[derive(Clone, Debug)]
 struct ObservedCandidate {
@@ -570,11 +510,7 @@ fn collect_composed_sub_terms(
                 {
                     continue;
                 }
-                if trusted_lexicon_entry(lexicon, &sub_text, &sub_pinyin)
-                    && QUANTITY_SYNTAX
-                        .get()
-                        .is_none_or(|syntax| syntax.allows_learned_lexical_term(&sub_text))
-                {
+                if trusted_lexicon_entry(lexicon, &sub_text, &sub_pinyin) {
                     sub_terms.push(ComposedTerm {
                         text: sub_text,
                         pinyin: sub_pinyin,
@@ -1411,12 +1347,8 @@ impl PersonalizationState {
             raw_pinyin: decode.raw_pinyin.clone(),
             selected_text: selected.text.clone(),
             selected_pinyin: selected_path.normalized_pinyin.clone(),
-            // Repeated selections of a decoder-built path become a learned word; words outside
-            // the system's lexical admission (verb phrases and the like) are not collected.
-            selected_is_composed_path: selected_path.terms.len() > 1
-                && QUANTITY_SYNTAX
-                    .get()
-                    .is_some_and(|syntax| syntax.allows_learned_lexical_term(&selected.text)),
+            // Repeated selections of a decoder-built path become a learned word.
+            selected_is_composed_path: selected_path.terms.len() > 1,
             rejected_top_text: (selected.shown_rank > 1
                 && rejected_top.consumed_input_bytes == decode.raw_pinyin.len())
             .then(|| rejected_top.text.clone()),
@@ -1802,8 +1734,6 @@ fn main() {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     let result = if supervisor::requested(&arguments) {
         supervisor::run(&arguments)
-    } else if let Some(result) = packed_asset::command(&arguments) {
-        result
     } else {
         run(arguments.into_iter())
     };
@@ -2107,55 +2037,6 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         world_names::initialize_from_path(&engine.world_names)?;
     }
     trace_startup("validated-assets");
-    // Production activation is the optional, hash-validated asset in the selected generation.
-    // An arbitrary command-line file remains restricted to an isolated test endpoint.
-    let syntax_path = options.syntax_frame_experiment.as_deref().or_else(|| {
-        resolved_engine
-            .as_ref()
-            .and_then(|engine| engine.quantity_syntax.as_deref())
-    });
-    if let Some(path) = syntax_path {
-        let model = quantity_syntax::QuantitySyntax::load(path)?;
-        model.validate_lexicon(
-            resolved_engine
-                .as_ref()
-                .map(|engine| engine.lexicon_sha256.as_str()),
-        )?;
-        QUANTITY_SYNTAX
-            .set(model)
-            .map_err(|_| "quantity syntax already initialized")?;
-        println!(
-            "quantity_syntax={} activation={}",
-            path.display(),
-            if options.syntax_frame_experiment.is_some() {
-                "scoped-experiment"
-            } else {
-                "validated-generation"
-            }
-        );
-    }
-    // Same activation rule as the syntax asset: production uses the validated generation file;
-    // an arbitrary model or parameter file is accepted only on an isolated test endpoint.
-    let language_path = options.primary_language_experiment.as_deref().or_else(|| {
-        resolved_engine
-            .as_ref()
-            .and_then(|engine| engine.primary_language.as_deref())
-    });
-    if let Some(path) = language_path {
-        let model = character_language::CharacterLanguageModel::load(path)?;
-        PRIMARY_LANGUAGE
-            .set(model)
-            .map_err(|_| "primary language model already initialized")?;
-        println!(
-            "primary_language={} activation={}",
-            path.display(),
-            if options.primary_language_experiment.is_some() {
-                "scoped-experiment"
-            } else {
-                "validated-generation"
-            }
-        );
-    }
     if let Some(path) = resolved_engine
         .as_ref()
         .and_then(|engine| engine.lattice_lm.as_deref())
@@ -2167,9 +2048,6 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             .map_err(|_| "lattice language model already initialized")?;
         println!("lattice_lm={} bytes={bytes} activation=validated-generation", path.display());
     }
-    // The neural model refines the decision above. A scoped experiment must load (a replay must
-    // not silently measure the n-gram decision); the validated generation's model is optional
-    // and a model that cannot load leaves the n-gram decision in place.
     let neural_paths = match options.primary_neural_experiment.as_deref() {
         Some(directory) => Some((
             directory.join("primary-neural.onnx"),
@@ -2192,9 +2070,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             .as_ref()
             .ok_or("the neural language model needs the engine's ONNX Runtime")?
             .onnx_runtime;
-        let threads = options
-            .primary_neural_threads
-            .unwrap_or(if PRIMARY_LANGUAGE.get().is_none() { 1 } else { 2 });
+        let threads = options.primary_neural_threads.unwrap_or(1);
         match ime_model_ort::NeuralLanguageModel::load(
             runtime,
             &model_path,
@@ -2224,184 +2100,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    // The pinyin-to-character model feeds the decision ranker; like the neural model, a scoped
-    // experiment must load, and the validated generation's model is optional.
-    // A scoped experiment reads the right-to-left graph from its directory when present; a
-    // validated generation only uses the one its manifest validated.
-    let p2c_paths = match options.primary_p2c_experiment.as_deref() {
-        Some(directory) => Some((
-            directory.join("primary-p2c.onnx"),
-            directory.join("primary-p2c-vocab.json"),
-            Some(directory.join("primary-p2c-r2l.onnx")).filter(|path| path.is_file()),
-            "scoped-experiment",
-        )),
-        None => resolved_engine
-            .as_ref()
-            .and_then(|engine| Some((engine.primary_p2c.as_ref()?, engine)))
-            .map(|(p2c, engine)| {
-                (
-                    p2c.model.clone(),
-                    p2c.vocabulary.clone(),
-                    engine.primary_p2c_reverse.clone(),
-                    "validated-generation",
-                )
-            }),
-    };
-    if let Some((model_path, vocabulary_path, reverse_path, activation)) = p2c_paths {
-        let runtime = &resolved_engine
-            .as_ref()
-            .ok_or("the pinyin-to-character model needs the engine's ONNX Runtime")?
-            .onnx_runtime;
-        let threads = options
-            .primary_neural_threads
-            .unwrap_or(if PRIMARY_LANGUAGE.get().is_none() { 1 } else { 2 });
-        match ime_model_ort::PinyinToCharacterModel::load(
-            runtime,
-            &model_path,
-            &vocabulary_path,
-            threads,
-        )
-        .and_then(|mut model| {
-            // The right-to-left and lattice (B2) graphs are optional.
-            if let Some(reverse) = &reverse_path {
-                model.load_reverse(reverse, threads)?;
-            }
-            let lattice = model_path.with_file_name("primary-p2c-lattice.onnx");
-            if lattice.is_file() {
-                model.load_lattice(&lattice, threads)?;
-            }
-            Ok(model)
-        }) {
-            Ok(model) => {
-                let (reverse, lattice) = (model.has_reverse(), model.has_lattice());
-                PRIMARY_P2C
-                    .set(Mutex::new(model))
-                    .map_err(|_| "primary pinyin-to-character model already initialized")?;
-                println!(
-                    "primary_p2c={} activation={activation} threads={threads} r2l={reverse} lattice={lattice}",
-                    model_path.display()
-                );
-            }
-            Err(error) if options.primary_p2c_experiment.is_some() => return Err(error.into()),
-            Err(error) => println!("primary_p2c_error={error} activation={activation}"),
-        }
-    }
-    // Optional distilled multi-word phrase plausibility judge (docs/164); shares primary-neural-vocab.json.
-    let plausibility_paths = match options.phrase_plausibility_experiment.as_deref() {
-        Some(model_path) => {
-            let vocab = options
-                .primary_neural_experiment
-                .as_deref()
-                .map(|dir| dir.join("primary-neural-vocab.json"))
-                .or_else(|| {
-                    resolved_engine
-                        .as_ref()
-                        .and_then(|engine| engine.primary_neural.as_ref())
-                        .map(|neural| neural.vocabulary.clone())
-                })
-                .unwrap_or_else(|| model_path.with_file_name("primary-neural-vocab.json"));
-            Some((model_path.to_path_buf(), vocab, "scoped-experiment"))
-        }
-        None => resolved_engine.as_ref().and_then(|engine| {
-            Some((
-                engine.phrase_plausibility.clone()?,
-                engine.primary_neural.as_ref()?.vocabulary.clone(),
-                "validated-generation",
-            ))
-        }),
-    };
-    if let Some((model_path, vocabulary_path, activation)) = plausibility_paths {
-        let runtime = &resolved_engine
-            .as_ref()
-            .ok_or("the phrase plausibility model needs the engine's ONNX Runtime")?
-            .onnx_runtime;
-        match ime_model_ort::PhrasePlausibilityModel::load(
-            runtime,
-            &model_path,
-            &vocabulary_path,
-            1,
-        ) {
-            Ok(model) => {
-                PHRASE_PLAUSIBILITY
-                    .set(Mutex::new(model))
-                    .map_err(|_| "phrase plausibility model already initialized")?;
-                println!(
-                    "phrase_plausibility={} activation={activation} threads=1",
-                    model_path.display()
-                );
-            }
-            Err(error) if options.phrase_plausibility_experiment.is_some() => {
-                return Err(error.into());
-            }
-            Err(error) => println!("phrase_plausibility_error={error} activation={activation}"),
-        }
-    }
-    // A generation with the enhanced model also ships the finance-adapted 4-gram, whose base-model
-    // parameters apply while the user keeps the enhanced model off. An experiment file sets both.
-    let (decision_parameters, base_parameters) =
-        match options.language_decision_experiment.as_deref() {
-            Some(path) => {
-                let parameters =
-                    serde_json::from_slice::<language_decision::Parameters>(&std::fs::read(path)?)?;
-                (parameters, parameters)
-            }
-            None if PRIMARY_NEURAL.get().is_some() => (
-                language_decision::NEURAL_PARAMETERS,
-                language_decision::BASE_MODEL_PARAMETERS,
-            ),
-            None => (
-                language_decision::DEFAULT_PARAMETERS,
-                language_decision::DEFAULT_PARAMETERS,
-            ),
-        };
-    // On an isolated test endpoint `CNIME_TEST_P2C_GAP_OFF` gives the base mode the model's floor
-    // again (as before docs/133) and `CNIME_TEST_P2C_GAP_HOLD` keeps a one-syllable dictionary
-    // first the model cannot judge.
-    let mut base_parameters = base_parameters;
-    if options.endpoint_scope.is_some() {
-        if std::env::var_os("CNIME_TEST_P2C_GAP_OFF").is_some() {
-            base_parameters.p2c_gap = None;
-        } else if std::env::var_os("CNIME_TEST_P2C_GAP_HOLD").is_some() {
-            base_parameters.p2c_gap = Some(language_decision::P2cGap::Hold);
-        }
-    }
-    decision_parameters.validate()?;
-    base_parameters.validate()?;
-    LANGUAGE_DECISION_PARAMETERS
-        .set(decision_parameters)
-        .map_err(|_| "language decision parameters already initialized")?;
-    BASE_DECISION_PARAMETERS
-        .set(base_parameters)
-        .map_err(|_| "base decision parameters already initialized")?;
     trace_startup("primary-language");
-    let correction_ranker = resolved_engine
-        .as_ref()
-        .and_then(|engine| engine.correction_ranker.as_deref())
-        .map(read_model)
-        .transpose()?;
-    trace_startup("correction-ranker");
-    let composition_ranker = resolved_engine
-        .as_ref()
-        .and_then(|engine| engine.composition_ranker.as_deref())
-        .map(read_model)
-        .transpose()?;
-    trace_startup("composition-ranker");
-    let exact_context_ranker = resolved_engine
-        .as_ref()
-        .and_then(|engine| engine.exact_context_ranker.as_deref())
-        .map(read_model)
-        .transpose()?;
-    trace_startup("exact-ranker");
-    let exact_context_index = resolved_engine
-        .as_ref()
-        .and_then(|engine| engine.exact_context_index.as_deref())
-        .map(ExactContextIndex::read)
-        .transpose()?;
-    let end_boundary_index = resolved_engine
-        .as_ref()
-        .and_then(|engine| engine.end_boundary_index.as_deref())
-        .map(EndBoundaryIndex::read)
-        .transpose()?;
     let abbreviation_lexicon = resolved_engine
         .as_ref()
         .and_then(|engine| engine.abbreviation_lexicon.as_deref())
@@ -2413,7 +2112,7 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             .as_ref()
             .ok_or("--validate-engine-current requires --engine-current")?;
         println!(
-            "status=passed generation={} lexicon={} abbreviation_lexicon={} runtime={} model={} product_ranker={} correction_ranker={} composition_ranker={} exact_context_ranker={} exact_context_index={} end_boundary_index={} nextword=retired",
+            "status=passed generation={} lexicon={} abbreviation_lexicon={} runtime={} lattice_lm={} primary_neural={} nextword=retired",
             resolved.generation_id,
             resolved.lexicon.display(),
             resolved
@@ -2422,34 +2121,13 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
             resolved.onnx_runtime.display(),
             resolved
-                .model_paths
+                .lattice_lm
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
+            resolved
+                .primary_neural
                 .as_ref()
-                .map_or_else(|| "none".to_owned(), |paths| paths.model.display().to_string()),
-            if resolved.product_ranker_enabled {
-                "enabled"
-            } else {
-                "disabled"
-            },
-            resolved
-                .correction_ranker
-                .as_deref()
-                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
-            resolved
-                .composition_ranker
-                .as_deref()
-                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
-            resolved
-                .exact_context_ranker
-                .as_deref()
-                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
-            exact_context_index.as_ref().map_or_else(
-                || "none".to_owned(),
-                |index| format!("ready:entries={}", index.len())
-            ),
-            end_boundary_index.as_ref().map_or_else(
-                || "none".to_owned(),
-                |index| format!("ready:entries={}", index.len())
-            ),
+                .map_or_else(|| "none".to_owned(), |neural| neural.model.display().to_string()),
         );
         return Ok(());
     }
@@ -2489,12 +2167,9 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         .as_ref()
         .map(|engine| Lexicon::open(&engine.lexicon).map(Arc::new))
         .transpose()?;
-    // One-character entries the guided recall cannot reach (docs/145): the lexicon serves both
-    // modes, so the enhanced mode's parameters decide.
-    if let Some((rule, reach)) = LANGUAGE_DECISION_PARAMETERS.get().and_then(|parameters| {
-        Some((parameters.standalone_terms?, parameters.guided_edge_limit))
-    }) && let Some(lexicon) = lexicon.as_mut()
-    {
+    if let Some(lexicon) = lexicon.as_mut() {
+        let rule = standalone_characters::DEFAULT_STANDALONE_TERMS;
+        let reach = standalone_characters::STANDALONE_REACH;
         let characters = standalone_characters::characters(&rule);
         println!(
             "standalone_terms=on minimum_change={} increase_cap={} edges={} results={} reach={reach} characters={}",
@@ -2632,72 +2307,18 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             && std::env::var_os("CNIME_TEST_SERVED_PREFIX_WORDS_OFF").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
-    alternative_window::FALLBACK_RANKER_RESCUE_OFF.store(
-        options.endpoint_scope.is_some()
-            && std::env::var_os("CNIME_TEST_FALLBACK_RANKER_RESCUE_OFF").is_some(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    alternative_window::SINGLE_SENTENCE_STAGE1_OFF.store(
-        options.endpoint_scope.is_some()
-            && std::env::var_os("CNIME_TEST_SINGLE_SENTENCE_STAGE1_OFF").is_some(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    alternative_window::PHRASE_PLAUSIBILITY_OFF.store(
-        options.endpoint_scope.is_some()
-            && std::env::var_os("CNIME_TEST_PHRASE_PLAUSIBILITY_OFF").is_some(),
-        std::sync::atomic::Ordering::Relaxed,
-    );
     if let Some(lexicon) = lexicon.as_mut()
         && let Some(lexicon) = Arc::get_mut(lexicon)
         && !(options.endpoint_scope.is_some()
             && std::env::var_os("CNIME_TEST_SENTENCE_TRANSITIONS_OFF").is_some())
+        && let Some(lm) = LATTICE_LM.get()
     {
-        if let Some(lm) = LATTICE_LM.get() {
-            lexicon.set_word_transition_model(Arc::clone(lm) as Arc<dyn ime_lexicon::WordTransitionModel>);
-        } else if let Some(associations) = QUANTITY_SYNTAX
-            .get()
-            .and_then(|syntax| syntax.word_associations())
-        {
-            lexicon.set_word_transition_model(Arc::new(
-                sentence_language::SentenceLanguageModel::with_associations(Some(associations)),
-            ));
-        }
+        lexicon.set_word_transition_model(
+            Arc::clone(lm) as Arc<dyn ime_lexicon::WordTransitionModel>,
+        );
     }
-    let selected_model_paths = resolved_engine
-        .as_ref()
-        .filter(|engine| engine.product_ranker_enabled)
-        .and_then(|engine| engine.model_paths.as_ref())
-        .or(options.model_paths.as_ref());
-    let mut ranker = selected_model_paths
-        .map(|paths| {
-            OrtRanker::load(
-                paths,
-                ModelIdentity {
-                    model_id: "cnime/transformer-int8".to_owned(),
-                    model_version: "0.1.1".to_owned(),
-                },
-                2,
-            )
-        })
-        .transpose()?;
-    // The structured context model only fed the retired right-hand comparison column and its
-    // shadow observations; it is no longer loaded or run (docs/104).
-    if options.structured_model_paths.is_some() {
-        println!("structured_shadow=disabled");
-    }
-    let mut supported_capabilities = if ranker.is_some() {
-        CAPABILITY_HEALTH | CAPABILITY_RANK
-    } else {
-        CAPABILITY_HEALTH
-    };
+    let mut supported_capabilities = CAPABILITY_HEALTH;
     if lexicon.is_some() && engine_generation_id.is_some() {
-        // Older TIP clients must not use legacy Rank replies to bypass the paused
-        // primary ordering. Standalone rank-only probes keep their original capability.
-        supported_capabilities &= !CAPABILITY_RANK;
-        // CAPABILITY_CONTEXT_RANK is no longer offered: without it TIPs never poll for the
-        // retired context-model column, and Decode always returns ticket 0.
-        // A client that is granted CAPABILITY_DOCUMENT_RIGHT_CONTEXT may send the text right of
-        // the caret with a Decode request (docs/139).
         supported_capabilities |= CAPABILITY_DECODE
             | CAPABILITY_PARTIAL_DECODE_CANDIDATES
             | CAPABILITY_CONTEXT_SESSION
@@ -2712,14 +2333,8 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         return run_persistent(
             options,
             PersistentRuntime {
-                ranker,
                 lexicon,
                 abbreviation_lexicon,
-                correction_ranker: correction_ranker.map(Arc::new),
-                composition_ranker: composition_ranker.map(Arc::new),
-                exact_context_ranker: exact_context_ranker.map(Arc::new),
-                exact_context_index: exact_context_index.map(Arc::new),
-                end_boundary_index: end_boundary_index.map(Arc::new),
                 personalization,
                 input_config,
                 supported_capabilities,
@@ -2802,7 +2417,6 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         let mut decoder = IncrementalDecoder::default();
         let mut context_sessions = ContextSessionStore::default();
         let mut health_count = 0_u32;
-        let mut rank_count = 0_u32;
         let mut decode_count = 0_u32;
         loop {
             let frame = server.read_frame(options.io_timeout)?;
@@ -2822,13 +2436,8 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                     server.write_frame(&response, options.io_timeout)?;
                     health_count = health_count.saturating_add(1);
                 }
-                MessageKind::RankRequest if negotiated_capabilities & CAPABILITY_RANK != 0 => {
-                    let ranker = ranker
-                        .as_mut()
-                        .ok_or("rank capability was negotiated without a model")?;
-                    let response = process_rank_request(&frame, nonce, selected_minor, ranker)?;
-                    server.write_frame(&response, options.io_timeout)?;
-                    rank_count = rank_count.saturating_add(1);
+                MessageKind::RankRequest => {
+                    return Err("legacy rank request is retired".into());
                 }
                 MessageKind::DecodeRequest if negotiated_capabilities & CAPABILITY_DECODE != 0 => {
                     let lexicon = lexicon
@@ -2846,11 +2455,6 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                         &mut decoder,
                         DecodeModels {
                             engine_generation_id: generation,
-                            correction_ranker: correction_ranker.as_ref(),
-                            composition_ranker: composition_ranker.as_ref(),
-                            exact_context_ranker: exact_context_ranker.as_ref(),
-                            exact_context_index: exact_context_index.as_ref(),
-                            end_boundary_index: end_boundary_index.as_ref(),
                             personalization: personalization.as_deref(),
                             context_session: context_view.as_ref(),
                         },
@@ -2883,11 +2487,10 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         }
         server.disconnect()?;
         println!(
-            "connection={} client_pid={} health={} rank={} decode={} status=passed",
+            "connection={} client_pid={} health={} rank=0 decode={} status=passed",
             connection_index + 1,
             client.process_id,
             health_count,
-            rank_count,
             decode_count,
         );
         connection_index = connection_index.saturating_add(1);
@@ -2897,14 +2500,8 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
 }
 
 struct PersistentRuntime {
-    ranker: Option<OrtRanker>,
     lexicon: Option<Arc<Lexicon>>,
     abbreviation_lexicon: Option<Arc<Lexicon>>,
-    correction_ranker: Option<Arc<FtrlModel>>,
-    composition_ranker: Option<Arc<FtrlModel>>,
-    exact_context_ranker: Option<Arc<FtrlModel>>,
-    exact_context_index: Option<Arc<ExactContextIndex>>,
-    end_boundary_index: Option<Arc<EndBoundaryIndex>>,
     personalization: Option<Arc<PersonalizationState>>,
     input_config: Option<Arc<Mutex<InputConfigStore>>>,
     supported_capabilities: u64,
@@ -2914,21 +2511,14 @@ struct PersistentRuntime {
 
 fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Box<dyn Error>> {
     let PersistentRuntime {
-        ranker,
         lexicon,
         abbreviation_lexicon,
-        correction_ranker,
-        composition_ranker,
-        exact_context_ranker,
-        exact_context_index,
-        end_boundary_index,
         personalization,
         input_config,
         supported_capabilities,
         engine_generation,
         engine_generation_id,
     } = runtime;
-    let ranker = Arc::new(Mutex::new(ranker));
     // Accepting clients and executing the engine are separate concerns. Connections stay
     // available at the transport layer while expensive Decode work remains bounded, matching the
     // proven broker pattern used by mature Windows IMEs.
@@ -3030,15 +2620,9 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
         None
     };
     let data_shared = Arc::new(DataEndpointShared {
-        ranker,
         decode_gate,
         lexicon,
         abbreviation_lexicon,
-        correction_ranker,
-        composition_ranker,
-        exact_context_ranker,
-        exact_context_index,
-        end_boundary_index,
         personalization,
         shutting_down: Arc::clone(&shutting_down),
         expected_client_pid: options.expected_client_pid,
@@ -3126,15 +2710,9 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
 
 /// What every data connection shares, whichever endpoint accepted it.
 struct DataEndpointShared {
-    ranker: Arc<Mutex<Option<OrtRanker>>>,
     decode_gate: Arc<Mutex<()>>,
     lexicon: Option<Arc<Lexicon>>,
     abbreviation_lexicon: Option<Arc<Lexicon>>,
-    correction_ranker: Option<Arc<FtrlModel>>,
-    composition_ranker: Option<Arc<FtrlModel>>,
-    exact_context_ranker: Option<Arc<FtrlModel>>,
-    exact_context_index: Option<Arc<ExactContextIndex>>,
-    end_boundary_index: Option<Arc<EndBoundaryIndex>>,
     personalization: Option<Arc<PersonalizationState>>,
     shutting_down: Arc<AtomicBool>,
     expected_client_pid: Option<u32>,
@@ -3199,15 +2777,9 @@ fn run_data_listener(
                         supported_capabilities: connection.supported_capabilities & capabilities,
                         endpoint_scope: connection.endpoint_scope.as_deref(),
                         engine_generation_id: connection.engine_generation_id,
-                        ranker: &connection.ranker,
                         decode_gate: &connection.decode_gate,
                         lexicon: connection.lexicon.as_deref(),
                         abbreviation_lexicon: connection.abbreviation_lexicon.as_deref(),
-                        correction_ranker: connection.correction_ranker.as_deref(),
-                        composition_ranker: connection.composition_ranker.as_deref(),
-                        exact_context_ranker: connection.exact_context_ranker.as_deref(),
-                        exact_context_index: connection.exact_context_index.as_deref(),
-                        end_boundary_index: connection.end_boundary_index.as_deref(),
                         personalization: connection.personalization.as_deref(),
                         shutting_down: &connection.shutting_down,
                     },
@@ -3628,15 +3200,9 @@ struct PersistentConnectionContext<'a> {
     supported_capabilities: u64,
     endpoint_scope: Option<&'a str>,
     engine_generation_id: Option<[u8; 32]>,
-    ranker: &'a Mutex<Option<OrtRanker>>,
     decode_gate: &'a Mutex<()>,
     lexicon: Option<&'a Lexicon>,
     abbreviation_lexicon: Option<&'a Lexicon>,
-    correction_ranker: Option<&'a FtrlModel>,
-    composition_ranker: Option<&'a FtrlModel>,
-    exact_context_ranker: Option<&'a FtrlModel>,
-    exact_context_index: Option<&'a ExactContextIndex>,
-    end_boundary_index: Option<&'a EndBoundaryIndex>,
     personalization: Option<&'a PersonalizationState>,
     shutting_down: &'a AtomicBool,
 }
@@ -3652,15 +3218,9 @@ fn serve_persistent_connection(
         supported_capabilities,
         endpoint_scope,
         engine_generation_id,
-        ranker,
         decode_gate,
         lexicon,
         abbreviation_lexicon,
-        correction_ranker,
-        composition_ranker,
-        exact_context_ranker,
-        exact_context_index,
-        end_boundary_index,
         personalization,
         shutting_down,
     } = context;
@@ -3734,16 +3294,8 @@ fn serve_persistent_connection(
                 )?;
                 server.write_frame(&response, io_timeout)?;
             }
-            MessageKind::RankRequest if ack.capabilities & CAPABILITY_RANK != 0 => {
-                let mut guard = ranker
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let ranker = guard
-                    .as_mut()
-                    .ok_or("rank capability was negotiated without a model")?;
-                let response = process_rank_request(&frame, nonce, selected_minor, ranker)?;
-                drop(guard);
-                server.write_frame(&response, io_timeout)?;
+            MessageKind::RankRequest => {
+                return Err("legacy rank request is retired".into());
             }
             MessageKind::DecodeRequest if ack.capabilities & CAPABILITY_DECODE != 0 => {
                 let lexicon =
@@ -3763,11 +3315,6 @@ fn serve_persistent_connection(
                     &mut decoder,
                     DecodeModels {
                         engine_generation_id: generation,
-                        correction_ranker,
-                        composition_ranker,
-                        exact_context_ranker,
-                        exact_context_index,
-                        end_boundary_index,
                         personalization,
                         context_session: context_view.as_ref(),
                     },
@@ -4041,11 +3588,6 @@ fn abbreviation_resolution(
 #[derive(Clone, Copy)]
 struct DecodeModels<'a> {
     engine_generation_id: [u8; 32],
-    correction_ranker: Option<&'a FtrlModel>,
-    composition_ranker: Option<&'a FtrlModel>,
-    exact_context_ranker: Option<&'a FtrlModel>,
-    exact_context_index: Option<&'a ExactContextIndex>,
-    end_boundary_index: Option<&'a EndBoundaryIndex>,
     personalization: Option<&'a PersonalizationState>,
     context_session: Option<&'a ContextSessionView>,
 }
@@ -4058,11 +3600,6 @@ impl DecodeModels<'_> {
         world_names::initialize_test_fixture();
         Self {
             engine_generation_id,
-            correction_ranker: None,
-            composition_ranker: None,
-            exact_context_ranker: None,
-            exact_context_index: None,
-            end_boundary_index: None,
             personalization: None,
             context_session: None,
         }
@@ -4070,17 +3607,6 @@ impl DecodeModels<'_> {
 }
 
 fn tokenize_context_units(context: &str) -> Vec<String> {
-    if let Some(syntax) = QUANTITY_SYNTAX.get() {
-        let tokens = syntax
-            .tokens(context)
-            .into_iter()
-            .map(|token| token.text)
-            .filter(|text| !text.trim().is_empty())
-            .collect::<Vec<_>>();
-        if !tokens.is_empty() {
-            return tokens;
-        }
-    }
     ContextFeaturesV2::extract(context).units().to_vec()
 }
 
@@ -4111,7 +3637,7 @@ fn left_context_without_trailing_spaces(context: &str) -> &str {
         return context;
     }
     let trimmed = context.trim_end_matches([' ', '\u{3000}']);
-    if trimmed.len() != context.len() && language_decision::context_has_han_tail(trimmed) {
+    if trimmed.len() != context.len() && standalone_characters::context_has_han_tail(trimmed) {
         trimmed
     } else {
         context
@@ -4159,62 +3685,6 @@ fn decode_context_diagnostics(
         topic_feature_count: context_session.map_or(0, |session| session.topic_sketch.len()),
         content_epoch_current,
     }
-}
-
-fn select_recurrent_context_candidate(
-    candidates: &[Candidate],
-    document_context: &str,
-) -> Option<u64> {
-    let base = candidates.first()?;
-    let base_distance = surface_recency_distance(document_context, &base.term);
-    let full_surface = candidates
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter_map(|(index, candidate)| {
-            surface_recency_distance(document_context, &candidate.term)
-                .map(|distance| (index, candidate.stable_id, distance))
-        })
-        .min_by_key(|(index, _, distance)| (*distance, *index));
-    if let Some((_, selected_id, selected_distance)) = full_surface {
-        return (!base_distance.is_some_and(|distance| distance <= selected_distance))
-            .then_some(selected_id);
-    }
-
-    // Productive `A着A着` recall creates several homophonic verb heads. Reusing the same head
-    // character from the recent document is strong local cohesion (for example a preceding
-    // compound ending in A), while the complete repeated surface naturally has not appeared yet.
-    // Keep this fallback restricted to the structural frame so ordinary single-character
-    // recency cannot reorder unrelated sentence candidates.
-    let base_head = decoded_candidate_has_repeated_progressive_frame(base)
-        .then(|| base.terms.first())
-        .flatten()?;
-    let base_head_distance = single_character_recency_distance(document_context, base_head);
-    let (_, selected_id, selected_distance) = candidates
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter(|(_, candidate)| decoded_candidate_has_repeated_progressive_frame(candidate))
-        .filter_map(|(index, candidate)| {
-            let head = candidate.terms.first()?;
-            single_character_recency_distance(document_context, head)
-                .map(|distance| (index, candidate.stable_id, distance))
-        })
-        .min_by_key(|(index, _, distance)| (*distance, *index))?;
-    (!base_head_distance.is_some_and(|distance| distance <= selected_distance))
-        .then_some(selected_id)
-}
-
-fn single_character_recency_distance(context: &str, candidate: &str) -> Option<usize> {
-    let mut characters = candidate.chars();
-    let wanted = characters.next()?;
-    if characters.next().is_some() || wanted.is_control() {
-        return None;
-    }
-    context
-        .chars()
-        .rev()
-        .position(|character| character == wanted)
 }
 
 fn process_decode_request(
@@ -4371,29 +3841,32 @@ fn process_decode_request(
                             .as_ref()
                             .is_some_and(|first| rewrite.joins_a_word(first));
                     if kept {
-                        if let (Some(model), Some(before), Some(after)) = (
-                            PRIMARY_LANGUAGE.get(),
+                        if let (Some(before), Some(after)) = (
                             literal.first_reading.as_ref(),
                             view.first_reading.as_ref(),
-                        ) {
+                        ) && has_host_language_model()
+                        {
                             // Test endpoints only (the switch): the trace carries the input.
                             let context = format!("{immediate_context}{}", payload.converted_prefix);
                             let mut cache = std::collections::HashMap::new();
-                            let literal_score = model.score_after(&context, &before.text, &mut cache);
-                            let rewrite_score = model.score_after(&context, &after.text, &mut cache);
-                            println!(
-                                "trace=repeated_vowel {}",
-                                serde_json::json!({
-                                    "raw": payload.raw_pinyin,
-                                    "context": immediate_context,
-                                    "literal": before.text,
-                                    "rewrite": after.text,
-                                    "literal_lp": literal_score.log_probability,
-                                    "rewrite_lp": rewrite_score.log_probability,
-                                    "unknown": literal_score.unknown_characters
-                                        || rewrite_score.unknown_characters,
-                                })
-                            );
+                            if let (Some(literal_score), Some(rewrite_score)) = (
+                                score_host_text(&context, &before.text, &mut cache),
+                                score_host_text(&context, &after.text, &mut cache),
+                            ) {
+                                println!(
+                                    "trace=repeated_vowel {}",
+                                    serde_json::json!({
+                                        "raw": payload.raw_pinyin,
+                                        "context": immediate_context,
+                                        "literal": before.text,
+                                        "rewrite": after.text,
+                                        "literal_lp": literal_score.log_probability,
+                                        "rewrite_lp": rewrite_score.log_probability,
+                                        "unknown": literal_score.unknown_characters
+                                            || rewrite_score.unknown_characters,
+                                    })
+                                );
+                            }
                         }
                         rewrite.map_back(lexicon, &mut view.response);
                         view.response.rerank_preview = literal
@@ -4589,7 +4062,6 @@ fn typo_repair_view(
 
 const SOFT_TYPO_MIN_INPUT_BYTES: usize = 6;
 const SOFT_TYPO_MAX_INPUT_BYTES: usize = 24;
-const SOFT_TYPO_MAX_PER_CHAR_LP: f64 = -3.6;
 const SOFT_TYPO_PREFILTER_MARGIN: f64 = 1.5;
 const SOFT_TYPO_PROMOTE_MARGIN: f64 = 3.0;
 const SOFT_TYPO_EMPTY_SHORT_PROMOTE_MARGIN: f64 = 6.5;
@@ -4630,11 +4102,7 @@ fn soft_typo_repair_view(
     let Some(first_reading) = literal.first_reading.as_ref() else {
         return Ok(None);
     };
-    let extra_classifier = |num: &str, clf: &str| {
-        QUANTITY_SYNTAX
-            .get()
-            .is_some_and(|syntax| syntax.is_quantity_classifier(num, clf))
-    };
+    let extra_classifier = |_num: &str, _clf: &str| false;
     let (total_syls, lit_single_terms, win_first, win_last) = typo_repair::soft_typo_window(
         raw,
         &first_reading.text,
@@ -4651,11 +4119,7 @@ fn soft_typo_repair_view(
     let Some(lit_score) = score_host_text(context, &first_reading.text, &mut cache) else {
         return Ok(None);
     };
-    let max_per_char_lp = if PRIMARY_LANGUAGE.get().is_some() {
-        SOFT_TYPO_MAX_PER_CHAR_LP
-    } else {
-        -5.8
-    };
+    let max_per_char_lp = -5.8;
     let lit_chars = first_reading.text.chars().count().max(1) as f64;
     // A literal the model cannot score is not implausible for it (character_language.rs).
     if lit_score.unknown_characters
@@ -4735,11 +4199,7 @@ fn soft_typo_repair_view(
     );
     let rep_chars = rep_first.text.chars().count();
     let short_empty_ctx = context.trim().is_empty() && lit_chars <= 4.0;
-    let lattice_extra = if PRIMARY_LANGUAGE.get().is_some() {
-        0.0
-    } else {
-        1.5
-    };
+    let lattice_extra = 1.5;
     let required_margin = if short_empty_ctx {
         if rep_chars == 3 && rep_single_full > 0 {
             return Ok(None);
@@ -4854,11 +4314,10 @@ fn trace_typo_repairs(
         let best = lexicon.decode(&repair.corrected, 1, 8).ok().and_then(|mut results| {
             (!results.is_empty()).then(|| results.swap_remove(0))
         });
-        let language = |text: &str, cache: &mut std::collections::HashMap<u64, f64>| {
-            PRIMARY_LANGUAGE
-                .get()
-                .map(|model| model.score_after(context, text, cache))
-        };
+        let language =
+            |text: &str, cache: &mut std::collections::HashMap<u64, f64>| {
+                score_host_text(context, text, cache)
+            };
         let best_language = best.as_ref().and_then(|best| language(&best.text, &mut cache));
         feature_us += elapsed_us(feature_started);
         let decode_started = Instant::now();
@@ -4946,11 +4405,6 @@ fn decode_view(
 ) -> Result<DecodeView, Box<dyn Error>> {
     let DecodeModels {
         engine_generation_id,
-        correction_ranker,
-        composition_ranker,
-        exact_context_ranker,
-        exact_context_index,
-        end_boundary_index,
         personalization,
         context_session,
     } = models;
@@ -5053,7 +4507,7 @@ fn decode_view(
                 && has_host_language_model()
             {
                 let context = format!("{immediate_context}{}", payload.converted_prefix);
-                if language_decision::context_has_han_tail(&context) {
+                if standalone_characters::context_has_han_tail(&context) {
                     let mut cache = std::collections::HashMap::new();
                     let language = abbreviation
                         .candidates
@@ -5325,10 +4779,6 @@ fn decode_view(
                     .candidates
                     .first()
                     .map_or_else(String::new, |candidate| candidate.term.clone());
-                let decoder_top1_stable_id = resolution
-                    .candidates
-                    .first()
-                    .map(|candidate| candidate.stable_id);
                 let mut recall_candidates = resolution.candidates.clone();
                 for candidate in cached_recall_for_resolution(
                     decoder,
@@ -5379,7 +4829,7 @@ fn decode_view(
                 if let Some((stable_id, correction)) = mixed_corrected_row.as_ref() {
                     recall_ledger.set_correction(*stable_id, correction);
                 }
-                let mut resolution_kind = match resolution.kind {
+                let resolution_kind = match resolution.kind {
                     CandidateResolutionKind::Exact => DecodeResolutionKind::Exact,
                     CandidateResolutionKind::Decoded => DecodeResolutionKind::Decoded,
                     CandidateResolutionKind::Completion => DecodeResolutionKind::Completion,
@@ -5443,319 +4893,12 @@ fn decode_view(
                                 .preferences
                                 .appearance
                                 .diagnostics));
-                let mut head_boundary_shadow_ranking = Vec::new();
-                let mut head_boundary_shadow_top1_stable_id = 0_u64;
-                let mut head_boundary_winner = None;
-                let mut recurrent_context_winner = None;
-                let mut composition_promoted = false;
-                let mut exact_context_promoted = false;
-                let mut nextword_promoted = false;
-                let mut personalization_changed_top1 = false;
-                let mut before_nextword_top1 = String::new();
-                let mut before_personalization_top1 = String::new();
-                let mut reranked_top1 = String::new();
-                let mut product_candidates = Vec::new();
-                if compute_rerank_preview {
-                    let head_boundary_scores = composition_ranker.map_or_else(Vec::new, |ranker| {
-                        rank_head_boundary_candidates(
-                            ranker,
-                            context_features.normalized_clause(),
-                            &contextual_full_candidates,
-                        )
-                    });
-                    head_boundary_shadow_ranking = head_boundary_scores
-                        .iter()
-                        .map(|score| score.stable_id)
-                        .collect::<Vec<_>>();
-                    head_boundary_shadow_top1_stable_id =
-                        head_boundary_shadow_ranking.first().copied().unwrap_or(0);
-                    head_boundary_winner = (resolution.kind == CandidateResolutionKind::Decoded
-                        && resolution.correction_count == 0
-                        && resolution.consumed_input_bytes == payload.raw_pinyin.len())
-                    .then(|| {
-                        select_head_boundary_promotion(
-                            &contextual_full_candidates,
-                            &head_boundary_scores,
-                            exact_context_index,
-                            context_features.normalized_clause(),
-                        )
-                    })
-                    .flatten();
-                    for candidate in &contextual_full_candidates {
-                        if !resolution.candidates.iter().any(|current| {
-                            current.stable_id == candidate.stable_id
-                                || same_candidate_path(current, candidate)
-                        }) {
-                            resolution.candidates.push(candidate.clone());
-                        }
-                    }
-                    let document_context = context_session
-                        .map_or(payload.left_context.as_str(), |session| {
-                            session.recent_text.as_str()
-                        });
-                    let context_semantic_tokens = tokenize_context_units(document_context);
-                    recurrent_context_winner = select_recurrent_context_candidate(
-                        &contextual_full_candidates,
-                        document_context,
-                    );
-                    let pairwise_recall_candidate_ids = resolution
-                        .candidates
-                        .iter()
-                        .filter(|candidate| {
-                            decoder.is_pairwise_alternate_candidate(candidate.stable_id)
-                        })
-                        .map(|candidate| candidate.stable_id)
-                        .collect::<Vec<_>>();
-                    let association_backed_candidate_ids =
-                        if resolution.kind == CandidateResolutionKind::Decoded {
-                            if let Some(ranker) = composition_ranker {
-                                canonicalize_candidate_representations_by(
-                                    &mut resolution.candidates,
-                                    |candidate| {
-                                        composition_score_components(ranker, candidate)
-                                            .map(|components| components.word)
-                                    },
-                                )
-                            } else {
-                                canonicalize_candidate_representations(&mut resolution.candidates)
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                    let repeated_letter_fast_correction = resolution
-                        .correction
-                        .as_ref()
-                        .is_some_and(is_repeated_letter_fast_correction);
-                    let semantic_winner = if recurrent_context_winner.is_some() {
-                        recurrent_context_winner
-                    } else if head_boundary_winner.is_some() {
-                        head_boundary_winner
-                    } else if repeated_letter_fast_correction {
-                        decoder_top1_stable_id
-                    } else if is_abbreviation_resolution {
-                        resolution
-                            .candidates
-                            .first()
-                            .map(|candidate| candidate.stable_id)
-                    } else {
-                        composition_ranker.and_then(|ranker| {
-                            rerank_decoded_compositions_with_association_support(
-                                ranker,
-                                &mut resolution,
-                                &association_backed_candidate_ids,
-                                &pairwise_recall_candidate_ids,
-                            )
-                        })
-                    };
-                    composition_promoted = recurrent_context_winner.is_none()
-                        && head_boundary_winner.is_none()
-                        && !repeated_letter_fast_correction
-                        && semantic_winner.is_some();
-                    exact_context_promoted = if recurrent_context_winner.is_none()
-                        && head_boundary_winner.is_none()
-                        && let Some(ranker) = exact_context_ranker
-                    {
-                        rerank_exact_context(
-                            ranker,
-                            composition_ranker,
-                            exact_context_index,
-                            immediate_context,
-                            &payload.raw_pinyin,
-                            &mut resolution,
-                        )
-                    } else {
-                        false
-                    };
-                    let protected_decoder_winner = recurrent_context_winner
-                        .or(head_boundary_winner)
-                        .or_else(|| {
-                            if repeated_letter_fast_correction {
-                                decoder_top1_stable_id
-                            } else if is_abbreviation_resolution
-                                || resolution.correction_count != 0
-                                || resolution.consumed_input_bytes != payload.raw_pinyin.len()
-                            {
-                                None
-                            } else if resolution.kind == CandidateResolutionKind::Exact {
-                                resolution
-                                    .candidates
-                                    .first()
-                                    .map(|candidate| candidate.stable_id)
-                            } else if resolution.kind == CandidateResolutionKind::Decoded {
-                                decoder_top1_stable_id
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some(ranker) = correction_ranker {
-                        rerank_corrected_generation(
-                            ranker,
-                            immediate_context,
-                            &payload.raw_pinyin,
-                            &mut resolution,
-                        );
-                    }
-                    let association_homepage_candidate_ids = if resolution.kind
-                        == CandidateResolutionKind::Decoded
-                        && resolution.correction_count == 0
-                        && resolution.consumed_input_bytes == payload.raw_pinyin.len()
-                    {
-                        composition_ranker.map_or_else(Vec::new, |ranker| {
-                            association_supported_homepage_head_candidates(
-                                ranker,
-                                &resolution,
-                                &payload.raw_pinyin,
-                                protected_decoder_winner,
-                            )
-                        })
-                    } else {
-                        Vec::new()
-                    };
-                    trace_candidate_stage("reranked", &payload.raw_pinyin, &resolution.candidates);
-                    product_candidates = product_decode_candidates_with_semantic_winner(
-                        lexicon,
-                        &payload.raw_pinyin,
-                        &resolution,
-                        product_limit,
-                        semantic_winner,
-                        protected_decoder_winner,
-                        end_boundary_index,
-                    )?;
-                    if is_mixed_abbreviation {
-                        append_mixed_abbreviation_partials(
-                            &mut product_candidates,
-                            &mixed_prefix_candidates,
-                            &saved_partial_candidates,
-                            product_limit,
-                        );
-                    }
-                    selection_phase!("product-build");
-                    for stable_id in &association_homepage_candidate_ids {
-                        if let Some(candidate) = resolution
-                            .candidates
-                            .iter()
-                            .find(|candidate| candidate.stable_id == *stable_id)
-                        {
-                            push_product_decode_candidate(
-                                &mut product_candidates,
-                                candidate.clone(),
-                                resolution.consumed_input_bytes,
-                                product_limit,
-                            );
-                        }
-                    }
-                    if resolution.kind == CandidateResolutionKind::Decoded
-                        && resolution.correction_count == 0
-                        && resolution.consumed_input_bytes == payload.raw_pinyin.len()
-                        && (!is_abbreviation_resolution
-                            || ABBREVIATION_HOMEPAGE.load(std::sync::atomic::Ordering::Relaxed))
-                    {
-                        append_supported_interior_homophones(
-                            lexicon,
-                            &payload.raw_pinyin,
-                            &resolution,
-                            product_limit,
-                            &mut product_candidates,
-                        )?;
-                        organize_decoded_product_homepage(
-                            &mut product_candidates,
-                            resolution.consumed_input_bytes,
-                            &association_homepage_candidate_ids,
-                        );
-                    }
-                    selection_phase!("product-organize");
-                    trace_product_candidate_stage(
-                        "product",
-                        &payload.raw_pinyin,
-                        &product_candidates,
-                    );
-                    before_nextword_top1 = product_candidate_top1(&product_candidates);
-                    nextword_promoted = false;
-                    selection_phase!("nextword");
-                    let mixed_english = mixed_request.merge(
-                        &payload.raw_pinyin,
-                        immediate_context,
-                        product_limit,
-                        &mut product_candidates,
-                    )?;
-                    if mixed_english.inserted > 0 && trace_decode_enabled {
-                        println!(
-                            "trace=mixed_english generated={} inserted={} promoted_top1={}",
-                            mixed_english.generated,
-                            mixed_english.inserted,
-                            mixed_english.promoted_top1,
-                        );
-                    }
-                    selection_phase!("mixed-english");
-                    before_personalization_top1 = product_candidate_top1(&product_candidates);
-                    if let Some(user) = user_data.as_ref() {
-                        rerank_personalized_candidates(
-                            user,
-                            resolution.consumed_input_bytes,
-                            current_learning_time_bucket(),
-                            document_context,
-                            &context_semantic_tokens,
-                            &payload.raw_pinyin,
-                            &mut product_candidates,
-                        );
-                    }
-                    selection_phase!("rerank-learning");
-                    reranked_top1 = product_candidate_top1(&product_candidates);
-                    personalization_changed_top1 = reranked_top1 != before_personalization_top1;
-                    append_product_leading_homophones(
-                        lexicon,
-                        &payload.raw_pinyin,
-                        &resolution,
-                        product_limit,
-                        &mut product_candidates,
-                    )?;
-                    selection_phase!("leading-alternates");
-                }
-                if std::env::var_os("CNIME_TRACE_RECALL_LEDGER").as_deref()
-                    == Some(std::ffi::OsStr::new("1"))
-                {
-                    for path in recall_ledger.paths() {
-                        println!(
-                            "trace=recall_ledger raw={} generation_rank={} decoder_rank={} product_rank={} candidate={} terms={} readings={} correction={} correction_cost={} coverage={}/{}",
-                            recall_ledger.raw_pinyin(),
-                            path.generation_rank,
-                            path.decoder_rank.unwrap_or_default(),
-                            path.product_rank.unwrap_or_default(),
-                            path.text,
-                            path.terms.join("|"),
-                            path.term_pinyin.join("|"),
-                            path.correction.kind,
-                            path.correction.cost,
-                            path.lexical_covered_syllables,
-                            path.total_syllables,
-                        );
-                    }
-                }
-                if !sensitive_base_only
-                    && recall_ledger.paths().len() >= 2
-                    && candidate_path::trace_training_request(
-                        recall_ledger.raw_pinyin(),
-                        frame.header.context_id,
-                    )
-                {
-                    let request_id = NEXT_STRUCTURED_TRACE_REQUEST_ID
-                        .fetch_add(1, Ordering::Relaxed)
-                        .max(1);
-                    let document_context = context_features.shadow_context();
-                    if let Ok(request) = recall_ledger.structured_rank_request(
-                        request_id,
-                        &document_context,
-                        ime_model_api::MAX_STRUCTURED_CANDIDATES,
-                        MAX_RANK_DEADLINE_MS,
-                    ) {
-                        println!(
-                            "{}",
-                            recall_ledger
-                                .runtime_training_record(&request, frame.header.context_id)
-                        );
-                    }
-                }
-                selection_phase!("ledger-shadow");
+                let head_boundary_shadow_ranking = Vec::new();
+                let exact_context_promoted = false;
+                let before_nextword_top1 = String::new();
+                let before_personalization_top1 = String::new();
+                let reranked_top1 = String::new();
+                let personalization_changed_top1 = false;
                 let mut primary_candidates = baseline_product_candidates_in_request(
                     lexicon,
                     &payload.raw_pinyin,
@@ -5794,115 +4937,34 @@ fn decode_view(
                     primary_candidates.truncate(product_limit);
                 }
                 selection_phase!("primary-build");
-                let mut primary_seen_ids = HashSet::<u64>::new();
-                note_primary_ids(&mut primary_seen_ids, &primary_candidates);
+                let baseline_preview_candidates =
+                    compute_rerank_preview.then(|| primary_candidates.clone());
                 let baseline_first = primary_identity(&primary_candidates);
-                let baseline_primary_ids = primary_candidates
-                    .iter()
-                    .map(|choice| choice.candidate.stable_id)
-                    .collect::<HashSet<_>>();
-                let mut display_admission_acted = false;
-                let mut decision_locked = true;
                 let primary_context_tokens = tokenize_context_units(immediate_context);
                 let primary_user = user_data.clone().unwrap_or_default();
-                let syntax_promoted = !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && baseline_resolution.correction_count <= 1
-                    && QUANTITY_SYNTAX.get().is_some_and(|syntax| {
-                        syntax.reorder(
-                            &mut primary_candidates,
-                            &recall_candidates,
-                            payload.raw_pinyin.len(),
-                            product_limit,
-                        )
-                    });
-                selection_phase!("quantity-reorder");
-                note_primary_ids(&mut primary_seen_ids, &primary_candidates);
-                if syntax_promoted {
-                    println!(
-                        "quantity_syntax_promoted request_id={} generation={}",
-                        frame.header.request_id, frame.header.generation
-                    );
-                }
-                if !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && baseline_resolution.correction_count <= 1
-                    && let Some(syntax) = QUANTITY_SYNTAX.get()
-                {
-                    let admission =
-                        syntax.admit_display(&mut primary_candidates, payload.raw_pinyin.len());
-                    let prefix_added = admission.prefix_eligible
-                        && product_candidates::insert_admitted_sentence_prefix(
-                            lexicon,
-                            &payload.raw_pinyin,
-                            &baseline_resolution,
-                            &mut primary_candidates,
-                            product_limit,
-                        )?;
-                    display_admission_acted = admission.rejected > 0 || prefix_added;
-                    if admission.rejected > 0 || prefix_added {
-                        println!(
-                            "candidate_display_admission request_id={} rejected={} prefix_added={}",
-                            frame.header.request_id, admission.rejected, prefix_added
-                        );
-                    }
-                }
-                selection_phase!("display-admission");
-                note_primary_ids(&mut primary_seen_ids, &primary_candidates);
                 if !sensitive_base_only && !is_abbreviation_resolution {
-                    let completion_context = format!("{immediate_context}{}", payload.converted_prefix);
-                    let use_completion_context =
-                        !COMPLETION_CONTEXT_ORDER_OFF.load(std::sync::atomic::Ordering::Relaxed)
-                            && language_decision::context_has_han_tail(&completion_context);
+                    let completion_context =
+                        format!("{immediate_context}{}", payload.converted_prefix);
+                    let use_completion_context = !COMPLETION_CONTEXT_ORDER_OFF
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        && standalone_characters::context_has_han_tail(&completion_context);
                     let mut completion_lang_cache = std::collections::HashMap::new();
-                    let mut completion_scorer = (use_completion_context && has_host_language_model())
-                        .then_some(())
-                        .map(|()| {
-                            move |text: &str| {
-                                score_host_text(
-                                    &completion_context,
-                                    text,
-                                    &mut completion_lang_cache,
-                                )
-                                .map_or((-64.0, 1usize), |score| {
-                                    (score.log_probability, usize::from(score.unknown_characters))
-                                })
-                            }
-                        });
-                    let completion_applied = if let Some(associations) = QUANTITY_SYNTAX
-                        .get()
-                        .and_then(|syntax| syntax.word_associations())
-                    {
-                        completion_policy::apply_with_context(
-                            lexicon,
-                            &payload.raw_pinyin,
-                            &baseline_resolution,
-                            &mut primary_candidates,
-                            &tail_predictions,
-                            &associations,
-                            product_limit,
-                            completion_scorer
-                                .as_mut()
-                                .map(|f| f as &mut dyn FnMut(&str) -> (f64, usize)),
-                        )?
-                    } else {
-                        false
-                    };
-                    if completion_applied {
-                        println!(
-                            "completion_presentation request_id={} candidates={}",
-                            frame.header.request_id,
-                            primary_candidates.len()
-                        );
-                        resolution_kind = if completion_policy::selected_is_prediction(
-                            &payload.raw_pinyin,
-                            &primary_candidates,
-                        ) {
-                            DecodeResolutionKind::Completion
-                        } else {
-                            DecodeResolutionKind::Decoded
-                        };
-                    } else if resolution_kind == DecodeResolutionKind::Completion
+                    let mut completion_scorer =
+                        (use_completion_context && has_host_language_model())
+                            .then_some(())
+                            .map(|()| {
+                                move |text: &str| {
+                                    score_host_text(
+                                        &completion_context,
+                                        text,
+                                        &mut completion_lang_cache,
+                                    )
+                                    .map_or((-64.0, 1usize), |score| {
+                                        (score.log_probability, usize::from(score.unknown_characters))
+                                    })
+                                }
+                            });
+                    if resolution_kind == DecodeResolutionKind::Completion
                         && let Some(scorer) = completion_scorer.as_mut()
                     {
                         completion_policy::promote_direct_completion_by_context(
@@ -5913,105 +4975,7 @@ fn decode_view(
                     }
                 }
                 selection_phase!("completion");
-                note_primary_ids(&mut primary_seen_ids, &primary_candidates);
-                if !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && let Some(syntax) = QUANTITY_SYNTAX.get()
-                    && syntax.reorder_head(
-                        lexicon,
-                        &mut primary_candidates,
-                        &baseline_resolution,
-                        &payload.raw_pinyin,
-                        immediate_context,
-                        product_limit,
-                    )?
-                {
-                    println!(
-                        "head_syntax_promoted request_id={}",
-                        frame.header.request_id
-                    );
-                }
-                if !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && let Some(syntax) = QUANTITY_SYNTAX.get()
-                    && syntax.reorder_exact_source(
-                        &mut primary_candidates,
-                        &baseline_resolution,
-                        &payload.raw_pinyin,
-                        immediate_context,
-                    )
-                {
-                    println!(
-                        "exact_source_calibrated request_id={}",
-                        frame.header.request_id
-                    );
-                }
-                note_primary_ids(&mut primary_seen_ids, &primary_candidates);
-                if !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && let Some(syntax) = QUANTITY_SYNTAX.get()
-                {
-                    let rejected = syntax.admit_default_candidates(
-                        &mut primary_candidates,
-                        &baseline_resolution,
-                        &payload.raw_pinyin,
-                        immediate_context,
-                    );
-                    if rejected > 0 {
-                        println!(
-                            "default_candidate_admission request_id={} rejected={}",
-                            frame.header.request_id, rejected
-                        );
-                    }
-                }
-                if !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && let Some(syntax) = QUANTITY_SYNTAX.get()
-                    && syntax.recover_composition(
-                        lexicon,
-                        &mut primary_candidates,
-                        &baseline_resolution,
-                        &payload.raw_pinyin,
-                        immediate_context,
-                        product_limit,
-                    )?
-                {
-                    println!(
-                        "composition_evidence_recovered request_id={}",
-                        frame.header.request_id
-                    );
-                }
-                selection_phase!("primary-admission");
-                note_primary_ids(&mut primary_seen_ids, &primary_candidates);
-                if !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && let Some(syntax) = QUANTITY_SYNTAX.get()
-                    && syntax.decide_paths(
-                        lexicon,
-                        &mut primary_candidates,
-                        &baseline_resolution,
-                        &payload.raw_pinyin,
-                        immediate_context,
-                        product_limit,
-                    )?
-                {
-                    println!(
-                        "primary_path_decision request_id={}",
-                        frame.header.request_id
-                    );
-                }
-                selection_phase!("primary-path-decision");
-                // Candidates an evidence layer inserted after the baseline build carry that
-                // layer's own support; the alternative window does not judge them.
-                let evidence_admitted_ids = primary_candidates
-                    .iter()
-                    .map(|choice| choice.candidate.stable_id)
-                    .filter(|stable_id| !baseline_primary_ids.contains(stable_id))
-                    .collect::<HashSet<_>>();
-                let mut evidence_first = false;
-                let mut ranker_view = None;
-                // Whether an earlier layer fixed the first or the page; stays set when the
-                // language decision does not judge this request at all.
+                let mut decision_locked = false;
                 if !sensitive_base_only
                     && !is_abbreviation_resolution
                     && resolution_kind != DecodeResolutionKind::Completion
@@ -6021,44 +4985,6 @@ fn decode_view(
                         baseline_resolution.kind,
                         CandidateResolutionKind::Decoded | CandidateResolutionKind::Exact
                     )
-                    && let Some(model) = PRIMARY_LANGUAGE.get()
-                {
-                    // A word the user added, learned or built from its parts is the user's own
-                    // choice for this reading: the model does not replace it (docs/116).
-                    let personal_first = primary_candidates.first().is_some_and(|choice| {
-                        choice.consumed_input_bytes == payload.raw_pinyin.len()
-                            && personal_term_ids.contains(&choice.candidate.stable_id)
-                    });
-                    let locks = language_decision::Locks {
-                        first: primary_identity(&primary_candidates) != baseline_first
-                            || personal_first,
-                        homepage: display_admission_acted,
-                    };
-                    decision_locked = locks.first || locks.homepage;
-                    (evidence_first, ranker_view) = apply_primary_language_decision(
-                        model,
-                        lexicon,
-                        &payload.raw_pinyin,
-                        immediate_context,
-                        &payload.converted_prefix,
-                        &baseline_resolution,
-                        &recall_candidates,
-                        &primary_seen_ids,
-                        locks,
-                        product_limit,
-                        frame.header.request_id,
-                        &mut primary_candidates,
-                    )?;
-                } else if !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && resolution_kind != DecodeResolutionKind::Completion
-                    && baseline_resolution.correction_count == 0
-                    && baseline_resolution.consumed_input_bytes == payload.raw_pinyin.len()
-                    && matches!(
-                        baseline_resolution.kind,
-                        CandidateResolutionKind::Decoded | CandidateResolutionKind::Exact
-                    )
-                    && PRIMARY_LANGUAGE.get().is_none()
                     && let Some(hybrid_lm) = LATTICE_LM.get()
                 {
                     let before_engine_first = primary_identity(&primary_candidates);
@@ -6066,14 +4992,11 @@ fn decode_view(
                         choice.consumed_input_bytes == payload.raw_pinyin.len()
                             && personal_term_ids.contains(&choice.candidate.stable_id)
                     });
-                    let locks = language_decision::Locks {
-                        first: before_engine_first != baseline_first || personal_first,
-                        homepage: display_admission_acted,
-                    };
-                    decision_locked = locks.first || locks.homepage;
+                    let lock_first = before_engine_first != baseline_first || personal_first;
+                    decision_locked = lock_first;
                     let explicit_literal_in_context = primary_candidates.iter().any(|choice| {
                         choice.consumed_input_bytes == payload.raw_pinyin.len()
-                            && quantity_syntax::explicit_reference(
+                            && primary_personalization::explicit_reference(
                                 immediate_context,
                                 &choice.candidate.term,
                             )
@@ -6098,8 +5021,8 @@ fn decode_view(
                         baseline_rows: &baseline_pairs,
                         limit: product_limit,
                         weights: ime_engine::EngineWeights::default(),
-                        locks_first: locks.first,
-                        locks_homepage: locks.homepage,
+                        locks_first: lock_first,
+                        locks_homepage: false,
                         association_scorer: None,
                         explicit_literal_in_context,
                     })?;
@@ -6110,25 +5033,17 @@ fn decode_view(
                             consumed_input_bytes,
                         })
                         .collect();
-                    evidence_first = primary_identity(&primary_candidates) != before_engine_first;
                 }
                 selection_phase!("primary-language-decision");
                 let before_primary_personalization = product_candidate_top1(&primary_candidates);
                 let primary_promotion = if !sensitive_base_only && !is_abbreviation_resolution {
-                    // The exact-context ranker does not read the converted prefix or the decision
-                    // scale, so it does not override a character or held word first chosen from
-                    // them; the user's own learning still does (docs/130, docs/132).
                     primary_personalization::apply(
                         &mut primary_candidates,
-                        &baseline_resolution,
                         &payload.raw_pinyin,
                         immediate_context,
                         &primary_context_tokens,
                         &primary_user,
                         current_learning_time_bucket(),
-                        exact_context_ranker.filter(|_| !evidence_first),
-                        composition_ranker.filter(|_| !evidence_first),
-                        QUANTITY_SYNTAX.get(),
                     )
                 } else {
                     primary_personalization::Promotion::None
@@ -6140,11 +5055,8 @@ fn decode_view(
                     );
                 }
                 selection_phase!("primary-learning");
-                // A page the display admission built already holds its sentence prefix (我导出 of
-                // 我导出一份); like the language decision's homepage lock, leave that page alone.
                 if !sensitive_base_only
                     && !is_abbreviation_resolution
-                    && !display_admission_acted
                     && baseline_resolution.correction_count == 0
                     && baseline_resolution.kind == CandidateResolutionKind::Decoded
                     && primary_identity(&primary_candidates) != baseline_first
@@ -6159,99 +5071,6 @@ fn decode_view(
                         "primary_partial_rows_refreshed request_id={}",
                         frame.header.request_id
                     );
-                }
-                if !sensitive_base_only
-                    && !is_abbreviation_resolution
-                    && baseline_resolution.correction_count == 0
-                    && matches!(
-                        baseline_resolution.kind,
-                        CandidateResolutionKind::Decoded | CandidateResolutionKind::Exact
-                    )
-                    && let Some(model) = PRIMARY_LANGUAGE.get()
-                {
-                    let bucket = current_learning_time_bucket();
-                    apply_alternative_window(
-                        model,
-                        lexicon,
-                        &payload.raw_pinyin,
-                        immediate_context,
-                        &payload.converted_prefix,
-                        baseline_resolution.kind == CandidateResolutionKind::Exact,
-                        baseline_first.map(|(stable_id, _)| stable_id),
-                        &evidence_admitted_ids,
-                        |candidate| {
-                            personal_term_ids.contains(&candidate.stable_id)
-                                || primary_user.candidate_boost(candidate.stable_id, false) > 0.0
-                                || primary_user.contextual_candidate_boost_with_tokens(
-                                    bucket,
-                                    immediate_context,
-                                    &primary_context_tokens,
-                                    &payload.raw_pinyin,
-                                    &candidate.term,
-                                    false,
-                                ) > 0.0
-                        },
-                        // Text right of the caret may still choose among these rows (docs/139).
-                        ranker_view.as_ref().filter(|_| {
-                            right_context::head(&payload.document_right_context).is_empty()
-                        }),
-                        product_limit,
-                        frame.header.request_id,
-                        &mut primary_candidates,
-                    )?;
-                }
-                selection_phase!("alternative-window");
-                // Text the document already holds right of the caret (jiekou typed in front of
-                // 文档) chooses among the complete rows the language decision judged (docs/139).
-                // It does not replace a first an earlier layer locked or the user's own choice: a
-                // word the user added, or one their learning or a literal phrase just put first.
-                if !sensitive_base_only
-                    && !decision_locked
-                    && payload.right_context.is_empty()
-                    && !payload.document_right_context.is_empty()
-                    && !matches!(
-                        primary_promotion,
-                        primary_personalization::Promotion::Literal
-                            | primary_personalization::Promotion::ContextLearning
-                            | primary_personalization::Promotion::GlobalLearning
-                    )
-                    && primary_candidates
-                        .first()
-                        .is_some_and(|choice| {
-                            !personal_term_ids.contains(&choice.candidate.stable_id)
-                        })
-                    && let Some(model) = PRIMARY_LANGUAGE.get()
-                    && apply_right_context(
-                        model,
-                        lexicon,
-                        &payload.raw_pinyin,
-                        &format!("{immediate_context}{}", payload.converted_prefix),
-                        &payload.document_right_context,
-                        baseline_resolution.kind == CandidateResolutionKind::Exact,
-                        product_limit,
-                        frame.header.request_id,
-                        &mut primary_candidates,
-                    )?
-                {
-                    println!(
-                        "right_context_promoted request_id={}",
-                        frame.header.request_id
-                    );
-                    // The prefix rows follow the new first, as after any other promotion.
-                    if !display_admission_acted
-                        && baseline_resolution.kind == CandidateResolutionKind::Decoded
-                        && product_candidates::refresh_partial_rows_for_new_first(
-                            lexicon,
-                            &payload.raw_pinyin,
-                            &mut primary_candidates,
-                            product_limit,
-                        )?
-                    {
-                        println!(
-                            "primary_partial_rows_refreshed request_id={}",
-                            frame.header.request_id
-                        );
-                    }
                 }
                 selection_phase!("right-context");
                 // Explicit ASCII inside the composition (jishiGB, PPTzuohaole) is chosen together
@@ -6324,7 +5143,6 @@ fn decode_view(
                             frame.header.request_id
                         );
                         if outcome == world_names::ApplyOutcome::Promoted
-                            && !display_admission_acted
                             && baseline_resolution.kind == CandidateResolutionKind::Decoded
                         {
                             let _ = product_candidates::refresh_partial_rows_for_new_first(
@@ -6337,11 +5155,9 @@ fn decode_view(
                     }
                 }
                 // The first page's other prefix word offers a word no complete row of the page
-                // gives (docs/159). Like the refresh of the partial rows, it leaves a page the
-                // display admission built alone.
+                // gives (docs/159).
                 if !sensitive_base_only
                     && !is_abbreviation_resolution
-                    && !display_admission_acted
                     && baseline_resolution.correction_count == 0
                     && baseline_resolution.kind == CandidateResolutionKind::Decoded
                     && !SERVED_PREFIX_WORDS_OFF.load(std::sync::atomic::Ordering::Relaxed)
@@ -6360,14 +5176,11 @@ fn decode_view(
                         );
                     }
                 }
-                // A repeated text leaves before the comparison preview is built: the preview's ranks
-                // index the response's candidates, and removing a row afterwards shifted every
-                // rank behind it, so the response failed its own validation ("rerank primary
-                // mapping") and the client lost its pipe (qingeyezai, docs/143).
                 let repeated = product_candidates::keep_first_of_each_text(&mut primary_candidates);
-                let rerank_preview = compute_rerank_preview
-                    .then(|| rerank_comparison_payload(&primary_candidates, &product_candidates));
-                product_candidates = primary_candidates;
+                let rerank_preview = baseline_preview_candidates.map(|baseline_preview| {
+                    rerank_comparison_payload(&primary_candidates, &baseline_preview)
+                });
+                let mut product_candidates = primary_candidates;
                 if repeated > 0 {
                     println!(
                         "duplicate_candidate_text_removed request_id={} count={repeated}",
@@ -6476,9 +5289,7 @@ fn decode_view(
                         composition_promoted: false,
                         exact_context_promoted: matches!(
                             primary_promotion,
-                            primary_personalization::Promotion::ContextModel
-                                | primary_personalization::Promotion::CorpusContext
-                                | primary_personalization::Promotion::Literal
+                            primary_personalization::Promotion::Literal
                         ),
                         head_boundary_promoted: false,
                         nextword_promoted: false,
@@ -6531,18 +5342,14 @@ fn decode_view(
                         before_nextword_top1,
                         before_personalization_top1,
                         shown_top1,
-                        recurrent_context_winner.is_some(),
-                        composition_promoted,
+                        false,
+                        false,
                         exact_context_promoted,
-                        head_boundary_winner.is_some(),
-                        nextword_promoted,
+                        false,
+                        false,
                         personalization_changed_top1,
-                        head_boundary_shadow_top1_stable_id,
-                        if QUANTITY_SYNTAX.get().is_some() {
-                            "quantity-syntax"
-                        } else {
-                            "baseline"
-                        },
+                        0,
+                        "lattice-lm",
                         reranked_top1,
                     );
                 }
@@ -7033,772 +5840,10 @@ fn splice_own_terms_into_resolution(
     Ok(())
 }
 
-fn rerank_personalized_candidates(
-    user_data: &UserData,
-    whole_input_bytes: usize,
-    current_bucket: u32,
-    document_context: &str,
-    semantic_context_tokens: &[String],
-    raw_pinyin: &str,
-    candidates: &mut [ProductDecodeCandidate],
-) {
-    // Preserve the product homepage gate: a weak whole-input dictionary hit that was deliberately
-    // placed after escape hatches must not drift back to the first page merely because the
-    // personalization store is open. Explicit personal/context evidence may promote it again.
-    let first_escape_hatch = candidates
-        .iter()
-        .position(|choice| choice.consumed_input_bytes != whole_input_bytes)
-        .unwrap_or(candidates.len());
-    let tiers = candidates
-        .iter()
-        .enumerate()
-        .map(|(index, choice)| {
-            let is_whole = choice.consumed_input_bytes == whole_input_bytes;
-            let personal_score =
-                user_data.candidate_boost_at(choice.candidate.stable_id, current_bucket, false)
-                    + user_data.contextual_candidate_boost_with_tokens(
-                        current_bucket,
-                        document_context,
-                        semantic_context_tokens,
-                        raw_pinyin,
-                        &choice.candidate.term,
-                        false,
-                    );
-            let domain_score = user_data.global_domain_candidate_boost(
-                current_bucket,
-                &choice.candidate.term,
-                false,
-            ) + user_data.context_domain_candidate_boost(
-                document_context,
-                &choice.candidate.term,
-                false,
-            ) + user_data.context_surface_candidate_boost(
-                document_context,
-                &choice.candidate.term,
-                false,
-            );
-            let score = personal_score + domain_score;
-            let tier = if is_whole && (index < first_escape_hatch || personal_score > 0.0) {
-                0_u8
-            } else if is_whole {
-                2_u8
-            } else {
-                1_u8
-            };
-            (choice.candidate.stable_id, (tier, score))
-        })
-        .collect::<BTreeMap<_, _>>();
-    candidates.sort_by(|left, right| {
-        let left_tier = tiers
-            .get(&left.candidate.stable_id)
-            .copied()
-            .unwrap_or((1, 0.0));
-        let right_tier = tiers
-            .get(&right.candidate.stable_id)
-            .copied()
-            .unwrap_or((1, 0.0));
-        left_tier
-            .0
-            .cmp(&right_tier.0)
-            .then_with(|| right_tier.1.total_cmp(&left_tier.1))
-    });
-}
-
-fn probability_logit(probability: f64) -> f64 {
-    let bounded = probability.clamp(1e-9, 1.0 - 1e-9);
-    (bounded / (1.0 - bounded)).ln()
-}
-
-fn generation_probability(ranker: &FtrlModel, context: &str, pinyin: &str, candidate: &str) -> f64 {
-    ranker.score_generation(CandidateGenerationFeatures {
-        context,
-        raw_pinyin: pinyin,
-        candidate,
-        base_weight: 1.0,
-        base_rank: 1,
-        input_mode: "exact",
-        correction_kind: "none",
-        correction_cost: 0,
-        correction_count: 0,
-        segment_count: 1,
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct HeadBoundaryScore {
-    stable_id: u64,
-    first_character: char,
-    base_index: usize,
-    gain: f64,
-}
-
-fn rank_head_boundary_candidates(
-    ranker: &FtrlModel,
-    normalized_context: &str,
-    candidates: &[Candidate],
-) -> Vec<HeadBoundaryScore> {
-    if normalized_context.is_empty() || candidates.len() < 2 {
-        return Vec::new();
-    }
-    let mut scored = candidates
-        .iter()
-        .take(MAX_HEAD_BOUNDARY_SHADOW_CANDIDATES)
-        .enumerate()
-        .filter_map(|(base_index, candidate)| {
-            let first_character = candidate.term.chars().next()?;
-            let mut syllables = candidate.pinyin.split_ascii_whitespace();
-            let first_pinyin = syllables.next()?;
-            // One-syllable homophones already have dedicated Exact ranking and can contain dozens
-            // of characters. This shadow is for sentence/word-chain heads; skipping that unrelated
-            // hot path keeps foreground decode latency stable.
-            syllables.next()?;
-            let gain = ranker.head_boundary_gain(normalized_context, first_pinyin, first_character);
-            gain.is_finite().then_some(HeadBoundaryScore {
-                stable_id: candidate.stable_id,
-                first_character,
-                base_index,
-                gain,
-            })
-        })
-        .collect::<Vec<_>>();
-    if scored
-        .iter()
-        .map(|score| score.first_character)
-        .collect::<std::collections::BTreeSet<_>>()
-        .len()
-        < 2
-    {
-        return Vec::new();
-    }
-    scored.sort_by(|left, right| {
-        right
-            .gain
-            .total_cmp(&left.gain)
-            .then_with(|| left.base_index.cmp(&right.base_index))
-    });
-    scored
-}
-
-fn select_head_boundary_promotion(
-    candidates: &[Candidate],
-    ranked: &[HeadBoundaryScore],
-    context_index: Option<&ExactContextIndex>,
-    normalized_context: &str,
-) -> Option<u64> {
-    let base = candidates.first()?;
-    let base_score = ranked.iter().find(|score| score.base_index == 0)?;
-    let selected_score = ranked.first()?;
-    if selected_score.base_index == 0
-        || selected_score.base_index > MAX_HEAD_BOUNDARY_PROMOTED_POOL_INDEX
-        || selected_score.gain < HEAD_BOUNDARY_MIN_GAIN
-        || selected_score.gain - base_score.gain < HEAD_BOUNDARY_MIN_GAIN_ADVANTAGE
-    {
-        return None;
-    }
-    let selected = candidates.get(selected_score.base_index)?;
-    if base.pinyin != selected.pinyin
-        || base.term_pinyin != selected.term_pinyin
-        || base.weight - selected.weight > HEAD_BOUNDARY_MAX_BASE_SCORE_GAP
-        || !same_surface_after_first_character(&base.term, &selected.term)
-        || !context_index?.supports(
-            normalized_context,
-            &selected_score.first_character.to_string(),
-        )
-    {
-        return None;
-    }
-    Some(selected.stable_id)
-}
-
-fn same_surface_after_first_character(left: &str, right: &str) -> bool {
-    let mut left = left.chars();
-    let mut right = right.chars();
-    left.next().is_some()
-        && right.next().is_some()
-        && left.clone().next().is_some()
-        && right.clone().next().is_some()
-        && left.eq(right)
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ContextualExactGuardEvidence {
-    gain: f64,
-    guard_probability: f64,
-    primary_probability: f64,
-}
-
-fn select_contextual_exact_guard_from_evidence(
-    candidates: &[Candidate],
-    evidence: &[Option<ContextualExactGuardEvidence>],
-) -> Option<usize> {
-    if candidates.len() < 2 || candidates.len() != evidence.len() {
-        return None;
-    }
-    let base = candidates.first()?;
-    let base_evidence = evidence.first().copied().flatten()?;
-    let base_log_weight = base.base_log_score();
-    candidates
-        .iter()
-        .zip(evidence)
-        .enumerate()
-        .skip(1)
-        .take(MAX_COMPOSITION_RERANK_CANDIDATES.saturating_sub(1))
-        .filter_map(|(index, (candidate, evidence))| {
-            let evidence = (*evidence)?;
-            let base_gap = (base_log_weight - candidate.base_log_score()).max(0.0);
-            if base_gap > f64::from(COMPOSITION_FTRL_MAX_BASE_LOG_SCORE_GAP) {
-                return None;
-            }
-            let score = evidence.gain - COMPOSITION_FTRL_BASE_GAP_PENALTY * base_gap;
-            let score_delta = score - base_evidence.gain;
-            (evidence.gain.is_finite()
-                && score_delta.is_finite()
-                && evidence.gain > 0.0
-                && evidence.gain > base_evidence.gain
-                && evidence.guard_probability > base_evidence.guard_probability
-                && evidence.primary_probability > base_evidence.primary_probability
-                && score_delta >= COMPOSITION_FTRL_MIN_FUSED_DELTA)
-                .then_some((index, score))
-        })
-        .max_by(|left, right| {
-            left.1
-                .total_cmp(&right.1)
-                .then_with(|| right.0.cmp(&left.0))
-        })
-        .map(|(index, _)| index)
-}
-
-fn select_contextual_exact_guard_candidate(
-    primary_ranker: &FtrlModel,
-    guard_ranker: &FtrlModel,
-    left_context: &str,
-    raw_pinyin: &str,
-    candidates: &[Candidate],
-) -> Option<usize> {
-    let base = candidates.first()?;
-    if base.source_role != LexiconLayerRole::Trusted
-        || !candidate_is_direct_dictionary_term(base)
-        || !candidate_reading_matches_raw_pinyin(base, raw_pinyin)
-    {
-        return None;
-    }
-    let evidence = candidates
-        .iter()
-        .map(|candidate| {
-            (candidate.source_role == LexiconLayerRole::Trusted
-                && candidate_is_direct_dictionary_term(candidate)
-                && candidate_reading_matches_raw_pinyin(candidate, raw_pinyin))
-            .then(|| {
-                let guard_probability =
-                    generation_probability(guard_ranker, left_context, raw_pinyin, &candidate.term);
-                let guard_prior =
-                    generation_probability(guard_ranker, "", raw_pinyin, &candidate.term);
-                ContextualExactGuardEvidence {
-                    gain: probability_logit(guard_probability) - probability_logit(guard_prior),
-                    guard_probability,
-                    primary_probability: generation_probability(
-                        primary_ranker,
-                        left_context,
-                        raw_pinyin,
-                        &candidate.term,
-                    ),
-                }
-            })
-        })
-        .collect::<Vec<_>>();
-    select_contextual_exact_guard_from_evidence(candidates, &evidence)
-}
-
-fn rerank_exact_context(
-    ranker: &FtrlModel,
-    guard_ranker: Option<&FtrlModel>,
-    context_index: Option<&ExactContextIndex>,
-    left_context: &str,
-    raw_pinyin: &str,
-    resolution: &mut CandidateResolution,
-) -> bool {
-    if left_context.is_empty()
-        || resolution.kind != CandidateResolutionKind::Exact
-        || resolution.correction_count != 0
-        || resolution.candidates.len() < 2
-    {
-        return false;
-    }
-    let candidates = resolution
-        .candidates
-        .iter()
-        .map(|candidate| ExactContextCandidate {
-            term: &candidate.term,
-            base_log_score: candidate.base_log_score(),
-        })
-        .collect::<Vec<_>>();
-    let selected_index = select_exact_context_candidate(
-        ranker,
-        guard_ranker,
-        context_index,
-        left_context,
-        raw_pinyin,
-        &candidates,
-    );
-    let selected_index = if selected_index > 0 {
-        selected_index
-    } else {
-        guard_ranker
-            .and_then(|guard| {
-                select_contextual_exact_guard_candidate(
-                    ranker,
-                    guard,
-                    left_context,
-                    raw_pinyin,
-                    &resolution.candidates,
-                )
-            })
-            .unwrap_or(0)
-    };
-    if selected_index > 0 {
-        let selected = resolution.candidates.remove(selected_index);
-        resolution.candidates.insert(0, selected);
-        true
-    } else {
-        false
-    }
-}
-
-/// Scores only the evidence contributed by a candidate's internal word context.
-///
-/// Subtracting the empty-context logit removes global word frequency and homophone priors already
-/// represented by the lexicon score. This lets `重启 -> 机器` beat `重启 -> 极其` without making
-/// `机器` win for every `ji qi` context.
-#[cfg(test)]
-fn contextual_composition_score(ranker: &FtrlModel, candidate: &Candidate) -> Option<f64> {
-    let scores = composition_score_components(ranker, candidate)?;
-    Some(scores.best(candidate.term.chars().count() >= 4))
-}
-
-#[derive(Clone, Copy, Debug)]
-struct CompositionScoreComponents {
-    word: f64,
-    character: Option<f64>,
-}
-
-impl CompositionScoreComponents {
-    fn best(self, character_backoff_enabled: bool) -> f64 {
-        self.character
-            .filter(|_| character_backoff_enabled)
-            .map_or(self.word, |character| self.word.max(self.word + character))
-    }
-}
-
-fn calibrated_composition_delta(
-    base: CompositionScoreComponents,
-    candidate: CompositionScoreComponents,
-    same_term_boundaries: bool,
-    same_word_transition_count: bool,
-    character_backoff_enabled: bool,
-    base_gap: f64,
-) -> Option<f64> {
-    let evidence_delta = if same_term_boundaries {
-        (candidate.word - base.word)
-            .max(candidate.best(character_backoff_enabled) - base.best(character_backoff_enabled))
-    } else if character_backoff_enabled {
-        // Character transitions cover the same emitted sentence regardless of its word
-        // boundaries, so they are the invariant evidence for a cross-boundary comparison. Word
-        // transitions may assist only when both paths contain the same number of transitions.
-        let character_delta = candidate.character? - base.character?;
-        if character_delta <= 0.0 {
-            return None;
-        }
-        if same_word_transition_count {
-            character_delta.max(candidate.word - base.word)
-        } else {
-            character_delta
-        }
-    } else {
-        return None;
-    };
-    Some(evidence_delta - COMPOSITION_FTRL_BASE_GAP_PENALTY * base_gap.max(0.0))
-}
-
-fn composition_score_components(
-    ranker: &FtrlModel,
-    candidate: &Candidate,
-) -> Option<CompositionScoreComponents> {
-    if candidate.terms.len() < 2
-        || candidate.terms.len() != candidate.term_pinyin.len()
-        || candidate
-            .terms
-            .iter()
-            .zip(&candidate.term_pinyin)
-            .any(|(term, pinyin)| term.is_empty() || pinyin.is_empty())
-    {
-        return None;
-    }
-    // External editor context belongs to the calibrated context rankers. This scorer deliberately
-    // measures only transitions inside the active composition.
-    let mut context = String::new();
-    let mut score = 0.0_f64;
-    let mut scored_segments = 0_usize;
-    for (term, pinyin) in candidate.terms.iter().zip(&candidate.term_pinyin) {
-        if !context.is_empty() {
-            let contextual = generation_probability(ranker, &context, pinyin, term);
-            let prior = generation_probability(ranker, "", pinyin, term);
-            let contribution = probability_logit(contextual) - probability_logit(prior);
-            score += contribution;
-            scored_segments += 1;
-        }
-        context.push_str(term);
-    }
-    let word_score = (scored_segments > 0 && score.is_finite()).then_some(score)?;
-    let character = contextual_character_score(ranker, candidate);
-    (word_score.is_finite() && character.is_none_or(f64::is_finite)).then_some(
-        CompositionScoreComponents {
-            word: word_score,
-            character,
-        },
-    )
-}
-
-fn composition_tail_probability(ranker: &FtrlModel, candidate: &Candidate) -> Option<f64> {
-    if candidate.terms.len() < 2 || candidate.terms.len() != candidate.term_pinyin.len() {
-        return None;
-    }
-    let tail_index = candidate.terms.len() - 1;
-    let context = candidate.terms[..tail_index].concat();
-    let probability = generation_probability(
-        ranker,
-        &context,
-        &candidate.term_pinyin[tail_index],
-        &candidate.terms[tail_index],
-    );
-    probability.is_finite().then_some(probability)
-}
-
-fn contextual_character_score(ranker: &FtrlModel, candidate: &Candidate) -> Option<f64> {
-    let mut context = String::new();
-    let mut score = 0.0_f64;
-    let mut scored_characters = 0_usize;
-    for (term, reading) in candidate.terms.iter().zip(&candidate.term_pinyin) {
-        let characters = term.chars().collect::<Vec<_>>();
-        let syllables = reading.split_whitespace().collect::<Vec<_>>();
-        if characters.len() != syllables.len() || characters.is_empty() {
-            context.push_str(term);
-            continue;
-        }
-        for (character, syllable) in characters.into_iter().zip(syllables) {
-            let candidate_character = character.to_string();
-            if !context.is_empty() {
-                let contextual =
-                    generation_probability(ranker, &context, syllable, &candidate_character);
-                let prior = generation_probability(ranker, "", syllable, &candidate_character);
-                score += probability_logit(contextual) - probability_logit(prior);
-                scored_characters += 1;
-            }
-            context.push(character);
-        }
-    }
-    (scored_characters > 0 && score.is_finite()).then_some(score)
-}
-
-fn select_composition_rerank_candidate(
-    candidates: &[Candidate],
-    scores: &[Option<f64>],
-    base_index: usize,
-) -> Option<(usize, f64)> {
-    let base = candidates.get(base_index)?;
-    // Most cross-boundary candidates use the ordinary semantic gate. A bounded dangerous shape
-    // needs stronger evidence: consuming a leading single syllable into the first word while
-    // splitting a multi-syllable tail down to one syllable (`这|指标 -> 这只|表`). The inverse
-    // movement (`清晰|说 -> 请|细说`) is a useful grammatical resegmentation and stays eligible.
-    let cross_boundary_selection = scores
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| *index != base_index)
-        .filter(|(index, _)| candidates[*index].term_pinyin != base.term_pinyin)
-        // Let each word-boundary family enter semantic competition through its strongest decoder
-        // representative. Otherwise a noisy transition feature can select a lower-frequency
-        // homophone inside the alternate family before that family has even earned the boundary
-        // change.
-        .filter(|(index, _)| {
-            !candidates.iter().enumerate().any(|(other_index, other)| {
-                other_index != *index
-                    && other.term_pinyin == candidates[*index].term_pinyin
-                    && (other.weight > candidates[*index].weight
-                        || (other.weight == candidates[*index].weight && other_index < *index))
-            })
-        })
-        .filter_map(|(index, score)| {
-            let score = (*score)?;
-            let minimum_score =
-                if short_cross_boundary_requires_strong_evidence(&candidates[index], base) {
-                    COMPOSITION_FTRL_MIN_CROSS_BOUNDARY_PRIORITY_DELTA
-                } else {
-                    COMPOSITION_FTRL_MIN_FUSED_DELTA
-                };
-            (score >= minimum_score).then_some((index, score))
-        })
-        .max_by(|left, right| {
-            left.1
-                .total_cmp(&right.1)
-                .then_with(|| right.0.cmp(&left.0))
-        });
-    let same_boundary_selection = scores
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| candidates[*index].term_pinyin == base.term_pinyin)
-        .filter_map(|(index, score)| score.map(|score| (index, score)))
-        .max_by(|left, right| {
-            left.1
-                .total_cmp(&right.1)
-                .then_with(|| right.0.cmp(&left.0))
-        });
-    cross_boundary_selection.or(same_boundary_selection)
-}
-
-fn association_supported_same_head_alternate(
-    candidate: &Candidate,
-    base: &Candidate,
-    candidate_components: CompositionScoreComponents,
-    base_components: CompositionScoreComponents,
-    has_alternate_boundary_support: bool,
-) -> Option<f64> {
-    if !same_head_association_shape(candidate, base, has_alternate_boundary_support) {
-        return None;
-    }
-    let relation_delta = candidate_components.word - base_components.word;
-    (candidate_components.word > 0.0
-        && relation_delta.is_finite()
-        && relation_delta >= COMPOSITION_FTRL_MIN_FUSED_DELTA)
-        .then_some(relation_delta)
-}
-
-fn association_supported_homepage_head_candidate(
-    candidate: &Candidate,
-    base: &Candidate,
-    components: CompositionScoreComponents,
-    raw_pinyin: &str,
-) -> Option<f64> {
-    let base_gap = base.weight - candidate.weight;
-    let same_leading_head_substitution = candidate.term_pinyin == base.term_pinyin
-        && candidate.terms.len() == base.terms.len()
-        // This escape hatch is only for a single-syllable head followed by one intact lexical
-        // predicate (`踢|不平`). Longer sentence chains already have contextual boundary ranking;
-        // admitting their head homophones here would reintroduce surfaces such as
-        // `着|候选词|进行` merely because a later transition is frequent.
-        && candidate.terms.len() == 2
-        && candidate.terms[0] != base.terms[0]
-        && candidate.terms[0].chars().count() == 1
-        && base.terms[0].chars().count() == 1
-        && candidate.terms[1..] == base.terms[1..];
-    (candidate.stable_id != base.stable_id
-        && candidate.term != base.term
-        && candidate.source_role == LexiconLayerRole::Trusted
-        && same_leading_head_substitution
-        && decoded_candidate_is_coherent(candidate)
-        && candidate_reading_matches_raw_pinyin(candidate, raw_pinyin)
-        && base_gap.is_finite()
-        && base_gap >= 0.0
-        && base_gap <= MAX_PRODUCT_ASSOCIATION_HOMEPAGE_BASE_LOG_SCORE_GAP
-        && components.word.is_finite()
-        && components.word >= COMPOSITION_FTRL_MIN_FUSED_DELTA)
-        .then_some(components.word)
-}
-
-fn association_supported_homepage_head_candidates(
-    ranker: &FtrlModel,
-    resolution: &CandidateResolution,
-    raw_pinyin: &str,
-    protected_base_id: Option<u64>,
-) -> Vec<u64> {
-    let Some(base) = protected_base_id
-        .and_then(|stable_id| {
-            resolution
-                .candidates
-                .iter()
-                .find(|candidate| candidate.stable_id == stable_id)
-        })
-        .or_else(|| resolution.candidates.first())
-    else {
-        return Vec::new();
-    };
-    let mut supported = resolution
-        .candidates
-        .iter()
-        .enumerate()
-        .filter_map(|(index, candidate)| {
-            association_supported_homepage_head_candidate(
-                candidate,
-                base,
-                composition_score_components(ranker, candidate)?,
-                raw_pinyin,
-            )
-            .map(|score| (candidate.stable_id, score, index))
-        })
-        .collect::<Vec<_>>();
-    supported.sort_by(|left, right| {
-        right
-            .1
-            .total_cmp(&left.1)
-            .then_with(|| left.2.cmp(&right.2))
-    });
-    supported.truncate(MAX_PRODUCT_ASSOCIATION_HOMEPAGE_CANDIDATES);
-    supported
-        .into_iter()
-        .map(|(stable_id, _, _)| stable_id)
-        .collect()
-}
-
-fn note_primary_ids(seen: &mut HashSet<u64>, candidates: &[ProductDecodeCandidate]) {
-    seen.extend(candidates.iter().map(|choice| choice.candidate.stable_id));
-}
-
 fn primary_identity(candidates: &[ProductDecodeCandidate]) -> Option<(u64, usize)> {
     candidates
         .first()
         .map(|choice| (choice.candidate.stable_id, choice.consumed_input_bytes))
-}
-
-/// Pinyin-to-character scoring for one decision. A failed run is reported and the candidates stay
-/// unscored.
-struct P2cAdapter(&'static Mutex<ime_model_ort::PinyinToCharacterModel>);
-
-impl language_decision::P2cScorer for P2cAdapter {
-    fn score(
-        &self,
-        context: &str,
-        syllables: &[&str],
-        candidates: &[&str],
-    ) -> Option<Vec<(f64, usize)>> {
-        let mut model = self.0.lock().ok()?;
-        if !model.knows_syllables(syllables) {
-            return None;
-        }
-        match model.score(context, syllables, candidates) {
-            Ok(values) => Some(
-                values
-                    .into_iter()
-                    .map(|value| (f64::from(value.log_probability), value.floored))
-                    .collect(),
-            ),
-            Err(error) => {
-                eprintln!("primary_p2c_error={error}");
-                None
-            }
-        }
-    }
-
-    fn score_reverse(
-        &self,
-        context: &str,
-        syllables: &[&str],
-        candidates: &[&str],
-    ) -> Option<Vec<(f64, usize)>> {
-        let mut model = self.0.lock().ok()?;
-        if !model.knows_syllables(syllables) {
-            return None;
-        }
-        match model.score_reverse(context, syllables, candidates) {
-            Ok(values) => values.map(|values| {
-                values
-                    .into_iter()
-                    .map(|value| (f64::from(value.log_probability), value.floored))
-                    .collect()
-            }),
-            Err(error) => {
-                eprintln!("primary_p2c_r2l_error={error}");
-                None
-            }
-        }
-    }
-
-    fn knows_characters(&self, text: &str) -> bool {
-        self.0
-            .lock()
-            .is_ok_and(|model| model.knows_characters(text))
-    }
-
-    fn lattice(&self, context: &str, syllables: &[&str]) -> Option<language_decision::Lattice> {
-        let mut model = self.0.lock().ok()?;
-        if !model.knows_syllables(syllables) {
-            return None;
-        }
-        match model.lattice(context, syllables) {
-            Ok(lattice) => lattice.map(|positions| {
-                positions
-                    .into_iter()
-                    .map(|choices| {
-                        choices
-                            .into_iter()
-                            .map(|(character, value)| (character, f64::from(value)))
-                            .collect()
-                    })
-                    .collect()
-            }),
-            Err(error) => {
-                eprintln!("primary_p2c_lattice_error={error}");
-                None
-            }
-        }
-    }
-}
-
-/// Neural scoring for one decision. A failed run is reported and the decision falls back to the
-/// n-gram-only parameters for that request.
-struct NeuralAdapter(&'static Mutex<ime_model_ort::NeuralLanguageModel>);
-
-impl language_decision::NeuralScorer for NeuralAdapter {
-    fn score(&self, context: &str, candidates: &[&str], context_tokens: usize) -> Option<Vec<f64>> {
-        let mut model = self.0.lock().ok()?;
-        match model.score(context, candidates, context_tokens) {
-            Ok(values) => Some(values.into_iter().map(f64::from).collect()),
-            Err(error) => {
-                eprintln!("primary_neural_error={error}");
-                None
-            }
-        }
-    }
-}
-
-struct PlausibilityAdapter(&'static Mutex<ime_model_ort::PhrasePlausibilityModel>);
-
-impl language_decision::PlausibilityScorer for PlausibilityAdapter {
-    fn score(
-        &self,
-        context: &str,
-        items: &[ime_model_ort::PhrasePlausibilityItem<'_>],
-    ) -> Option<Vec<f64>> {
-        let mut model = self.0.lock().ok()?;
-        match model.score(context, items) {
-            Ok(values) => Some(values.into_iter().map(f64::from).collect()),
-            Err(error) => {
-                eprintln!("phrase_plausibility_error={error}");
-                None
-            }
-        }
-    }
-}
-
-/// Decision parameters of this request and whether the enhanced (neural) model takes part. The
-/// enhanced model follows the user's switch, on by default; when off the base model decides alone.
-fn active_decision_parameters() -> (language_decision::Parameters, bool) {
-    let enhanced = PRIMARY_NEURAL.get().is_some()
-        && (PRIMARY_NEURAL_FORCED.load(std::sync::atomic::Ordering::Relaxed)
-            || if ime_preferences_windows::active() {
-                ime_preferences_windows::current()
-                    .preferences
-                    .general
-                    .enhanced_model
-            } else {
-                std::env::var_os("CNIME_TEST_ENHANCED_MODEL_OFF").is_none()
-            });
-    let parameters = if enhanced {
-        &LANGUAGE_DECISION_PARAMETERS
-    } else {
-        &BASE_DECISION_PARAMETERS
-    }
-    .get()
-    .copied()
-    .unwrap_or(language_decision::DEFAULT_PARAMETERS);
-    (parameters, enhanced)
 }
 
 /// Rows on one candidate page: the user's setting, and five rows where no settings apply (a test
@@ -7814,252 +5859,6 @@ fn candidate_page_size() -> usize {
     } else {
         5
     }
-}
-
-/// Complete alternatives are trimmed and ordered on the decision scale (alternative_window.rs).
-/// Runs after the personal ranking, so the first and the user's learned candidates stay;
-/// `evidence` holds the candidates an earlier evidence layer inserted and `ranker` the decision
-/// ranker's judgement of this request, when the decision kept it for this layer: the composed rows
-/// it scores far below the first move to the second candidate page (docs/146).
-#[allow(clippy::too_many_arguments)]
-fn apply_alternative_window(
-    model: &character_language::CharacterLanguageModel,
-    lexicon: &Lexicon,
-    raw_pinyin: &str,
-    context: &str,
-    converted_prefix: &str,
-    exact_resolution: bool,
-    fallback: Option<u64>,
-    evidence: &HashSet<u64>,
-    learned: impl Fn(&Candidate) -> bool,
-    ranker: Option<&language_decision::RankerView>,
-    product_limit: usize,
-    request_id: u64,
-    primary: &mut Vec<ProductDecodeCandidate>,
-) -> Result<(), Box<dyn Error>> {
-    let (parameters, _) = active_decision_parameters();
-    let tracing = std::env::var_os("CNIME_TRACE_LANGUAGE_DECISION").as_deref()
-        == Some(std::ffi::OsStr::new("1"));
-    if parameters.alternative_window.is_none()
-        && parameters.composition_limit.is_none()
-        && parameters.composition_ranker.is_none()
-        && parameters.word_window.is_none()
-        && parameters.alternative_order.is_none()
-        && parameters.character_order.is_none()
-        && !tracing
-    {
-        return Ok(());
-    }
-    let minimum_syllables = lexicon
-        .segment(raw_pinyin, ime_lexicon::MAX_SEGMENTATION_PATHS)
-        .ok()
-        .and_then(|paths| paths.iter().map(Vec::len).min())
-        .unwrap_or(0);
-    let request = language_decision::Request {
-        lexicon,
-        raw_pinyin,
-        context,
-        exact_resolution,
-        minimum_syllables,
-        product_limit,
-    };
-    let scorer = character_language::RequestContinuationScorer::new(model);
-    let mut trace = String::new();
-    let outcome = alternative_window::organize_complete_alternatives(
-        &request,
-        &scorer,
-        primary,
-        &parameters,
-        fallback,
-        evidence,
-        learned,
-        converted_prefix,
-        ranker.map(|ranker| alternative_window::Confidence {
-            ranker,
-            page_size: candidate_page_size(),
-        }),
-        tracing.then_some(&mut trace),
-    )?;
-    if tracing && !trace.is_empty() {
-        println!("trace=alternative_window request_id={request_id} {trace}");
-    }
-    if !outcome.removed.is_empty()
-        || !outcome.later.is_empty()
-        || !outcome.moved.is_empty()
-        || outcome.ordered > 0
-    {
-        println!(
-            "primary_alternative_window request_id={request_id} removed={} later={} moved={} ordered={}",
-            outcome.removed.len(),
-            outcome.later.len(),
-            outcome.moved.len(),
-            outcome.ordered
-        );
-    }
-    Ok(())
-}
-
-/// The Han text right of the caret chooses among the complete rows (right_context.rs). `context`
-/// is everything left of the rows. Returns whether the first changed.
-#[allow(clippy::too_many_arguments)]
-fn apply_right_context(
-    model: &character_language::CharacterLanguageModel,
-    lexicon: &Lexicon,
-    raw_pinyin: &str,
-    context: &str,
-    document_right_context: &str,
-    exact_resolution: bool,
-    product_limit: usize,
-    request_id: u64,
-    primary: &mut [ProductDecodeCandidate],
-) -> Result<bool, Box<dyn Error>> {
-    let (parameters, enhanced) = active_decision_parameters();
-    if parameters.right_context.is_none() || right_context::head(document_right_context).is_empty()
-    {
-        return Ok(false);
-    }
-    let minimum_syllables = lexicon
-        .segment(raw_pinyin, ime_lexicon::MAX_SEGMENTATION_PATHS)
-        .ok()
-        .and_then(|paths| paths.iter().map(Vec::len).min())
-        .unwrap_or(0);
-    let request = language_decision::Request {
-        lexicon,
-        raw_pinyin,
-        context,
-        exact_resolution,
-        minimum_syllables,
-        product_limit,
-    };
-    let scorer = character_language::RequestContinuationScorer::new(model);
-    let neural = PRIMARY_NEURAL.get().filter(|_| enhanced).map(NeuralAdapter);
-    let tracing = std::env::var_os("CNIME_TRACE_LANGUAGE_DECISION").as_deref()
-        == Some(std::ffi::OsStr::new("1"));
-    let mut trace = String::new();
-    let promoted = right_context::promote(
-        &request,
-        &scorer,
-        neural
-            .as_ref()
-            .map(|adapter| adapter as &dyn language_decision::NeuralScorer),
-        &parameters,
-        document_right_context,
-        primary,
-        tracing.then_some(&mut trace),
-    )?;
-    if tracing && !trace.is_empty() {
-        println!("trace=right_context request_id={request_id} {trace}");
-    }
-    Ok(promoted)
-}
-
-/// Language-model decision for complete primary candidates. Candidates that an earlier
-/// admission layer removed from this request are vetoed and cannot be recalled again.
-/// Returns whether the one-syllable rule chose the first from the context (docs/130) or the held
-/// word-list rule chose it from the decision scale (docs/132), and the decision ranker's judgement
-/// for the alternative window (docs/146).
-#[allow(clippy::too_many_arguments)]
-fn apply_primary_language_decision(
-    model: &character_language::CharacterLanguageModel,
-    lexicon: &Lexicon,
-    raw_pinyin: &str,
-    context: &str,
-    converted_prefix: &str,
-    baseline: &CandidateResolution,
-    recall: &[Candidate],
-    seen_ids: &HashSet<u64>,
-    locks: language_decision::Locks,
-    product_limit: usize,
-    request_id: u64,
-    primary: &mut Vec<ProductDecodeCandidate>,
-) -> Result<(bool, Option<language_decision::RankerView>), Box<dyn Error>> {
-    let (parameters, enhanced) = active_decision_parameters();
-    let vetoed = seen_ids
-        .iter()
-        .copied()
-        .filter(|id| {
-            !primary
-                .iter()
-                .any(|choice| choice.candidate.stable_id == *id)
-        })
-        .collect::<HashSet<_>>();
-    let minimum_syllables = lexicon
-        .segment(raw_pinyin, ime_lexicon::MAX_SEGMENTATION_PATHS)
-        .ok()
-        .and_then(|paths| paths.iter().map(Vec::len).min())
-        .unwrap_or(0);
-    let exact_resolution = baseline.kind == CandidateResolutionKind::Exact
-        && !(EXACT_POOLS.load(std::sync::atomic::Ordering::Relaxed)
-            && language_decision::context_has_han_tail(context));
-    let request = language_decision::Request {
-        lexicon,
-        raw_pinyin,
-        context,
-        exact_resolution,
-        minimum_syllables,
-        product_limit,
-    };
-    let scorer = character_language::RequestContinuationScorer::new(model);
-    let syllables = baseline
-        .candidates
-        .first()
-        .filter(|candidate| candidate_reading_matches_raw_pinyin(candidate, raw_pinyin))
-        .map(|candidate| {
-            candidate
-                .pinyin
-                .split_ascii_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let guided = if !exact_resolution {
-        language_decision::guided_recall(&request, &scorer, &syllables, &parameters)?
-    } else {
-        Vec::new()
-    };
-    let tracing = std::env::var_os("CNIME_TRACE_LANGUAGE_DECISION").as_deref()
-        == Some(std::ffi::OsStr::new("1"));
-    let mut trace = String::new();
-    let neural = PRIMARY_NEURAL.get().filter(|_| enhanced).map(NeuralAdapter);
-    // The parameters decide whether the model takes part (`p2c_top_k`), in either mode.
-    let p2c = PRIMARY_P2C.get().map(P2cAdapter);
-    let plausibility = PHRASE_PLAUSIBILITY.get().map(PlausibilityAdapter);
-    let decision = language_decision::decide_yielding_with_plausibility(
-        &request,
-        &scorer,
-        primary,
-        recall,
-        &guided,
-        |open| language_decision::guided_recall(open, &scorer, &syllables, &parameters),
-        &vetoed,
-        locks,
-        &parameters,
-        neural
-            .as_ref()
-            .map(|adapter| adapter as &dyn language_decision::NeuralScorer),
-        p2c.as_ref()
-            .map(|adapter| adapter as &dyn language_decision::P2cScorer),
-        plausibility
-            .as_ref()
-            .map(|adapter| adapter as &dyn language_decision::PlausibilityScorer),
-        converted_prefix,
-        tracing.then_some(&mut trace),
-    )?;
-    if tracing && !trace.is_empty() {
-        println!("trace=language_decision request_id={request_id} {trace}");
-    }
-    if decision.changed() {
-        println!(
-            "primary_language_decision request_id={request_id} promoted={} admitted={} dropped={}",
-            decision.promoted.is_some(),
-            decision.admitted.len(),
-            decision.dropped.len()
-        );
-    }
-    Ok((
-        decision.single_syllable || decision.held_exact,
-        decision.ranker,
-    ))
 }
 
 fn organize_decoded_product_homepage(
@@ -8104,543 +5903,8 @@ fn organize_decoded_product_homepage(
     *candidates = organized;
 }
 
-fn same_head_association_shape(
-    candidate: &Candidate,
-    base: &Candidate,
-    has_alternate_boundary_support: bool,
-) -> bool {
-    has_alternate_boundary_support
-        && candidate.stable_id != base.stable_id
-        && candidate.term != base.term
-        && candidate.source_role == LexiconLayerRole::Trusted
-        && base.source_role == LexiconLayerRole::Trusted
-        && candidate.terms.len() == 2
-        && base.terms.len() == 2
-        && candidate.term_pinyin.len() == 2
-        && candidate.term_pinyin == base.term_pinyin
-        && candidate.terms[0] == base.terms[0]
-        && candidate.term_pinyin[0].split_ascii_whitespace().count() == 1
-        && candidate.term_pinyin[1].split_ascii_whitespace().count() >= 2
-        && lexical_coverage_is_not_worse(candidate, base)
-        && base.weight - candidate.weight
-            <= COMPOSITION_FTRL_MAX_ALTERNATE_BOUNDARY_BASE_LOG_SCORE_GAP
-}
-
-fn short_cross_boundary_consumes_leading_singleton(
-    candidate: &Candidate,
-    base: &Candidate,
-) -> bool {
-    candidate.lexical_coverage.total_syllables <= 4
-        && candidate.term_pinyin.len() == 2
-        && base.term_pinyin.len() == 2
-        && base.term_pinyin[0].split_ascii_whitespace().count() == 1
-        && base.term_pinyin[1].split_ascii_whitespace().count() >= 2
-        && candidate.term_pinyin[0].split_ascii_whitespace().count() >= 2
-        && candidate.term_pinyin[1].split_ascii_whitespace().count() == 1
-}
-
-fn short_cross_boundary_requires_strong_evidence(candidate: &Candidate, base: &Candidate) -> bool {
-    short_cross_boundary_consumes_leading_singleton(candidate, base)
-        || (candidate.lexical_coverage.total_syllables <= 4
-            && candidate.term_pinyin.len() == 2
-            && base.term_pinyin.len() == 2
-            && base.term_pinyin[0].split_ascii_whitespace().count() >= 2
-            && base.term_pinyin[1].split_ascii_whitespace().count() == 1
-            && candidate.term_pinyin[0].split_ascii_whitespace().count() == 1
-            && candidate.term_pinyin[1].split_ascii_whitespace().count() >= 2
-            && base.weight - candidate.weight <= COMPOSITION_FTRL_MAX_BASE_LOG_SCORE_GAP)
-}
-
-fn composition_rerank_base_index(candidates: &[Candidate]) -> usize {
-    if let Some(index) = candidates
-        .iter()
-        .position(decoded_candidate_has_grammatical_frame)
-    {
-        return index;
-    }
-    if let Some(index) = candidates
-        .iter()
-        .position(decoded_candidate_has_repeated_progressive_frame)
-    {
-        return index;
-    }
-    if let Some(index) = candidates
-        .iter()
-        .take(MAX_COMPOSITION_FULL_COVERAGE_ANCHOR_RANK)
-        .position(decoded_candidate_has_productive_suffix_frame)
-    {
-        let productive = &candidates[index];
-        if let Some(complete_index) = candidates
-            .iter()
-            .take(MAX_COMPOSITION_FULL_COVERAGE_ANCHOR_RANK)
-            .position(|candidate| {
-                decoded_candidate_is_less_fragmented_complete_chain(candidate, productive)
-            })
-        {
-            return complete_index;
-        }
-        return index;
-    }
-    // A long decoder Top-1 with at least 4/5 lexical coverage already has enough structural
-    // evidence to anchor its leading character. Searching deeper for any fully covered path can
-    // otherwise replace `全|选拔|出来` with an unrelated homophone family merely because every
-    // syllable in that alternative happens to belong to a dictionary word.
-    if candidates.first().is_some_and(|candidate| {
-        candidate.lexical_coverage.total_syllables > 4
-            && decoded_candidate_has_strong_lexical_coverage(candidate)
-    }) {
-        return 0;
-    }
-    let minimum_syllables = candidates
-        .iter()
-        .map(|candidate| candidate.lexical_coverage.total_syllables)
-        .filter(|syllables| *syllables > 0)
-        .min()
-        .unwrap_or_default();
-    candidates
-        .iter()
-        .take(MAX_COMPOSITION_FULL_COVERAGE_ANCHOR_RANK)
-        .position(|candidate| {
-            let coverage = candidate.lexical_coverage;
-            coverage.total_syllables == minimum_syllables
-                && coverage.covered_syllables == coverage.total_syllables
-        })
-        .or_else(|| {
-            candidates.iter().position(|candidate| {
-                candidate.lexical_coverage.total_syllables == minimum_syllables
-                    && decoded_candidate_is_coherent(candidate)
-            })
-        })
-        .or_else(|| candidates.iter().position(decoded_candidate_is_coherent))
-        .unwrap_or(0)
-}
-
-#[cfg(test)]
-fn rerank_decoded_compositions(
-    ranker: &FtrlModel,
-    resolution: &mut CandidateResolution,
-) -> Option<u64> {
-    rerank_decoded_compositions_with_association_support(ranker, resolution, &[], &[])
-}
-
-fn rerank_decoded_compositions_with_association_support(
-    ranker: &FtrlModel,
-    resolution: &mut CandidateResolution,
-    association_backed_candidate_ids: &[u64],
-    pairwise_recall_candidate_ids: &[u64],
-) -> Option<u64> {
-    if resolution.kind != CandidateResolutionKind::Decoded
-        || resolution.correction_count != 0
-        || resolution.candidates.len() < 2
-    {
-        return None;
-    }
-    // A score-only decoder Top-1 can be a locally frequent but weakly covered word salad. Preserve
-    // a bounded closed-class grammatical frame first. Otherwise, within the least-fragmented
-    // syllable path, prefer a head-window fully covered sentence as the semantic anchor, then fall
-    // back to its first coherent partial-coverage sentence. This avoids both a wrong lexical
-    // prefix and a deep or longer alternative segmentation that only looks complete.
-    let structural_index = composition_rerank_base_index(&resolution.candidates);
-    // Coverage or a terminal particle alone cannot establish a much weaker, more fragmented
-    // syllable reading as the reference for later comparisons. Same-reading lexical anchors
-    // retain their existing structural protections.
-    let base_index = if structural_choice_is_bounded(
-        &resolution.candidates[structural_index],
-        resolution.candidates.first(),
-    ) {
-        structural_index
-    } else {
-        0
-    };
-    let base = &resolution.candidates[base_index];
-    let components = resolution
-        .candidates
-        .iter()
-        .enumerate()
-        .map(|(index, candidate)| {
-            let same_term_boundaries = candidate.term_pinyin == base.term_pinyin;
-            let has_alternate_boundary_support =
-                association_backed_candidate_ids.contains(&candidate.stable_id);
-            let has_pairwise_recall_support = decoded_candidate_allows_pairwise_recall(base)
-                && pairwise_recall_candidate_ids.contains(&candidate.stable_id)
-                && is_same_boundary_pairwise_term_substitution(candidate, base);
-            let max_base_gap = if has_pairwise_recall_support {
-                COMPOSITION_FTRL_MAX_PAIRWISE_RECALL_BASE_LOG_SCORE_GAP
-            } else if same_head_association_shape(candidate, base, has_alternate_boundary_support)
-                || (!same_term_boundaries
-                    && ((decoded_candidate_has_boundary_evidence(candidate)
-                        && lexical_coverage_is_not_worse(candidate, base))
-                        || decoded_candidate_has_grammatical_frame(candidate)))
-            {
-                COMPOSITION_FTRL_MAX_ALTERNATE_BOUNDARY_BASE_LOG_SCORE_GAP
-            } else {
-                COMPOSITION_FTRL_MAX_BASE_LOG_SCORE_GAP
-            };
-            if (index >= MAX_COMPOSITION_RERANK_CANDIDATES
-                && index != base_index
-                && !has_pairwise_recall_support)
-                || base.weight - candidate.weight > max_base_gap
-                // A semantic model may assign a large transition gain to a fluent-looking
-                // fragment chain even when it came from splitting one complete syllable
-                // (`mao` -> `ma o`). Do not let a longer zero-edit segmentation with weaker
-                // lexical coverage displace the intact path. A real split such as `xi an` is
-                // still eligible when its dictionary-backed coverage is at least as strong.
-                || decoded_candidate_has_weaker_fragmented_syllable_path(candidate, base)
-                || decoded_candidate_folds_particle_after_splitting_word(candidate, base)
-                // A one-character homophone substitution inside otherwise identical term
-                // boundaries has no segmentation evidence for the model to add. Preserve the
-                // decoder's stronger prior (`之前|有|选项` over `之前|又|选项`, and likewise at
-                // the tail) instead of letting a noisy transition feature reverse it.
-                || (index != base_index
-                    && base.weight > candidate.weight
-                    && (is_same_boundary_single_character_substitution(candidate, base)
-                        || is_same_boundary_leading_lexical_substitution(candidate, base)))
-                || (candidate.lexical_coverage.covered_syllables
-                    < base.lexical_coverage.covered_syllables
-                    && !decoded_candidate_has_grammatical_frame(candidate))
-                || (index != base_index
-                    && decoded_candidate_has_productive_suffix_frame(base)
-                    && !decoded_candidate_has_productive_suffix_frame(candidate))
-                // Sentence particles are productive only at the active composition boundary.
-                // Once more pinyin follows, a path such as `全选|吧|出来` is not a grammatical
-                // alternative to `全|选拔|出来`, regardless of its learned transition score.
-                || decoded_candidate_has_nonterminal_sentence_particle(candidate)
-                || (!same_term_boundaries && !preserves_long_leading_anchor(base, candidate))
-            {
-                None
-            } else {
-                composition_score_components(ranker, candidate)
-            }
-        })
-        .collect::<Vec<_>>();
-    let base_components = components.get(base_index).copied().flatten()?;
-    let character_backoff_enabled = base.term.chars().count() >= 3;
-    let scores = resolution
-        .candidates
-        .iter()
-        .zip(&components)
-        .map(|(candidate, components)| {
-            let components = components.as_ref()?;
-            let base_gap = f64::from((base.weight - candidate.weight).max(0.0));
-            calibrated_composition_delta(
-                base_components,
-                *components,
-                candidate.term_pinyin == base.term_pinyin,
-                candidate.terms.len() == base.terms.len(),
-                character_backoff_enabled,
-                base_gap,
-            )
-        })
-        .collect::<Vec<_>>();
-    // When two candidates preserve the same leading word and pinyin boundary, raw decoder scores
-    // mostly reflect standalone tail frequency. Use the composition model's conditional lift to
-    // recover a tail that is specifically associated with that head. This is deliberately bounded
-    // to a trusted one-syllable head plus a multi-syllable tail, so the learned relation improves
-    // ordinary phrases without opening a general low-frequency homophone override.
-    let associated_same_head_selection = resolution
-        .candidates
-        .iter()
-        .zip(&components)
-        .enumerate()
-        .filter(|(index, _)| *index != base_index)
-        .filter_map(|(index, (candidate, components))| {
-            association_supported_same_head_alternate(
-                candidate,
-                base,
-                (*components)?,
-                base_components,
-                association_backed_candidate_ids.contains(&candidate.stable_id),
-            )
-            .map(|score| (index, score))
-        })
-        .max_by(|left, right| {
-            left.1
-                .total_cmp(&right.1)
-                .then_with(|| right.0.cmp(&left.0))
-        });
-    let mut pairwise_tail_candidates = resolution
-        .candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, candidate)| {
-            decoded_candidate_allows_pairwise_recall(base)
-                && pairwise_recall_candidate_ids.contains(&candidate.stable_id)
-                && is_same_boundary_pairwise_term_substitution(candidate, base)
-        })
-        .filter_map(|(index, candidate)| {
-            let score = scores.get(index).copied().flatten()?;
-            (score >= COMPOSITION_FTRL_MIN_FUSED_DELTA).then(|| {
-                composition_tail_probability(ranker, candidate)
-                    .map(|tail_probability| (index, score, tail_probability))
-            })?
-        })
-        .collect::<Vec<_>>();
-    pairwise_tail_candidates.sort_by(|left, right| {
-        right
-            .2
-            .total_cmp(&left.2)
-            .then_with(|| right.1.total_cmp(&left.1))
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    let pairwise_tail_selection = pairwise_tail_candidates.first().and_then(|best| {
-        let runner_up = pairwise_tail_candidates
-            .get(1)
-            .map_or(0.0, |candidate| candidate.2);
-        (best.2 >= COMPOSITION_PAIRWISE_TAIL_MIN_PROBABILITY
-            && best.2 - runner_up >= COMPOSITION_PAIRWISE_TAIL_MIN_MARGIN)
-            .then_some((best.0, best.1))
-    });
-    if std::env::var_os("CNIME_TRACE_COMPOSITION").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        for (candidate, score) in resolution.candidates.iter().zip(&scores) {
-            let pairwise = pairwise_recall_candidate_ids.contains(&candidate.stable_id);
-            let tail_probability = pairwise
-                .then(|| composition_tail_probability(ranker, candidate))
-                .flatten();
-            println!(
-                "trace=composition candidate={} terms={} readings={} base_score={:.6} fused_delta={} pairwise={} tail_probability={}",
-                candidate.term,
-                candidate.terms.join("|"),
-                candidate.term_pinyin.join("|"),
-                candidate.weight,
-                score.map_or_else(|| "excluded".to_owned(), |value| format!("{value:.6}")),
-                pairwise,
-                tail_probability.map_or_else(|| "none".to_owned(), |value| format!("{value:.6}")),
-            );
-        }
-    }
-    // A strong cross-boundary path represents evidence unavailable inside the decoder's original
-    // boundary family. Prefer that path before comparing same-boundary homophones; otherwise a
-    // locally plausible tail (for example `次`) can mask a coherent alternate phrase (`一个词`).
-    let calibrated_selection =
-        select_composition_rerank_candidate(&resolution.candidates, &scores, base_index);
-    let (mut selected_index, selected_score) = if let Some(pairwise) = pairwise_tail_selection {
-        pairwise
-    } else {
-        match (associated_same_head_selection, calibrated_selection) {
-            (Some(_associated), Some(calibrated))
-                if calibrated.0 != base_index
-                    && calibrated.1 >= COMPOSITION_FTRL_MIN_CROSS_BOUNDARY_PRIORITY_DELTA =>
-            {
-                calibrated
-            }
-            (Some(associated), _) => associated,
-            (None, Some(calibrated)) => calibrated,
-            (None, None) => (base_index, 0.0),
-        }
-    };
-    let promotes_semantic_alternate = selected_index != base_index
-        && selected_index > 0
-        && selected_score >= COMPOSITION_FTRL_MIN_FUSED_DELTA;
-    if selected_index != base_index && !promotes_semantic_alternate {
-        selected_index = base_index;
-    }
-    let promotes_quality_anchor = selected_index == base_index && base_index > 0;
-    if promotes_quality_anchor || promotes_semantic_alternate {
-        let stable_id = resolution.candidates[selected_index].stable_id;
-        let selected = resolution.candidates.remove(selected_index);
-        resolution.candidates.insert(0, selected);
-        Some(stable_id)
-    } else {
-        None
-    }
-}
-
-fn rerank_corrected_generation(
-    ranker: &FtrlModel,
-    left_context: &str,
-    raw_pinyin: &str,
-    resolution: &mut CandidateResolution,
-) {
-    if resolution.correction_count == 0 || resolution.candidates.len() < 2 {
-        return;
-    }
-    let Some(correction) = resolution.correction.as_ref() else {
-        return;
-    };
-    if is_repeated_letter_fast_correction(correction) {
-        return;
-    }
-    let (input_mode, correction_kind) = match correction.kind {
-        CorrectionKind::KeyboardNeighbor => ("typo", "keyboard-neighbor"),
-        CorrectionKind::TransposedLetters => ("typo", "transposition"),
-        CorrectionKind::MissingLetter => ("typo", "missing-letter"),
-        CorrectionKind::ExtraLetter => ("typo", "extra-letter"),
-        CorrectionKind::FuzzyInitial => ("correction", "fuzzy-initial"),
-        CorrectionKind::FuzzyFinal => ("correction", "fuzzy-final"),
-    };
-    let decoded_log_scores = resolution
-        .candidates
-        .iter()
-        .any(|candidate| candidate.weight < 0.0);
-    let maximum_log_score = resolution
-        .candidates
-        .iter()
-        .map(|candidate| candidate.weight)
-        .fold(f32::NEG_INFINITY, f32::max);
-    let correction_cost = resolution.correction_cost;
-    let correction_count = resolution.correction_count;
-    let scored = resolution
-        .candidates
-        .iter()
-        .enumerate()
-        .map(|(base_index, candidate)| {
-            let base_weight = if decoded_log_scores {
-                (candidate.weight - maximum_log_score).exp()
-            } else {
-                candidate.weight
-            };
-            ranker.score_generation(CandidateGenerationFeatures {
-                context: left_context,
-                raw_pinyin,
-                candidate: &candidate.term,
-                base_weight,
-                base_rank: base_index + 1,
-                input_mode,
-                correction_kind,
-                correction_cost,
-                correction_count,
-                segment_count: candidate.pinyin.split_ascii_whitespace().count().max(1),
-            })
-        })
-        .collect::<Vec<_>>();
-    let Some((selected_index, selected_score)) =
-        scored.iter().copied().enumerate().max_by(|left, right| {
-            left.1
-                .total_cmp(&right.1)
-                .then_with(|| right.0.cmp(&left.0))
-        })
-    else {
-        return;
-    };
-    let base_score = scored[0];
-    if selected_index > 0
-        && selected_score >= CORRECTION_FTRL_MIN_CONFIDENCE
-        && selected_score - base_score >= CORRECTION_FTRL_MIN_DELTA
-    {
-        let selected = resolution.candidates.remove(selected_index);
-        resolution.candidates.insert(0, selected);
-    }
-}
-
-fn is_repeated_letter_fast_correction(correction: &PinyinCorrection) -> bool {
-    if correction.kind != CorrectionKind::ExtraLetter
-        || correction.typed.len() != correction.corrected_syllable.len() + 1
-    {
-        return false;
-    }
-    let typed = correction.typed.as_bytes();
-    (1..typed.len()).any(|index| {
-        if typed[index] != typed[index - 1] {
-            return false;
-        }
-        let mut corrected = typed.to_vec();
-        corrected.remove(index);
-        corrected == correction.corrected_syllable.as_bytes()
-    })
-}
-
 fn elapsed_us(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
-}
-
-fn process_rank_request(
-    frame: &Frame,
-    nonce: u64,
-    protocol_minor: u16,
-    ranker: &mut OrtRanker,
-) -> Result<Frame, Box<dyn Error>> {
-    if frame.header.context_id == 0 || frame.header.generation == 0 {
-        return Err("rank frame has a zero context or generation".into());
-    }
-    let payload = RankRequestPayload::decode(&frame.payload)?;
-    let input_bytes = payload
-        .normalized_pinyin
-        .bytes()
-        .filter(u8::is_ascii_lowercase)
-        .count();
-    let candidates = payload
-        .candidates
-        .into_iter()
-        .map(|candidate| {
-            Ok(RankCandidate::new(
-                CandidateId(candidate.stable_id),
-                candidate.text,
-                candidate.base_score,
-                candidate.base_rank,
-                usize::from(candidate.consumed_input_bytes),
-            )?)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let pool = WholeCandidatePool::new(
-        PoolIdentity {
-            context_id: ContextId(frame.header.context_id),
-            context_epoch: ContextEpoch(payload.context_epoch),
-            generation: Generation(frame.header.generation),
-            pool_revision: payload.pool_revision,
-        },
-        payload.normalized_pinyin,
-        input_bytes,
-        usize::from(payload.syllable_count),
-        candidates,
-    )?;
-    let request = RankRequest::from_pool(
-        frame.header.request_id,
-        &pool,
-        payload.left_context,
-        payload.deadline_ms,
-    )?;
-    let context_chars = request.left_context().chars().count();
-    let syllable_count = request.syllable_count();
-    let candidate_count = request.candidates().len();
-    let response = ranker.rank(&request)?;
-    if std::env::var_os("CNIME_TRACE_RANK").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        let selected_base_rank = response
-            .scores()
-            .iter()
-            .max_by(|left, right| left.score.total_cmp(&right.score))
-            .and_then(|selected| {
-                request
-                    .candidates()
-                    .iter()
-                    .find(|candidate| candidate.stable_id() == selected.stable_id)
-            })
-            .map(RankCandidate::base_rank);
-        println!(
-            "trace=rank request_id={} context_id={} generation={} context_chars={} syllables={} candidates={} selected_base_rank={}",
-            frame.header.request_id,
-            frame.header.context_id,
-            frame.header.generation,
-            context_chars,
-            syllable_count,
-            candidate_count,
-            selected_base_rank.map_or(-1, i16::from),
-        );
-    }
-    let response_payload = RankResponsePayload {
-        context_epoch: response.identity().pool.context_epoch.0,
-        pool_revision: response.identity().pool.pool_revision,
-        model_id: response.model_id().to_owned(),
-        model_version: response.model_version().to_owned(),
-        inference_us: response.inference_us(),
-        scores: response
-            .scores()
-            .iter()
-            .map(|score: &CandidateScore| RankScorePayload {
-                stable_id: score.stable_id.0,
-                score: score.score,
-            })
-            .collect(),
-    };
-    Frame::new_with_minor(
-        protocol_minor,
-        MessageKind::RankResponse,
-        response_payload.encode()?,
-        nonce,
-        frame.header.request_id,
-        frame.header.context_id,
-        frame.header.generation,
-    )
-    .map_err(Into::into)
 }
 
 struct Options {
@@ -8649,21 +5913,11 @@ struct Options {
     shutdown_existing: bool,
     validate_engine_current: bool,
     endpoint_scope: Option<String>,
-    syntax_frame_experiment: Option<PathBuf>,
-    primary_language_experiment: Option<PathBuf>,
     primary_neural_experiment: Option<PathBuf>,
-    /// ONNX Runtime intra-op threads of the neural model; test endpoints only (latency studies).
     primary_neural_threads: Option<usize>,
-    /// Directory with primary-p2c.onnx and primary-p2c-vocab.json (docs/112); test endpoints only.
-    primary_p2c_experiment: Option<PathBuf>,
-    /// Path to phrase-plausibility.onnx (docs/164); test endpoints only.
-    phrase_plausibility_experiment: Option<PathBuf>,
-    language_decision_experiment: Option<PathBuf>,
     expected_client_pid: Option<u32>,
     accept_timeout: Duration,
     io_timeout: Duration,
-    model_paths: Option<ModelPackagePaths>,
-    structured_model_paths: Option<ModelPackagePaths>,
     engine_current: Option<PathBuf>,
     user_data_store: Option<PathBuf>,
     input_config: Option<PathBuf>,
@@ -8683,18 +5937,11 @@ impl Options {
             shutdown_existing: false,
             validate_engine_current: false,
             endpoint_scope: None,
-            syntax_frame_experiment: None,
-            primary_language_experiment: None,
             primary_neural_experiment: None,
             primary_neural_threads: None,
-            primary_p2c_experiment: None,
-            phrase_plausibility_experiment: None,
-            language_decision_experiment: None,
             expected_client_pid: None,
             accept_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_millis(500),
-            model_paths: None,
-            structured_model_paths: None,
             engine_current: None,
             user_data_store: None,
             input_config: None,
@@ -8705,14 +5952,6 @@ impl Options {
             personalization_learning: true,
             status_bar_preview: false,
         };
-        let mut runtime = None;
-        let mut model = None;
-        let mut config = None;
-        let mut vocab = None;
-        let mut structured_runtime = None;
-        let mut structured_model = None;
-        let mut structured_config = None;
-        let mut structured_vocab = None;
         while let Some(argument) = arguments.next() {
             let value = arguments
                 .next()
@@ -8723,25 +5962,10 @@ impl Options {
                 "--shutdown-existing" => options.shutdown_existing = value.parse()?,
                 "--validate-engine-current" => options.validate_engine_current = value.parse()?,
                 "--test-endpoint-scope" => options.endpoint_scope = Some(value),
-                "--syntax-frame-experiment" => {
-                    options.syntax_frame_experiment = Some(PathBuf::from(value))
-                }
-                "--primary-language-experiment" => {
-                    options.primary_language_experiment = Some(PathBuf::from(value))
-                }
-                "--language-decision-experiment" => {
-                    options.language_decision_experiment = Some(PathBuf::from(value))
-                }
                 "--primary-neural-experiment" => {
                     options.primary_neural_experiment = Some(PathBuf::from(value))
                 }
                 "--primary-neural-threads" => options.primary_neural_threads = Some(value.parse()?),
-                "--primary-p2c-experiment" => {
-                    options.primary_p2c_experiment = Some(PathBuf::from(value))
-                }
-                "--phrase-plausibility-experiment" => {
-                    options.phrase_plausibility_experiment = Some(PathBuf::from(value))
-                }
                 "--engine-current" => options.engine_current = Some(PathBuf::from(value)),
                 "--user-data-store" => options.user_data_store = Some(PathBuf::from(value)),
                 "--input-config" => options.input_config = Some(PathBuf::from(value)),
@@ -8758,29 +5982,13 @@ impl Options {
                     options.accept_timeout = Duration::from_millis(value.parse()?)
                 }
                 "--io-timeout-ms" => options.io_timeout = Duration::from_millis(value.parse()?),
-                "--runtime" => runtime = Some(PathBuf::from(value)),
-                "--model" => model = Some(PathBuf::from(value)),
-                "--config" => config = Some(PathBuf::from(value)),
-                "--vocab" => vocab = Some(PathBuf::from(value)),
-                "--structured-runtime" => structured_runtime = Some(PathBuf::from(value)),
-                "--structured-model" => structured_model = Some(PathBuf::from(value)),
-                "--structured-config" => structured_config = Some(PathBuf::from(value)),
-                "--structured-vocab" => structured_vocab = Some(PathBuf::from(value)),
                 _ => return Err(format!("unknown argument: {argument}").into()),
             }
         }
         if options.connections == 0 {
             return Err("--connections must be positive".into());
         }
-        if options.syntax_frame_experiment.is_some() && options.endpoint_scope.is_none() {
-            return Err("syntax frame experiments require a private test endpoint".into());
-        }
-        if (options.primary_language_experiment.is_some()
-            || options.primary_neural_experiment.is_some()
-            || options.primary_neural_threads.is_some()
-            || options.primary_p2c_experiment.is_some()
-            || options.phrase_plausibility_experiment.is_some()
-            || options.language_decision_experiment.is_some())
+        if (options.primary_neural_experiment.is_some() || options.primary_neural_threads.is_some())
             && options.endpoint_scope.is_none()
         {
             return Err("language experiments require a private test endpoint".into());
@@ -8819,14 +6027,6 @@ impl Options {
                 || options.daily_use_report.is_some()
                 || !options.personalization_learning
                 || options.status_bar_preview
-                || runtime.is_some()
-                || model.is_some()
-                || config.is_some()
-                || vocab.is_some()
-                || structured_runtime.is_some()
-                || structured_model.is_some()
-                || structured_config.is_some()
-                || structured_vocab.is_some()
             {
                 return Err("--daily-use-export must be used alone with its output path".into());
             }
@@ -8840,15 +6040,7 @@ impl Options {
                 || options.daily_use_log.is_some()
                 || options.daily_use_report.is_some()
                 || !options.personalization_learning
-                || options.status_bar_preview
-                || runtime.is_some()
-                || model.is_some()
-                || config.is_some()
-                || vocab.is_some()
-                || structured_runtime.is_some()
-                || structured_model.is_some()
-                || structured_config.is_some()
-                || structured_vocab.is_some())
+                || options.status_bar_preview)
         {
             return Err("--shutdown-existing cannot be combined with server/model options".into());
         }
@@ -8861,25 +6053,12 @@ impl Options {
                 || options.daily_use_log.is_some()
                 || options.daily_use_report.is_some()
                 || !options.personalization_learning
-                || options.status_bar_preview
-                || runtime.is_some()
-                || model.is_some()
-                || config.is_some()
-                || vocab.is_some()
-                || structured_runtime.is_some()
-                || structured_model.is_some()
-                || structured_config.is_some()
-                || structured_vocab.is_some())
+                || options.status_bar_preview)
         {
             return Err(
                 "--validate-engine-current requires only --engine-current and timeout/test-scope options"
                     .into(),
             );
-        }
-        if options.engine_current.is_some()
-            && (runtime.is_some() || model.is_some() || config.is_some() || vocab.is_some())
-        {
-            return Err("--engine-current cannot be combined with explicit model paths".into());
         }
         if options.input_config.is_some() && !options.persistent {
             return Err("--input-config requires --persistent true".into());
@@ -8896,15 +6075,7 @@ impl Options {
                 || options.input_config.is_some()
                 || options.daily_use_log.is_some()
                 || options.daily_use_report.is_some()
-                || !options.personalization_learning
-                || runtime.is_some()
-                || model.is_some()
-                || config.is_some()
-                || vocab.is_some()
-                || structured_runtime.is_some()
-                || structured_model.is_some()
-                || structured_config.is_some()
-                || structured_vocab.is_some())
+                || !options.personalization_learning)
         {
             return Err("--status-bar-preview must be used alone".into());
         }
@@ -8929,49 +6100,10 @@ impl Options {
                 || !options.personalization_learning
                 || options.endpoint_scope.is_some()
                 || options.accept_timeout != Duration::from_secs(10)
-                || options.io_timeout != Duration::from_millis(500)
-                || runtime.is_some()
-                || model.is_some()
-                || config.is_some()
-                || vocab.is_some()
-                || structured_runtime.is_some()
-                || structured_model.is_some()
-                || structured_config.is_some()
-                || structured_vocab.is_some())
+                || options.io_timeout != Duration::from_millis(500))
         {
             return Err("--daily-use-report must be used alone".into());
         }
-        options.model_paths = match (runtime, model, config, vocab) {
-            (None, None, None, None) => None,
-            (Some(runtime), Some(model), Some(config), Some(vocab)) => Some(ModelPackagePaths {
-                runtime,
-                model,
-                config,
-                vocab,
-            }),
-            _ => {
-                return Err(
-                    "--runtime, --model, --config and --vocab must be provided together".into(),
-                );
-            }
-        };
-        options.structured_model_paths = match (
-            structured_runtime,
-            structured_model,
-            structured_config,
-            structured_vocab,
-        ) {
-            (None, None, None, None) => None,
-            (Some(runtime), Some(model), Some(config), Some(vocab)) => Some(ModelPackagePaths {
-                runtime,
-                model,
-                config,
-                vocab,
-            }),
-            _ => {
-                return Err("--structured-runtime, --structured-model, --structured-config and --structured-vocab must be provided together".into());
-            }
-        };
         Ok(options)
     }
 }

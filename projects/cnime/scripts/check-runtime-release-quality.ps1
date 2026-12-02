@@ -54,57 +54,6 @@ $qualityEngine = Get-Content -LiteralPath $EngineCurrent -Raw | ConvertFrom-Json
 $hasNeural = 'model-runtime/primary-neural.onnx' -in @($qualityEngine.files.PSObject.Properties.Name)
 $resolvedMode = if ($ModelMode -ne 'Default') { $ModelMode } elseif ($hasNeural) { 'Enhanced' } else { 'Base' }
 if ($resolvedMode -eq 'Enhanced' -and -not $hasNeural) { throw 'The enhanced model mode needs an engine that ships the neural model.' }
-if ('model-runtime/quantity-syntax.json' -in @($qualityEngine.files.PSObject.Properties.Name)) {
-    $qualitySuites += @{ name='quantity-syntax'; file='benchmarks\reported-quantity-syntax-20260915.jsonl' }
-    $syntaxPath = Join-Path (Split-Path ([IO.Path]::GetFullPath($EngineCurrent)) -Parent) ([string]$qualityEngine.files.'model-runtime/quantity-syntax.json'.path)
-    # A packed asset (docs/127) is unpacked by the host under test, the one reader of that format.
-    $syntaxHead = [byte[]]::new(8)
-    $syntaxStream = [IO.File]::OpenRead($syntaxPath)
-    try { $null = $syntaxStream.Read($syntaxHead, 0, 8) } finally { $syntaxStream.Dispose() }
-    if ([Text.Encoding]::ASCII.GetString($syntaxHead) -eq 'CNIMELZ1') {
-        $unpackedSyntax = Join-Path $OutputRoot 'quantity-syntax.unpacked.json'
-        & $HostPath --unpack-asset $syntaxPath $unpackedSyntax
-        if ($LASTEXITCODE -ne 0) { throw 'The host could not unpack the quantity syntax asset.' }
-        $syntaxPackage = Get-Content -LiteralPath $unpackedSyntax -Raw | ConvertFrom-Json
-        Remove-Item -LiteralPath $unpackedSyntax
-    } else {
-        $syntaxPackage = Get-Content -LiteralPath $syntaxPath -Raw | ConvertFrom-Json
-    }
-    if ($syntaxPackage.primary_context.schema -eq 'cnime-primary-context-v2') {
-        $qualitySuites += @{ name='primary-context'; file='benchmarks\primary-context-personalization-20260928.jsonl' }
-    }
-    if ($syntaxPackage.boundary_admission.schema -eq 'cnime-boundary-admission-v1') {
-        $qualitySuites += @{ name='attributive-admission'; file='benchmarks\reported-attributive-admission-20260928.jsonl' }
-    }
-    if ($syntaxPackage.predicate_admission.schema -eq 'cnime-predicate-admission-v1') {
-        # Preserve the original ranking-only fixtures for old generations. The user's
-        # later default-list policy supersedes their keep-every-alternative expectations.
-        ($qualitySuites | Where-Object name -eq 'exact-source').file = 'benchmarks\reported-exact-word-admission-20260928.jsonl'
-        ($qualitySuites | Where-Object name -eq 'exact-source-controls').file = 'benchmarks\exact-source-admission-controls-v2-20260928.jsonl'
-        $qualitySuites += @{ name='predicate-admission'; file='benchmarks\reported-predicate-admission-20260928.jsonl' }
-        $qualitySuites += @{ name='productive-phrase-guards'; file='benchmarks\exact-source-productive-guards-20260928.jsonl' }
-    }
-    if ($syntaxPackage.display_admission.schema -eq 'cnime-candidate-admission-v1') {
-        $qualitySuites += @(
-            @{ name='candidate-admission'; file='benchmarks\reported-candidate-admission-20260916.jsonl' },
-            @{ name='candidate-admission-controls'; file='benchmarks\candidate-admission-controls-20260916.jsonl' }
-        )
-    }
-    if ($syntaxPackage.word_associations.schema -eq 'cnime-word-association-v1') {
-        $qualitySuites += @(
-            @{ name='completion-refactor'; file='benchmarks\reported-completion-refactor-20260916.jsonl' },
-            @{ name='completion-controls'; file='benchmarks\completion-refactor-controls-20260916.jsonl' }
-        )
-    }
-}
-if ('model-runtime/primary-language.bin' -in @($qualityEngine.files.PSObject.Properties.Name)) {
-    $qualitySuites += @{ name='primary-language'; file='benchmarks\primary-language-guards-20261001.jsonl' }
-    # Pronoun agreement (docs/110) lives in the primary language model's version-3 section.
-    $qualitySuites += @(
-        @{ name='reported-candidates-20261008'; file='benchmarks\reported-candidates-20261008.jsonl' },
-        @{ name='reported-candidates-controls-20261008'; file='benchmarks\reported-candidates-controls-20261008.jsonl' }
-    )
-}
 foreach ($suite in $qualitySuites) {
     $cases = Join-Path $project $suite.file
     $out = Join-Path $OutputRoot $suite.name
@@ -152,17 +101,6 @@ foreach ($suite in $qualitySuites) {
 }
 $learning = $null
 $learningError = $null
-if ($syntaxPackage.primary_context.schema -eq 'cnime-primary-context-v2') {
-    $previousEnhanced = $env:CNIME_TEST_ENHANCED_MODEL
-    if ($resolvedMode -eq 'Enhanced') { $env:CNIME_TEST_ENHANCED_MODEL = '1' } else { Remove-Item Env:CNIME_TEST_ENHANCED_MODEL -ErrorAction SilentlyContinue }
-    try {
-        $learning = & (Join-Path $PSScriptRoot 'check-product-personalization.ps1') -SkipBuild `
-            -HostPath $HostPath -EngineCurrentPath $EngineCurrent -LatencyPolicy $LatencyPolicy `
-            -EvidencePath (Join-Path $OutputRoot 'personalization.json') | ConvertFrom-Json
-        if ($learning.status -ne 'passed') { throw 'Personalization functional gate failed.' }
-    } catch { $learningError = $_.Exception.Message }
-    finally { if ($null -eq $previousEnhanced) { Remove-Item Env:CNIME_TEST_ENHANCED_MODEL -ErrorAction SilentlyContinue } else { $env:CNIME_TEST_ENHANCED_MODEL = $previousEnhanced } }
-}
 $result = [pscustomobject]@{ schema='cnime-runtime-release-quality-v1'; status=$(if (@($results | Where-Object { -not $_.passed }).Count -eq 0 -and $null -eq $learningError) { 'passed' } else { 'failed' });
     scope='mandatory reported primary and known-long regression; does not replace broad independent acceptance';
     candidate_view='primary'; host_sha256=$hostHash; engine_manifest_sha256=$engineHash; system_mutated=$false; suites=$results;

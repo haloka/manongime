@@ -1,21 +1,39 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::fs;
+use std::io::{self, Write};
+use std::path::Path;
 
 use ime_pinyin::normalize_reading;
 
-use crate::format::{
-    MAX_ENTRIES, MAX_FILE_BYTES, MAX_KEY_BYTES, MAX_KEYS, MAX_SYLLABLE_TABLE, candidate_order,
-    crc32, invalid, validate_term,
-};
 use crate::{LayeredSourceEntry, LexiconLayerRole, SourceEntry, stable_candidate_id};
 
-pub const COMPACT_V5_FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 5;
+pub const COMPACT_V5_FORMAT_VERSION: u32 = FORMAT_VERSION;
+pub const MAX_FILE_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_ENTRIES: usize = 12_000_000;
+pub const MAX_KEYS: usize = 8_000_000;
+pub const MAX_SYLLABLE_TABLE: usize = 2_048;
+pub const MAX_KEY_BYTES: usize = 256;
+pub const MAX_TERM_BYTES: usize = 1_024;
+pub const MAX_TERM_UTF16: usize = 128;
+
 const MAGIC_V5: &[u8; 8] = b"CNIMELX5";
 const HEADER_LEN_V5: usize = 64;
 const BLOCK_KEYS: usize = 64;
 const MAX_HUFFMAN_BITS: usize = 15;
 const MAX_HUFFMAN_CHARS_PER_SYLLABLE: usize = 510;
+const CRC_TABLE: [u32; 256] = crc_table();
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Metadata {
+    pub format_version: u32,
+    pub file_bytes: usize,
+    pub entry_count: usize,
+    pub key_count: usize,
+    pub syllable_count: usize,
+    pub max_key_syllables: usize,
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct DecodedEntry {
@@ -983,34 +1001,92 @@ pub(crate) fn encode_v5_impl<'a>(
     Ok(out)
 }
 
-pub(crate) fn compact_to_v5(data: &[u8]) -> io::Result<Vec<u8>> {
-    if data.starts_with(MAGIC_V5) {
-        return Err(invalid("lexicon is already v5 compact"));
+pub(crate) fn write_file(path: &Path, entries: &[SourceEntry]) -> io::Result<()> {
+    let bytes = encode_v5(entries)?;
+    write_bytes(path, &bytes)
+}
+
+pub(crate) fn write_layered_file(path: &Path, entries: &[LayeredSourceEntry]) -> io::Result<()> {
+    let bytes = encode_layered_v5(entries)?;
+    write_bytes(path, &bytes)
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
-    let validated = crate::format::validate(data)?;
-    let meta = validated.metadata;
-    let mut entries = Vec::with_capacity(meta.entry_count);
-    for key_idx in 0..meta.key_count {
-        let krec = crate::format::key_record(data, &meta, key_idx)?;
-        let key = crate::format::key_text(data, &meta, krec)?;
-        for e_idx in krec.first_entry..krec.first_entry + krec.entry_count {
-            let erec = crate::format::entry_record(data, &meta, e_idx)?;
-            let term = crate::format::entry_term(data, &meta, erec)?;
-            entries.push(LayeredSourceEntry {
-                entry: SourceEntry {
-                    term: term.to_owned(),
-                    pinyin: key.to_owned(),
-                    weight: erec.weight,
-                },
-                role: if erec.trusted_for_correction {
-                    LexiconLayerRole::Trusted
-                } else {
-                    LexiconLayerRole::RecallOnly
-                },
-            });
+    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let result = (|| {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        if path.exists() {
+            fs::remove_file(path)?;
         }
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    encode_layered_v5(&entries)
+    result
+}
+
+pub(crate) fn candidate_order(
+    left_weight: f32,
+    left_term: &str,
+    right_weight: f32,
+    right_term: &str,
+) -> Ordering {
+    right_weight
+        .partial_cmp(&left_weight)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| left_term.chars().count().cmp(&right_term.chars().count()))
+        .then_with(|| left_term.cmp(right_term))
+}
+
+fn validate_term(term: &str) -> io::Result<()> {
+    if term.is_empty()
+        || term.len() > MAX_TERM_BYTES
+        || term.encode_utf16().count() > MAX_TERM_UTF16
+        || term
+            .chars()
+            .any(|character| character.is_control() || character == '\u{fffd}')
+    {
+        return Err(invalid(format!("invalid lexicon term: {term:?}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffff_u32;
+    for byte in data {
+        crc = (crc >> 8) ^ CRC_TABLE[((crc ^ u32::from(*byte)) & 0xff) as usize];
+    }
+    !crc
+}
+
+const fn crc_table() -> [u32; 256] {
+    let mut table = [0_u32; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let mut value = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            value = if value & 1 == 0 {
+                value >> 1
+            } else {
+                (value >> 1) ^ 0xedb8_8320
+            };
+            bit += 1;
+        }
+        table[index] = value;
+        index += 1;
+    }
+    table
 }
 
 fn read_u16(data: &[u8], offset: usize) -> io::Result<u16> {

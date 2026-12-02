@@ -1,6 +1,5 @@
 #![deny(unsafe_code)]
 
-mod format;
 mod format_v5;
 pub mod hybrid_lm;
 mod storage;
@@ -16,13 +15,12 @@ use ime_pinyin::{PinyinTable, TolerantSegmentation, normalize_reading};
 
 pub use ime_pinyin::{CorrectionKind, PinyinCorrection, TolerancePolicy};
 
-pub use format::{
-    COMPACT_FORMAT_VERSION, FORMAT_VERSION, MAX_ENTRIES, MAX_FILE_BYTES, MAX_KEY_BYTES, MAX_KEYS,
-    MAX_TERM_BYTES,
+pub use format_v5::{
+    COMPACT_V5_FORMAT_VERSION, FORMAT_VERSION, MAX_ENTRIES, MAX_FILE_BYTES, MAX_KEY_BYTES,
+    MAX_KEYS, MAX_TERM_BYTES,
 };
-pub use format_v5::COMPACT_V5_FORMAT_VERSION;
 
-use format::{KeyRecord, Metadata};
+use format_v5::{Metadata, invalid};
 use storage::Storage;
 
 pub const MAX_TOP_K: usize = 64;
@@ -432,7 +430,6 @@ struct HitEntry<'a> {
 }
 
 enum KeyHit<'a> {
-    V4(KeyRecord),
     V5Slice(&'a [format_v5::DecodedEntry]),
     V5Owned(Vec<format_v5::DecodedEntry>),
 }
@@ -441,8 +438,7 @@ pub struct Lexicon {
     storage: Storage,
     metadata: Metadata,
     pinyin: PinyinTable,
-    key_lookup: KeyLookupIndex,
-    v5: Option<format_v5::V5Index>,
+    v5: format_v5::V5Index,
     word_transition_model: Option<Arc<dyn WordTransitionModel>>,
     /// See [`Lexicon::set_standalone_extension`].
     standalone_extension: Option<Arc<StandaloneExtension>>,
@@ -450,101 +446,6 @@ pub struct Lexicon {
     multi_syllable_reward: f32,
     #[cfg(feature = "calibration")]
     recall_only_long_term_penalty: f32,
-}
-
-/// Compact open-addressed filter for the much larger mmap key table.
-///
-/// Each slot stores a 32-bit hash fingerprint and a one-based 32-bit key index.  Hash matches are
-/// always verified against the mmap key text, so collisions cannot produce a false dictionary
-/// hit.  A negative lookup normally touches only this contiguous table instead of several random
-/// pages in a multi-million-key lexicon.
-struct KeyLookupIndex {
-    slots: Vec<u64>,
-    mask: usize,
-}
-
-impl KeyLookupIndex {
-    const fn empty() -> Self {
-        Self {
-            slots: Vec::new(),
-            mask: 0,
-        }
-    }
-
-    fn build(storage: &Storage, metadata: &Metadata) -> io::Result<Self> {
-        let capacity = metadata
-            .key_count
-            .checked_add(1)
-            .and_then(usize::checked_next_power_of_two)
-            .ok_or_else(|| invalid("key lookup capacity overflow"))?;
-        let mut slots = Vec::<u64>::new();
-        slots
-            .try_reserve_exact(capacity)
-            .map_err(|error| invalid(format!("key lookup allocation failed: {error}")))?;
-        slots.resize(capacity, 0);
-        let mask = capacity - 1;
-
-        for index in 0..metadata.key_count {
-            let record = format::key_record(storage.bytes(), metadata, index)?;
-            let key = format::key_text(storage.bytes(), metadata, record)?;
-            let hash = pinyin_key_hash(key);
-            let fingerprint = (hash >> 32) as u32;
-            let stored_index =
-                u32::try_from(index + 1).map_err(|_| invalid("key lookup index exceeds u32"))?;
-            let packed = (u64::from(fingerprint) << 32) | u64::from(stored_index);
-            let mut slot = hash as usize & mask;
-            loop {
-                if slots[slot] == 0 {
-                    slots[slot] = packed;
-                    break;
-                }
-                slot = (slot + 1) & mask;
-            }
-        }
-
-        Ok(Self { slots, mask })
-    }
-
-    fn candidate_indices(&self, wanted: &str) -> KeyLookupCandidates<'_> {
-        let hash = pinyin_key_hash(wanted);
-        KeyLookupCandidates {
-            index: self,
-            slot: hash as usize & self.mask,
-            fingerprint: (hash >> 32) as u32,
-            remaining: self.slots.len(),
-        }
-    }
-
-    const fn bytes(&self) -> usize {
-        self.slots.len() * std::mem::size_of::<u64>()
-    }
-}
-
-struct KeyLookupCandidates<'a> {
-    index: &'a KeyLookupIndex,
-    slot: usize,
-    fingerprint: u32,
-    remaining: usize,
-}
-
-impl Iterator for KeyLookupCandidates<'_> {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.remaining > 0 {
-            self.remaining -= 1;
-            let packed = self.index.slots[self.slot];
-            self.slot = (self.slot + 1) & self.index.mask;
-            if packed == 0 {
-                self.remaining = 0;
-                return None;
-            }
-            if (packed >> 32) as u32 == self.fingerprint {
-                return Some((packed as u32).saturating_sub(1) as usize);
-            }
-        }
-        None
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -2242,7 +2143,7 @@ impl fmt::Debug for Lexicon {
             .field("key_count", &self.metadata.key_count)
             .field("syllable_count", &self.metadata.syllable_count)
             .field("file_bytes", &self.metadata.file_bytes)
-            .field("key_lookup_bytes", &self.key_lookup.bytes())
+            .field("key_lookup_bytes", &self.v5.lookup_bytes())
             .field("mapped", &self.storage.is_mapped())
             .finish()
     }
@@ -2258,45 +2159,22 @@ impl Lexicon {
     }
 
     fn from_storage(storage: Storage) -> io::Result<Self> {
-        if storage.bytes().starts_with(b"CNIMELX5") {
-            let v5 = format_v5::V5Index::parse_and_validate(storage.bytes())?;
-            let metadata = Metadata {
-                format_version: COMPACT_V5_FORMAT_VERSION,
-                file_bytes: v5.metadata.file_bytes,
-                entry_count: v5.metadata.entry_count,
-                key_count: v5.metadata.key_count,
-                syllable_count: v5.metadata.syllable_count,
-                max_key_syllables: v5.metadata.max_key_syllables,
-                key_table_offset: 0,
-                entry_table_offset: 0,
-                blob_offset: 0,
-            };
-            let pinyin = PinyinTable::new_full_pinyin(v5.syllables.clone())
-                .map_err(|error| invalid(format!("invalid syllable table: {error}")))?;
-            return Ok(Self {
-                storage,
-                metadata,
-                pinyin,
-                key_lookup: KeyLookupIndex::empty(),
-                v5: Some(v5),
-                word_transition_model: None,
-                standalone_extension: None,
-                #[cfg(feature = "calibration")]
-                multi_syllable_reward: MULTI_SYLLABLE_REWARD,
-                #[cfg(feature = "calibration")]
-                recall_only_long_term_penalty: 0.0,
-            });
-        }
-        let validation = format::validate(storage.bytes())?;
-        let pinyin = PinyinTable::new_full_pinyin(validation.syllables)
+        let v5 = format_v5::V5Index::parse_and_validate(storage.bytes())?;
+        let metadata = Metadata {
+            format_version: FORMAT_VERSION,
+            file_bytes: v5.metadata.file_bytes,
+            entry_count: v5.metadata.entry_count,
+            key_count: v5.metadata.key_count,
+            syllable_count: v5.metadata.syllable_count,
+            max_key_syllables: v5.metadata.max_key_syllables,
+        };
+        let pinyin = PinyinTable::new_full_pinyin(v5.syllables.clone())
             .map_err(|error| invalid(format!("invalid syllable table: {error}")))?;
-        let key_lookup = KeyLookupIndex::build(&storage, &validation.metadata)?;
         Ok(Self {
             storage,
-            metadata: validation.metadata,
+            metadata,
             pinyin,
-            key_lookup,
-            v5: None,
+            v5,
             word_transition_model: None,
             standalone_extension: None,
             #[cfg(feature = "calibration")]
@@ -2870,11 +2748,7 @@ impl Lexicon {
 
     #[must_use]
     pub const fn key_lookup_bytes(&self) -> usize {
-        if let Some(v5) = &self.v5 {
-            v5.lookup_bytes()
-        } else {
-            self.key_lookup.bytes()
-        }
+        self.v5.lookup_bytes()
     }
 
     pub fn segment(&self, input: &str, max_paths: usize) -> io::Result<Vec<Vec<String>>> {
@@ -3826,34 +3700,16 @@ impl Lexicon {
     }
 
     fn find_key_hit(&self, wanted: &str, limit: usize) -> io::Result<Option<KeyHit<'_>>> {
-        if let Some(v5) = &self.v5 {
-            if let Some(slice) = v5.lookup_one_syllable_slice(wanted) {
-                return Ok(Some(KeyHit::V5Slice(slice)));
-            }
-            return v5
-                .lookup_key(self.storage.bytes(), wanted, limit)
-                .map(|opt| opt.map(KeyHit::V5Owned));
+        if let Some(slice) = self.v5.lookup_one_syllable_slice(wanted) {
+            return Ok(Some(KeyHit::V5Slice(slice)));
         }
-        self.find_key(wanted).map(|opt| opt.map(KeyHit::V4))
+        self.v5
+            .lookup_key(self.storage.bytes(), wanted, limit)
+            .map(|opt| opt.map(KeyHit::V5Owned))
     }
 
     fn hit_entries<'h>(&'h self, hit: &'h KeyHit<'_>, limit: usize) -> io::Result<Vec<HitEntry<'h>>> {
         match hit {
-            KeyHit::V4(record) => {
-                let scan = record.entry_count.min(limit);
-                let bytes = self.storage.bytes();
-                let mut out = Vec::with_capacity(scan);
-                for index in record.first_entry..record.first_entry + scan {
-                    let rec = format::entry_record(bytes, &self.metadata, index)?;
-                    let term = format::entry_term(bytes, &self.metadata, rec)?;
-                    out.push(HitEntry {
-                        term,
-                        weight: rec.weight,
-                        trusted_for_correction: rec.trusted_for_correction,
-                    });
-                }
-                Ok(out)
-            }
             KeyHit::V5Slice(slice) => Ok(slice
                 .iter()
                 .take(limit)
@@ -3901,56 +3757,17 @@ impl Lexicon {
         &self,
         f: &mut dyn FnMut(&str, &[HitEntry<'_>]) -> io::Result<bool>,
     ) -> io::Result<()> {
-        if let Some(v5) = &self.v5 {
-            return v5.for_each_key(self.storage.bytes(), &mut |key, slice| {
-                let views: Vec<HitEntry<'_>> = slice
-                    .iter()
-                    .map(|e| HitEntry {
-                        term: e.term.as_str(),
-                        weight: e.weight,
-                        trusted_for_correction: e.trusted_for_correction,
-                    })
-                    .collect();
-                f(key, &views)
-            });
-        }
-        let bytes = self.storage.bytes();
-        for key_index in 0..self.metadata.key_count {
-            let krec = self.key_record(key_index)?;
-            let key = self.key_text(krec)?;
-            let mut views = Vec::with_capacity(krec.entry_count);
-            for index in krec.first_entry..krec.first_entry + krec.entry_count {
-                let erec = format::entry_record(bytes, &self.metadata, index)?;
-                let term = format::entry_term(bytes, &self.metadata, erec)?;
-                views.push(HitEntry {
-                    term,
-                    weight: erec.weight,
-                    trusted_for_correction: erec.trusted_for_correction,
-                });
-            }
-            if !f(key, &views)? {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn find_key(&self, wanted: &str) -> io::Result<Option<KeyRecord>> {
-        for index in self.key_lookup.candidate_indices(wanted) {
-            let record = self.key_record(index)?;
-            if self.key_text(record)? == wanted {
-                return Ok(Some(record));
-            }
-        }
-        Ok(None)
-    }
-
-    fn key_record(&self, index: usize) -> io::Result<KeyRecord> {
-        format::key_record(self.storage.bytes(), &self.metadata, index)
-    }
-
-    fn key_text(&self, record: KeyRecord) -> io::Result<&str> {
-        format::key_text(self.storage.bytes(), &self.metadata, record)
+        self.v5.for_each_key(self.storage.bytes(), &mut |key, slice| {
+            let views: Vec<HitEntry<'_>> = slice
+                .iter()
+                .map(|e| HitEntry {
+                    term: e.term.as_str(),
+                    weight: e.weight,
+                    trusted_for_correction: e.trusted_for_correction,
+                })
+                .collect();
+            f(key, &views)
+        })
     }
 
     pub fn export_tsv(&self, out_path: &Path) -> io::Result<usize> {
@@ -4578,24 +4395,19 @@ fn whole_lexical_coverage(pinyin: &str) -> DecodedLexicalCoverage {
 }
 
 pub fn write(path: &Path, entries: &[SourceEntry]) -> io::Result<()> {
-    format::write_file(path, entries)
+    format_v5::write_file(path, entries)
 }
 
 pub fn write_layered(path: &Path, entries: &[LayeredSourceEntry]) -> io::Result<()> {
-    format::write_layered_file(path, entries)
+    format_v5::write_layered_file(path, entries)
 }
 
 pub fn encode(entries: &[SourceEntry]) -> io::Result<Vec<u8>> {
-    format::encode(entries)
+    format_v5::encode_v5(entries)
 }
 
 pub fn encode_layered(entries: &[LayeredSourceEntry]) -> io::Result<Vec<u8>> {
-    format::encode_layered(entries)
-}
-
-/// Re-encodes a compiled lexicon in the compact version-4 layout; see [`COMPACT_FORMAT_VERSION`].
-pub fn compact(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    format::compact(bytes)
+    format_v5::encode_layered_v5(entries)
 }
 
 /// Encodes entries directly in the homophone-Huffman version-5 layout (`CNIMELX5`).
@@ -4606,26 +4418,6 @@ pub fn encode_v5(entries: &[SourceEntry]) -> io::Result<Vec<u8>> {
 /// Encodes layered entries directly in the homophone-Huffman version-5 layout (`CNIMELX5`).
 pub fn encode_layered_v5(entries: &[LayeredSourceEntry]) -> io::Result<Vec<u8>> {
     format_v5::encode_layered_v5(entries)
-}
-
-/// Re-encodes any v2/v3/v4 lexicon into the homophone-Huffman version-5 layout (`CNIMELX5`).
-pub fn compact_v5(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    format_v5::compact_to_v5(bytes)
-}
-
-fn pinyin_key_hash(key: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-    for byte in key.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100_0000_01b3);
-    }
-    // FNV supplies deterministic byte mixing; this finalizer distributes the short ASCII keys
-    // evenly across a power-of-two open-addressed table.
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    hash ^= hash >> 33;
-    hash = hash.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    hash ^ (hash >> 33)
 }
 
 #[must_use]
@@ -4646,12 +4438,12 @@ pub fn stable_candidate_id(term: &str, pinyin: &str) -> u64 {
 }
 
 fn compare_candidate(left: &Candidate, right: &Candidate) -> Ordering {
-    format::candidate_order(left.weight, &left.term, right.weight, &right.term)
+    format_v5::candidate_order(left.weight, &left.term, right.weight, &right.term)
         .then_with(|| left.pinyin.cmp(&right.pinyin))
 }
 
 fn compare_source_entry(left: &SourceEntry, right: &SourceEntry) -> Ordering {
-    format::candidate_order(left.weight, &left.term, right.weight, &right.term)
+    format_v5::candidate_order(left.weight, &left.term, right.weight, &right.term)
 }
 
 fn compare_tolerant_choice(
@@ -4815,10 +4607,6 @@ fn validate_limit(value: usize, maximum: usize, name: &str) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 #[cfg(test)]

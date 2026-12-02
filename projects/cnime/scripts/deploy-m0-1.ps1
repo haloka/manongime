@@ -116,7 +116,6 @@ function Invoke-ElevatedSelf {
         install_set_payload_id = [string]$state.current_install_set_payload_id
         model_payload_id = [string]$state.current_model_payload_id
         model_host = [string]$state.current_model_host
-        model_manifest = [string]$state.current_model_manifest
         user_language = $userLanguage
     })
     Write-Host 'Current-user profile enabled and CNIME was added to the input-method switcher.'
@@ -427,11 +426,6 @@ $installedModelHost = if ($null -ne $validatedInstallSet) {
 } else {
     $null
 }
-$installedModelManifest = if ($null -ne $validatedInstallSet -and -not [string]::IsNullOrWhiteSpace([string]$validatedInstallSet.model_manifest)) {
-    Join-Path $versionDirectory 'model-runtime\model-package-manifest.json'
-} else {
-    $null
-}
 $engineCurrentPath = if ($null -ne $validatedInstallSet) {
     Join-Path $InstallRoot 'engine-current.json'
 } else {
@@ -643,7 +637,6 @@ $state = [ordered]@{
         $null
     }
     current_model_host = $installedModelHost
-    current_model_manifest = $installedModelManifest
     current_engine_manifest = $engineCurrentPath
     current_engine_generation_id = if ($null -ne $validatedInstallSet) {
         $payloadId
@@ -707,13 +700,6 @@ $state = [ordered]@{
     } else {
         $null
     }
-    previous_model_manifest = if ($null -ne $previousState) {
-        $previousState.PSObject.Properties[
-            $rollbackStatePrefix + 'model_manifest'
-        ].Value
-    } else {
-        $null
-    }
     previous_engine_generation_id = $previousEngineGenerationId
     payload_recovery = $payloadRecovery
     signature = 'not_verified'
@@ -750,7 +736,6 @@ Write-DeployResult ([ordered]@{
         $null
     }
     model_host = $installedModelHost
-    model_manifest = $installedModelManifest
     engine_manifest = if ($null -ne $engineCurrent) {
         [string]$engineCurrent.manifest_path
     } else {

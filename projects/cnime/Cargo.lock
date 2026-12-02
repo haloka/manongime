@@ -93,13 +93,6 @@ name = "cnime-eval"
 version = "0.1.0"
 
 [[package]]
-name = "cnime-ftrl"
-version = "0.1.0"
-dependencies = [
- "ime-context",
-]
-
-[[package]]
 name = "cnime-ipc-fault-host"
 version = "0.1.0"
 dependencies = [
@@ -129,27 +122,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cnime-model-bench"
-version = "0.1.0"
-dependencies = [
- "ime-model-api",
- "ime-model-ort",
- "ime-types",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "cnime-model-probe"
-version = "0.1.0"
-dependencies = [
- "ime-model-api",
- "ime-model-ort",
- "ime-types",
- "serde_json",
-]
-
-[[package]]
 name = "cnime-ngram"
 version = "0.1.0"
 dependencies = [
@@ -157,30 +129,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "cnime-ort-capi-probe"
-version = "0.1.0"
-dependencies = [
- "ime-model-api",
- "ime-model-ort",
- "ime-types",
- "libloading",
- "ort-sys",
- "serde_json",
-]
-
-[[package]]
 name = "cnime-personalize-sim"
 version = "0.1.0"
-
-[[package]]
-name = "cnime-phrase-index"
-version = "0.1.0"
-dependencies = [
- "cnime-ngram",
- "memmap2",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "cnime-rank-ipc-probe"
@@ -351,7 +301,6 @@ dependencies = [
 name = "ime-host-windows"
 version = "0.1.0"
 dependencies = [
- "cnime-ftrl",
  "ime-context",
  "ime-engine",
  "ime-ipc-protocol",
@@ -400,7 +349,6 @@ dependencies = [
 name = "ime-model-ort"
 version = "0.1.0"
 dependencies = [
- "ime-model-api",
  "ort",
  "serde",
  "serde_json",

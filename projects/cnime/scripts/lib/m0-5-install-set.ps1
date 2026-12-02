@@ -19,36 +19,12 @@ $script:CnimeM05OptionalInstallSetFiles = @(
     'ime_tip_windows.dll',
     'cnime-tipctl.exe',
     'cnime-settings.exe',
-    'model-runtime/model/config.json',
-    'model-runtime/model/model-card.md',
-    'model-runtime/model/ranker.int8.onnx',
-    'model-runtime/model/vocab.json',
-    'model-runtime/model-package-manifest.json',
     'licenses/opencc/LICENSE.txt',
     'licenses/opencc/NOTICE.txt',
-    'model-runtime/quantity-syntax.json',
-    'model-runtime/primary-language.bin',
     'model-runtime/lattice-lm.bin',
     'model-runtime/primary-neural.onnx',
     'model-runtime/primary-neural-vocab.json',
-    'model-runtime/primary-p2c.onnx',
-    'model-runtime/primary-p2c-vocab.json',
-    'model-runtime/primary-p2c-r2l.onnx',
-    'model-runtime/phrase-plausibility.onnx',
     'abbreviation.lexicon',
-    'correction-ranker.ftrl',
-    'composition-ranker.ftrl',
-    'exact-context-ranker.ftrl',
-    'exact-context-index.bin',
-    'end-boundary-index.bin',
-    'nextword/phrase-index.cpi',
-    'nextword/shortlist-int8.bin',
-    'nextword/fusion-calibration.json',
-    'nextword/runtime-manifest.json',
-    'nextword/tokenizer-vocab.tsv',
-    'model-runtime/structured/ranker.int8.onnx',
-    'model-runtime/structured/config.json',
-    'model-runtime/structured/vocab.json',
     'vcruntime140.dll',
     'model-runtime/vcruntime140.dll',
     'model-runtime/vcruntime140_1.dll',
@@ -68,35 +44,10 @@ $script:CnimeM05AppLocalRuntimeInstallSetFiles = @(
 )
 # Starts the host from the logon task without Windows PowerShell (docs/124).
 $script:CnimeM05LauncherInstallSetFile = 'model-runtime/MaNongImeLauncher.exe'
-$script:CnimeM05StructuredShadowInstallSetFiles = @(
-    'model-runtime/structured/ranker.int8.onnx',
-    'model-runtime/structured/config.json',
-    'model-runtime/structured/vocab.json'
-)
-# The neural character model refines the primary-language decision and needs that model too.
 $script:CnimeM05PrimaryNeuralInstallSetFiles = @(
     'model-runtime/primary-neural.onnx',
     'model-runtime/primary-neural-vocab.json'
 )
-# The conditional pinyin-to-character model feeds the primary-language decision ranker (docs/112).
-$script:CnimeM05PrimaryP2cInstallSetFiles = @(
-    'model-runtime/primary-p2c.onnx',
-    'model-runtime/primary-p2c-vocab.json'
-)
-# The optional right-to-left pinyin-to-character model; only with both files above.
-$script:CnimeM05PrimaryP2cReverseInstallSetFile = 'model-runtime/primary-p2c-r2l.onnx'
-# The optional distilled multi-word phrase plausibility judge (docs/164); shares primary-neural-vocab.json.
-$script:CnimeM05PhrasePlausibilityInstallSetFile = 'model-runtime/phrase-plausibility.onnx'
-$script:CnimeM05NextwordCoreInstallSetFiles = @(
-    'nextword/phrase-index.cpi',
-    'nextword/shortlist-int8.bin',
-    'nextword/fusion-calibration.json',
-    'nextword/runtime-manifest.json'
-)
-$script:CnimeM05NextwordTokenizerFile = 'nextword/tokenizer-vocab.tsv'
-$script:CnimeM05NextwordInstallSetFiles = @(
-    $script:CnimeM05NextwordCoreInstallSetFiles
-) + @($script:CnimeM05NextwordTokenizerFile)
 
 function Get-CnimeM05TextSha256([string]$Value) {
     $algorithm = [Security.Cryptography.SHA256]::Create()
@@ -157,13 +108,12 @@ function Test-CnimeLexiconSourceManifest(
         'cnime-m0-4-lexicon-source-v1',
         'cnime-lex-xl-source-v1'
     )
-    # Version 4/5 store the same lexicon in narrower/Huffman-packed records.
     if ([string]$Manifest.schema -notin $supportedSchemas -or
-        [int]$Manifest.format_version -notin @(2, 3, 4, 5)) {
+        [int]$Manifest.format_version -ne 5) {
         return $false
     }
     if ([string]$Manifest.schema -eq 'cnime-lex-xl-source-v1' -and
-        ([int]$Manifest.format_version -notin @(3, 4, 5) -or
+        ([int]$Manifest.format_version -ne 5 -or
          [string]$Manifest.policy.runtime_layout -ne 'single-compact-mmap' -or
          [bool]$Manifest.policy.raw_source_excerpt_embedded)) {
         return $false
@@ -209,7 +159,7 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
     if ([string]$manifest.schema -ne 'cnime-m0-5-install-set-v1' -or
         [string]$manifest.distribution_status -ne 'engineering-only' -or
         [string]$manifest.windows_arch -ne 'x86_64' -or
-        [int]$manifest.lexicon_format_version -notin @(2, 3, 4, 5) -or
+        [int]$manifest.lexicon_format_version -ne 5 -or
         [string]::IsNullOrWhiteSpace([string]$manifest.payload_id) -or
         [string]::IsNullOrWhiteSpace([string]$manifest.model_payload_id)) {
         throw "M0.5 install-set manifest policy is invalid: $manifestPath"
@@ -222,27 +172,9 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         ('MaNongImeControl.exe' -notin $paths -and 'cnime-tipctl.exe' -notin $paths)) {
         throw "M0.5 install-set is missing required host, tip, or control entry point: $root"
     }
-    $nextwordCorePaths = @(
-        $paths | Where-Object { $_ -in $script:CnimeM05NextwordCoreInstallSetFiles }
-    )
-    $hasNextwordTokenizer = $script:CnimeM05NextwordTokenizerFile -in $paths
-    $exactContextPaths = @(
-        $paths | Where-Object { $_ -in @(
-            'exact-context-ranker.ftrl',
-            'exact-context-index.bin'
-        ) }
-    )
-    $structuredShadowPaths = @(
-        $paths | Where-Object { $_ -in $script:CnimeM05StructuredShadowInstallSetFiles }
-    )
     $primaryNeuralPaths = @(
         $paths | Where-Object { $_ -in $script:CnimeM05PrimaryNeuralInstallSetFiles }
     )
-    $primaryP2cPaths = @(
-        $paths | Where-Object { $_ -in $script:CnimeM05PrimaryP2cInstallSetFiles }
-    )
-    $hasP2cReverse = $script:CnimeM05PrimaryP2cReverseInstallSetFile -in $paths
-    $hasPhrasePlausibility = $script:CnimeM05PhrasePlausibilityInstallSetFile -in $paths
     $appLocalRuntimePaths = @(
         $paths | Where-Object { $_ -in $script:CnimeM05AppLocalRuntimeInstallSetFiles }
     )
@@ -259,38 +191,12 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         @($script:CnimeM05RequiredInstallSetFiles | Where-Object { $_ -notin $paths }).Count -ne 0) {
         throw "M0.5 install-set manifest does not contain the exact required files: $root"
     }
-    if ($nextwordCorePaths.Count -notin @(
-        0,
-        $script:CnimeM05NextwordCoreInstallSetFiles.Count
-    ) -or ($hasNextwordTokenizer -and $nextwordCorePaths.Count -eq 0)) {
-        throw "M0.5 install-set contains an incomplete nextword runtime: $root"
-    }
-    if ($exactContextPaths.Count -notin @(0, 2)) {
-        throw "M0.5 install-set contains an incomplete exact-context runtime: $root"
-    }
-    if ($structuredShadowPaths.Count -notin @(
-        0,
-        $script:CnimeM05StructuredShadowInstallSetFiles.Count
-    )) {
-        throw "M0.5 install-set contains an incomplete structured shadow runtime: $root"
-    }
     if ($primaryNeuralPaths.Count -notin @(
         0,
         $script:CnimeM05PrimaryNeuralInstallSetFiles.Count
     ) -or ($primaryNeuralPaths.Count -ne 0 -and
-        'model-runtime/primary-language.bin' -notin $paths -and
-        'model-runtime/lattice-lm.bin' -notin $paths) -or
-        ($hasPhrasePlausibility -and $primaryNeuralPaths.Count -eq 0)) {
+        'model-runtime/lattice-lm.bin' -notin $paths)) {
         throw "M0.5 install-set contains an incomplete neural language runtime: $root"
-    }
-    if ($primaryP2cPaths.Count -notin @(
-        0,
-        $script:CnimeM05PrimaryP2cInstallSetFiles.Count
-    ) -or ($primaryP2cPaths.Count -ne 0 -and
-        'model-runtime/primary-language.bin' -notin $paths -and
-        'model-runtime/lattice-lm.bin' -notin $paths) -or
-        ($hasP2cReverse -and $primaryP2cPaths.Count -eq 0)) {
-        throw "M0.5 install-set contains an incomplete pinyin-to-character runtime: $root"
     }
     if ($appLocalRuntimePaths.Count -notin @(
         0,
@@ -347,50 +253,6 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
     }
 
     $modelIpcMinorMax = 10
-    $modelManifestPath = Join-Path $root 'model-runtime\model-package-manifest.json'
-    if (Test-Path -LiteralPath $modelManifestPath -PathType Leaf) {
-        $modelManifest = Get-Content -LiteralPath $modelManifestPath -Raw | ConvertFrom-Json
-        $modelIpcMinorMax = [int]$modelManifest.compatibility.ipc_minor_max
-        if ([string]$modelManifest.schema -ne 'cnime-m0-5-model-payload-v1' -or
-            [string]$modelManifest.payload_id -ne [string]$manifest.model_payload_id -or
-            [string]$modelManifest.distribution_status -ne 'engineering-only' -or
-            [string]$modelManifest.compatibility.windows_arch -ne 'x86_64' -or
-            [int]$modelManifest.compatibility.ipc_major -ne 1 -or
-            [int]$modelManifest.compatibility.ipc_minor_min -ne 0 -or
-            $modelIpcMinorMax -notin @(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) -or
-            [int]$modelManifest.compatibility.rank_schema -ne 1 -or
-            [string]$modelManifest.model.quality_claim -ne 'integration-fixture-only' -or
-            [bool]$modelManifest.model.product_ranking_enabled -or
-            [string]$modelManifest.launch.mode -ne 'persistent-engine-current' -or
-            -not [bool]$modelManifest.management.graceful_shutdown -or
-            -not [bool]$modelManifest.management.control_endpoint) {
-            throw "Nested M0.5 model package policy is invalid: $modelManifestPath"
-        }
-        if ($modelIpcMinorMax -ge 4 -and (
-            [string]$modelManifest.launch.supervisor -ne 'backoff-circuit-v1' -or
-            -not [bool]$modelManifest.management.input_config
-        )) {
-            throw "Nested M0.5 model package lacks the IPC v4 supervisor/config contract: $modelManifestPath"
-        }
-        if ($modelIpcMinorMax -ge 5 -and
-            -not [bool]$modelManifest.management.frontend_status) {
-            throw "Nested M0.5 model package lacks the IPC v5 frontend-status contract: $modelManifestPath"
-        }
-        $modelFiles = @($modelManifest.files)
-        if ($modelFiles.Count -ne 8 -or
-            @($modelFiles.path | Sort-Object -Unique).Count -ne 8) {
-            throw "Nested M0.5 model package has the wrong file set: $modelManifestPath"
-        }
-        foreach ($modelFile in $modelFiles) {
-            $relative = "model-runtime/$([string]$modelFile.path)"
-            $outer = @($files | Where-Object path -eq $relative)
-            if ($outer.Count -ne 1 -or
-                [int64]$outer[0].bytes -ne [int64]$modelFile.bytes -or
-                [string]$outer[0].sha256 -ne [string]$modelFile.sha256) {
-                throw "Nested and outer M0.5 manifests disagree: $relative"
-            }
-        }
-    }
 
     $skinPath = Join-Path $root 'candidate-skin.json'
     $skin = Get-Content -LiteralPath $skinPath -Raw | ConvertFrom-Json
@@ -461,86 +323,6 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         throw "Install-set and nested lexicon format versions disagree: $root"
     }
 
-    $nextwordRuntime = $null
-    if ($nextwordCorePaths.Count -eq $script:CnimeM05NextwordCoreInstallSetFiles.Count) {
-        $nextwordManifestPath = Join-Path $root 'nextword\runtime-manifest.json'
-        $nextwordManifest = Get-Content -LiteralPath $nextwordManifestPath -Raw |
-            ConvertFrom-Json
-        $tokenizerAssetProperty =
-            $nextwordManifest.assets.PSObject.Properties['tokenizer']
-        $manifestHasTokenizer = $null -ne $tokenizerAssetProperty -and
-            $null -ne $tokenizerAssetProperty.Value
-        $tokenizerSchemaProperty =
-            $nextwordManifest.PSObject.Properties['tokenizer_schema']
-        $manifestTokenizerSchema = if ($null -eq $tokenizerSchemaProperty) {
-            0
-        } else {
-            [int]$tokenizerSchemaProperty.Value
-        }
-        if ([string]$nextwordManifest.schema -ne 'cnime-nextword-product-runtime-v1' -or
-            [int]$nextwordManifest.schema_version -ne 1 -or
-            [string]$nextwordManifest.status -ne 'promoted-r10-r11-r14-confirmed' -or
-            [int]$nextwordManifest.retrieval_schema -ne 1 -or
-            [int]$nextwordManifest.ranker_feature_schema -ne 1 -or
-            [int]$nextwordManifest.ranker_feature_count -ne 8192 -or
-            [int]$nextwordManifest.maximum_selected_pool -ne 640 -or
-            ($hasNextwordTokenizer -ne $manifestHasTokenizer) -or
-            ($hasNextwordTokenizer -and $manifestTokenizerSchema -ne 1) -or
-            (-not $hasNextwordTokenizer -and $manifestTokenizerSchema -ne 0) -or
-            [string]$nextwordManifest.confirmation.schema -ne
-                'cnime-nextword-r14-confirmation-v1' -or
-            -not [bool]$nextwordManifest.confirmation.passed -or
-            [string]$nextwordManifest.confirmation.sha256 -notmatch
-                '^[0-9A-Fa-f]{64}$') {
-            throw "Nextword runtime manifest policy is invalid: $nextwordManifestPath"
-        }
-        $nextwordIdentities = [Collections.Generic.List[object]]::new()
-        foreach ($identity in @(
-            [pscustomobject]@{
-                relative = 'nextword/phrase-index.cpi'
-                asset = $nextwordManifest.assets.phrase_index
-            },
-            [pscustomobject]@{
-                relative = 'nextword/shortlist-int8.bin'
-                asset = $nextwordManifest.assets.ranker
-            },
-            [pscustomobject]@{
-                relative = 'nextword/fusion-calibration.json'
-                asset = $nextwordManifest.assets.calibration
-            }
-        )) {
-            $nextwordIdentities.Add($identity)
-        }
-        if ($hasNextwordTokenizer) {
-            $nextwordIdentities.Add([pscustomobject]@{
-                relative = $script:CnimeM05NextwordTokenizerFile
-                asset = $tokenizerAssetProperty.Value
-            })
-        }
-        foreach ($identity in $nextwordIdentities) {
-            $outer = @($files | Where-Object path -eq $identity.relative)
-            if ($outer.Count -ne 1 -or
-                [int64]$outer[0].bytes -ne [int64]$identity.asset.bytes -or
-                [string]$outer[0].sha256 -ne [string]$identity.asset.sha256) {
-                throw "Nextword manifest and install set disagree: $($identity.relative)"
-            }
-        }
-        $nextwordRuntime = [pscustomobject]@{
-            manifest = $nextwordManifestPath
-            index = Join-Path $root 'nextword\phrase-index.cpi'
-            ranker = Join-Path $root 'nextword\shortlist-int8.bin'
-            calibration = Join-Path $root 'nextword\fusion-calibration.json'
-            tokenizer = if ($hasNextwordTokenizer) {
-                Join-Path $root 'nextword\tokenizer-vocab.tsv'
-            } else {
-                $null
-            }
-            files = @($script:CnimeM05NextwordCoreInstallSetFiles) + @(
-                if ($hasNextwordTokenizer) { $script:CnimeM05NextwordTokenizerFile }
-            )
-        }
-    }
-
     return [pscustomobject]@{
         root = $root
         manifest_path = $manifestPath
@@ -564,23 +346,12 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         }
         lexicon_manifest = $lexiconManifestPath
         model_host = Join-Path $root $(if ('model-runtime/MaNongImeHost.exe' -in $paths) { 'model-runtime\MaNongImeHost.exe' } else { 'model-runtime\ime-host-windows.exe' })
-        model_manifest = if (Test-Path -LiteralPath $modelManifestPath -PathType Leaf) { $modelManifestPath } else { $null }
         launcher = if ($script:CnimeM05LauncherInstallSetFile -in $paths) {
             Join-Path $root 'model-runtime\MaNongImeLauncher.exe'
         } else {
             $null
         }
         app_local_runtime = $appLocalRuntimePaths.Count -ne 0
-        quantity_syntax = if ('model-runtime/quantity-syntax.json' -in $paths) {
-            Join-Path $root 'model-runtime\quantity-syntax.json'
-        } else {
-            $null
-        }
-        primary_language = if ('model-runtime/primary-language.bin' -in $paths) {
-            Join-Path $root 'model-runtime\primary-language.bin'
-        } else {
-            $null
-        }
         lattice_lm = if ('model-runtime/lattice-lm.bin' -in $paths) {
             Join-Path $root 'model-runtime\lattice-lm.bin'
         } else {
@@ -594,55 +365,6 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         } else {
             $null
         }
-        primary_p2c = if ($primaryP2cPaths.Count -eq 2) {
-            [pscustomobject]@{
-                model = Join-Path $root 'model-runtime\primary-p2c.onnx'
-                vocab = Join-Path $root 'model-runtime\primary-p2c-vocab.json'
-                reverse = if ($hasP2cReverse) { Join-Path $root 'model-runtime\primary-p2c-r2l.onnx' } else { $null }
-            }
-        } else {
-            $null
-        }
-        phrase_plausibility = if ($hasPhrasePlausibility) {
-            Join-Path $root 'model-runtime\phrase-plausibility.onnx'
-        } else {
-            $null
-        }
-        structured_shadow = if ($structuredShadowPaths.Count -eq 3) {
-            [pscustomobject]@{
-                model = Join-Path $root 'model-runtime\structured\ranker.int8.onnx'
-                config = Join-Path $root 'model-runtime\structured\config.json'
-                vocab = Join-Path $root 'model-runtime\structured\vocab.json'
-            }
-        } else {
-            $null
-        }
-        correction_ranker = if ('correction-ranker.ftrl' -in $paths) {
-            Join-Path $root 'correction-ranker.ftrl'
-        } else {
-            $null
-        }
-        composition_ranker = if ('composition-ranker.ftrl' -in $paths) {
-            Join-Path $root 'composition-ranker.ftrl'
-        } else {
-            $null
-        }
-        exact_context_ranker = if ('exact-context-ranker.ftrl' -in $paths) {
-            Join-Path $root 'exact-context-ranker.ftrl'
-        } else {
-            $null
-        }
-        exact_context_index = if ('exact-context-index.bin' -in $paths) {
-            Join-Path $root 'exact-context-index.bin'
-        } else {
-            $null
-        }
-        end_boundary_index = if ('end-boundary-index.bin' -in $paths) {
-            Join-Path $root 'end-boundary-index.bin'
-        } else {
-            $null
-        }
-        nextword_runtime = $nextwordRuntime
     }
 }
 

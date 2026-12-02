@@ -59,7 +59,6 @@ internal static partial class Machine
         string installedLexicon = Path.Combine(versionDirectory, "system.lexicon");
         string installedLexiconManifest = Path.Combine(versionDirectory, "lexicon-source-manifest.json");
         string installedModelHost = Path.Combine(versionDirectory, "model-runtime", set.HostName);
-        string installedModelManifest = Path.Combine(versionDirectory, @"model-runtime\model-package-manifest.json");
         string engineCurrentPath = Path.Combine(root, EngineCurrentName);
         Tsf.Require(Native.Run(installedTool, new[] { "self-check", "--dll", installedDll }, 120000), "Installed DLL self-check failed before registration");
         if (newInstall) Json.WriteAtomically(markerPath, new JObject { { "product_id", ProductId }, { "tip_clsid", TipClsid }, { "created_utc", Now() } });
@@ -122,7 +121,6 @@ internal static partial class Machine
             { "current_install_set_payload_id", payloadId },
             { "current_model_payload_id", set.ModelPayloadId },
             { "current_model_host", installedModelHost },
-            { "current_model_manifest", installedModelManifest },
             { "current_engine_manifest", engineCurrentPath },
             { "current_engine_generation_id", payloadId },
             { "previous_payload_id", Previous(previous, prefix, "payload_id") },
@@ -138,7 +136,6 @@ internal static partial class Machine
             { "previous_install_set_payload_id", Previous(previous, prefix, "install_set_payload_id") },
             { "previous_model_payload_id", Previous(previous, prefix, "model_payload_id") },
             { "previous_model_host", Previous(previous, prefix, "model_host") },
-            { "previous_model_manifest", Previous(previous, prefix, "model_manifest") },
             { "previous_engine_generation_id", previousGeneration },
             { "payload_recovery", recovery },
             { "signature", "not_verified" }
@@ -250,7 +247,6 @@ internal static partial class Hosts
     // Get-CnimeM05ModelHostLaunch: the host's command line for an install root and generation.
     internal static List<string> LaunchArguments(string installRoot, string versionDirectory, InstallSet set, string dataDirectory)
     {
-        string runtime = Path.Combine(versionDirectory, "model-runtime");
         bool supervised = Setup.BridgeProtocolMinor >= 4;
         var arguments = new List<string>();
         if (supervised) arguments.AddRange(new[] { "--supervise", "true" });
@@ -262,13 +258,6 @@ internal static partial class Hosts
             "--personalization-learning", "false",
             "--daily-use-log", Path.Combine(dataDirectory, "daily-use-observations.dpapi") });
         if (supervised) arguments.AddRange(new[] { "--input-config", Path.Combine(dataDirectory, "input-config.json") });
-        if (set.HasStructuredShadow) {
-            arguments.AddRange(new[] {
-                "--structured-runtime", Path.Combine(runtime, "onnxruntime.dll"),
-                "--structured-model", Path.Combine(runtime, @"structured\ranker.int8.onnx"),
-                "--structured-config", Path.Combine(runtime, @"structured\config.json"),
-                "--structured-vocab", Path.Combine(runtime, @"structured\vocab.json") });
-        }
         return arguments;
     }
 }

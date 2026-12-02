@@ -1,7 +1,9 @@
 use ime_lexicon::Candidate;
+#[cfg(test)]
 use ime_model_api::{
     ModelApiError, StructuredCorrectionKind, StructuredRankCandidate, StructuredRankRequest,
 };
+#[cfg(test)]
 use ime_types::CandidateId;
 
 pub const ACTIVE_DECODER_RECALL_BUDGET: usize = 64;
@@ -9,6 +11,7 @@ pub const MAX_STRUCTURED_CANDIDATE_PATHS: usize = 128;
 
 /// Validated paths are not UI rows: several paths may share a surface ID.
 /// Consumers score the paths before selecting the single row shown for that surface.
+#[cfg(test)]
 pub(super) fn exact_primary_paths<'a>(
     raw: &str,
     candidates: &'a [Candidate],
@@ -42,30 +45,6 @@ pub(super) fn exact_primary_paths<'a>(
         paths.push(candidate);
     }
     paths
-}
-
-pub fn trace_training_request(raw: &str, context_id: u64) -> bool {
-    if std::env::var_os("CNIME_TRACE_STRUCTURED_DATASET").as_deref()
-        != Some(std::ffi::OsStr::new("1"))
-    {
-        return false;
-    }
-    static INPUTS: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
-    let inputs = INPUTS.get_or_init(|| {
-        std::env::var_os("CNIME_TRACE_STRUCTURED_CASES").map(|path| {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or_default()
-        })
-    });
-    inputs.as_ref().is_none_or(|inputs| {
-        context_id
-            .checked_sub(1)
-            .and_then(|index| usize::try_from(index).ok())
-            .and_then(|index| inputs.get(index))
-            .is_some_and(|input| input == raw)
-    })
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -285,11 +264,7 @@ impl CandidateRecallLedger {
         &self.paths
     }
 
-    #[must_use]
-    pub fn raw_pinyin(&self) -> &str {
-        &self.raw_pinyin
-    }
-
+    #[cfg(test)]
     pub fn structured_rank_request(
         &self,
         request_id: u64,
@@ -346,32 +321,6 @@ impl CandidateRecallLedger {
         )
     }
 
-    pub fn runtime_training_record(
-        &self,
-        request: &StructuredRankRequest,
-        context_id: u64,
-    ) -> serde_json::Value {
-        let candidates = request.candidates().iter().map(|candidate| {
-            let path = self.paths.iter().find(|path| path.generation_rank == candidate.generation_rank())
-                .expect("model projection keeps an existing path identity");
-            serde_json::json!({
-                "stable_id": format!("{:016x}", candidate.stable_id().0),
-                "text": candidate.text(), "normalized_pinyin": candidate.normalized_pinyin(),
-                "terms": path.terms, "term_pinyin": path.term_pinyin,
-                "word_boundary_after": candidate.word_boundary_after(), "base_score": candidate.base_score(),
-                "base_log_score": path.base_log_score, "score_kind": format!("{:?}", path.score_kind),
-                "generation_rank": candidate.generation_rank(), "decoder_rank": candidate.decoder_rank().unwrap_or(0),
-                "product_rank": candidate.product_rank().unwrap_or(0), "consumed_input_bytes": candidate.consumed_input_bytes(),
-                "lexical_covered_syllables": candidate.lexical_covered_syllables(), "total_syllables": candidate.total_syllables(),
-                "term_count": candidate.term_count(), "correction_kind": path.correction.kind,
-                "correction_cost": candidate.correction_cost(), "correction_count": candidate.correction_count()
-            })
-        }).collect::<Vec<_>>();
-        serde_json::json!({"schema":"cnime-runtime-training-paths-v1", "context_id":context_id,
-            "raw_pinyin":request.raw_pinyin(), "context":request.left_context(),
-            "retained_path_count":self.paths.len(), "runtime_candidates":candidates})
-    }
-
     fn insert_if_new(
         &mut self,
         candidate: &Candidate,
@@ -403,6 +352,7 @@ impl CandidateRecallLedger {
     }
 }
 
+#[cfg(test)]
 fn correction_kind(value: &str) -> StructuredCorrectionKind {
     match value {
         "keyboardneighbor" | "keyboard-neighbor" => StructuredCorrectionKind::KeyboardNeighbor,

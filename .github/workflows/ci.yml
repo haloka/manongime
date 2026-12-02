@@ -48,7 +48,7 @@ jobs:
           $setupSrc = $setupSrc.Replace('__PAYLOAD_ID__', '0' * 64)
           $setupSrc = $setupSrc.Replace('__INSTALL_SET_MANIFEST_SHA256__', '0' * 64)
           $setupSrc = $setupSrc.Replace('__BRIDGE_PROTOCOL_MINOR__', '10')
-          $setupSrc = $setupSrc.Replace('__NEXTWORD_SCHEMA__', '1')
+          $setupSrc = $setupSrc.Replace('__NEXTWORD_SCHEMA__', '0')
           $setupSrc = $setupSrc.Replace('__ENGINE_FILES__', '"candidate-skin.json"')
           $genCs = Join-Path $tmp 'Setup.generated.cs'
           [IO.File]::WriteAllText($genCs, $setupSrc, [Text.UTF8Encoding]::new($false))

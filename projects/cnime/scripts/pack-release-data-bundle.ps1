@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-    # A validated install set directory containing the compiled lexicon, FTRL rankers, neural
-    # models, and nextword assets to package into a binary-free release data bundle.
+    # A validated install set directory containing the compiled lexicon, neural
+    # model, lattice LM, and runtime tables to package into a binary-free release data bundle.
     [Parameter(Mandatory = $true)]
     [string]$SourceInstallSetPath,
     # Release tag name (e.g. data-2026.11.30). Used for the archive filename and default Release URL.
@@ -21,7 +21,7 @@ param(
     [switch]$DoNotUpdateLock
 )
 
-# Packages all non-executable data assets (lexicons, models, FTRL rankers, nextword indexes, and
+# Packages all non-executable data assets (lexicons, primary-neural model, lattice LM, and
 # the four runtime lexicon tables) into a single .7z archive for GitHub Releases, and writes
 # config/build-assets.lock.json with exact byte counts and SHA-256 hashes.
 $ErrorActionPreference = 'Stop'
@@ -41,7 +41,6 @@ $sourceManifest = Get-Content -LiteralPath $sourceManifestPath -Raw | ConvertFro
 $excludedExact = @(
     'candidate-skin.json',
     'install-set-manifest.json',
-    'model-runtime/model-package-manifest.json',
     'model-runtime/licenses/onnxruntime/LICENSE',
     'model-runtime/licenses/onnxruntime/ThirdPartyNotices.txt'
 )
@@ -76,10 +75,9 @@ foreach ($relative in $runtimeTables.Keys) {
 $requiredDataFiles = @(
     'system.lexicon',
     'lexicon-source-manifest.json',
-    'model-runtime/model/ranker.int8.onnx',
-    'model-runtime/model/config.json',
-    'model-runtime/model/vocab.json',
-    'model-runtime/model/model-card.md',
+    'model-runtime/primary-neural.onnx',
+    'model-runtime/primary-neural-vocab.json',
+    'model-runtime/lattice-lm.bin',
     'model-runtime/cnime-english-tokens.tsv',
     'model-runtime/cnime-english-token-associations.tsv',
     'model-runtime/cnime-ascii-adjacency.tsv',

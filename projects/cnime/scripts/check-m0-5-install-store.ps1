@@ -110,55 +110,19 @@ function New-InstallSetVariant(
     $source = Get-CnimeM05ValidatedInstallSet $SourcePath
     Copy-CnimeM05InstallSet $source $Destination
 
-    $modelCardPath = Join-Path $Destination 'model-runtime\model\model-card.md'
-    Add-Content -LiteralPath $modelCardPath -Value "`nInstall-store fixture: $Tag" -Encoding utf8
-
-    $modelManifestPath = Join-Path $Destination 'model-runtime\model-package-manifest.json'
-    $modelManifest = Get-Content -LiteralPath $modelManifestPath -Raw | ConvertFrom-Json
-    $modelCard = @(
-        $modelManifest.files |
-            Where-Object path -eq 'model/model-card.md'
-    )
-    if ($modelCard.Count -ne 1) {
-        throw 'Fixture model package does not contain exactly one model card.'
-    }
-    $modelCard[0].bytes = (Get-Item -LiteralPath $modelCardPath).Length
-    $modelCard[0].sha256 = Get-CnimeM05FileSha256 $modelCardPath
-
-    $modelFilesByPath = @{}
-    foreach ($file in @($modelManifest.files)) {
-        $modelFilesByPath[[string]$file.path] = [string]$file.sha256
-    }
-    $packagePolicy = "cnime-m0-5-model-payload-v1|persistent=true|pipe-instances=unlimited|connection=shared-per-tip-process|ipc=1.0-1.$([int]$modelManifest.compatibility.ipc_minor_max)|rank=1|graceful-shutdown=1|control-endpoint=1|engine-current=1"
-    $modelIdentityMaterial = @(
-        $packagePolicy,
-        $modelFilesByPath['ime-host-windows.exe'],
-        $modelFilesByPath['onnxruntime.dll'],
-        $modelFilesByPath['licenses/onnxruntime/LICENSE'],
-        $modelFilesByPath['licenses/onnxruntime/ThirdPartyNotices.txt'],
-        $modelFilesByPath['model/ranker.int8.onnx'],
-        $modelFilesByPath['model/config.json'],
-        $modelFilesByPath['model/vocab.json'],
-        $modelFilesByPath['model/model-card.md']
-    ) -join "`n"
-    $modelManifest.payload_id = Get-CnimeM05TextSha256 $modelIdentityMaterial
-    Write-JsonFile $modelManifestPath $modelManifest
+    $skinPath = Join-Path $Destination 'candidate-skin.json'
+    $skin = Get-Content -LiteralPath $skinPath -Raw | ConvertFrom-Json
+    $skin.name = "install-store-$Tag"
+    Write-JsonFile $skinPath $skin
 
     $outerManifestPath = Join-Path $Destination 'install-set-manifest.json'
     $outerManifest = Get-Content -LiteralPath $outerManifestPath -Raw | ConvertFrom-Json
-    $outerManifest.model_payload_id = [string]$modelManifest.payload_id
-    foreach ($relative in @(
-        'model-runtime/model/model-card.md',
-        'model-runtime/model-package-manifest.json'
-    )) {
-        $entry = @($outerManifest.files | Where-Object path -eq $relative)
-        if ($entry.Count -ne 1) {
-            throw "Fixture outer manifest does not contain exactly one $relative."
-        }
-        $full = Join-Path $Destination $relative.Replace('/', '\')
-        $entry[0].bytes = (Get-Item -LiteralPath $full).Length
-        $entry[0].sha256 = Get-CnimeM05FileSha256 $full
+    $entry = @($outerManifest.files | Where-Object path -eq 'candidate-skin.json')
+    if ($entry.Count -ne 1) {
+        throw 'Fixture outer manifest does not contain exactly one candidate-skin.json.'
     }
+    $entry[0].bytes = (Get-Item -LiteralPath $skinPath).Length
+    $entry[0].sha256 = Get-CnimeM05FileSha256 $skinPath
     $outerManifest.payload_id = Get-CnimeM05InstallSetPayloadId `
         -ModelPayloadId ([string]$outerManifest.model_payload_id) `
         -Files @($outerManifest.files)
@@ -281,7 +245,7 @@ try {
     $corruptSourceRoot = Join-Path $sandbox 'corrupt-source'
     Copy-CnimeM05InstallSet $variant $corruptSourceRoot
     Add-Content `
-        -LiteralPath (Join-Path $corruptSourceRoot 'model-runtime\model\model-card.md') `
+        -LiteralPath (Join-Path $corruptSourceRoot 'candidate-skin.json') `
         -Value "`ncorruption" `
         -Encoding utf8
     Invoke-ExpectedFailure 'corrupt_source_rejected_before_activation' {
@@ -326,7 +290,7 @@ try {
         (Split-Path -Parent $rolledBack.raw.current_directory) `
         $variant.payload_id
     Add-Content `
-        -LiteralPath (Join-Path $variantStoredPath 'model-runtime\model\model-card.md') `
+        -LiteralPath (Join-Path $variantStoredPath 'candidate-skin.json') `
         -Value "`ncanonical corruption" `
         -Encoding utf8
     Invoke-ExpectedFailure 'tampered_canonical_payload_is_never_overwritten' {

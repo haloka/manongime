@@ -247,7 +247,6 @@ internal sealed class InstallSet
     internal string ToolName { get { return Has("MaNongImeControl.exe") ? "MaNongImeControl.exe" : "cnime-tipctl.exe"; } }
     internal string HostName { get { return Has("model-runtime/MaNongImeHost.exe") ? "MaNongImeHost.exe" : "ime-host-windows.exe"; } }
     internal bool HasLauncher { get { return Has("model-runtime/MaNongImeLauncher.exe"); } }
-    internal bool HasStructuredShadow { get { return Has("model-runtime/structured/ranker.int8.onnx"); } }
 
     internal static string Local(string root, string relative)
     {

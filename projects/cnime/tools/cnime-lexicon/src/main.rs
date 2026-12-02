@@ -3,8 +3,7 @@ use cnime_lexicon::{
     compile_source_with_overlays, load,
 };
 use ime_lexicon::{
-    LayeredSourceEntry, LexiconLayerRole, SourceEntry, compact, compact_v5, encode,
-    encode_layered_v5, encode_v5,
+    LayeredSourceEntry, LexiconLayerRole, SourceEntry, encode_layered_v5, encode_v5,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -19,8 +18,6 @@ fn usage() -> &'static str {
         "cnime-lexicon commands:\n",
         "  compile --source FILE_OR_DIR [--overlay FILE_OR_DIR] [--processed-overlay FILE_OR_DIR] --out FILE\n",
         "  compile-abbreviations --model FILE --out FILE [--max-word-syllables N] [--top-per-key N] [--minimum-weight N]\n",
-        "  compact --model FILE --out FILE\n",
-        "  compact-v5 --model FILE --out FILE\n",
         "  inspect --model FILE\n",
         "  stats --model FILE\n",
         "  audit-terms --model FILE --terms FILE --out DIR\n",
@@ -166,18 +163,13 @@ fn run() -> io::Result<()> {
         "compile-abbreviations" => {
             let model = PathBuf::from(required(&flags, "model")?);
             let output = PathBuf::from(required(&flags, "out")?);
-            let format = flags.get("format").map(String::as_str).unwrap_or("v4");
             let lexicon = load(&model)?;
             let entries = lexicon.abbreviation_entries(
                 number(&flags, "max-word-syllables", 8)?,
                 number(&flags, "top-per-key", 512)?,
                 decimal(&flags, "minimum-weight", 2_000.0)?,
             )?;
-            let bytes = if format == "v5" {
-                encode_v5(&entries)?
-            } else {
-                encode(&entries)?
-            };
+            let bytes = encode_v5(&entries)?;
             if let Some(parent) = output.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -185,37 +177,6 @@ fn run() -> io::Result<()> {
             println!(
                 "compiled abbreviation_entries={} bytes={}",
                 entries.len(),
-                bytes.len()
-            );
-        }
-        "compact" => {
-            let model = PathBuf::from(required(&flags, "model")?);
-            let output = PathBuf::from(required(&flags, "out")?);
-            let source = fs::read(&model)?;
-            // compact() accepts its output only after every key and entry read back unchanged.
-            let bytes = compact(&source)?;
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&output, &bytes)?;
-            println!(
-                "compacted bytes_before={} bytes_after={}",
-                source.len(),
-                bytes.len()
-            );
-        }
-        "compact-v5" => {
-            let model = PathBuf::from(required(&flags, "model")?);
-            let output = PathBuf::from(required(&flags, "out")?);
-            let source = fs::read(&model)?;
-            let bytes = compact_v5(&source)?;
-            if let Some(parent) = output.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&output, &bytes)?;
-            println!(
-                "compacted_v5 bytes_before={} bytes_after={}",
-                source.len(),
                 bytes.len()
             );
         }

@@ -17,9 +17,33 @@
 //! `jnext/chinese_word_frequency`; ln weight = 0.936 x ln count + 0.72; at least 200 tokens).
 //! Regenerate with `u/neural-big-20261111/scripts/write_standalone_characters_rs.py`.
 
-use crate::language_decision::StandaloneTerms;
 use ime_lexicon::StandaloneCharacter;
 use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StandaloneTerms {
+    pub minimum_change: f64,
+    pub increase_cap: f64,
+    pub edges: usize,
+    pub results: usize,
+}
+
+pub(crate) const DEFAULT_STANDALONE_TERMS: StandaloneTerms = StandaloneTerms {
+    minimum_change: 1.0,
+    increase_cap: 6.0,
+    edges: 8,
+    results: 4,
+};
+
+pub(crate) const STANDALONE_REACH: usize = 12;
+
+pub(crate) fn han(character: char) -> bool {
+    ('\u{3400}'..='\u{4dbf}').contains(&character) || ('\u{4e00}'..='\u{9fff}').contains(&character)
+}
+
+pub(crate) fn context_has_han_tail(context: &str) -> bool {
+    context.chars().next_back().is_some_and(han)
+}
 
 const CHARACTERS: &str = "\
      的是我在有就也吗要中没为好去会还和对想啊而多很又啦哦了年做从用让被不给才再将最高\

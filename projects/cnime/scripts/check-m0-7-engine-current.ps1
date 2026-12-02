@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$InstallSetPath,
     [string]$ArtifactsRoot,
@@ -105,8 +105,6 @@ function New-InstallSetVariant(
     $source = Get-CnimeM05ValidatedInstallSet $SourcePath
     Copy-CnimeM05InstallSet $source $Destination
 
-    $modelCardPath = Join-Path $Destination 'model-runtime\model\model-card.md'
-    Add-Content -LiteralPath $modelCardPath -Value "`nEngine-current fixture: $Tag" -Encoding utf8
     $skinPath = Join-Path $Destination 'candidate-skin.json'
     $skin = Get-Content -LiteralPath $skinPath -Raw | ConvertFrom-Json
     $skin.name = "engine-current-$Tag"
@@ -115,49 +113,14 @@ function New-InstallSetVariant(
     $skin.colors.selected_end = '#5B21B6'
     Write-FixtureJson $skinPath $skin
 
-    $modelManifestPath = Join-Path $Destination 'model-runtime\model-package-manifest.json'
-    $modelManifest = Get-Content -LiteralPath $modelManifestPath -Raw | ConvertFrom-Json
-    $modelCard = @($modelManifest.files | Where-Object path -eq 'model/model-card.md')
-    if ($modelCard.Count -ne 1) {
-        throw 'Fixture model package does not contain exactly one model card.'
-    }
-    $modelCard[0].bytes = (Get-Item -LiteralPath $modelCardPath).Length
-    $modelCard[0].sha256 = Get-CnimeM05FileSha256 $modelCardPath
-
-    $hashes = @{}
-    foreach ($file in @($modelManifest.files)) {
-        $hashes[[string]$file.path] = [string]$file.sha256
-    }
-    $policy = "cnime-m0-5-model-payload-v1|persistent=true|pipe-instances=unlimited|connection=shared-per-tip-process|ipc=1.0-1.$([int]$modelManifest.compatibility.ipc_minor_max)|rank=1|graceful-shutdown=1|control-endpoint=1|engine-current=1"
-    $modelManifest.payload_id = Get-CnimeM05TextSha256 (@(
-        $policy,
-        $hashes['ime-host-windows.exe'],
-        $hashes['onnxruntime.dll'],
-        $hashes['licenses/onnxruntime/LICENSE'],
-        $hashes['licenses/onnxruntime/ThirdPartyNotices.txt'],
-        $hashes['model/ranker.int8.onnx'],
-        $hashes['model/config.json'],
-        $hashes['model/vocab.json'],
-        $hashes['model/model-card.md']
-    ) -join "`n")
-    Write-FixtureJson $modelManifestPath $modelManifest
-
     $outerManifestPath = Join-Path $Destination 'install-set-manifest.json'
     $outer = Get-Content -LiteralPath $outerManifestPath -Raw | ConvertFrom-Json
-    $outer.model_payload_id = [string]$modelManifest.payload_id
-    foreach ($relative in @(
-        'candidate-skin.json',
-        'model-runtime/model/model-card.md',
-        'model-runtime/model-package-manifest.json'
-    )) {
-        $entry = @($outer.files | Where-Object path -eq $relative)
-        if ($entry.Count -ne 1) {
-            throw "Fixture outer manifest does not contain exactly one $relative."
-        }
-        $full = Join-Path $Destination $relative.Replace('/', '\')
-        $entry[0].bytes = (Get-Item -LiteralPath $full).Length
-        $entry[0].sha256 = Get-CnimeM05FileSha256 $full
+    $entry = @($outer.files | Where-Object path -eq 'candidate-skin.json')
+    if ($entry.Count -ne 1) {
+        throw 'Fixture outer manifest does not contain exactly one candidate-skin.json.'
     }
+    $entry[0].bytes = (Get-Item -LiteralPath $skinPath).Length
+    $entry[0].sha256 = Get-CnimeM05FileSha256 $skinPath
     $outer.payload_id = Get-CnimeM05InstallSetPayloadId `
         -ModelPayloadId ([string]$outer.model_payload_id) `
         -Files @($outer.files)
@@ -234,37 +197,14 @@ try {
             '--test-endpoint-scope', $scope,
             '--io-timeout-ms', '500'
         )
-        $structuredShadowExpected = $null -ne $installedBaseline.structured_shadow
-        if ($structuredShadowExpected) {
-            $hostArguments += @(
-                '--structured-runtime', (Join-Path $installedBaseline.root 'model-runtime\onnxruntime.dll'),
-                '--structured-model', ([string]$installedBaseline.structured_shadow.model),
-                '--structured-config', ([string]$installedBaseline.structured_shadow.config),
-                '--structured-vocab', ([string]$installedBaseline.structured_shadow.vocab)
-            )
-        }
-        $previousStructuredTrace = $env:CNIME_TRACE_STRUCTURED_SHADOW
-        try {
-            if ($structuredShadowExpected) {
-                $env:CNIME_TRACE_STRUCTURED_SHADOW = '1'
-            }
-            $hostProcess = Start-Process `
-                -FilePath $hostValidator `
-                -ArgumentList $hostArguments `
-                -WorkingDirectory (Split-Path -Parent $hostValidator) `
-                -WindowStyle Hidden `
-                -RedirectStandardOutput $hostStdout `
-                -RedirectStandardError $hostStderr `
-                -PassThru
-        }
-        finally {
-            if ($null -eq $previousStructuredTrace) {
-                Remove-Item Env:CNIME_TRACE_STRUCTURED_SHADOW -ErrorAction SilentlyContinue
-            }
-            else {
-                $env:CNIME_TRACE_STRUCTURED_SHADOW = $previousStructuredTrace
-            }
-        }
+        $hostProcess = Start-Process `
+            -FilePath $hostValidator `
+            -ArgumentList $hostArguments `
+            -WorkingDirectory (Split-Path -Parent $hostValidator) `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $hostStdout `
+            -RedirectStandardError $hostStderr `
+            -PassThru
         $readyDeadline = [DateTime]::UtcNow.AddMilliseconds($StartupWaitMilliseconds)
         do {
             Start-Sleep -Milliseconds 25
@@ -359,25 +299,6 @@ try {
             [int64]$decodeJson.engine_elapsed_us -le 45000 -and
             [string]$decodeJson.expected_candidate -eq '你好'
         ) @($decodeOutput | ForEach-Object { [string]$_ })
-
-        if ($structuredShadowExpected) {
-            $shadowDeadline = [DateTime]::UtcNow.AddSeconds(5)
-            do {
-                Start-Sleep -Milliseconds 25
-                $shadowText = if (Test-Path -LiteralPath $hostStdout) {
-                    [string](Get-Content -LiteralPath $hostStdout -Raw)
-                }
-                else {
-                    ''
-                }
-            } while (
-                -not ($shadowText -match '(?m)^trace=structured_shadow .*inference_us=\d+$') -and
-                [DateTime]::UtcNow -lt $shadowDeadline
-            )
-            Add-Test 'structured_model_loads_and_infers_in_shadow_only_mode' (
-                $shadowText -match '(?m)^trace=structured_shadow .*inference_us=\d+$'
-            ) @($shadowText -split '\r?\n' | Where-Object { $_ -like 'trace=structured_shadow *' })
-        }
 
         $laiDecodeOutput = @(
             & $decodeProbe `
@@ -608,28 +529,6 @@ try {
         [IO.File]::WriteAllBytes($currentLexiconPath, $originalBytes)
     }
     Get-CnimeM071ValidatedEngineCurrent $installRoot | Out-Null
-
-    if ($null -ne $installedBaseline.quantity_syntax) {
-        $syntaxIdentity = $current.manifest.files.'model-runtime/quantity-syntax.json'
-        $syntaxPath = Resolve-CnimeM05ManifestPath $installRoot ([string]$syntaxIdentity.path)
-        $syntaxOriginal = [IO.File]::ReadAllBytes($syntaxPath)
-        try {
-            $modified = [byte[]]$syntaxOriginal.Clone()
-            $modified[0] = $modified[0] -bxor 1
-            [IO.File]::WriteAllBytes($syntaxPath, $modified)
-            $syntaxRejected = $false
-            try { Get-CnimeM071ValidatedEngineCurrent $installRoot | Out-Null }
-            catch { $syntaxRejected = $true }
-            $syntaxHostOutput = @(& $hostValidator --validate-engine-current true --engine-current $current.manifest_path 2>&1)
-            $syntaxHostExit = $LASTEXITCODE
-            Add-Test 'quantity_syntax_tamper_rejected_by_manifest_and_host' (
-                $syntaxRejected -and $syntaxHostExit -ne 0 -and
-                ($syntaxHostOutput -join ' ') -match 'hash mismatch'
-            ) @($syntaxHostOutput | ForEach-Object { [string]$_ })
-        }
-        finally { [IO.File]::WriteAllBytes($syntaxPath, $syntaxOriginal) }
-        Get-CnimeM071ValidatedEngineCurrent $installRoot | Out-Null
-    }
 }
 catch {
     $failure = $_

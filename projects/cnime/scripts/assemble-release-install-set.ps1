@@ -184,87 +184,18 @@ try {
         Add-StagedFile "model-runtime/$name" (Join-Path $VcRuntimeDirectory $name)
     }
 
-    # 5. Build model-package-manifest.json matching the exact staged host/runtime/model hashes.
-    $modelPackageRelativePaths = @(
-        'ime-host-windows.exe',
-        'onnxruntime.dll',
-        'licenses/onnxruntime/LICENSE',
-        'licenses/onnxruntime/ThirdPartyNotices.txt',
-        'model/ranker.int8.onnx',
-        'model/config.json',
-        'model/vocab.json',
-        'model/model-card.md'
-    )
-    $modelFileRecords = [System.Collections.Generic.List[object]]::new()
-    $modelHashes = @{}
-    foreach ($rel in $modelPackageRelativePaths) {
-        $outerRel = "model-runtime/$rel"
-        $match = @($entries | Where-Object path -eq $outerRel)
-        if ($match.Count -ne 1) { throw "Missing required model-runtime file: $outerRel" }
-        $modelFileRecords.Add([ordered]@{
-            path = $rel
-            bytes = [int64]$match[0].bytes
-            sha256 = [string]$match[0].sha256
-        })
-        $modelHashes[$rel] = [string]$match[0].sha256
-    }
-    $ipcMinorMax = 10
-    $packagePolicy = "cnime-m0-5-model-payload-v1|persistent=true|pipe-instances=unlimited|connection=shared-per-tip-process|ipc=1.0-1.$ipcMinorMax|rank=1|graceful-shutdown=1|control-endpoint=1|engine-current=1"
+    # 5. Compute model payload ID from active runtime + model hashes (no legacy model-package-manifest).
+    $hostHash = @($entries | Where-Object path -eq 'model-runtime/MaNongImeHost.exe')[0].sha256
+    $ortHash = @($entries | Where-Object path -eq 'model-runtime/onnxruntime.dll')[0].sha256
+    $latticeMatch = @($entries | Where-Object path -eq 'model-runtime/lattice-lm.bin')
+    $neuralMatch = @($entries | Where-Object path -eq 'model-runtime/primary-neural.onnx')
     $modelPayloadId = Get-CnimeM05TextSha256 (@(
-        $packagePolicy,
-        $modelHashes['ime-host-windows.exe'],
-        $modelHashes['onnxruntime.dll'],
-        $modelHashes['licenses/onnxruntime/LICENSE'],
-        $modelHashes['licenses/onnxruntime/ThirdPartyNotices.txt'],
-        $modelHashes['model/ranker.int8.onnx'],
-        $modelHashes['model/config.json'],
-        $modelHashes['model/vocab.json'],
-        $modelHashes['model/model-card.md']
+        'cnime-phase5-model-v1',
+        $hostHash,
+        $ortHash,
+        $(if ($latticeMatch.Count -eq 1) { [string]$latticeMatch[0].sha256 } else { 'none' }),
+        $(if ($neuralMatch.Count -eq 1) { [string]$neuralMatch[0].sha256 } else { 'none' })
     ) -join "`n")
-
-    $modelLock = @(Import-Csv -LiteralPath (Join-Path $projectRoot 'benchmarks\m0-5-model.lock.tsv') -Delimiter "`t")[0]
-    $modelManifestPath = Join-Path $staging 'model-runtime\model-package-manifest.json'
-    [ordered]@{
-        schema = 'cnime-m0-5-model-payload-v1'
-        payload_id = $modelPayloadId
-        distribution_status = 'engineering-only'
-        compatibility = [ordered]@{
-            windows_arch = 'x86_64'
-            ipc_major = 1
-            ipc_minor_min = 0
-            ipc_minor_max = $ipcMinorMax
-            rank_schema = 1
-        }
-        launch = [ordered]@{
-            mode = 'persistent-engine-current'
-            supervisor = 'backoff-circuit-v1'
-        }
-        management = [ordered]@{
-            graceful_shutdown = $true
-            control_endpoint = $true
-            input_config = $true
-            frontend_status = $true
-        }
-        runtime = [ordered]@{
-            component = [string]$onnxManifest.component
-            version = [string]$onnxManifest.version
-            dll_sha256 = [string]$onnxManifest.dll_sha256
-            authenticode = [string]$onnxManifest.authenticode
-        }
-        model = [ordered]@{
-            id = [string]$modelLock.model_id
-            version = [string]$modelLock.model_version
-            quality_claim = 'integration-fixture-only'
-            product_ranking_enabled = $false
-        }
-        files = @($modelFileRecords)
-        created_utc = [DateTime]::UtcNow.ToString('o')
-    } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $modelManifestPath -Encoding utf8
-    $entries.Add([pscustomobject][ordered]@{
-        path = 'model-runtime/model-package-manifest.json'
-        bytes = [int64](Get-Item -LiteralPath $modelManifestPath).Length
-        sha256 = Get-CnimeM05FileSha256 $modelManifestPath
-    })
 
     # 6. Write content-addressed install-set-manifest.json and validate everything.
     $sortedEntries = @($entries | Sort-Object path)

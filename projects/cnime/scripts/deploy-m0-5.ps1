@@ -160,14 +160,8 @@ if ($Mode -eq 'Update' -and -not $RestorePreviousGeneration -and -not $SkipQuali
         $QualityEngineCurrent = Join-Path $InstallRoot 'engine-current.json'
     }
     $qualityEngine = Get-Content -LiteralPath $QualityEngineCurrent -Raw | ConvertFrom-Json
-    if ($null -ne $installSet.quantity_syntax -and
-        'model-runtime/quantity-syntax.json' -notin @($qualityEngine.files.PSObject.Properties.Name)) {
-        throw 'Quantity syntax must be present in the quality engine manifest. Validate this package before deployment.'
-    }
     foreach ($property in $qualityEngine.files.PSObject.Properties) {
-        # The nested runtime manifest includes the replaced Host hash/payload ID. Its data
-        # files are checked individually; install-set validation checks its launch contract.
-        if ($property.Name -in @('candidate-skin.json','model-runtime/ime-host-windows.exe','model-runtime/model-package-manifest.json')) { continue }
+        if ($property.Name -in @('candidate-skin.json', 'model-runtime/ime-host-windows.exe', 'model-runtime/MaNongImeHost.exe')) { continue }
         $packageFile = @($installSet.files | Where-Object path -eq $property.Name)
         if ($packageFile.Count -ne 1 -or [string]$packageFile[0].sha256 -ne [string]$property.Value.sha256) {
             throw "Quality engine data differs from the install set: $($property.Name). Validate using this package's isolated engine manifest."
@@ -220,10 +214,9 @@ $deploymentProcess = $null
 $configurationCompatibility = $null
 try {
     if ($RestorePreviousGeneration) {
-        $targetManifest = Get-Content -LiteralPath $installSet.model_manifest -Raw | ConvertFrom-Json
         $configurationCompatibility = Convert-CnimeConfigurationForPreviousHost `
             -Path (Join-Path $env:LOCALAPPDATA 'MaNongIme\input-config.json') `
-            -SupportsPreferences ($targetManifest.management.preferences_schema -eq 1) `
+            -SupportsPreferences $true `
             -ProtocolMinor $installSet.model_ipc_minor_max
     }
     $deploymentProcess = Start-Process `
@@ -273,9 +266,7 @@ try {
         [string]$stateAfter.current_install_set_payload_id -ne [string]$installSet.payload_id -or
         [string]$stateAfter.current_engine_generation_id -ne [string]$installSet.payload_id -or
         [string]::IsNullOrWhiteSpace([string]$stateAfter.current_engine_manifest) -or
-        [string]::IsNullOrWhiteSpace([string]$stateAfter.current_model_host) -or
-        (-not [string]::IsNullOrWhiteSpace([string]$installSet.model_manifest) -and
-            [string]::IsNullOrWhiteSpace([string]$stateAfter.current_model_manifest))) {
+        [string]::IsNullOrWhiteSpace([string]$stateAfter.current_model_host)) {
         throw 'M0.5 deployment returned success, but the installed state is incomplete.'
     }
     $installedVersion = Split-Path -Parent ([string]$stateAfter.current_dll)
@@ -358,7 +349,6 @@ Write-CnimeM05DeployResult ([ordered]@{
     model_payload_id = [string]$installedSet.model_payload_id
     registered_dll = [string]$stateAfter.current_dll
     model_host = [string]$stateAfter.current_model_host
-    model_manifest = [string]$stateAfter.current_model_manifest
     engine_manifest = [string]$engineCurrent.manifest_path
     engine_generation_id = [string]$engineCurrent.generation_id
     forward_only = [bool]$ForwardOnly

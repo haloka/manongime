@@ -16,16 +16,54 @@ fn input_match(raw: &str, choice: &ProductDecodeCandidate) -> InputMatch {
     if choice.consumed_input_bytes != raw.len() {
         return InputMatch::Unverified;
     }
-    let reading = choice.candidate.pinyin.replace(' ', "");
-    if reading == raw {
-        InputMatch::Typed
-    } else if reading.starts_with(raw) {
-        InputMatch::Predicted {
-            added: reading.len() - raw.len(),
-        }
-    } else {
-        InputMatch::Unverified
+    match completion_added_letters(raw, &choice.candidate.pinyin) {
+        Some(0) => InputMatch::Typed,
+        Some(added) => InputMatch::Predicted { added },
+        None => InputMatch::Unverified,
     }
+}
+
+fn completion_added_letters(raw: &str, pinyin: &str) -> Option<usize> {
+    let raw_bytes = raw.as_bytes();
+    if raw_bytes
+        .first()
+        .is_some_and(|b| matches!(b, b'\'' | b'-' | b' '))
+    {
+        return None;
+    }
+    let total_letters: usize = pinyin.split_ascii_whitespace().map(str::len).sum();
+    if total_letters == 0 {
+        return None;
+    }
+    let mut cursor = 0_usize;
+    let mut matched_letters = 0_usize;
+    for (syl_idx, syllable) in pinyin.split_ascii_whitespace().enumerate() {
+        if syl_idx > 0 {
+            while cursor < raw_bytes.len() && matches!(raw_bytes[cursor], b'\'' | b'-') {
+                cursor += 1;
+            }
+        }
+        if cursor == raw_bytes.len() {
+            return Some(total_letters - matched_letters);
+        }
+        for expected in syllable.bytes() {
+            if cursor == raw_bytes.len() {
+                return Some(total_letters - matched_letters);
+            }
+            if !raw_bytes[cursor]
+                .to_ascii_lowercase()
+                .eq(&expected.to_ascii_lowercase())
+            {
+                return None;
+            }
+            cursor += 1;
+            matched_letters += 1;
+        }
+    }
+    while cursor < raw_bytes.len() && matches!(raw_bytes[cursor], b'\'' | b'-') {
+        cursor += 1;
+    }
+    (cursor == raw_bytes.len()).then_some(total_letters - matched_letters)
 }
 
 const CONTEXT_COMPLETION_LANGUAGE_WEIGHT: f64 = 0.75;
@@ -110,23 +148,35 @@ pub(super) fn splits_a_typed_syllable(
     pinyin: &str,
     is_syllable: impl Fn(&str) -> bool,
 ) -> bool {
+    let raw_bytes = raw.as_bytes();
     let mut previous = None;
-    let mut start = 0;
-    for syllable in pinyin.split_ascii_whitespace() {
-        let end = start + syllable.len();
+    let mut cursor = 0_usize;
+    for (syl_idx, syllable) in pinyin.split_ascii_whitespace().enumerate() {
+        let mut had_separator = false;
+        if syl_idx > 0 {
+            while cursor < raw_bytes.len() && matches!(raw_bytes[cursor], b'\'' | b'-') {
+                cursor += 1;
+                had_separator = true;
+            }
+        }
+        let end = cursor + syllable.len();
         if end > raw.len() {
-            return start < raw.len()
-                && raw.get(start..).is_some_and(|typed| syllable.starts_with(typed))
+            return !had_separator
+                && cursor < raw.len()
+                && raw.get(cursor..).is_some_and(|typed| syllable.starts_with(typed))
                 && previous.is_some_and(|previous: usize| {
-                    raw.len() - previous <= MAX_PINYIN_SYLLABLE_BYTES
-                        && raw.get(previous..).is_some_and(&is_syllable)
+                    raw.get(previous..).is_some_and(|span| {
+                        !span.contains(['\'', '-'])
+                            && span.len() <= MAX_PINYIN_SYLLABLE_BYTES
+                            && is_syllable(span)
+                    })
                 });
         }
-        if raw.get(start..end) != Some(syllable) {
+        if raw.get(cursor..end) != Some(syllable) {
             return false;
         }
-        previous = Some(start);
-        start = end;
+        previous = Some(cursor);
+        cursor = end;
     }
     false
 }
@@ -158,6 +208,18 @@ mod tests {
         assert!(!splits_a_typed_syllable("shurufapinyi", "shu ru fa pin yin", is_syllable));
         // A reading that is not a prediction of the typed input is left to the other checks.
         assert!(!splits_a_typed_syllable("shuiwenyue", "shui wen yue", is_syllable));
+        // Explicit apostrophe boundaries earlier in input still catch a split at the tail,
+        // while an explicit apostrophe at the tail boundary means the user separated it manually.
+        assert!(splits_a_typed_syllable(
+            "shui'wenyue",
+            "shui wen yu er",
+            is_syllable
+        ));
+        assert!(!splits_a_typed_syllable(
+            "shuiwenyu'e",
+            "shui wen yu er",
+            is_syllable
+        ));
     }
     #[test]
     fn consumed_input_is_distinct_from_predicted_reading() {
@@ -182,6 +244,14 @@ mod tests {
             input_match("jiay", &choice),
             InputMatch::Predicted { added: 1 }
         );
+        choice.consumed_input_bytes = 5;
+        assert_eq!(
+            input_match("jia'y", &choice),
+            InputMatch::Predicted { added: 1 }
+        );
+        choice.consumed_input_bytes = 6;
+        assert_eq!(input_match("jia'yi", &choice), InputMatch::Typed);
+        assert_eq!(input_match("ji'ayi", &choice), InputMatch::Unverified);
         choice.consumed_input_bytes = 5;
         assert_eq!(input_match("jiayi", &choice), InputMatch::Typed);
         choice.consumed_input_bytes = 3;

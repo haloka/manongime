@@ -3169,3 +3169,44 @@ fn the_standalone_extension_adds_out_of_reach_characters_without_touching_the_or
     lexicon.set_standalone_extension(None);
     assert_eq!(recall(&lexicon, options), ordinary);
 }
+
+#[test]
+fn final_syllable_extension_counts_letters_rather_than_apostrophe_bytes() {
+    let bytes = encode(&[
+        SourceEntry {
+            term: "先改装".into(),
+            pinyin: "xian gai zhuang".into(),
+            weight: 50_000.0,
+        },
+        SourceEntry {
+            term: "先改".into(),
+            pinyin: "xian gai".into(),
+            weight: 8_000.0,
+        },
+        SourceEntry {
+            term: "猪".into(),
+            pinyin: "zhu".into(),
+            weight: 500.0,
+        },
+        SourceEntry {
+            term: "相爱".into(),
+            pinyin: "xiang ai".into(),
+            weight: 60_000.0,
+        },
+    ])
+    .unwrap();
+    let lexicon = Lexicon::from_bytes(bytes).unwrap();
+    let mut decoder = IncrementalDecoder::default();
+    let res = decoder
+        .resolve_with_policy(
+            &lexicon,
+            "xian'gaizhu",
+            8,
+            8,
+            TolerancePolicy::product_default(),
+        )
+        .unwrap()
+        .expect("completion resolution");
+    assert_eq!(res.consumed_input_bytes, "xian'gaizhu".len());
+    assert_eq!(res.candidates[0].term, "先改装");
+}

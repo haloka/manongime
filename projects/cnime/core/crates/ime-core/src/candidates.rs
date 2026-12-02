@@ -167,7 +167,7 @@ pub(crate) fn system_snapshot(
                 CandidateId(prefix.candidate.stable_id),
                 prefix.candidate.term,
                 Some(prefix.candidate.pinyin),
-                prefix.consumed_input_bytes,
+                ime_lexicon::raw_consumed_bytes_for_letters(raw, prefix.consumed_input_bytes),
                 CandidateSource::SystemLexicon,
                 prefix.candidate.weight,
                 None,

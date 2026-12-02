@@ -1612,6 +1612,15 @@ pub struct DecodeRequestPayload {
     pub expected_engine_generation_id: Option<[u8; 32]>,
 }
 
+pub fn is_valid_raw_pinyin(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_DECODE_PINYIN_BYTES
+        && !raw.starts_with('\'')
+        && !raw.contains("''")
+        && raw.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'\'')
+        && raw.bytes().any(|byte| byte.is_ascii_lowercase())
+}
+
 impl DecodeRequestPayload {
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
         self.validate()?;
@@ -1759,13 +1768,7 @@ impl DecodeRequestPayload {
         if !(1..=MAX_DECODE_CANDIDATES).contains(&usize::from(self.max_candidates)) {
             return Err(ProtocolError::InvalidDecodeRequest("candidate limit"));
         }
-        if self.raw_pinyin.is_empty()
-            || self.raw_pinyin.len() > MAX_DECODE_PINYIN_BYTES
-            || !self
-                .raw_pinyin
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase())
-        {
+        if !is_valid_raw_pinyin(&self.raw_pinyin) {
             return Err(ProtocolError::InvalidDecodeRequest("raw pinyin"));
         }
         if self.left_context.chars().count() > MAX_DECODE_CONTEXT_CHARS
@@ -2857,6 +2860,21 @@ mod tests {
             request.encode(),
             Err(ProtocolError::InvalidDecodeRequest("raw pinyin"))
         );
+
+        for bad in ["'xian", "xian''gai"] {
+            let mut invalid_sep = decode_request();
+            invalid_sep.raw_pinyin = bad.to_owned();
+            assert_eq!(
+                invalid_sep.encode(),
+                Err(ProtocolError::InvalidDecodeRequest("raw pinyin"))
+            );
+        }
+        for good in ["xian'", "xian'gaizhege", "xi'an"] {
+            let mut valid_sep = decode_request();
+            valid_sep.raw_pinyin = good.to_owned();
+            let wire = valid_sep.encode().expect("apostrophe separator encodes");
+            assert_eq!(DecodeRequestPayload::decode(&wire).unwrap(), valid_sep);
+        }
 
         let mut encoded = decode_request().encode().expect("valid request");
         encoded[12] = 0;

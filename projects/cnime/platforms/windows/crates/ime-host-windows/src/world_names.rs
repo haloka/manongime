@@ -305,17 +305,38 @@ pub(crate) fn apply(
             DecodeResolutionKind::Decoded | DecodeResolutionKind::Exact
         )
         || raw_pinyin.is_empty()
-        || !raw_pinyin.bytes().all(|b| b.is_ascii_lowercase())
         || product_limit == 0
     {
         return ApplyOutcome::None;
     }
 
-    let entries = index.lookup(raw_pinyin);
-    let Some(entry) = entries
-        .into_iter()
-        .find(|e| !primary.iter().any(|c| c.candidate.term == e.term))
-    else {
+    let compact_raw: std::borrow::Cow<'_, str> =
+        if raw_pinyin.bytes().all(|b| b.is_ascii_lowercase()) {
+            std::borrow::Cow::Borrowed(raw_pinyin)
+        } else if !raw_pinyin.starts_with('\'')
+            && raw_pinyin
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'\'')
+        {
+            std::borrow::Cow::Owned(
+                raw_pinyin
+                    .bytes()
+                    .filter(|b| b.is_ascii_lowercase())
+                    .map(char::from)
+                    .collect(),
+            )
+        } else {
+            return ApplyOutcome::None;
+        };
+    if compact_raw.is_empty() {
+        return ApplyOutcome::None;
+    }
+
+    let entries = index.lookup(&compact_raw);
+    let Some(entry) = entries.into_iter().find(|e| {
+        ime_lexicon::pinyin_matches_raw_input(e.pinyin, raw_pinyin)
+            && !primary.iter().any(|c| c.candidate.term == e.term)
+    }) else {
         return ApplyOutcome::None;
     };
 

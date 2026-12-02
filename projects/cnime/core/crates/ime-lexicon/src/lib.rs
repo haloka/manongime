@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use ime_pinyin::{PinyinTable, TolerantSegmentation, normalize_reading};
 
-pub use ime_pinyin::{CorrectionKind, PinyinCorrection, TolerancePolicy};
+pub use ime_pinyin::{
+    CorrectionKind, PinyinCorrection, TolerancePolicy, pinyin_is_raw_prefix,
+    pinyin_matches_raw_input, raw_consumed_bytes_for_letters,
+};
 
 pub use format_v5::{
     COMPACT_V5_FORMAT_VERSION, FORMAT_VERSION, MAX_ENTRIES, MAX_FILE_BYTES, MAX_KEY_BYTES,
@@ -1414,6 +1417,7 @@ impl IncrementalDecoder {
         top_k: usize,
         minimum_added_bytes: usize,
     ) -> io::Result<Option<CandidateResolution>> {
+        let typed_letters = input.bytes().filter(u8::is_ascii_alphabetic).count();
         let paths = lexicon
             .pinyin
             .extend_final_syllable(input, ime_pinyin::MAX_ACTIVE_COMPLETION_PATHS)
@@ -1421,13 +1425,13 @@ impl IncrementalDecoder {
             .into_iter()
             .filter(|path| {
                 let compact_bytes = path.iter().map(String::len).sum::<usize>();
-                let extension_bytes = compact_bytes.saturating_sub(input.len());
+                let extension_bytes = compact_bytes.saturating_sub(typed_letters);
                 extension_bytes >= minimum_added_bytes
                     && (minimum_added_bytes <= 1
                         || path
                             .iter()
                             .flat_map(|syllable| syllable.bytes())
-                            .nth(input.len())
+                            .nth(typed_letters)
                             .is_some_and(|byte| matches!(byte, b'a' | b'e' | b'i' | b'o' | b'u')))
             })
             .collect::<Vec<_>>();
@@ -1472,6 +1476,7 @@ impl IncrementalDecoder {
                 return Ok(None);
             }
         }
+        let typed_letters = input.bytes().filter(u8::is_ascii_alphabetic).count();
         let paths = lexicon
             .pinyin
             .extend_final_syllable(input, ime_pinyin::MAX_ACTIVE_COMPLETION_PATHS)
@@ -1483,7 +1488,7 @@ impl IncrementalDecoder {
                         .iter()
                         .map(String::len)
                         .sum::<usize>()
-                        .saturating_sub(input.len());
+                        .saturating_sub(typed_letters);
                     (1..=3).contains(&added)
                 }
             })
@@ -2956,12 +2961,22 @@ impl Lexicon {
 
     /// Returns bounded single-character choices for the first complete raw syllable.
     ///
-    /// Longer leading syllables are preferred when continuous pinyin is ambiguous (`jie` before
-    /// `ji`). These candidates intentionally consume only the selected raw syllable so the caller
-    /// can keep the remainder of the composition alive.
+    /// Longer leading syllables are preferred when continuous pinyin splits one syllable into two
+    /// (`jie` before `ji`). When equal-syllable-count competing segmentations exist (`xiang ai` vs
+    /// `xian gai`), their top characters are interleaved ahead of rare tail homophones so manual
+    /// progressive selection remains reachable on both paths.
     pub fn query_leading_single_characters(
         &self,
         input: &str,
+        top_k: usize,
+    ) -> io::Result<Vec<PrefixCandidate>> {
+        self.query_leading_single_characters_preferring(input, None, top_k)
+    }
+
+    pub fn query_leading_single_characters_preferring(
+        &self,
+        input: &str,
+        preferred_reading: Option<&str>,
         top_k: usize,
     ) -> io::Result<Vec<PrefixCandidate>> {
         validate_limit(top_k, MAX_TOP_K, "top-k")?;
@@ -2972,38 +2987,115 @@ impl Lexicon {
         else {
             return Ok(Vec::new());
         };
-        let mut readings = segmented
+        let min_path_len = segmented
             .paths
             .iter()
-            .filter_map(|path| path.first().cloned())
-            .collect::<Vec<_>>();
-        readings.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
-        readings.dedup();
-
-        let mut result = Vec::<PrefixCandidate>::new();
-        for reading in readings {
-            let Some(hit) = self.find_key_hit(&reading, MAX_TOP_K)? else {
+            .map(Vec::len)
+            .min()
+            .unwrap_or_default();
+        let mut minimal_readings = Vec::<String>::new();
+        let mut split_readings = Vec::<String>::new();
+        for path in &segmented.paths {
+            let Some(first) = path.first() else {
                 continue;
             };
-            for entry in self.hit_entries(&hit, MAX_TOP_K)? {
-                let candidate = self.hit_candidate(&entry, &reading).0;
-                if candidate.term.chars().count() != 1
-                    || result.iter().any(|current| {
-                        current.candidate.stable_id == candidate.stable_id
-                            || current.candidate.term == candidate.term
-                    })
-                {
-                    continue;
+            if path.len() == min_path_len {
+                if !minimal_readings.contains(first) {
+                    minimal_readings.push(first.clone());
                 }
-                result.push(PrefixCandidate {
-                    candidate,
-                    consumed_input_bytes: reading.len(),
-                });
-                if result.len() == top_k {
+            } else if !minimal_readings.contains(first) && !split_readings.contains(first) {
+                split_readings.push(first.clone());
+            }
+        }
+        minimal_readings.sort_by(|left, right| {
+            let left_pref = preferred_reading == Some(left.as_str());
+            let right_pref = preferred_reading == Some(right.as_str());
+            right_pref
+                .cmp(&left_pref)
+                .then_with(|| right.len().cmp(&left.len()))
+                .then_with(|| left.cmp(right))
+        });
+        split_readings.sort_by(|left, right| {
+            right.len().cmp(&left.len()).then_with(|| left.cmp(right))
+        });
+
+        let load_singles = |reading: &str| -> io::Result<Vec<PrefixCandidate>> {
+            let Some(hit) = self.find_key_hit(reading, MAX_TOP_K)? else {
+                return Ok(Vec::new());
+            };
+            let consumed_input_bytes = raw_consumed_bytes_for_letters(input, reading.len());
+            let mut list = Vec::<PrefixCandidate>::new();
+            for entry in self.hit_entries(&hit, MAX_TOP_K)? {
+                let candidate = self.hit_candidate(&entry, reading).0;
+                if candidate.term.chars().count() == 1 {
+                    list.push(PrefixCandidate {
+                        candidate,
+                        consumed_input_bytes,
+                    });
+                }
+            }
+            Ok(list)
+        };
+
+        let mut result = Vec::<PrefixCandidate>::new();
+        let push_unique = |item: PrefixCandidate, out: &mut Vec<PrefixCandidate>| -> bool {
+            if out.iter().any(|current| {
+                current.candidate.stable_id == item.candidate.stable_id
+                    || current.candidate.term == item.candidate.term
+            }) {
+                return false;
+            }
+            out.push(item);
+            out.len() == top_k
+        };
+
+        let mut minimal_lists = Vec::<Vec<PrefixCandidate>>::with_capacity(minimal_readings.len());
+        for reading in &minimal_readings {
+            minimal_lists.push(load_singles(reading)?);
+        }
+
+        if minimal_lists.len() <= 1 {
+            for list in minimal_lists {
+                for item in list {
+                    if push_unique(item, &mut result) {
+                        return Ok(result);
+                    }
+                }
+            }
+        } else {
+            let mut cursors = vec![0_usize; minimal_lists.len()];
+            // First expose the top 2 frequent characters of each competing minimal-syllable
+            // reading, then interleave remaining characters in small batches of 4.
+            let mut batch_size = 2_usize;
+            loop {
+                let mut progressed = false;
+                for (list, cursor) in minimal_lists.iter().zip(&mut cursors) {
+                    let end = (*cursor + batch_size).min(list.len());
+                    if *cursor < end {
+                        progressed = true;
+                        for item in &list[*cursor..end] {
+                            if push_unique(item.clone(), &mut result) {
+                                return Ok(result);
+                            }
+                        }
+                        *cursor = end;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+                batch_size = 4;
+            }
+        }
+
+        for reading in &split_readings {
+            for item in load_singles(reading)? {
+                if push_unique(item, &mut result) {
                     return Ok(result);
                 }
             }
         }
+
         Ok(result)
     }
 

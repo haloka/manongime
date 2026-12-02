@@ -396,6 +396,18 @@ impl TextService {
         from_test: bool,
     ) -> ime_types::KeyEvent {
         let mut event = self.decode_key_event(wparam, lparam);
+        if matches!(event.key, Key::Other)
+            && !event.modifiers.shift
+            && !event.modifiers.has_system_modifier()
+            && event.identity.virtual_key
+                == windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_7.0
+            && self
+                .state
+                .try_borrow()
+                .is_ok_and(|state| state.core.incoming_key_accepts_syllable_separator())
+        {
+            event.key = Key::Literal("'");
+        }
         if matches!(event.key, Key::Literal(_))
             && !event.modifiers.has_system_modifier()
             && let Some(half) = digit_separator(event.identity.virtual_key, event.modifiers.shift)
@@ -2656,7 +2668,12 @@ impl TextService {
             .map_or(0, |state| state.core.queued_key_count());
         // Once keys wait behind a pending pick (docs/134), later keys join the queue at once:
         // holding the application for each of them would only make the late host felt twice.
-        if queued_before == 0 && key_acts_on_candidates(event.key) {
+        let is_separator = event.key == Key::Literal("'")
+            && self
+                .state
+                .try_borrow()
+                .is_ok_and(|state| state.core.incoming_key_accepts_syllable_separator());
+        if queued_before == 0 && !is_separator && key_acts_on_candidates(event.key) {
             self.await_host_candidates(owner);
         }
         let outcome = self.state.borrow_mut().core.handle_key_down(event);
@@ -5066,5 +5083,45 @@ mod tests {
         assert!(service.is_fatal_inert());
         assert_eq!(service.state.borrow().core.state(), ImeState::Inert);
         Ok(())
+    }
+
+    #[test]
+    fn half_width_apostrophe_acts_as_separator_only_in_active_or_queued_pinyin() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_7;
+        let _counter_guard = crate::counter::test_counter_guard();
+        let service = TextService::new();
+        assert!(!service.input_settings.toggle_full_width_punctuation());
+        {
+            let mut state = service.state.borrow_mut();
+            state.core = ImeCore::new();
+            state.core.activate(ContextId(88));
+        }
+        // Half-width idle: `VK_OEM_7` passes through as `Key::Other`.
+        assert_eq!(decoded(&service, VK_OEM_7.0, 1), Key::Other);
+
+        // Open pinyin `xian`: `VK_OEM_7` becomes the syllable separator.
+        {
+            let mut state = service.state.borrow_mut();
+            for (ch, vk) in [('x', 0x58), ('i', 0x49), ('a', 0x41), ('n', 0x4e)] {
+                assert!(state.core.handle_key_down(key(Key::Letter(ch), vk)).is_consumed());
+            }
+        }
+        assert_eq!(decoded(&service, VK_OEM_7.0, 2), Key::Literal("'"));
+
+        // Queue `<Space>` while awaiting host: `VK_OEM_7` right after `<Space>` must NOT become
+        // `Key::Literal("'")` (which would replay as full-width `‘` in half-width mode).
+        {
+            let mut state = service.state.borrow_mut();
+            assert!(state.core.handle_key_down(key(Key::Space, 0x20)).is_consumed());
+            assert!(state.core.has_queued_keys());
+        }
+        assert_eq!(decoded(&service, VK_OEM_7.0, 3), Key::Other);
+
+        // Once lowercase pinyin letters follow in the queue, `VK_OEM_7` is a separator again.
+        {
+            let mut state = service.state.borrow_mut();
+            assert!(state.core.handle_key_down(key(Key::Letter('g'), 0x47)).is_consumed());
+        }
+        assert_eq!(decoded(&service, VK_OEM_7.0, 4), Key::Literal("'"));
     }
 }

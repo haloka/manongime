@@ -227,15 +227,7 @@ fn is_lone_pronoun(term: &str) -> bool {
 }
 
 fn candidate_matches_raw_pinyin(candidate: &Candidate, raw_pinyin: &str) -> bool {
-    let mut expected = raw_pinyin.bytes();
-    for syllable in candidate.pinyin.split_ascii_whitespace() {
-        for b in syllable.bytes() {
-            if expected.next() != Some(b) {
-                return false;
-            }
-        }
-    }
-    expected.next().is_none()
+    ime_lexicon::pinyin_matches_raw_input(&candidate.pinyin, raw_pinyin)
 }
 
 fn decode_result_to_candidate(result: DecodeResult, pinyin_joined: String) -> Candidate {
@@ -289,6 +281,59 @@ fn run_neural_tree(
         let n = candidates[r0].candidate.term.chars().count();
         if n > 0 && n <= MAX_NEURAL_CANDIDATE_CHARACTERS {
             chosen.push(r0);
+        }
+    }
+    // Ensure equal-length competing syllable segmentations (e.g. `xian gai` vs `xiang ai`)
+    // get both their lexical winner and stage-1 leader scored by the neural LM instead of
+    // falling to the batch floor behind a noisy homophone.
+    let r0_py = chosen
+        .first()
+        .map(|&idx| candidates[idx].candidate.pinyin.as_str())
+        .unwrap_or("");
+    let mut alt_readings = Vec::<&str>::new();
+    for &i in stage1_order {
+        let py = candidates[i].candidate.pinyin.as_str();
+        let cand_syls = py.split_ascii_whitespace().count();
+        if py != r0_py && cand_syls <= _syllables && !alt_readings.contains(&py) {
+            alt_readings.push(py);
+            if alt_readings.len() >= 2 {
+                break;
+            }
+        }
+    }
+    let effective_top_k = (top_k + alt_readings.len() * 2).min(MAX_NEURAL_CANDIDATES);
+    for alt_py in alt_readings {
+        if let Some(lex_best) = (0..candidates.len())
+            .filter(|&i| {
+                let n = candidates[i].candidate.term.chars().count();
+                candidates[i].candidate.pinyin == alt_py
+                    && n > 0
+                    && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
+            })
+            .max_by(|&a, &b| {
+                candidates[a]
+                    .lexical_score
+                    .total_cmp(&candidates[b].lexical_score)
+                    .then_with(|| {
+                        candidates[a]
+                            .stage1_score
+                            .total_cmp(&candidates[b].stage1_score)
+                    })
+            })
+            && chosen.len() < effective_top_k
+            && !chosen.contains(&lex_best)
+        {
+            chosen.push(lex_best);
+        }
+        if let Some(&s1_best) = stage1_order.iter().find(|&&i| {
+            let n = candidates[i].candidate.term.chars().count();
+            candidates[i].candidate.pinyin == alt_py
+                && n > 0
+                && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
+        }) && chosen.len() < effective_top_k
+            && !chosen.contains(&s1_best)
+        {
+            chosen.push(s1_best);
         }
     }
     for &i in stage1_order {
@@ -501,16 +546,33 @@ fn insert_pool_cand(
         return Ok(());
     };
     if let Some(&existing_idx) = best_idx_by_term.get(&cand.term) {
+        let keep_rank = pool[existing_idx].2.or(primary_rank);
+        let keep_source = if pool[existing_idx].1 == CandidateSource::Primary
+            || source == CandidateSource::Primary
+        {
+            CandidateSource::Primary
+        } else {
+            pool[existing_idx].1
+        };
         if lex_score > pool[existing_idx].3 {
-            let keep_rank = pool[existing_idx].2.or(primary_rank);
-            let keep_source = if pool[existing_idx].1 == CandidateSource::Primary
-                || source == CandidateSource::Primary
-            {
-                CandidateSource::Primary
-            } else {
-                source
-            };
-            pool[existing_idx] = (cand, keep_source, keep_rank, lex_score);
+            let mut merged = cand;
+            if merged.pinyin == pool[existing_idx].0.pinyin {
+                merged.lexical_coverage.covered_syllables = merged
+                    .lexical_coverage
+                    .covered_syllables
+                    .max(pool[existing_idx].0.lexical_coverage.covered_syllables);
+            }
+            pool[existing_idx] = (merged, keep_source, keep_rank, lex_score);
+        } else {
+            if cand.pinyin == pool[existing_idx].0.pinyin {
+                pool[existing_idx].0.lexical_coverage.covered_syllables = pool[existing_idx]
+                    .0
+                    .lexical_coverage
+                    .covered_syllables
+                    .max(cand.lexical_coverage.covered_syllables);
+            }
+            pool[existing_idx].1 = keep_source;
+            pool[existing_idx].2 = keep_rank;
         }
     } else {
         let idx = pool.len();
@@ -527,10 +589,12 @@ fn stage1_collect_and_score(
     han_ctx: bool,
     syllables: usize,
 ) -> io::Result<(Vec<RankedCandidate>, HashMap<String, bool>)> {
-    let min_syls = req
+    let seg_paths = req
         .lexicon
         .segment(req.raw_pinyin, ime_lexicon::MAX_SEGMENTATION_PATHS)
-        .ok()
+        .ok();
+    let min_syls = seg_paths
+        .as_ref()
         .and_then(|paths| paths.iter().map(Vec::len).min())
         .unwrap_or(syllables);
 
@@ -598,36 +662,53 @@ fn stage1_collect_and_score(
             && (han_ctx || !whole_trusted.values().any(|&t| t))))
         && (3..=24).contains(&syllables);
     if run_guided {
-        let syl_vec: Vec<String> = complete_rows[0]
+        let primary_syls: Vec<String> = complete_rows[0]
             .1
             .pinyin
             .split_ascii_whitespace()
             .map(str::to_owned)
             .collect();
-        if let Ok(guided) = req.lexicon.decode_language_guided(
-            &syl_vec,
-            combined_ctx,
-            req.hybrid_lm,
-            LanguageGuidedOptions {
-                beam_width: if syllables >= 10 { 12 } else { 16 },
-                edge_limit: 12,
-                language_weight: req.weights.guided_language_weight,
-                top_k: 8,
-            },
-        ) {
-            for res in guided {
-                let py = res.pinyin.clone();
-                let cand = decode_result_to_candidate(res, py);
-                insert_pool_cand(
-                    req.lexicon,
-                    req.raw_pinyin,
-                    min_syls,
-                    &mut pool,
-                    &mut best_idx_by_term,
-                    cand,
-                    CandidateSource::Guided,
-                    None,
-                )?;
+        let mut guided_paths = vec![primary_syls];
+        if let Some(paths) = seg_paths.as_ref() {
+            for path in paths {
+                if guided_paths.len() >= 3 {
+                    break;
+                }
+                if path.len() == min_syls
+                    && (3..=24).contains(&path.len())
+                    && !guided_paths.contains(path)
+                {
+                    guided_paths.push(path.clone());
+                }
+            }
+        }
+        for syl_vec in &guided_paths {
+            let path_syls = syl_vec.len();
+            if let Ok(guided) = req.lexicon.decode_language_guided(
+                syl_vec,
+                combined_ctx,
+                req.hybrid_lm,
+                LanguageGuidedOptions {
+                    beam_width: if path_syls >= 10 { 12 } else { 16 },
+                    edge_limit: 12,
+                    language_weight: req.weights.guided_language_weight,
+                    top_k: 8,
+                },
+            ) {
+                for res in guided {
+                    let py = res.pinyin.clone();
+                    let cand = decode_result_to_candidate(res, py);
+                    insert_pool_cand(
+                        req.lexicon,
+                        req.raw_pinyin,
+                        min_syls,
+                        &mut pool,
+                        &mut best_idx_by_term,
+                        cand,
+                        CandidateSource::Guided,
+                        None,
+                    )?;
+                }
             }
         }
     }
@@ -1111,6 +1192,30 @@ fn stage3_format_window(
             .then_with(|| a.cmp(&b))
     });
 
+    let alt_seg_window = (3.0 * syllables as f32).clamp(11.0, 16.0);
+    let mut has_alt_reading = out
+        .iter()
+        .any(|(c, _)| c.pinyin != top.candidate.pinyin);
+    let best_alt_reading_idx = (!has_alt_reading && req.weights.max_composed_alternatives > 0)
+        .then(|| {
+            order.iter().copied().find(|&idx| {
+                if idx == top_idx || idx == rank0_idx {
+                    return false;
+                }
+                let rc = &candidates[idx];
+                let cand_syls = rc.candidate.pinyin.split_ascii_whitespace().count();
+                !rc.unknown_chars
+                    && rc.candidate.pinyin != top.candidate.pinyin
+                    && cand_syls <= syllables
+                    && rc.covered_syllables * 4 >= syllables * 3
+                    && !whole_entry(&rc.candidate)
+                    && (rc.source == CandidateSource::Primary
+                        || !ends_stranded(&rc.candidate.terms))
+                    && (rc.is_personal || (top_score - rc.final_score) <= alt_seg_window)
+            })
+        })
+        .flatten();
+
     for idx in order {
         if out.len() >= max_complete_total {
             break;
@@ -1127,28 +1232,47 @@ fn stage3_format_window(
         }
         let gap = top_score - rc.final_score;
         let is_whole = whole_entry(&rc.candidate);
+        let is_reserved_alt = !has_alt_reading && best_alt_reading_idx == Some(idx);
         if is_whole {
             if !rc.is_personal && gap > req.weights.word_window {
                 continue;
             }
         } else {
-            if composed_alts >= req.weights.max_composed_alternatives {
+            let cap = if !has_alt_reading
+                && best_alt_reading_idx.is_some_and(|alt| alt != idx)
+                && req.weights.max_composed_alternatives >= 2
+            {
+                req.weights.max_composed_alternatives - 1
+            } else {
+                req.weights.max_composed_alternatives
+            };
+            if composed_alts >= cap {
                 continue;
             }
-            if !rc.is_personal && gap > comp_window {
+            let allowed_gap = if is_reserved_alt {
+                alt_seg_window
+            } else {
+                comp_window
+            };
+            if !rc.is_personal && gap > allowed_gap {
                 continue;
             }
         }
-        if push_complete(rc, &mut out, &mut seen_terms, &mut seen_ids) && !is_whole {
-            composed_alts += 1;
+        if push_complete(rc, &mut out, &mut seen_terms, &mut seen_ids) {
+            if rc.candidate.pinyin != top.candidate.pinyin {
+                has_alt_reading = true;
+            }
+            if !is_whole {
+                composed_alts += 1;
+            }
         }
     }
 
-    // Preserve/refresh partial word prefixes matching the top winner + baseline partials
-    if top_idx != rank0_idx && req.baseline.kind == CandidateResolutionKind::Decoded && syllables > 2
-    {
+    // Preserve/refresh partial word prefixes matching the top winner + competing segmentation + baseline partials
+    if req.baseline.kind == CandidateResolutionKind::Decoded && syllables > 2 {
         let max_prefix_syls = (syllables - 1).min(ime_lexicon::MAX_PREFIX_WORD_SYLLABLES);
-        if max_prefix_syls >= 2
+        if top_idx != rank0_idx
+            && max_prefix_syls >= 2
             && let Ok(prefixes) = req.lexicon.query_decoded_prefix_terms(
                 &top.candidate.term,
                 &top.candidate.pinyin,
@@ -1163,8 +1287,100 @@ fn stage3_format_window(
                 if seen_terms.insert(p.candidate.term.clone())
                     && seen_ids.insert(p.candidate.stable_id)
                 {
-                    out.push((p.candidate, p.consumed_input_bytes));
+                    out.push((
+                        p.candidate,
+                        ime_lexicon::raw_consumed_bytes_for_letters(
+                            req.raw_pinyin,
+                            p.consumed_input_bytes,
+                        ),
+                    ));
                 }
+            }
+        }
+    }
+
+    for (cand, consumed) in req.baseline_rows {
+        if out.len() >= req.limit {
+            break;
+        }
+        if *consumed < full
+            && cand.term.chars().count() >= 2
+            && seen_terms.insert(cand.term.clone())
+            && seen_ids.insert(cand.stable_id)
+        {
+            out.push((cand.clone(), *consumed));
+        }
+    }
+
+    if req.baseline.kind == CandidateResolutionKind::Decoded && syllables > 2 {
+        let max_prefix_syls = (syllables - 1).min(ime_lexicon::MAX_PREFIX_WORD_SYLLABLES);
+        let top_first_syl = top.candidate.pinyin.split_ascii_whitespace().next();
+        if max_prefix_syls >= 2
+            && let Some(alt_rc) = candidates
+                .iter()
+                .filter(|rc| {
+                    !rc.unknown_chars
+                        && rc.candidate.pinyin.split_ascii_whitespace().count() <= syllables
+                        && rc.candidate.pinyin.split_ascii_whitespace().next() != top_first_syl
+                        && (rc.is_personal || top_score - rc.final_score <= alt_seg_window)
+                })
+                .max_by(|a, b| a.final_score.total_cmp(&b.final_score))
+            && let Ok(prefixes) = req.lexicon.query_decoded_prefix_terms(
+                &alt_rc.candidate.term,
+                &alt_rc.candidate.pinyin,
+                max_prefix_syls,
+                4,
+            )
+        {
+            for p in prefixes {
+                if out.len() >= req.limit {
+                    break;
+                }
+                if alt_rc.candidate.term.starts_with(&p.candidate.term)
+                    && seen_terms.insert(p.candidate.term.clone())
+                    && seen_ids.insert(p.candidate.stable_id)
+                {
+                    out.push((
+                        p.candidate,
+                        ime_lexicon::raw_consumed_bytes_for_letters(
+                            req.raw_pinyin,
+                            p.consumed_input_bytes,
+                        ),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    let top_first_syl = top.candidate.pinyin.split_ascii_whitespace().next();
+    let top_leading_char = top.candidate.term.chars().next();
+    let single_query_limit = req.limit.clamp(16, ime_lexicon::MAX_TOP_K);
+    if out.len() < req.limit
+        && let Ok(singles) = req.lexicon.query_leading_single_characters_preferring(
+            req.raw_pinyin,
+            top_first_syl,
+            single_query_limit,
+        )
+    {
+        if let (Some(first_char), Some(first_syl)) = (top_leading_char, top_first_syl)
+            && let Some(lead) = singles.iter().find(|s| {
+                s.candidate.pinyin == first_syl
+                    && s.candidate.term.chars().eq(std::iter::once(first_char))
+            })
+            && seen_terms.insert(lead.candidate.term.clone())
+            && seen_ids.insert(lead.candidate.stable_id)
+        {
+            out.push((lead.candidate.clone(), lead.consumed_input_bytes));
+        }
+        for s in singles {
+            if out.len() >= req.limit {
+                break;
+            }
+            if seen_terms.insert(s.candidate.term.clone())
+                && seen_ids.insert(s.candidate.stable_id)
+            {
+                out.push((s.candidate, s.consumed_input_bytes));
             }
         }
     }
@@ -1178,23 +1394,6 @@ fn stage3_format_window(
             && seen_ids.insert(cand.stable_id)
         {
             out.push((cand.clone(), *consumed));
-        }
-    }
-
-    if out.len() < req.limit
-        && let Ok(singles) = req
-            .lexicon
-            .query_leading_single_characters(req.raw_pinyin, req.limit)
-    {
-        for s in singles {
-            if out.len() >= req.limit {
-                break;
-            }
-            if seen_terms.insert(s.candidate.term.clone())
-                && seen_ids.insert(s.candidate.stable_id)
-            {
-                out.push((s.candidate, s.consumed_input_bytes));
-            }
         }
     }
 
@@ -1374,5 +1573,131 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(out[0].0.term, "即使");
+    }
+
+    #[test]
+    fn competing_equal_syllable_segmentation_exposes_whole_prefix_and_interleaved_singles() {
+        let entries = vec![
+            SourceEntry { term: "相".into(), pinyin: "xiang".into(), weight: 9000.0 },
+            SourceEntry { term: "想".into(), pinyin: "xiang".into(), weight: 8000.0 },
+            SourceEntry { term: "向".into(), pinyin: "xiang".into(), weight: 7000.0 },
+            SourceEntry { term: "像".into(), pinyin: "xiang".into(), weight: 6000.0 },
+            SourceEntry { term: "象".into(), pinyin: "xiang".into(), weight: 5000.0 },
+            SourceEntry { term: "爱".into(), pinyin: "ai".into(), weight: 8000.0 },
+            SourceEntry { term: "相爱".into(), pinyin: "xiang ai".into(), weight: 60_000.0 },
+            SourceEntry { term: "先".into(), pinyin: "xian".into(), weight: 9500.0 },
+            SourceEntry { term: "现".into(), pinyin: "xian".into(), weight: 8500.0 },
+            SourceEntry { term: "改".into(), pinyin: "gai".into(), weight: 7000.0 },
+            SourceEntry { term: "先改".into(), pinyin: "xian gai".into(), weight: 3000.0 },
+            SourceEntry { term: "改这个".into(), pinyin: "gai zhe ge".into(), weight: 5000.0 },
+            SourceEntry { term: "这".into(), pinyin: "zhe".into(), weight: 9000.0 },
+            SourceEntry { term: "个".into(), pinyin: "ge".into(), weight: 9000.0 },
+            SourceEntry { term: "这个".into(), pinyin: "zhe ge".into(), weight: 80_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("相爱".into(), 0.02, 0.5),
+                ("先".into(), 0.03, 0.5),
+                ("先改".into(), 0.01, 0.5),
+                ("这个".into(), 0.04, 0.5),
+            ],
+            chars: vec![
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('相', 0.02, 0.5),
+                ('爱', 0.02, 0.5),
+                ('先', 0.03, 0.5),
+                ('改', 0.02, 0.5),
+                ('这', 0.04, 0.5),
+                ('个', 0.04, 0.5),
+                ('想', 0.02, 0.5),
+                ('向', 0.01, 0.5),
+                ('像', 0.01, 0.5),
+                ('象', 0.01, 0.5),
+                ('现', 0.02, 0.5),
+            ],
+            word_bigrams: vec![(4, 5, 0.50, 0.4)],
+            word_trigrams: vec![],
+            char_bigrams: vec![(4, 5, 0.45, 0.4), (5, 6, 0.40, 0.4), (6, 7, 0.85, 0.3)],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let mut decoder = IncrementalDecoder::default();
+        let baseline = decoder
+            .resolve_with_policy(&lexicon, "xiangaizhege", 16, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let mut baseline_rows: Vec<(Candidate, usize)> = vec![(
+            baseline.candidates[0].clone(),
+            baseline.consumed_input_bytes,
+        )];
+        for p in lexicon
+            .query_decoded_prefix_terms("相爱这个", "xiang ai zhe ge", 3, 4)
+            .unwrap()
+        {
+            baseline_rows.push((p.candidate, p.consumed_input_bytes));
+        }
+        let personal = HashSet::new();
+        let mut req = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "xiangaizhege",
+            &baseline,
+            &baseline_rows,
+        );
+        req.recall_candidates = &baseline.candidates;
+        req.limit = 10;
+        let out = rank_and_format(req).unwrap();
+        assert!(
+            out.iter().take(5).any(|(c, b)| c.term == "先改这个" && *b == 12),
+            "competing minimal segmentation whole phrase must appear on page 1: {out:?}"
+        );
+        assert!(
+            out.iter().any(|(c, b)| c.term == "先改" && *b == 7),
+            "competing minimal segmentation prefix word must be exposed: {out:?}"
+        );
+        let xian_pos = out.iter().position(|(c, _)| c.term == "先").unwrap();
+        let xiang_tail_pos = out.iter().position(|(c, _)| c.term == "象");
+        assert!(
+            xiang_tail_pos.is_none_or(|tail| xian_pos < tail),
+            "先 must interleave ahead of tail xiang homophones: {out:?}"
+        );
+
+        // When the `xian` reading itself wins rank-1, `xian` leading singles must come ahead of
+        // `xiang` singles even if `baseline_rows` still carried `xiang` partials first.
+        let mut baseline_with_xiang_singles = baseline_rows.clone();
+        for s in lexicon.query_leading_single_characters("xiangaizhege", 6).unwrap() {
+            baseline_with_xiang_singles.push((s.candidate, s.consumed_input_bytes));
+        }
+        let xian_id = baseline
+            .candidates
+            .iter()
+            .chain(std::slice::from_ref(&out.iter().find(|(c, _)| c.term == "先改这个").unwrap().0))
+            .find(|c| c.term == "先改这个")
+            .unwrap()
+            .stable_id;
+        let personal_xian = HashSet::from([xian_id]);
+        let mut req_xian = base_request(
+            &lexicon,
+            &lm,
+            &personal_xian,
+            "xiangaizhege",
+            &baseline,
+            &baseline_with_xiang_singles,
+        );
+        req_xian.recall_candidates = &baseline.candidates;
+        req_xian.limit = 10;
+        let out_xian = rank_and_format(req_xian).unwrap();
+        assert_eq!(out_xian[0].0.term, "先改这个");
+        let first_single = out_xian
+            .iter()
+            .find(|(c, _)| c.term.chars().count() == 1)
+            .map(|(c, _)| c.term.as_str());
+        assert_eq!(first_single, Some("先"), "winning xian reading must lead singles: {out_xian:?}");
     }
 }

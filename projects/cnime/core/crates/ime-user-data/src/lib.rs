@@ -501,18 +501,21 @@ impl UserData {
         candidate_text: &str,
         private: bool,
     ) -> f32 {
+        let Some(compact_pinyin) = compact_contextual_pinyin(raw_pinyin) else {
+            return 0.0;
+        };
         if private
             || !self.learning_enabled
-            || !valid_contextual_input(context, raw_pinyin, candidate_text)
+            || !valid_contextual_input(context, &compact_pinyin, candidate_text)
         {
             return 0.0;
         }
-        contextual_feature_keys_v1(context, raw_pinyin, candidate_text)
+        contextual_feature_keys_v1(context, &compact_pinyin, candidate_text)
             .into_iter()
             .chain(contextual_feature_keys_v2(
                 context,
                 semantic_tokens,
-                raw_pinyin,
+                &compact_pinyin,
                 candidate_text,
             ))
             .into_iter()
@@ -559,18 +562,23 @@ impl UserData {
         if !self.learning_enabled {
             return LearningOutcome::SuppressedDisabled;
         }
+        let Some(compact_pinyin) = compact_contextual_pinyin(raw_pinyin) else {
+            return LearningOutcome::UnknownEntry;
+        };
         if context.is_empty()
             || selected_text == rejected_top_text
-            || !valid_contextual_input(context, raw_pinyin, selected_text)
-            || !valid_contextual_input(context, raw_pinyin, rejected_top_text)
+            || !valid_contextual_input(context, &compact_pinyin, selected_text)
+            || !valid_contextual_input(context, &compact_pinyin, rejected_top_text)
         {
             return LearningOutcome::UnknownEntry;
         }
-        for key in contextual_feature_keys_v2(context, semantic_tokens, raw_pinyin, selected_text) {
+        for key in
+            contextual_feature_keys_v2(context, semantic_tokens, &compact_pinyin, selected_text)
+        {
             self.update_contextual_key(key, current_bucket, CONTEXTUAL_LEARNING_RATE);
         }
         for key in
-            contextual_feature_keys_v2(context, semantic_tokens, raw_pinyin, rejected_top_text)
+            contextual_feature_keys_v2(context, semantic_tokens, &compact_pinyin, rejected_top_text)
         {
             self.update_contextual_key(key, current_bucket, -CONTEXTUAL_LEARNING_RATE);
         }
@@ -1378,6 +1386,32 @@ fn choice_key(stable_id: u64, with_context: bool) -> u64 {
     fnv1a(&bytes)
 }
 
+fn compact_contextual_pinyin(raw_pinyin: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if raw_pinyin.is_empty() || raw_pinyin.len() > MAX_PINYIN_BYTES {
+        return None;
+    }
+    if raw_pinyin.bytes().all(|byte| byte.is_ascii_lowercase()) {
+        return Some(std::borrow::Cow::Borrowed(raw_pinyin));
+    }
+    let bytes = raw_pinyin.as_bytes();
+    if matches!(bytes.first(), Some(b'\'' | b'-')) {
+        return None;
+    }
+    let mut letters = String::with_capacity(raw_pinyin.len());
+    let mut prev_sep = false;
+    for &byte in bytes {
+        if byte.is_ascii_lowercase() {
+            letters.push(byte as char);
+            prev_sep = false;
+        } else if matches!(byte, b'\'' | b'-') && !prev_sep {
+            prev_sep = true;
+        } else {
+            return None;
+        }
+    }
+    (!letters.is_empty()).then_some(std::borrow::Cow::Owned(letters))
+}
+
 fn valid_contextual_input(context: &str, raw_pinyin: &str, candidate_text: &str) -> bool {
     context.chars().count() <= MAX_CONTEXT_CHARS
         && !raw_pinyin.is_empty()
@@ -1971,5 +2005,40 @@ mod tests {
             LearningOutcome::SuppressedDisabled
         );
         assert_eq!(data.term_count(), 0);
+    }
+
+    #[test]
+    fn contextual_learning_normalizes_syllable_separators_across_raw_pinyin() {
+        let mut data = UserData::default();
+        assert_eq!(
+            data.record_contextual_correction_with_tokens(
+                10,
+                "我想",
+                &[],
+                "xian'gaizhege",
+                "线改这个",
+                "先改这个",
+                false,
+            ),
+            LearningOutcome::Updated
+        );
+        let boost_unseparated = data.contextual_candidate_boost_with_tokens(
+            10,
+            "我想",
+            &[],
+            "xiangaizhege",
+            "线改这个",
+            false,
+        );
+        let boost_separated = data.contextual_candidate_boost_with_tokens(
+            10,
+            "我想",
+            &[],
+            "xian'gaizhege",
+            "线改这个",
+            false,
+        );
+        assert!(boost_unseparated > 0.0);
+        assert!((boost_unseparated - boost_separated).abs() < 1e-6);
     }
 }

@@ -417,6 +417,40 @@ impl ImeCore {
         &self.raw
     }
 
+    /// Whether an unshifted `'` inside an open composition separates pinyin syllables (`xi'an`,
+    /// `xian'gaizhege`) rather than committing a Chinese quote mark.
+    #[must_use]
+    pub fn accepts_syllable_separator(&self) -> bool {
+        matches!(
+            self.state,
+            ImeState::Composing | ImeState::Candidates | ImeState::Selecting
+        ) && !self.raw.is_empty()
+            && self.trailing_ascii.is_empty()
+    }
+
+    /// Whether an incoming key right now (accounting for any queued keys waiting behind a host
+    /// request) will land in a lowercase pinyin span where `'` acts as a syllable separator.
+    #[must_use]
+    pub fn incoming_key_accepts_syllable_separator(&self) -> bool {
+        if self.queued_keys.is_empty() {
+            return self.accepts_syllable_separator();
+        }
+        if !matches!(
+            self.state,
+            ImeState::Composing | ImeState::Candidates | ImeState::Selecting
+        ) {
+            return false;
+        }
+        for key in self.queued_keys.iter().rev() {
+            match *key {
+                Key::Literal("'") => continue,
+                Key::Letter(letter) => return letter.is_ascii_lowercase(),
+                _ => return false,
+            }
+        }
+        self.accepts_syllable_separator()
+    }
+
     #[must_use]
     pub fn converted_prefix(&self) -> &str {
         &self.converted
@@ -836,6 +870,7 @@ impl ImeCore {
     /// Space, punctuation and a digit that names a slot pick from the host's candidates.
     fn key_picks_candidate(&self, key: Key) -> bool {
         match key {
+            Key::Literal("'") if self.accepts_syllable_separator() => false,
             Key::Space | Key::Literal(_) => true,
             Key::Digit(digit) => self.digit_selects_candidate(digit),
             _ => false,
@@ -861,18 +896,41 @@ impl ImeCore {
         self.queued_keys.len()
     }
 
+    fn initial_queued_pinyin_tail(&self) -> QueuedPinyinTail {
+        if !self.raw.is_empty() && self.trailing_ascii.is_empty() {
+            if self.raw.ends_with('\'') {
+                QueuedPinyinTail::Separator
+            } else {
+                QueuedPinyinTail::Letter
+            }
+        } else {
+            QueuedPinyinTail::None
+        }
+    }
+
     /// The queued keys as they are shown after the pinyin: letters and digits as typed, Space as
     /// a space, punctuation as it will be committed.
     #[must_use]
     pub fn queued_display(&self) -> String {
         let (mut double_open, mut single_open) = (self.double_quote_open, self.single_quote_open);
-        queued_text(&self.queued_keys, &mut double_open, &mut single_open)
+        queued_text(
+            self.initial_queued_pinyin_tail(),
+            &self.queued_keys,
+            &mut double_open,
+            &mut single_open,
+        )
     }
 
     /// Takes the queued keys as typed text, advancing the quote pairing as committing them does.
     fn drain_queued_text(&mut self) -> String {
+        let tail = self.initial_queued_pinyin_tail();
         let keys = std::mem::take(&mut self.queued_keys);
-        queued_text(&keys, &mut self.double_quote_open, &mut self.single_quote_open)
+        queued_text(
+            tail,
+            &keys,
+            &mut self.double_quote_open,
+            &mut self.single_quote_open,
+        )
     }
 
     /// Replays the queued keys, oldest first, exactly as if the host had answered at once
@@ -909,6 +967,16 @@ impl ImeCore {
                 self.raw.push(letter);
                 self.bump_generation();
                 self.rebuild_candidates();
+                continue;
+            }
+            if key == Key::Literal("'") && !self.raw.is_empty() && self.trailing_ascii.is_empty() {
+                if !self.raw.ends_with('\'') && self.raw.len() < MAX_RAW_KEYS {
+                    letters.get_or_insert(false);
+                    self.original_composition.push('\'');
+                    self.raw.push('\'');
+                    self.bump_generation();
+                    self.rebuild_candidates();
+                }
                 continue;
             }
             self.flush_replayed_letters(&mut letters, &mut actions);
@@ -1074,6 +1142,20 @@ impl ImeCore {
                 ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
                 Key::Digit(digit),
             ) if !self.digit_selects_candidate(digit) => self.append_typed_digit(digit),
+            (
+                ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
+                Key::Literal("'"),
+            ) if self.accepts_syllable_separator() => {
+                if self.raw.ends_with('\'') || self.raw.len() >= MAX_RAW_KEYS {
+                    return KeyOutcome::Consumed { action: None };
+                }
+                self.original_composition.push('\'');
+                self.raw.push('\'');
+                self.bump_generation();
+                self.rebuild_candidates();
+                let preedit = self.preedit_text();
+                self.action(DocumentActionKind::Update { preedit })
+            }
             (
                 ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
                 Key::Space | Key::Literal(_) | Key::Digit(_),
@@ -1679,13 +1761,9 @@ impl ImeCore {
                     && entry.annotation().is_none()
                     && entry.consumed_input_bytes() > 0
                     && entry.consumed_input_bytes() <= self.raw.len()
-                    && entry.reading().is_some_and(|reading| {
-                        let compact = reading
-                            .bytes()
-                            .filter(|byte| !byte.is_ascii_whitespace())
-                            .collect::<Vec<_>>();
-                        self.raw.as_bytes().starts_with(&compact)
-                    })
+                    && entry
+                        .reading()
+                        .is_some_and(|reading| ime_lexicon::pinyin_is_raw_prefix(reading, &self.raw))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -1787,26 +1865,60 @@ pub fn probe_conversion(raw: &str) -> Option<&'static str> {
 }
 
 /// Queued keys as text (docs/134). Quotes alternate as they would when committed.
-fn queued_text(keys: &VecDeque<Key>, double_open: &mut bool, single_open: &mut bool) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueuedPinyinTail {
+    None,
+    Letter,
+    Separator,
+}
+
+fn queued_text(
+    mut tail: QueuedPinyinTail,
+    keys: &VecDeque<Key>,
+    double_open: &mut bool,
+    single_open: &mut bool,
+) -> String {
     let mut text = String::new();
     for key in keys {
         match *key {
-            Key::Letter(letter) => text.push(letter),
-            Key::Space => text.push(' '),
+            Key::Letter(letter) => {
+                text.push(letter);
+                tail = if letter.is_ascii_lowercase() {
+                    QueuedPinyinTail::Letter
+                } else {
+                    QueuedPinyinTail::None
+                };
+            }
+            Key::Space => {
+                text.push(' ');
+                tail = QueuedPinyinTail::None;
+            }
             Key::Digit(digit) | Key::KeypadDigit(digit) => {
                 if let Some(character) = char::from_digit(u32::from(digit), 10) {
                     text.push(character);
                 }
+                tail = QueuedPinyinTail::None;
             }
             Key::Literal("\"") => {
                 text.push(if *double_open { '“' } else { '”' });
                 *double_open = !*double_open;
+                tail = QueuedPinyinTail::None;
             }
-            Key::Literal("'") => {
-                text.push(if *single_open { '‘' } else { '’' });
-                *single_open = !*single_open;
+            Key::Literal("'") => match tail {
+                QueuedPinyinTail::Letter => {
+                    text.push('\'');
+                    tail = QueuedPinyinTail::Separator;
+                }
+                QueuedPinyinTail::Separator => {}
+                QueuedPinyinTail::None => {
+                    text.push(if *single_open { '‘' } else { '’' });
+                    *single_open = !*single_open;
+                }
+            },
+            Key::Literal(literal) => {
+                text.push_str(literal);
+                tail = QueuedPinyinTail::None;
             }
-            Key::Literal(literal) => text.push_str(literal),
             _ => {}
         }
     }
@@ -2408,10 +2520,11 @@ mod tests {
         assert_eq!(quote(&mut core, "\""), "“");
         assert_eq!(quote(&mut core, "\""), "”");
 
-        // A quote that closed the composition is taken back the same way.
+        // A quote that closed the composition after trailing ASCII is taken back the same way.
         type_raw(&mut core, "nihao");
+        assert!(core.handle_key_down(key(Key::Digit(8), 0x38)).is_consumed());
         let commit = core.handle_key_down(key(Key::Literal("'"), 0xde));
-        assert_eq!(committed(commit).as_deref(), Some("你好‘"));
+        assert_eq!(committed(commit).as_deref(), Some("你好8‘"));
         core.key_passed_through(Key::Backspace);
         assert_eq!(quote(&mut core, "'"), "‘");
         assert_eq!(quote(&mut core, "'"), "’");
@@ -4492,5 +4605,121 @@ mod tests {
         let enter = core.handle_key_down(key(Key::Enter, 0x0d));
         assert_eq!(committed(enter).as_deref(), Some("hao"));
         assert!(!core.awaiting_host_candidates());
+    }
+
+    #[test]
+    fn apostrophe_separates_syllables_in_composition_while_idle_keeps_chinese_quotes() {
+        let mut core = ImeCore::new();
+        let lexicon = Arc::new(
+            ime_lexicon::Lexicon::from_bytes(
+                ime_lexicon::encode(&[
+                    ime_lexicon::SourceEntry {
+                        term: "相爱".into(),
+                        pinyin: "xiang ai".into(),
+                        weight: 60_000.0,
+                    },
+                    ime_lexicon::SourceEntry {
+                        term: "先改".into(),
+                        pinyin: "xian gai".into(),
+                        weight: 3000.0,
+                    },
+                    ime_lexicon::SourceEntry {
+                        term: "先".into(),
+                        pinyin: "xian".into(),
+                        weight: 9000.0,
+                    },
+                    ime_lexicon::SourceEntry {
+                        term: "改".into(),
+                        pinyin: "gai".into(),
+                        weight: 7000.0,
+                    },
+                    ime_lexicon::SourceEntry {
+                        term: "这个".into(),
+                        pinyin: "zhe ge".into(),
+                        weight: 80_000.0,
+                    },
+                ])
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        assert!(core.set_system_lexicon(lexicon));
+        core.activate(ContextId(950));
+
+        // Idle `'` still inserts paired Chinese single quotes.
+        assert_eq!(quote(&mut core, "'"), "‘");
+        assert_eq!(quote(&mut core, "'"), "’");
+
+        // Inside pinyin composition, `'` separates `xian` from `gaizhege` instead of committing `‘`.
+        type_raw(&mut core, "xian");
+        let sep = action(core.handle_key_down(key(Key::Literal("'"), 0xde)));
+        assert_eq!(sep.kind, DocumentActionKind::Update { preedit: "xian'".into() });
+        type_raw(&mut core, "gaizhege");
+        assert_eq!(core.raw(), "xian'gaizhege");
+        let snap = core.candidate_snapshot().expect("candidates for xian'gaizhege");
+        assert_eq!(snap.entries()[0].text(), "先改这个");
+        assert_eq!(snap.entries()[0].consumed_input_bytes(), 13);
+
+        // Selecting partial `先` (slot 3: whole=先改这个, prefix=先改, single=先) drains `xian'` (5 bytes).
+        let pick_single = action(core.handle_key_down(key(Key::Digit(3), 0x33)));
+        assert_eq!(
+            pick_single.kind,
+            DocumentActionKind::Update {
+                preedit: "先gaizhege".into()
+            }
+        );
+        assert_eq!(core.raw(), "gaizhege");
+        let finish = core.handle_key_down(key(Key::Space, 0x20));
+        assert_eq!(committed(finish).as_deref(), Some("先改这个"));
+    }
+
+    #[test]
+    fn queued_apostrophes_separate_pinyin_deduplicate_and_preserve_quote_pairing() {
+        let mut core = ImeCore::new();
+        core.activate(ContextId(951));
+        type_raw(&mut core, "nihao");
+        assert!(core.awaiting_host_candidates());
+        assert!(core.incoming_key_accepts_syllable_separator());
+
+        // Queue `<Space>`, then `xian''gai`: duplicate `'` stays a single separator, not `‘`.
+        let _ = core.handle_key_down(key(Key::Space, 0x20));
+        assert!(
+            !core.incoming_key_accepts_syllable_separator(),
+            "immediately after queued Space, incoming `'` is punctuation rather than a separator"
+        );
+        for (ch, vk) in [('x', 0x58), ('i', 0x49), ('a', 0x41), ('n', 0x4e)] {
+            let _ = core.handle_key_down(key(Key::Letter(ch), vk));
+        }
+        assert!(core.incoming_key_accepts_syllable_separator());
+        let _ = core.handle_key_down(key(Key::Literal("'"), 0xde));
+        assert!(core.incoming_key_accepts_syllable_separator());
+        let after_dup = action(core.handle_key_down(key(Key::Literal("'"), 0xde)));
+        assert_eq!(
+            after_dup.kind,
+            DocumentActionKind::Update {
+                preedit: "nihao xian'".into()
+            }
+        );
+        for (ch, vk) in [('g', 0x47), ('a', 0x41), ('i', 0x49)] {
+            let _ = core.handle_key_down(key(Key::Letter(ch), vk));
+        }
+        assert_eq!(core.queued_display(), " xian'gai");
+
+        // Supply host answer for `nihao`; replay should commit `你好` and batch `xian'gai` once.
+        answer(&mut core, vec![host_candidate(1, "你好", "ni hao", 5)]);
+        assert_eq!(
+            kinds(core.replay_queued_keys()),
+            vec![
+                DocumentActionKind::Commit { text: "你好".into() },
+                DocumentActionKind::Start {
+                    preedit: "xian'gai".into()
+                },
+            ]
+        );
+        assert_eq!(core.raw(), "xian'gai");
+
+        // Cancelling and typing an idle quote must still open with `‘` (quote parity untouched).
+        let _ = core.handle_key_down(key(Key::Escape, 0x1b));
+        assert_eq!(quote(&mut core, "'"), "‘");
     }
 }

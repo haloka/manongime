@@ -474,7 +474,7 @@ fn collect_composed_sub_terms(
         }
         let Some(path) = recall_ledger.selected(choice.candidate.stable_id).filter(|path| {
             path.correction.count == 0
-                || path.normalized_pinyin.replace(' ', "") == raw_pinyin
+                || ime_lexicon::pinyin_matches_raw_input(&path.normalized_pinyin, raw_pinyin)
         }) else {
             continue;
         };

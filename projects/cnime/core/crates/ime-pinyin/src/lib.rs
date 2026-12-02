@@ -317,8 +317,8 @@ impl PinyinTable {
                 format!("max paths must be between 1 and {MAX_SEGMENTATIONS}"),
             ));
         }
-        let normalized = normalize_input(input)?;
-        if normalized.contains(' ') {
+        if input.trim().chars().any(|ch| ch.is_ascii_whitespace()) {
+            let normalized = normalize_input(input)?;
             let syllables = normalized
                 .split_ascii_whitespace()
                 .map(str::to_owned)
@@ -341,16 +341,17 @@ impl PinyinTable {
             return Ok(vec![syllables]);
         }
 
-        let Some(segmented) = self.segment_longest_normalized(&normalized, max_paths) else {
+        let parsed = parse_continuous_input(input)?;
+        let Some(segmented) = self.segment_longest_continuous(&parsed, max_paths) else {
             return Err(PinyinError::new(
                 PinyinErrorKind::CannotSegment,
-                format!("pinyin input cannot be segmented: {normalized}"),
+                format!("pinyin input cannot be segmented: {}", input.trim()),
             ));
         };
-        if segmented.consumed_input_bytes != normalized.len() {
+        if segmented.consumed_input_bytes != parsed.total_raw_bytes {
             return Err(PinyinError::new(
                 PinyinErrorKind::CannotSegment,
-                format!("pinyin input cannot be segmented: {normalized}"),
+                format!("pinyin input cannot be segmented: {}", input.trim()),
             ));
         }
         Ok(segmented.paths)
@@ -371,15 +372,20 @@ impl PinyinTable {
                 format!("max paths must be between 1 and {MAX_SEGMENTATIONS}"),
             ));
         }
-        let normalized = normalize_input(input)?;
-        if normalized.contains(' ') {
+        if input.trim().chars().any(|ch| ch.is_ascii_whitespace()) {
+            let normalized = normalize_input(input)?;
             let paths = self.segment(&normalized, max_paths)?;
             return Ok(Some(SegmentedPrefix {
                 consumed_input_bytes: normalized.len(),
                 paths,
             }));
         }
-        Ok(self.segment_longest_normalized(&normalized, max_paths))
+        let parsed = match parse_continuous_input(input) {
+            Ok(parsed) => parsed,
+            Err(err) if err.kind() == PinyinErrorKind::CannotSegment => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(self.segment_longest_continuous(&parsed, max_paths))
     }
 
     /// Returns full-input pinyin paths containing exactly one bounded correction.
@@ -657,21 +663,47 @@ impl PinyinTable {
                 ),
             ));
         }
-        let normalized = normalize_input(input)?;
-        if normalized.contains(' ') || normalized.len() < MIN_ACTIVE_COMPLETION_INPUT_BYTES {
+        if input.trim().chars().any(|ch| ch.is_ascii_whitespace()) {
+            let _ = normalize_input(input)?;
+            return Ok(Vec::new());
+        }
+        let parsed = match parse_continuous_input(input) {
+            Ok(parsed) => parsed,
+            Err(err) if err.kind() == PinyinErrorKind::CannotSegment => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        if parsed.ends_with_separator || parsed.letters.len() < MIN_ACTIVE_COMPLETION_INPUT_BYTES {
             return Ok(Vec::new());
         }
         let mut paths = Vec::<Vec<String>>::new();
-        let earliest_boundary = normalized.len().saturating_sub(self.max_syllable_bytes);
-        for boundary in earliest_boundary..normalized.len() {
-            let active_tail = &normalized[boundary..];
+        let min_boundary = parsed.forced_boundaries.last().copied().unwrap_or(0);
+        let earliest_boundary = parsed
+            .letters
+            .len()
+            .saturating_sub(self.max_syllable_bytes)
+            .max(min_boundary);
+        for boundary in earliest_boundary..parsed.letters.len() {
+            let active_tail = &parsed.letters[boundary..];
             let prefixes = if boundary == 0 {
                 vec![Vec::<String>::new()]
             } else {
-                match self.segment(&normalized[..boundary], max_paths) {
-                    Ok(paths) => paths,
-                    Err(_) => continue,
+                let prefix_boundaries: Vec<usize> = parsed
+                    .forced_boundaries
+                    .iter()
+                    .copied()
+                    .filter(|&b| b < boundary)
+                    .collect();
+                let Some(seg) = self.segment_longest_letters_with_boundaries(
+                    &parsed.letters[..boundary],
+                    &prefix_boundaries,
+                    max_paths,
+                ) else {
+                    continue;
+                };
+                if seg.consumed_input_bytes != boundary {
+                    continue;
                 }
+                seg.paths
             };
             for syllable in self.syllables.iter().filter(|syllable| {
                 syllable.starts_with(active_tail) && syllable.len() > active_tail.len()
@@ -709,11 +741,28 @@ impl PinyinTable {
                 ),
             ));
         }
-        let normalized = normalize_input(input)?;
-        if normalized.contains(' ') || normalized.len() < MIN_ACTIVE_COMPLETION_INPUT_BYTES {
+        if input.trim().chars().any(|ch| ch.is_ascii_whitespace()) {
+            let _ = normalize_input(input)?;
             return Ok(Vec::new());
         }
-        let segmented = self.segment(&normalized, max_paths)?;
+        let parsed = match parse_continuous_input(input) {
+            Ok(parsed) => parsed,
+            Err(err) if err.kind() == PinyinErrorKind::CannotSegment => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        if parsed.ends_with_separator || parsed.letters.len() < MIN_ACTIVE_COMPLETION_INPUT_BYTES {
+            return Ok(Vec::new());
+        }
+        let segmented = self
+            .segment_longest_continuous(&parsed, max_paths)
+            .filter(|seg| seg.consumed_input_bytes == parsed.total_raw_bytes)
+            .ok_or_else(|| {
+                PinyinError::new(
+                    PinyinErrorKind::CannotSegment,
+                    format!("pinyin input cannot be segmented: {}", input.trim()),
+                )
+            })?
+            .paths;
         let mut paths = Vec::<Vec<String>>::new();
         for path in segmented {
             let Some(active) = path.last() else {
@@ -754,11 +803,28 @@ impl PinyinTable {
                 ),
             ));
         }
-        let normalized = normalize_input(input)?;
-        if normalized.contains(' ') || normalized.len() < MIN_ACTIVE_COMPLETION_INPUT_BYTES {
+        if input.trim().chars().any(|ch| ch.is_ascii_whitespace()) {
+            let _ = normalize_input(input)?;
             return Ok(Vec::new());
         }
-        let exact_paths = self.segment(&normalized, max_paths)?;
+        let parsed = match parse_continuous_input(input) {
+            Ok(parsed) => parsed,
+            Err(err) if err.kind() == PinyinErrorKind::CannotSegment => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        if parsed.ends_with_separator || parsed.letters.len() < MIN_ACTIVE_COMPLETION_INPUT_BYTES {
+            return Ok(Vec::new());
+        }
+        let exact_paths = self
+            .segment_longest_continuous(&parsed, max_paths)
+            .filter(|seg| seg.consumed_input_bytes == parsed.total_raw_bytes)
+            .ok_or_else(|| {
+                PinyinError::new(
+                    PinyinErrorKind::CannotSegment,
+                    format!("pinyin input cannot be segmented: {}", input.trim()),
+                )
+            })?
+            .paths;
         let minimum_syllables = exact_paths.iter().map(Vec::len).min().unwrap_or_default();
         let mut paths = Vec::<TolerantSegmentation>::new();
         for exact in exact_paths
@@ -768,7 +834,7 @@ impl PinyinTable {
             let Some(typed) = exact.last() else {
                 continue;
             };
-            let input_start = normalized.len().saturating_sub(typed.len());
+            let input_start = parsed.total_raw_bytes.saturating_sub(typed.len());
             for corrected in self.syllables.iter().filter(|syllable| {
                 syllable.starts_with(typed.as_str()) && syllable.len() == typed.len() + 1
             }) {
@@ -777,7 +843,7 @@ impl PinyinTable {
                 let correction = PinyinCorrection {
                     kind: CorrectionKind::MissingLetter,
                     input_start,
-                    input_end: normalized.len(),
+                    input_end: parsed.total_raw_bytes,
                     typed: typed.clone(),
                     corrected_syllable: corrected.clone(),
                     cost: CorrectionKind::MissingLetter.cost(),
@@ -802,16 +868,45 @@ impl PinyinTable {
     }
 
     fn segment_longest_normalized(&self, input: &str, max_paths: usize) -> Option<SegmentedPrefix> {
-        let mut paths_at = vec![Vec::<Vec<String>>::new(); input.len() + 1];
+        self.segment_longest_letters_with_boundaries(input, &[], max_paths)
+    }
+
+    fn segment_longest_continuous(
+        &self,
+        parsed: &ContinuousInput,
+        max_paths: usize,
+    ) -> Option<SegmentedPrefix> {
+        let mut segmented = self.segment_longest_letters_with_boundaries(
+            &parsed.letters,
+            &parsed.forced_boundaries,
+            max_paths,
+        )?;
+        segmented.consumed_input_bytes = parsed.raw_end_for_letters[segmented.consumed_input_bytes];
+        Some(segmented)
+    }
+
+    fn segment_longest_letters_with_boundaries(
+        &self,
+        letters: &str,
+        forced_boundaries: &[usize],
+        max_paths: usize,
+    ) -> Option<SegmentedPrefix> {
+        let mut paths_at = vec![Vec::<Vec<String>>::new(); letters.len() + 1];
         paths_at[0].push(Vec::new());
-        for offset in 0..input.len() {
+        for offset in 0..letters.len() {
             if paths_at[offset].is_empty() {
                 continue;
             }
             let prefixes = paths_at[offset].clone();
-            let maximum_end = input.len().min(offset + self.max_syllable_bytes);
+            let maximum_end = letters.len().min(offset + self.max_syllable_bytes);
             for end in offset + 1..=maximum_end {
-                let syllable = &input[offset..end];
+                if forced_boundaries
+                    .iter()
+                    .any(|&boundary| offset < boundary && boundary < end)
+                {
+                    continue;
+                }
+                let syllable = &letters[offset..end];
                 if !self.contains(syllable) {
                     continue;
                 }
@@ -830,7 +925,7 @@ impl PinyinTable {
                 paths_at[end].truncate(max_paths);
             }
         }
-        let consumed_input_bytes = (1..=input.len())
+        let consumed_input_bytes = (1..=letters.len())
             .rev()
             .find(|offset| !paths_at[*offset].is_empty())?;
         Some(SegmentedPrefix {
@@ -838,6 +933,147 @@ impl PinyinTable {
             paths: std::mem::take(&mut paths_at[consumed_input_bytes]),
         })
     }
+}
+
+struct ContinuousInput {
+    letters: String,
+    forced_boundaries: Vec<usize>,
+    raw_end_for_letters: Vec<usize>,
+    total_raw_bytes: usize,
+    ends_with_separator: bool,
+}
+
+fn parse_continuous_input(input: &str) -> Result<ContinuousInput, PinyinError> {
+    if input.len() > MAX_INPUT_BYTES {
+        return Err(PinyinError::new(
+            PinyinErrorKind::InputTooLong,
+            format!(
+                "pinyin input length {} exceeds maximum {MAX_INPUT_BYTES}",
+                input.len()
+            ),
+        ));
+    }
+    let trimmed = input.trim();
+    let mut letters = String::with_capacity(trimmed.len());
+    let mut forced_boundaries = Vec::<usize>::new();
+    let mut raw_end_for_letters = Vec::<usize>::with_capacity(trimmed.len() + 1);
+    raw_end_for_letters.push(0);
+    let mut last_was_separator = false;
+    let mut starts_with_separator = false;
+    for (raw_idx, raw_ch) in trimmed.char_indices() {
+        let lower = raw_ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() {
+            letters.push(lower);
+            raw_end_for_letters.push(raw_idx + raw_ch.len_utf8());
+            last_was_separator = false;
+        } else if matches!(lower, '\'' | '-') {
+            if raw_idx == 0 {
+                starts_with_separator = true;
+            }
+            if let Some(last_end) = raw_end_for_letters.last_mut() {
+                *last_end = raw_idx + raw_ch.len_utf8();
+            }
+            if !last_was_separator {
+                forced_boundaries.push(letters.len());
+                last_was_separator = true;
+            }
+        } else {
+            return Err(PinyinError::new(
+                PinyinErrorKind::InvalidCharacter,
+                format!("invalid pinyin character: {raw_ch}"),
+            ));
+        }
+    }
+    if letters.is_empty() {
+        return Err(PinyinError::new(
+            PinyinErrorKind::Empty,
+            "pinyin must not be empty",
+        ));
+    }
+    if starts_with_separator {
+        return Err(PinyinError::new(
+            PinyinErrorKind::CannotSegment,
+            format!("pinyin input cannot start with separator: {trimmed}"),
+        ));
+    }
+    Ok(ContinuousInput {
+        letters,
+        forced_boundaries,
+        raw_end_for_letters,
+        total_raw_bytes: trimmed.len(),
+        ends_with_separator: last_was_separator,
+    })
+}
+
+/// Maps a count of consumed ASCII pinyin letters to the byte prefix length in `raw_input`
+/// (including any explicit `'`/`-` separator immediately following the last consumed letter).
+#[must_use]
+pub fn raw_consumed_bytes_for_letters(raw_input: &str, letter_bytes: usize) -> usize {
+    if letter_bytes == 0 {
+        return 0;
+    }
+    let bytes = raw_input.as_bytes();
+    let mut seen_letters = 0_usize;
+    let mut idx = 0_usize;
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_alphabetic() {
+            seen_letters += 1;
+            idx += 1;
+            if seen_letters == letter_bytes {
+                while idx < bytes.len() && matches!(bytes[idx], b'\'' | b'-') {
+                    idx += 1;
+                }
+                return idx;
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    raw_input.len()
+}
+
+/// Returns whether `pinyin` (space-separated syllables) matches the full `raw_input`,
+/// requiring any explicit `'`/`-`/` ` separator in `raw_input` to fall on a syllable boundary.
+#[must_use]
+pub fn pinyin_matches_raw_input(pinyin: &str, raw_input: &str) -> bool {
+    match_raw_input_prefix(pinyin, raw_input.trim()) == Some(raw_input.trim().len())
+}
+
+/// Returns whether `pinyin` (space-separated syllables) matches a syllable-aligned prefix of `raw_input`.
+#[must_use]
+pub fn pinyin_is_raw_prefix(pinyin: &str, raw_input: &str) -> bool {
+    match_raw_input_prefix(pinyin, raw_input.trim()).is_some()
+}
+
+fn match_raw_input_prefix(pinyin: &str, raw_trimmed: &str) -> Option<usize> {
+    let raw = raw_trimmed.as_bytes();
+    if raw.first().is_some_and(|b| matches!(b, b'\'' | b'-' | b' ')) {
+        return None;
+    }
+    let mut cursor = 0_usize;
+    let mut matched_any = false;
+    for (syl_idx, syllable) in pinyin.split_ascii_whitespace().enumerate() {
+        matched_any = true;
+        if syl_idx > 0 {
+            while cursor < raw.len() && matches!(raw[cursor], b'\'' | b'-' | b' ') {
+                cursor += 1;
+            }
+        }
+        for expected in syllable.bytes() {
+            let actual = *raw.get(cursor)?;
+            if !actual.to_ascii_lowercase().eq(&expected.to_ascii_lowercase()) {
+                return None;
+            }
+            cursor += 1;
+        }
+    }
+    if !matched_any {
+        return None;
+    }
+    while cursor < raw.len() && matches!(raw[cursor], b'\'' | b'-' | b' ') {
+        cursor += 1;
+    }
+    Some(cursor)
 }
 
 fn sort_and_bound_tolerant_states(states: &mut Vec<TolerantState>) {
@@ -1608,5 +1844,43 @@ mod tests {
                 .kind(),
             PinyinErrorKind::InputTooLong
         );
+    }
+
+    #[test]
+    fn apostrophe_forces_syllable_boundary_in_continuous_input_and_completion() {
+        let table = PinyinTable::new_full_pinyin([
+            "xi", "an", "xian", "xiang", "ai", "ga", "gai", "gan", "zhe", "ge",
+        ])
+        .unwrap();
+        assert_eq!(
+            table.segment("xian'gaizhege", 8).unwrap(),
+            vec![
+                ["xian", "gai", "zhe", "ge"].map(str::to_owned).to_vec(),
+                ["xi", "an", "gai", "zhe", "ge"].map(str::to_owned).to_vec(),
+            ]
+        );
+        assert_eq!(
+            table.segment("xi'an", 8).unwrap(),
+            vec![["xi", "an"].map(str::to_owned).to_vec()]
+        );
+        let trailing = table.segment_longest_prefix("xian'", 8).unwrap().unwrap();
+        assert_eq!(trailing.consumed_input_bytes, "xian'".len());
+        assert!(
+            table.complete_active_syllable("xian'", 8).unwrap().is_empty(),
+            "trailing separator explicitly closes the syllable and blocks completion to xiang"
+        );
+        let completed = table.complete_active_syllable("xian'g", 16).unwrap();
+        assert!(completed.contains(&["xian", "gai"].map(str::to_owned).to_vec()));
+        assert!(
+            completed.iter().all(|path| path.first().map(String::as_str) != Some("xiang")),
+            "active completion after separator must not merge across the separator"
+        );
+        assert_eq!(raw_consumed_bytes_for_letters("xian'gaizhege", 4), 5);
+        assert_eq!(raw_consumed_bytes_for_letters("xian'gaizhege", 7), 8);
+        assert_eq!(raw_consumed_bytes_for_letters("xian'gaizhege", 12), 13);
+        assert!(pinyin_matches_raw_input("xian gai zhe ge", "xian'gaizhege"));
+        assert!(!pinyin_matches_raw_input("xiang ai zhe ge", "xian'gaizhege"));
+        assert!(pinyin_is_raw_prefix("xian", "xian'gaizhege"));
+        assert!(!pinyin_is_raw_prefix("xiang", "xian'gaizhege"));
     }
 }

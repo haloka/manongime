@@ -897,7 +897,10 @@ pub(super) fn refresh_partial_rows_for_new_first(
         })
         .map(|prefix| ProductDecodeCandidate {
             candidate: prefix.candidate,
-            consumed_input_bytes: prefix.consumed_input_bytes,
+            consumed_input_bytes: ime_lexicon::raw_consumed_bytes_for_letters(
+                raw,
+                prefix.consumed_input_bytes,
+            ),
         })
         .collect::<Vec<_>>();
     fresh.extend(semantic_leading_character(lexicon, raw, &first)?);
@@ -993,7 +996,8 @@ pub(super) fn replace_served_prefix_words(
     for index in repeated {
         let consumed = choices[index].consumed_input_bytes;
         let fresh = prefixes.iter().find(|prefix| {
-            prefix.consumed_input_bytes == consumed
+            ime_lexicon::raw_consumed_bytes_for_letters(raw, prefix.consumed_input_bytes)
+                == consumed
                 && !first.term.starts_with(&prefix.candidate.term)
                 && candidate_has_product_homepage_confidence(
                     &prefix.candidate,
@@ -1008,7 +1012,10 @@ pub(super) fn replace_served_prefix_words(
         if let Some(fresh) = fresh {
             choices[index] = ProductDecodeCandidate {
                 candidate: fresh.candidate.clone(),
-                consumed_input_bytes: fresh.consumed_input_bytes,
+                consumed_input_bytes: ime_lexicon::raw_consumed_bytes_for_letters(
+                    raw,
+                    fresh.consumed_input_bytes,
+                ),
             };
             replaced += 1;
         }
@@ -1882,13 +1889,7 @@ pub(super) fn candidate_reading_matches_raw_pinyin(
     candidate: &Candidate,
     raw_pinyin: &str,
 ) -> bool {
-    candidate
-        .pinyin
-        .bytes()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .eq(raw_pinyin
-            .bytes()
-            .filter(|byte| !matches!(byte, b' ' | b'\'' | b'-')))
+    ime_lexicon::pinyin_matches_raw_input(&candidate.pinyin, raw_pinyin)
 }
 
 pub(super) fn candidate_has_product_homepage_confidence(
@@ -1975,7 +1976,7 @@ pub(super) fn semantic_leading_character(
     let Some(first_syllable) = whole.pinyin.split_ascii_whitespace().next() else {
         return Ok(None);
     };
-    if !raw_pinyin.starts_with(first_syllable) {
+    if !ime_lexicon::pinyin_is_raw_prefix(first_syllable, raw_pinyin) {
         return Ok(None);
     }
     let Some(first_character) = whole.term.chars().next() else {
@@ -1988,7 +1989,10 @@ pub(super) fn semantic_leading_character(
         .find(|candidate| candidate.term == expected)
         .map(|candidate| ProductDecodeCandidate {
             candidate,
-            consumed_input_bytes: first_syllable.len(),
+            consumed_input_bytes: ime_lexicon::raw_consumed_bytes_for_letters(
+                raw_pinyin,
+                first_syllable.len(),
+            ),
         }))
 }
 
@@ -2619,7 +2623,11 @@ pub(super) fn product_decode_candidates_with_semantic_winner(
             .iter()
             .map(|prefix| prefix.candidate.weight)
             .fold(0.0_f32, f32::max);
-        for prefix in prefixes {
+        for mut prefix in prefixes {
+            prefix.consumed_input_bytes = ime_lexicon::raw_consumed_bytes_for_letters(
+                raw_pinyin,
+                prefix.consumed_input_bytes,
+            );
             let is_aligned_prefix = candidate.term.starts_with(&prefix.candidate.term);
             let has_homepage_confidence = candidate_has_product_homepage_confidence(
                 &prefix.candidate,

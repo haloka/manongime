@@ -1,44 +1,24 @@
 {
   "schema": "manongime-build-assets-lock-v1",
-  "bundle_id": "data-2026.11.30",
+  "bundle_id": "data-2026.12.03",
   "license": "GPL-3.0-only",
-  "created_utc": "2026-11-30T02:51:42.4024543Z",
-  "archive_name": "manongime-data-data-2026.11.30.7z",
-  "archive_bytes": 279787558,
-  "archive_sha256": "9E735F5F3FC57C156A7E6E96F2C53C660DC71A7F27CCDFCD07BA9037E50ED97E",
+  "created_utc": "2026-12-03T03:13:41.9669976Z",
+  "archive_name": "manongime-data-data-2026.12.03.7z",
+  "archive_bytes": 38097571,
+  "archive_sha256": "D52BF73EE020F7A9DFAA2D8BC0A8454AA5AA15A2FFD582E6CAFAD9F127CB12FE",
   "urls": [
-    "https://github.com/haloka/manongime-data/releases/download/data-2026.11.30/manongime-data-data-2026.11.30.7z"
+    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.03/manongime-data-data-2026.12.03.7z"
   ],
   "files": [
     {
       "path": "abbreviation.lexicon",
-      "bytes": 35890715,
-      "sha256": "A2882EA96A89D94B963E957357C21679E9F352C1AA005352BAAEF55CB9B42B04"
-    },
-    {
-      "path": "composition-ranker.ftrl",
-      "bytes": 14500168,
-      "sha256": "7E2C6FD171060773841067AA64BDCA0B194C3BFAD36C17EF5D0C5A4D6C7B4D4F"
-    },
-    {
-      "path": "end-boundary-index.bin",
-      "bytes": 54580,
-      "sha256": "8898BBB1273A16E533088A8844979D80CC1E00A60534655D85C52750EA7BCA19"
-    },
-    {
-      "path": "exact-context-index.bin",
-      "bytes": 8916720,
-      "sha256": "45A86377C72221B623C4B0812AFB4430081CE006466B424FD2D317A12C1BAB7F"
-    },
-    {
-      "path": "exact-context-ranker.ftrl",
-      "bytes": 14433776,
-      "sha256": "D15FE6FA415EC134C6B603937637781AE79B6EF0F94BBD63F5EA4033352F9F3A"
+      "bytes": 4756129,
+      "sha256": "2E07504F9FA641128A1E6E6F7D63DBCB01A9F93F47942B8E8E346DB4A9572A87"
     },
     {
       "path": "lexicon-source-manifest.json",
-      "bytes": 1853,
-      "sha256": "AF4D3EE600CA62AC3B0DF3F08DF503F2B45F91BD0D0BF20DF65517E51944C3DD"
+      "bytes": 470,
+      "sha256": "F9F118CAED252CB4D9C28E4B440C723958E2EE7FBF9D4F75ABA7E91D8D2D1731"
     },
     {
       "path": "licenses/opencc/LICENSE.txt",
@@ -71,29 +51,9 @@
       "sha256": "DAB94397D263A8F51BB5DCBE60F5B19D55691B5486312D4778E50300475AC06C"
     },
     {
-      "path": "model-runtime/model/config.json",
-      "bytes": 309,
-      "sha256": "4D545BD2A1E6BDAE352BECF2BD6DC6F0DF256033E95C501A286E12EED8391701"
-    },
-    {
-      "path": "model-runtime/model/model-card.md",
-      "bytes": 571,
-      "sha256": "6CD68D52B222BA86764858589D86C37866CE4C4F4EB48DA91F0ECE3DB07748C3"
-    },
-    {
-      "path": "model-runtime/model/ranker.int8.onnx",
-      "bytes": 803300,
-      "sha256": "41AD0A5A56AE309C842E47EC13FC14B07104A6E3F15441A6EE056B613070D654"
-    },
-    {
-      "path": "model-runtime/model/vocab.json",
-      "bytes": 1106,
-      "sha256": "172ACC86E57A57D10EE5564EC56C3532ABC00AAA654A2E1CDB79337E5E3C3210"
-    },
-    {
-      "path": "model-runtime/primary-language.bin",
-      "bytes": 185920663,
-      "sha256": "A4E21025D9439A5D6ABE048BAB19E55CCE57C837178C1C2A4E512150B57F6E1F"
+      "path": "model-runtime/lattice-lm.bin",
+      "bytes": 25822181,
+      "sha256": "76245D4CC9F2F9B970EBB7991938F9042C0BD0A0A7C4E6C25702A7FB6DE487C2"
     },
     {
       "path": "model-runtime/primary-neural-vocab.json",
@@ -106,49 +66,9 @@
       "sha256": "ACCE9321DEBED25E17A388215CC599E7FCE6CDA36DCFA3AA7C7A98AE0E077065"
     },
     {
-      "path": "model-runtime/primary-p2c-vocab.json",
-      "bytes": 60463,
-      "sha256": "3265F041ECC3067C2DF7AA040B15951169543EE1C64107FAB3D49BA3B3519A87"
-    },
-    {
-      "path": "model-runtime/primary-p2c.onnx",
-      "bytes": 14927226,
-      "sha256": "55F2B094EFD4F757A88E314FEE4757D97AE6F9E9847076BC7826C4990985AB43"
-    },
-    {
-      "path": "model-runtime/quantity-syntax.json",
-      "bytes": 12603034,
-      "sha256": "CEC5674C409D5E76A5E0E28480C21FDEA9BBD9188CD38EEE606A128B666E70D2"
-    },
-    {
-      "path": "nextword/fusion-calibration.json",
-      "bytes": 561,
-      "sha256": "6B7C9A49A96BC51EEC070DD4F8DA7217B5296DBF135EAE2E1870050159F78D21"
-    },
-    {
-      "path": "nextword/phrase-index.cpi",
-      "bytes": 155724976,
-      "sha256": "3B6085ED9A94995EBFC51FAB461593DAD415C9D94A268B8042CAD78EAF46992F"
-    },
-    {
-      "path": "nextword/runtime-manifest.json",
-      "bytes": 1023,
-      "sha256": "D2CA3C5DF1D84574F24B08CF013F0D816AE2E806E158444AD6F5F29243597780"
-    },
-    {
-      "path": "nextword/shortlist-int8.bin",
-      "bytes": 8224,
-      "sha256": "12CADEE18415ECF12358DCCB373FCD500781C9F579804A733C2E2F385011698A"
-    },
-    {
-      "path": "nextword/tokenizer-vocab.tsv",
-      "bytes": 2059438,
-      "sha256": "F5375BE19327A8DE92C2615B5C067FE7A75732E8E91821F726F9D301AAC40F36"
-    },
-    {
       "path": "system.lexicon",
-      "bytes": 158930646,
-      "sha256": "3125B71D94D63AE06F7FA5595C1FB361B1B4D37AC1FF5E40CDD735D8A0A15AF5"
+      "bytes": 28909876,
+      "sha256": "17452933E83683EF2E7B925AB6297A928B442957095B7F17AA03C5D943335E9C"
     }
   ]
 }

@@ -25,6 +25,7 @@ mod rendering {
     include!("settings_rendering.rs");
 }
 include!("settings_pairing_dialog.rs");
+include!("settings_font_picker.rs");
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
 use windows::core::BOOL;
 use windows::{
@@ -2310,7 +2311,8 @@ fn preview_text_aligned(
     if s.is_empty() || r.right <= r.left || r.bottom <= r.top {
         return;
     }
-    let mut wide_family: Vec<u16> = family.encode_utf16().take(31).collect();
+    let gdi_family = crate::system_fonts::resolve_gdi_face_name(family);
+    let mut wide_family: Vec<u16> = gdi_family.encode_utf16().take(31).collect();
     wide_family.push(0);
     let height = -scale(size, dpi);
     let weight = if bold { 600 } else { 400 };
@@ -2348,7 +2350,7 @@ fn preview_text_aligned(
                     .position(|ch| *ch == 0)
                     .unwrap_or(face_len as usize);
                 let actual = String::from_utf16_lossy(&face_buf[..end]);
-                if !actual.is_empty() && !ime_preferences_windows::font_face_matches(family, &actual) {
+                if !actual.is_empty() && !crate::system_fonts::font_family_matches(family, &actual) {
                     let fallback = make_font(w!("Microsoft YaHei UI"));
                     if !fallback.is_invalid() {
                         SelectObject(dc, old);
@@ -3586,6 +3588,7 @@ fn choose_value(
 }
 
 const SKIN_KEY: &str = "preferences.appearance.skin";
+const FONT_KEY: &str = "preferences.appearance.font";
 const PHONE_CLIPBOARD_KEY: &str = "preferences.collaboration.clipboard_sync";
 
 /// Swatch labels: the five tiers by their lower bound in units per minute, then panel and border.
@@ -3752,6 +3755,7 @@ struct CommandInput {
     path: Option<PathBuf>,
     confirmed: bool,
     choice: Option<usize>,
+    font_family: Option<String>,
     color: Option<[u8; 3]>,
 }
 fn format_choice_caption(label: &str, values: &[(String, Value)], current: &Value) -> String {
@@ -3770,6 +3774,14 @@ fn popup_choice(
     current: Value,
 ) -> io::Result<Option<usize>> {
     let menu = unsafe { CreatePopupMenu() }.map_err(io::Error::other)?;
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let menu_info = MENUINFO {
+        cbSize: size_of::<MENUINFO>() as u32,
+        fMask: MIM_MAXHEIGHT,
+        cyMax: scale(360, dpi) as u32,
+        ..Default::default()
+    };
+    let _ = unsafe { SetMenuInfo(menu, &raw const menu_info) };
     for (index, (label, value)) in values.iter().enumerate() {
         let label = wide(label);
         unsafe {
@@ -3817,6 +3829,23 @@ fn execute_command(owner: &Rc<ModelCell>, binding: Binding, notification: u16) -
     let mut input = CommandInput::default();
     if notification == BN_CLICKED as u16 {
         match &binding.kind {
+            BindingKind::Choice(key, _) if *key == FONT_KEY => {
+                let (current_font, dark, dpi) = {
+                    let state = owner.borrow();
+                    (
+                        state
+                            .value(key)
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        state.dark,
+                        state.dpi,
+                    )
+                };
+                let entries = crate::system_fonts::installed_chinese_font_entries(&current_font);
+                input.font_family =
+                    popup_font_picker(hwnd, binding.hwnd, &entries, &current_font, dark, dpi)?;
+            }
             BindingKind::Choice(key, values) => {
                 let current = { owner.borrow().value(key) };
                 input.choice = popup_choice(hwnd, &binding, values, current)?;
@@ -3975,7 +4004,10 @@ fn command_with_input(
         binding.kind,
         BindingKind::Action(1 | 3 | 4 | 5 | 7 | 8 | 17 | 18 | 19 | 23 | 24 | 25)
             | BindingKind::Skin(_)
-    ) || matches!(&binding.kind, BindingKind::Choice(key, _) if speed_style_key(key).is_some())
+    ) || matches!(
+        &binding.kind,
+        BindingKind::Choice(key, _) if speed_style_key(key).is_some() || *key == FONT_KEY
+    )
         // The 关于 page's status line under the switch shows the listener's new state.
         || matches!(
             &binding.kind,
@@ -4005,7 +4037,11 @@ fn command_with_input(
             state.service.save(config)?;
         }
         BindingKind::Choice(key, values) if notification == BN_CLICKED as u16 => {
-            if let Some(index) = input.choice {
+            if key == FONT_KEY {
+                if let Some(family) = &input.font_family {
+                    state.service.change(FONT_KEY, json!(family))?;
+                }
+            } else if let Some(index) = input.choice {
                 choose_value(state, key, &values, index)?;
             }
         }

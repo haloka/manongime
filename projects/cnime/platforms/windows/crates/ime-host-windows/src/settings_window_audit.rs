@@ -9,6 +9,7 @@ thread_local! {static MODAL_AUDIT:RefCell<Option<ModalAudit>>=const{RefCell::new
 #[derive(Clone, Copy)]
 enum AuditModal {
     Menu,
+    FontPicker,
     Dialog(u16),
 }
 struct ModalAudit {
@@ -157,14 +158,22 @@ pub(crate) fn audit_window(
                     .borrow()
                     .controls
                     .iter()
-                    .filter(|b| matches!(b.kind, BindingKind::Choice(_, _)))
-                    .map(|b| b.id)
+                    .filter_map(|b| {
+                        matches!(b.kind, BindingKind::Choice(_, _)).then_some((
+                            b.id,
+                            if matches!(&b.kind, BindingKind::Choice(k, _) if *k == FONT_KEY) {
+                                AuditModal::FontPicker
+                            } else {
+                                AuditModal::Menu
+                            },
+                        ))
+                    })
                     .collect::<Vec<_>>();
-                for id in choices {
+                for (id, modal_kind) in choices {
                     reports.push(run_native_modal(
                         hwnd,
                         id,
-                        AuditModal::Menu,
+                        modal_kind,
                         None,
                         &directory.join(format!("{theme}-page-{page}-choice-{id}")),
                     )?);
@@ -382,6 +391,40 @@ pub(crate) fn audit_window(
         if persisted.preferences.appearance.page_size != 9 {
             return Err("menu selection was not durable".into());
         }
+        let initial_font = service.snapshot().preferences.appearance.font;
+        let font_entries = crate::system_fonts::installed_chinese_font_entries(&initial_font);
+        if font_entries.len() >= 2 {
+            let font_id = owner
+                .borrow()
+                .controls
+                .iter()
+                .find(|b| matches!(b.kind, BindingKind::Choice(FONT_KEY, _)))
+                .ok_or("font picker control missing")?
+                .id;
+            reports.push(run_native_modal(
+                hwnd,
+                font_id,
+                AuditModal::FontPicker,
+                Some(1),
+                &directory.join("select-font"),
+            )?);
+            let updated_font = service.snapshot().preferences.appearance.font;
+            if updated_font == initial_font {
+                return Err("real font picker did not select next font".into());
+            }
+            let persisted_font =
+                ime_preferences_windows::read(&service.directory.join("input-config.json"))?;
+            if persisted_font.preferences.appearance.font != updated_font {
+                return Err("font picker selection was not durable".into());
+            }
+            service.change(FONT_KEY, json!(initial_font))?;
+            {
+                let mut state = owner.borrow_mut();
+                state.config = service.snapshot();
+                state.layout();
+            }
+            pump_preview_messages();
+        }
         // Minimize/restore, resize/scroll, and close/reopen use real native messages.
         unsafe {
             let _ = ShowWindow(hwnd, SW_MINIMIZE);
@@ -557,11 +600,30 @@ unsafe extern "system" fn audit_subclass(
                 .iter()
                 .find(|(_, class)| class == "#32770")
                 .map(|(h, _)| *h);
+            let font_picker = windows
+                .iter()
+                .find(|(_, class)| class == "MaNongIme.FontPicker.v1")
+                .map(|(h, _)| *h);
             let entered = match kind {
                 AuditModal::Menu => menu,
+                AuditModal::FontPicker => font_picker.is_some(),
                 AuditModal::Dialog(_) => dialog.is_some(),
             };
             if entered && !captured {
+                if let (AuditModal::FontPicker, Some(fp)) = (kind, font_picker) {
+                    let mut fp_rect = RECT::default();
+                    let _ = unsafe { GetWindowRect(fp, &raw mut fp_rect) };
+                    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                    if fp_rect.bottom - fp_rect.top > scale(400, dpi) {
+                        MODAL_AUDIT.with(|slot| {
+                            if let Some(a) = slot.borrow_mut().as_mut() {
+                                a.result = Some(Err("font picker height exceeded bounded cap".into()));
+                            }
+                        });
+                        let _ = unsafe { PostMessageW(Some(fp), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                        return LRESULT(0);
+                    }
+                }
                 let available =
                     unsafe { model(hwnd) }.is_some_and(|owner| owner.try_borrow_mut().is_ok());
                 let result=probe_native_controls(&controls,&directory).and_then(|mut report|{
@@ -596,6 +658,35 @@ unsafe extern "system" fn audit_subclass(
                     AuditModal::Menu => unsafe {
                         let _ = EndMenu();
                     },
+                    AuditModal::FontPicker if select.is_some() => {
+                        if let Some(fp) = font_picker {
+                            let target = unsafe { GetDlgItem(Some(fp), IDC_FONT_SEARCH as i32) }
+                                .unwrap_or(fp);
+                            unsafe {
+                                for _ in 0..select.unwrap() {
+                                    let _ = PostMessageW(
+                                        Some(target),
+                                        WM_KEYDOWN,
+                                        WPARAM(0x28),
+                                        LPARAM(1),
+                                    );
+                                }
+                                let _ = PostMessageW(
+                                    Some(target),
+                                    WM_KEYDOWN,
+                                    WPARAM(0x0D),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                    AuditModal::FontPicker => {
+                        if let Some(fp) = font_picker {
+                            let _ = unsafe {
+                                PostMessageW(Some(fp), WM_CLOSE, WPARAM(0), LPARAM(0))
+                            };
+                        }
+                    }
                     AuditModal::Dialog(button) => {
                         if let Some(dialog) = dialog {
                             unsafe {
@@ -614,6 +705,11 @@ unsafe extern "system" fn audit_subclass(
                 unsafe {
                     let _ = EndMenu();
                 }
+                if let Some(fp) = font_picker {
+                    unsafe {
+                        let _ = PostMessageW(Some(fp), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
                 if let Some(dialog) = dialog {
                     unsafe {
                         let _ = PostMessageW(Some(dialog), WM_COMMAND, WPARAM(2), LPARAM(0));
@@ -630,8 +726,10 @@ fn modal_windows() -> Vec<(HWND, String)> {
         let mut buffer = [0u16; 128];
         let n = unsafe { GetClassNameW(hwnd, &mut buffer) };
         let class = String::from_utf16_lossy(&buffer[..n.max(0) as usize]);
-        if matches!(class.as_str(), "#32770" | "#32768")
-            && unsafe { IsWindowVisible(hwnd) }.as_bool()
+        if matches!(
+            class.as_str(),
+            "#32770" | "#32768" | "MaNongIme.FontPicker.v1"
+        ) && unsafe { IsWindowVisible(hwnd) }.as_bool()
         {
             unsafe {
                 (&mut *(param.0 as *mut Vec<(HWND, String)>)).push((hwnd, class));

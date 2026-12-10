@@ -1,0 +1,16 @@
+[package]
+name = "cnime-tip-worker-probe"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cnime-tip-worker-probe"
+path = "src/main.rs"
+
+[dependencies]
+ime-ipc-protocol = { path = "../../crates/ime-ipc-protocol" }
+ime-model-api = { path = "../../../../core/crates/ime-model-api" }
+ime-tip-windows = { path = "../../crates/ime-tip-windows" }
+ime-types = { path = "../../../../core/crates/ime-types" }

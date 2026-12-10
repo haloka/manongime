@@ -1,0 +1,17 @@
+[package]
+name = "cnime-eval"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Reproducible lexicon and model evaluation tools for CNIME"
+
+[lib]
+name = "cnime_eval"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cnime-eval"
+path = "src/main.rs"
+
+[dependencies]

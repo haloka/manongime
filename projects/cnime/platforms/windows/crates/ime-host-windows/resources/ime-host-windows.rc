@@ -1,0 +1,7 @@
+#define IDI_PRODUCT 101
+#define IDI_MODE_CHINESE 102
+#define IDI_MODE_DIRECT 103
+
+IDI_PRODUCT ICON "..\\ime-tip-windows\\resources\\icons\\app.ico"
+IDI_MODE_CHINESE ICON "..\\ime-tip-windows\\resources\\icons\\mode-chinese.ico"
+IDI_MODE_DIRECT ICON "..\\ime-tip-windows\\resources\\icons\\mode-direct.ico"

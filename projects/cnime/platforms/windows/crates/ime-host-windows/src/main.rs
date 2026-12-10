@@ -1,0 +1,7074 @@
+mod abbreviation_order;
+mod app_container;
+mod ascii_adjacency;
+mod candidate_path;
+mod candidate_render;
+mod candidate_skin;
+#[path = "hosted_candidate_ui.rs"]
+mod candidate_window;
+mod clipboard_watcher;
+mod completion_policy;
+mod context_session;
+mod daily_use_log;
+mod engine_current;
+mod input_config_store;
+mod mixed_abbreviation;
+mod mixed_english;
+mod primary_personalization;
+mod product_candidates;
+mod repeated_key;
+mod settings_window;
+mod speed_readout;
+mod standalone_characters;
+mod status_bar;
+mod supervisor;
+mod system_fonts;
+mod typing_speed;
+mod typo_repair;
+mod world_names;
+
+use product_candidates::*;
+pub mod p2p_credentials_store;
+pub mod p2p_host_bridge;
+pub mod user_data_store;
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::error::Error;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc,
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ascii_adjacency::promote_ascii_neighbor;
+use candidate_path::{
+    ACTIVE_DECODER_RECALL_BUDGET, CandidateCorrectionPath, CandidateRecallLedger,
+};
+use context_session::{ContextSessionStore, ContextSessionView};
+use daily_use_log::{DailyUseCandidatePath, DailyUseObservation, DailyUseRecorder};
+use ime_context::ContextFeaturesV2;
+use ime_ipc_protocol::{
+    CANDIDATE_FEEDBACK_PROTOCOL_MINOR, CAPABILITY_CANDIDATE_FEEDBACK, CAPABILITY_CONTEXT_SESSION,
+    CAPABILITY_DECODE, CAPABILITY_FRONTEND_STATUS, CAPABILITY_HEALTH,
+    CAPABILITY_HOSTED_CANDIDATE_UI, CAPABILITY_INPUT_CONFIG, CAPABILITY_NEXT_WORD,
+    CAPABILITY_PARTIAL_DECODE_CANDIDATES, CAPABILITY_SHUTDOWN, CAPABILITY_TYPING_STATS,
+    CONTEXT_SESSION_PROTOCOL_MINOR, CandidateFeedbackOutcome, CandidateFeedbackRequestPayload,
+    CandidateFeedbackResponsePayload, CandidateUiAckPayload, CandidateUiActionWaitPayload,
+    CandidateUiUpdatePayload, ContextSnapshotPayload, ContextSnapshotSource,
+    DECODER_SCHEMA_VERSION, DecodeCandidatePayload, DecodeCorrectionKind, DecodeRequestPayload,
+    DecodeResolutionKind, DecodeResponsePayload, DecodeStatus, FRONTEND_STATUS_PROTOCOL_MINOR,
+    Frame, FrontendCommandPayload, FrontendStatusPayload, HOSTED_CANDIDATE_UI_PROTOCOL_MINOR,
+    Health, Hello, HelloAck, INPUT_CONFIG_PROTOCOL_MINOR, InputConfigCommand, InputConfigSnapshot,
+    LEXICON_SCHEMA_VERSION, MAX_FRAME_BYTES, MIN_COMPATIBLE_PROTOCOL_MINOR, MessageKind,
+    NEXT_WORD_FLAG_RECORD_PAIR, NEXT_WORD_PROTOCOL_MINOR, NEXT_WORD_RESULT_FLAG_NEURAL,
+    NEXT_WORD_RESULT_FLAG_PERSONAL, NextWordRequestPayload, NextWordResponsePayload,
+    NextWordResultEntryPayload, PARTIAL_DECODE_CANDIDATES_PROTOCOL_MINOR, PROTOCOL_MINOR,
+    RequestSequence,
+};
+use ime_ipc_windows::{
+    ClientIdentity, MAX_PIPE_INSTANCES, PipeClient, PipeServer, TransportError,
+    random_session_nonce,
+};
+use ime_lexicon::{
+    Candidate, CandidateResolution, CandidateResolutionKind, CorrectionKind, DEFAULT_BEAM_WIDTH,
+    IncrementalDecoder, Lexicon, LexiconLayerRole, TolerancePolicy, stable_candidate_id,
+};
+use ime_types::{CANDIDATE_PAGE_SIZE, MAX_CANDIDATES as MAX_UI_CANDIDATES};
+use ime_user_data::{LearningOutcome, UserData};
+use input_config_store::InputConfigStore;
+use user_data_store::UserDataStore;
+use windows::Win32::System::Threading::GetCurrentProcessId;
+
+const HOST_BUILD_ID: [u8; 16] = *b"CNIME-M05-HOST01";
+const PERSISTENT_WAIT: Duration = Duration::from_millis(u32::MAX as u64);
+const PERSISTENT_CONNECTION_POLL: Duration = Duration::from_millis(200);
+const COMPOSITION_FTRL_MIN_FUSED_DELTA: f64 = 0.05;
+const COMPOSITION_FTRL_MAX_BASE_LOG_SCORE_GAP: f32 = 1.75;
+const MAX_COMPOSITION_RERANK_CANDIDATES: usize = 16;
+const MAX_CONTEXTUAL_FULL_CANDIDATES: usize = 32;
+const HEAD_BOUNDARY_MAX_BASE_SCORE_GAP: f32 = 0.75;
+const MAX_PRODUCT_WHOLE_CANDIDATES: usize = 8;
+const MIN_PRODUCT_TRUSTED_EXACT_WHOLES: usize = 3;
+const MAX_PRODUCT_QUALIFIED_EXACT_TAIL_WHOLES: usize = 3;
+// Keep the complete protocol-bounded direct lookup for a single syllable so common homophones
+// below the first page remain reachable with candidate paging.
+const MAX_PRODUCT_SINGLE_SYLLABLE_CANDIDATES: usize = MAX_UI_CANDIDATES;
+const MAX_PRODUCT_CORRECTED_CANDIDATES: usize = 3;
+const MAX_PRODUCT_PREFIX_CANDIDATES: usize = 2;
+// First-page rows an exact phrase leaves to the leading characters of its first syllable before
+// its prefix words (docs/116).
+const EXACT_PAGE_LEADING_SINGLES: usize = 3;
+const MAX_PRODUCT_SINGLE_CANDIDATES: usize = 4;
+const MAX_PRODUCT_SEMANTIC_SINGLE_LOOKUP: usize = 64;
+// Keep the compact homepage legible: at most three complete compositions, followed by partial
+// selection candidates. Independently learned positive word-transition evidence may qualify a
+// lower-frequency same-boundary head, but never replaces the protected homepage winner.
+const MAX_PRODUCT_HOMEPAGE_COMPOSITION_CANDIDATES: usize = 3;
+// A dictionary hit is a recall fact, not automatically a first-page recommendation. Multi-syllable
+// homophones need both modern-frequency evidence and support relative to the strongest exact word.
+// The current semantic/context winner is exempt so document context can recover a niche term.
+const MIN_PRODUCT_HOMEPAGE_WHOLE_WEIGHT: f32 = 10_000.0;
+const MIN_PRODUCT_HOMEPAGE_WHOLE_RELATIVE_WEIGHT: f32 = 0.03;
+// Recall-only means that imported data cannot suppress typo correction or outrank trusted data on
+// its raw scale. Separately, an arbitrary Top-3 cutoff must not hide every lower-frequency exact
+// word, including trusted ones. Admit a small calibrated exact-word tail on the first page while
+// retaining a hard count bound; imported entries additionally need same-layer relative support.
+const MIN_PRODUCT_HOMEPAGE_RECALL_ONLY_WEIGHT: f32 = 5_000.0;
+const MIN_PRODUCT_HOMEPAGE_RECALL_ONLY_RELATIVE_WEIGHT: f32 = 0.20;
+const MIN_DECODED_LEXICAL_COVERAGE_NUMERATOR: usize = 2;
+const MIN_DECODED_LEXICAL_COVERAGE_DENOMINATOR: usize = 3;
+const MIN_ALTERNATE_BOUNDARY_COVERAGE_NUMERATOR: usize = 3;
+const MIN_ALTERNATE_BOUNDARY_COVERAGE_DENOMINATOR: usize = 4;
+const MAX_PRODUCT_ALTERNATE_BOUNDARY_FAMILIES: usize = 2;
+const MAX_PRODUCT_ALTERNATE_BOUNDARY_LOG_SCORE_GAP: f32 = 5.0;
+const MAX_PRODUCT_DECODED_FULL_WORD_ALTERNATES: usize = 4;
+const MAX_PRODUCT_DECODED_FULL_WORD_ALTERNATE_LOG_SCORE_GAP: f32 = 1.0;
+// A complete lexical chain on the less-fragmented pinyin path may challenge a productive
+// particle path that exists only after splitting one intact syllable (`gua` -> `gu a`). Keep the
+// window narrower than the general alternate-boundary model allowance: this is a structural
+// ambiguity safeguard, not permission for a deep low-frequency homophone to replace the decoder.
+const MAX_PRODUCT_COMPLETE_PARTICLE_BOUNDARY_LOG_SCORE_GAP: f32 = 1.25;
+const MAX_PRODUCT_SAME_BOUNDARY_FINAL_SINGLE_ALTERNATES: usize = 3;
+const MAX_PRODUCT_SAME_BOUNDARY_FINAL_SINGLE_ALTERNATE_LOG_SCORE_GAP: f32 = 2.0;
+const RECENT_DAILY_USE_DECODES: usize = 256;
+const MAX_ABBREVIATION_INPUT_BYTES: usize = 32;
+const MAX_ABBREVIATION_FINAL_CANDIDATES: usize = 64;
+const MAX_ABBREVIATION_PREFIX_INITIALS: usize = 3;
+
+/// Neural character language model for the primary decision (ONNX Runtime, one session).
+static PRIMARY_NEURAL: std::sync::OnceLock<Mutex<ime_model_ort::NeuralLanguageModel>> =
+    std::sync::OnceLock::new();
+/// Compact Hybrid Word+Char MKN 3-gram for unified lattice & continuation scoring (`CNIMELM1`).
+static LATTICE_LM: std::sync::OnceLock<Arc<ime_lexicon::hybrid_lm::HybridLanguageModel>> =
+    std::sync::OnceLock::new();
+/// Optional `<config_dir>/rules.lua` extension loaded when present in persistent desktop runs.
+static HOST_LUA_EXTENSION: std::sync::RwLock<Option<Arc<p2p_host_bridge::HostLuaExtension>>> =
+    std::sync::RwLock::new(None);
+
+fn install_host_lua_extension(script: &str) -> Result<(), String> {
+    let ext = p2p_host_bridge::HostLuaExtension::from_script(script)?;
+    *HOST_LUA_EXTENSION
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ext);
+    Ok(())
+}
+/// The neural model is used regardless of the user's enhanced-model preference: a scoped
+/// neural experiment, or `CNIME_TEST_ENHANCED_MODEL` on an isolated test endpoint.
+static PRIMARY_NEURAL_FORCED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_REPEATED_KEY_OFF` on an isolated test endpoint: no repeated-key rewrite (docs/132).
+static REPEATED_KEY_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_EXACT_POOLS` on an isolated test endpoint: after a Han context, an input that is
+/// exactly one dictionary entry is judged like a decoded one, with the decoder's other paths in
+/// the pool (an experiment, docs/132).
+static EXACT_POOLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_TRAILING_SPACE_BOUNDARY` on an isolated test endpoint: spaces after Chinese text
+/// stay in the left context and end the sentence there, as before docs/143 (an ablation).
+static TRAILING_SPACE_BOUNDARY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_ENTRY_IDENTITY` on an isolated test endpoint (docs/149 experiment A, not adopted:
+/// an entry's own score can be lower than its composed path's, 其他优点 lost to 其他有点): when the
+/// decoder's winner of an exact input is a trusted dictionary entry below the homepage weight, it
+/// keeps its own one-term representation instead of the same-text composed path.
+static ENTRY_IDENTITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A trusted dictionary entry of at least this many syllables that is the decoder's winner of an
+/// exact input keeps the win without the homepage weight (docs/149 rule B4; 0 = off). Long entries
+/// mostly carry a placeholder weight (85 or 100), not a frequency, so the homepage weight let the
+/// best composition take the first (吉伊卡哇 to 记忆卡哇, 以家人之名 to 一家人知名): from four
+/// syllables 1,045 more of the 150,000 most viewed names come first, at 0.18 broken per 1,000
+/// simulated commits (偶像剧是 to 偶像剧式 after 看). `CNIME_TEST_DECODER_ENTRY_OFF` on an isolated
+/// test endpoint turns it off, `CNIME_TEST_DECODER_ENTRY3` starts it at three syllables.
+static DECODER_ENTRY_SYLLABLES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DECODER_ENTRY_MINIMUM_SYLLABLES);
+const DECODER_ENTRY_MINIMUM_SYLLABLES: usize = 4;
+/// `CNIME_TEST_ENTRY_HOLDS` on an isolated test endpoint (docs/149 experiment C, not adopted):
+/// without a Han context, the language decision does not replace a trusted dictionary entry that
+/// is the first of an exact input, in its own representation, by a composed text.
+pub(crate) static ENTRY_HOLDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_ENTRY_SCORE` on an isolated test endpoint (docs/149 experiment A′, not adopted): in
+/// the language decision, a complete row whose text is a dictionary entry of its whole reading
+/// keeps the higher of its composed path score and its entry score.
+pub(crate) static ENTRY_SCORE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_ENTRY_YIELD_RULE_OFF` on an isolated test endpoint: the yield rule for composed rows
+/// against an entry first (docs/149, `ExactYield::composed_rows_minimum_syllables`) is off, as
+/// before docs/149 (an ablation).
+pub(crate) static ENTRY_YIELD_RULE_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// The user's own words inside a longer input (docs/150; 5 since 11-19, 0 = off): 1 = where the
+/// decoder's first reads an own word's syllables over whole terms (不|链库 for 连库 in bulianku),
+/// that path with the word in place of those terms is the user's own choice too; 2 = the same,
+/// except where the replaced span is one trusted dictionary word of the homepage weight (其中 for
+/// 期中); 3 = the same, except where the span's reading has any such word other than the own one;
+/// 4 = as 2, and a two-syllable word replaces only one weak dictionary word, or single characters
+/// where the dictionary has no word of that reading; 5 = as 4, and the rest of the sentence comes
+/// from the pool path that reads best with the words in place, not only from the first.
+/// `CNIME_TEST_OWN_TERM_SPANS=<mode>` on an isolated test endpoint.
+static OWN_TERM_SPANS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(5);
+/// Pool paths that may carry the user's words in mode 5 (docs/150).
+const MAX_OWN_SPAN_VARIANTS: usize = 16;
+/// `CNIME_TEST_VOWEL_REWRITE` on an isolated test endpoint: the repeated-vowel rule (rule B′,
+/// docs/132) applies whenever the repaired first keeps a word across the deleted letter, and the
+/// trace records both firsts' language scores so that a margin can be chosen offline.
+static VOWEL_REWRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_RESPLIT_PREDICTIONS` on an isolated test endpoint: word-extension predictions that
+/// split a typed complete syllable are kept, as before rule C (docs/132).
+static RESPLIT_PREDICTIONS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_ABBREVIATION_HOMEPAGE` on an isolated test endpoint: an abbreviation is organized
+/// like a decoded composition again (three complete rows), as before rule D (docs/132).
+static ABBREVIATION_HOMEPAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_ABBREVIATION_ORDER_OFF` on an isolated test endpoint: abbreviation candidates keep
+/// the abbreviation lexicon's order after a Han context, as before rule S′ (docs/132).
+static ABBREVIATION_ORDER_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_TYPO_TRACE` on an isolated test endpoint: for an input with one mistyped key
+/// (rule T, docs/132), the trace records every repair with its features and its own decode, so
+/// that the choice can be made offline. Use it with `CNIME_TEST_TYPO_REPAIR_OFF`, so that the
+/// response and the trace's typed-input row are the typed input's own decode.
+static TYPO_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_TYPO_REPAIR_OFF` on an isolated test endpoint: no repair of one mistyped key, as
+/// before rule T (docs/132).
+static TYPO_REPAIR_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_SUBWORD_LEARNING_OFF` on an isolated test endpoint: disables learning of
+/// dictionary-attested `2..=4`-syllable sub-terms assembled across partial selections.
+static SUBWORD_LEARNING_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_COMPLETION_CONTEXT_OFF` on an isolated test endpoint: disables context-aware
+/// ordering of direct `LexiconFrequency` word completions.
+static COMPLETION_CONTEXT_ORDER_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_SOFT_TYPO_OFF` on an isolated test endpoint: disables soft-gated repair of
+/// accidental-valid-syllable typos.
+static SOFT_TYPO_REPAIR_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_SERVED_PREFIX_WORDS_OFF` on an isolated test endpoint: a first-page prefix word that
+/// a complete row of the page already gives keeps its row, as before docs/159 (an ablation).
+static SERVED_PREFIX_WORDS_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_CHAT_CARRY_OFF` on an isolated test endpoint: disables cross-send/cross-window
+/// soft dialogue carry-over when the current input field is empty.
+static CHAT_CARRY_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_FALLBACK_RANKER_RESCUE_OFF` on an isolated test endpoint: disables rescuing a
+/// replaced composed first via `ranker_gap` past `fallback_window`, as before docs/161 (an ablation).
+/// Words of the reading looked up past the first page's two for such a row (docs/159).
+const MAX_SERVED_PREFIX_WORD_LOOKUP: usize = 6;
+
+#[derive(Clone, Copy, Debug)]
+struct HostTextScore {
+    log_probability: f64,
+    unknown_characters: bool,
+}
+
+fn has_host_language_model() -> bool {
+    LATTICE_LM.get().is_some()
+}
+
+fn score_host_text(
+    context: &str,
+    text: &str,
+    _cache: &mut std::collections::HashMap<u64, f64>,
+) -> Option<HostTextScore> {
+    let lm = LATTICE_LM.get()?;
+    let (lp, unknown) = lm.char_continuation_score(context, text);
+    Some(HostTextScore {
+        log_probability: f64::from(lp),
+        unknown_characters: unknown,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct ObservedCandidate {
+    stable_id: u64,
+    text: String,
+    consumed_input_bytes: usize,
+    before_nextword_rank: usize,
+    before_personalization_rank: usize,
+    shown_rank: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ObservedDecode {
+    composition_generation: u64,
+    learning_epoch: u64,
+    feedback_recorded: bool,
+    observation_recorded: bool,
+    primary_auto_rerank_paused: bool,
+    reranked_top1: String,
+    session_nonce: u64,
+    context_id: u64,
+    engine_generation: String,
+    raw_pinyin: String,
+    converted_prefix: String,
+    left_context_chars: usize,
+    document_context: String,
+    context_semantic_tokens: Vec<String>,
+    context_source: String,
+    context_snapshot_chars: usize,
+    context_immediate_chars: usize,
+    context_recent_clause_chars: usize,
+    context_model_suffix_chars: usize,
+    context_character_backoff_chars: usize,
+    context_topic_feature_count: usize,
+    context_content_epoch_current: bool,
+    context_feature_schema: String,
+    context_normalized_clause_chars: usize,
+    context_unit_count: usize,
+    context_ascii_runs: usize,
+    context_numeric_runs: usize,
+    context_sentence_boundary_found: bool,
+    contextual_full_candidate_count: usize,
+    decode_elapsed_us: u64,
+    head_boundary_shadow_ranking: Vec<u64>,
+    head_boundary_promoted: bool,
+    resolution: String,
+    correction: String,
+    candidates: Vec<ObservedCandidate>,
+    decoder_top1: String,
+    before_nextword_top1: String,
+    before_personalization_top1: String,
+    shown_top1: String,
+    composition_promoted: bool,
+    exact_context_promoted: bool,
+    nextword_promoted: bool,
+    personalization_changed_top1: bool,
+    surface_recency_promoted: bool,
+    recall_ledger: CandidateRecallLedger,
+    composed_sub_terms: Vec<(u64, Vec<ComposedTerm>)>,
+}
+
+struct PersonalizationState {
+    writer: Option<mpsc::SyncSender<PersonalizationWrite>>,
+    writer_thread: Option<JoinHandle<()>>,
+    snapshot: Arc<RwLock<PersonalizationSnapshots>>,
+    learning_enabled: bool,
+    learning_epoch: Arc<AtomicU64>,
+    daily_use_recorder: Option<DailyUseRecorder>,
+    recent_decodes: Arc<Mutex<VecDeque<ObservedDecode>>>,
+    composition_chains: Mutex<VecDeque<CompositionChain>>,
+    recent_commits: Mutex<VecDeque<CommitTrace>>,
+}
+
+/// One decode of one composition, as feedback names it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CommitToken {
+    session_nonce: u64,
+    context_id: u64,
+    composition_generation: u64,
+}
+
+/// A recent complete selection. When the same pinyin is typed again in the same place shortly
+/// after, with the text before it unchanged, the user deleted that commit and whatever came
+/// after it in that field: it was a mistake, and what they taught is taken back.
+struct CommitTrace {
+    token: CommitToken,
+    raw_pinyin: String,
+    document_context: String,
+    committed: Instant,
+    /// The learning the commit was chosen with, to rank its retype as if it never happened.
+    before: Arc<UserData>,
+}
+
+impl CommitTrace {
+    fn retyped_by(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        composition_generation: u64,
+        raw_pinyin: &str,
+        document_context: &str,
+    ) -> bool {
+        self.token.session_nonce == session_nonce
+            && self.token.context_id == context_id
+            && composition_generation > self.token.composition_generation
+            && self.raw_pinyin == raw_pinyin
+            && self.document_context == document_context
+            && self.committed.elapsed() <= RETYPE_WINDOW
+    }
+}
+
+const RETYPE_WINDOW: Duration = Duration::from_secs(30);
+/// How long learning may stay only in memory before it is written (see the writer thread).
+const LEARNING_SAVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Requests after which learning is written even inside the interval.
+const LEARNING_SAVE_REQUESTS: usize = 64;
+/// A slip is often deleted together with the word or two typed after it (docs/126).
+const MAX_RETRACTABLE_COMMITS: usize = 4;
+
+/// Parts the user selected so far in one composition (割 for geyin, before 引 is chosen).
+struct CompositionChain {
+    session_nonce: u64,
+    context_id: u64,
+    /// The converted prefix the next decode of this composition must carry.
+    expected_prefix: String,
+    text: String,
+    pinyin: Vec<String>,
+    /// Multi-character parts chosen among rows covering the same input. They are learned only
+    /// when the composition completes, with that commit, so deleting the commit takes them back
+    /// too and an abandoned composition teaches nothing (docs/155 review).
+    partial_choices: Vec<(u64, ChoiceFeedback)>,
+}
+
+/// A word the user built from at least two selected parts in one composition.
+#[derive(Clone, Debug, PartialEq)]
+struct ComposedTerm {
+    text: String,
+    pinyin: String,
+}
+
+/// What completing a composition teaches besides its final selection.
+#[derive(Default)]
+struct ChainLearning {
+    terms: Vec<ComposedTerm>,
+    partial_choices: Vec<(u64, ChoiceFeedback)>,
+}
+
+impl ChainLearning {
+    fn is_empty(&self) -> bool {
+        self.terms.is_empty() && self.partial_choices.is_empty()
+    }
+}
+
+const MAX_COMPOSITION_CHAINS: usize = 16;
+
+fn is_han_character(character: char) -> bool {
+    matches!(character as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
+}
+
+/// Whether `text` read `pinyin` is a trusted entry of `lexicon` (not a recall-only one).
+fn trusted_lexicon_entry(lexicon: &Lexicon, text: &str, pinyin: &str) -> bool {
+    const SCANNED_ENTRIES: usize = 64;
+    lexicon
+        .query_dictionary_key(pinyin, SCANNED_ENTRIES)
+        .is_ok_and(|candidates| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.term == text && candidate.source_role.is_trusted())
+        })
+}
+
+/// Dictionary words the user built from whole parts of one composition (个人 from 偏|个|人|想),
+/// learned with the whole word when the composition completes. A window must start and end on
+/// part boundaries and span at least two parts: one that cuts through a part the user chose
+/// (重过 from 体重|过重, 确是 from 的确|是) was never built by the user, and learning it replaced
+/// everyday firsts (zhongguo → 重过; docs/155 review). Only trusted entries that the lexical
+/// admission accepts for learning qualify.
+#[allow(clippy::too_many_arguments)]
+fn collect_composed_sub_terms(
+    lexicon: &Lexicon,
+    personalization: &PersonalizationState,
+    session_nonce: u64,
+    context_id: u64,
+    converted_prefix: &str,
+    raw_pinyin: &str,
+    candidates: &[ProductDecodeCandidate],
+    recall_ledger: &CandidateRecallLedger,
+) -> Vec<(u64, Vec<ComposedTerm>)> {
+    if converted_prefix.is_empty() {
+        return Vec::new();
+    }
+    let Some((chain_text, chain_parts)) =
+        personalization.matching_chain(session_nonce, context_id, converted_prefix)
+    else {
+        return Vec::new();
+    };
+    let chain_chars: Vec<char> = chain_text.chars().collect();
+    let mut chain_syllables: Vec<&str> = Vec::with_capacity(chain_chars.len());
+    // Syllable offsets where each chosen part begins, then where the chain ends.
+    let mut part_starts = vec![0_usize];
+    for part in &chain_parts {
+        chain_syllables.extend(part.split_ascii_whitespace());
+        part_starts.push(chain_syllables.len());
+    }
+    if chain_chars.is_empty() || chain_chars.len() != chain_syllables.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for choice in candidates {
+        if choice.consumed_input_bytes != raw_pinyin.len() {
+            continue;
+        }
+        let term = &choice.candidate.term;
+        if term.is_empty() || !term.chars().all(is_han_character) {
+            continue;
+        }
+        let Some(path) = recall_ledger.selected(choice.candidate.stable_id).filter(|path| {
+            path.correction.count == 0
+                || ime_lexicon::pinyin_matches_raw_input(&path.normalized_pinyin, raw_pinyin)
+        }) else {
+            continue;
+        };
+        let tail_syls: Vec<&str> = path.normalized_pinyin.split_ascii_whitespace().collect();
+        let tail_chars: Vec<char> = term.chars().collect();
+        if tail_chars.len() != tail_syls.len() {
+            continue;
+        }
+        let total = chain_chars.len() + tail_chars.len();
+        if total < 3 {
+            continue;
+        }
+        let mut chars = Vec::with_capacity(total);
+        chars.extend_from_slice(&chain_chars);
+        chars.extend_from_slice(&tail_chars);
+        let mut syllables = Vec::with_capacity(total);
+        syllables.extend_from_slice(&chain_syllables);
+        syllables.extend_from_slice(&tail_syls);
+        // The final selection is one more part.
+        let mut boundaries = part_starts.clone();
+        boundaries.push(total);
+        let mut sub_terms: Vec<ComposedTerm> = Vec::new();
+        for (index, &start) in boundaries.iter().enumerate() {
+            for &end in boundaries.iter().skip(index + 2) {
+                if !(2..=4).contains(&(end - start)) || (start == 0 && end == total) {
+                    continue;
+                }
+                let sub_text: String = chars[start..end].iter().collect();
+                let sub_pinyin = syllables[start..end].join(" ");
+                if sub_terms
+                    .iter()
+                    .any(|existing| existing.text == sub_text && existing.pinyin == sub_pinyin)
+                {
+                    continue;
+                }
+                if trusted_lexicon_entry(lexicon, &sub_text, &sub_pinyin) {
+                    sub_terms.push(ComposedTerm {
+                        text: sub_text,
+                        pinyin: sub_pinyin,
+                    });
+                }
+            }
+        }
+        if !sub_terms.is_empty() {
+            out.push((choice.candidate.stable_id, sub_terms));
+        }
+    }
+    out
+}
+
+struct PersonalizationSnapshots {
+    enabled: Arc<UserData>,
+    manual: Arc<UserData>,
+}
+impl PersonalizationSnapshots {
+    fn new(data: &UserData) -> Self {
+        let manual = Arc::new(data.manual_dictionary_snapshot());
+        let mut enabled = data.clone();
+        enabled.set_learning_enabled(true);
+        Self {
+            enabled: Arc::new(enabled),
+            manual,
+        }
+    }
+    fn publish(target: &RwLock<Self>, data: &UserData) {
+        let next = Self::new(data);
+        *target
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+}
+
+struct CandidateFeedbackWrite {
+    stable_id: u64,
+    learning_epoch: u64,
+    /// False when only `composed` is learned (a partial or first-row final selection).
+    record_selection: bool,
+    contextual: Option<ContextualFeedback>,
+    composed: Vec<ComposedTerm>,
+    choice: Option<ChoiceFeedback>,
+    /// The composition's earlier multi-character parts (see [`CompositionChain`]).
+    partial_choices: Vec<(u64, ChoiceFeedback)>,
+    commit: CommitToken,
+    reply: mpsc::SyncSender<CandidateFeedbackOutcome>,
+}
+static HOST_USER_DATA_READER: std::sync::OnceLock<Arc<dyn Fn() -> Arc<UserData> + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+enum PersonalizationWrite {
+    Feedback(Box<CandidateFeedbackWrite>),
+    RecordNextWordPair {
+        prev_word: String,
+        next_word: String,
+    },
+    Clear(mpsc::SyncSender<io::Result<()>>),
+    Undo(mpsc::SyncSender<io::Result<bool>>),
+    /// Takes back what this commit taught, if it was the last thing learned.
+    Retract(CommitToken),
+    SetNodeId([u8; 8]),
+    SyncCrdt {
+        incoming_chunks: Vec<Vec<u8>>,
+        since_bucket: u32,
+        reply: mpsc::SyncSender<io::Result<(bool, Vec<Vec<u8>>)>>,
+    },
+}
+
+/// A selection among the candidates covering the same input, for the user's long-term choice
+/// counts (docs/126).
+struct ChoiceFeedback {
+    with_context: bool,
+    rivals: Vec<u64>,
+    /// The selection was not shown first.
+    correction: bool,
+}
+
+/// What one complete or multi-character partial selection teaches.
+struct SelectionFeedback {
+    is_complete: bool,
+    contextual: Option<ContextualFeedback>,
+    choice: ChoiceFeedback,
+}
+
+const MAX_CHOICE_RIVALS: usize = 16;
+
+struct ContextualFeedback {
+    context: String,
+    semantic_tokens: Vec<String>,
+    raw_pinyin: String,
+    selected_text: String,
+    selected_pinyin: String,
+    selected_is_composed_path: bool,
+    rejected_top_text: Option<String>,
+}
+
+impl PersonalizationState {
+    fn open_configured(
+        path: &std::path::Path,
+        learning_enabled: bool,
+        daily_use_log: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        let daily_use_recorder = daily_use_log.map(DailyUseRecorder::open).transpose()?;
+        let path = path.to_owned();
+        let snapshot = Arc::new(RwLock::new(PersonalizationSnapshots::new(
+            &UserData::default(),
+        )));
+        let writer_snapshot = Arc::clone(&snapshot);
+        let learning_epoch = Arc::new(AtomicU64::new(0));
+        let writer_epoch = Arc::clone(&learning_epoch);
+        let recent_decodes = Arc::new(Mutex::new(VecDeque::<ObservedDecode>::with_capacity(
+            RECENT_DAILY_USE_DECODES,
+        )));
+        let writer_recent = Arc::clone(&recent_decodes);
+        let (writer, requests) = mpsc::sync_channel::<PersonalizationWrite>(64);
+        let (initialized_tx, initialized_rx) = mpsc::sync_channel(1);
+        let writer_thread = thread::Builder::new()
+            .name("cnime-personalization-writer".to_owned())
+            .spawn(move || {
+                let mut store = match UserDataStore::open(path) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        let _ = initialized_tx.send(Err(error));
+                        return;
+                    }
+                };
+                PersonalizationSnapshots::publish(&writer_snapshot, store.data());
+                if initialized_tx.send(Ok(())).is_err() {
+                    return;
+                }
+                // The learning from before each of the last few learned commits, oldest first:
+                // an undo restores the newest, a retyped commit takes back itself and all
+                // learned after it.
+                let mut retractable: VecDeque<(CommitToken, UserData)> = VecDeque::new();
+                // Learning lives in memory, where ranking reads it. The snapshot is written like a
+                // periodic database save: once the oldest unwritten change is
+                // `LEARNING_SAVE_INTERVAL` old or `LEARNING_SAVE_REQUESTS` requests came in
+                // since the last save, when the writer stops, and at once for what the user asks
+                // (clearing, undo). A crash loses at most that much learning; the IME is never
+                // kept waiting on a write.
+                let mut unsaved_since: Option<Instant> = None;
+                let mut requests_since_save = 0_usize;
+                let save = |store: &mut UserDataStore,
+                            unsaved_since: &mut Option<Instant>,
+                            requests_since_save: &mut usize| {
+                    match store.flush() {
+                        Ok(()) => {
+                            *unsaved_since = None;
+                            *requests_since_save = 0;
+                        }
+                        // Kept in memory; tried again after another interval.
+                        Err(error) => {
+                            eprintln!("learning could not be written: {error}");
+                            *unsaved_since = Some(Instant::now());
+                        }
+                    }
+                };
+                loop {
+                    if store.has_unwritten_learning() {
+                        let since = *unsaved_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= LEARNING_SAVE_INTERVAL
+                            || requests_since_save >= LEARNING_SAVE_REQUESTS
+                        {
+                            save(&mut store, &mut unsaved_since, &mut requests_since_save);
+                        }
+                    } else {
+                        unsaved_since = None;
+                        requests_since_save = 0;
+                    }
+                    let received = match unsaved_since {
+                        Some(since) => requests
+                            .recv_timeout(LEARNING_SAVE_INTERVAL.saturating_sub(since.elapsed())),
+                        None => requests
+                            .recv()
+                            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    };
+                    let request = match received {
+                        Ok(request) => {
+                            requests_since_save += 1;
+                            request
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            save(&mut store, &mut unsaved_since, &mut requests_since_save);
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    let request = match request {
+                        PersonalizationWrite::Feedback(request) => *request,
+                        PersonalizationWrite::Retract(commit) => {
+                            // Unlike an undo the user asks for, the decodes since stay
+                            // learnable: the retyped composition is the one being corrected.
+                            // What was learned after it in the same field was deleted with it;
+                            // learning elsewhere since keeps everything.
+                            let same_field = |learned: &CommitToken| {
+                                learned.session_nonce == commit.session_nonce
+                                    && learned.context_id == commit.context_id
+                            };
+                            let first = retractable.iter().position(|(learned, _)| {
+                                same_field(learned)
+                                    && learned.composition_generation
+                                        >= commit.composition_generation
+                            });
+                            if let Some(index) = first
+                                && retractable
+                                    .range(index..)
+                                    .all(|(learned, _)| same_field(learned))
+                                && let Some((_, previous)) =
+                                    retractable.split_off(index).pop_front()
+                            {
+                                match store.restore_learning_from(&previous) {
+                                    Ok(()) => {
+                                        PersonalizationSnapshots::publish(
+                                            &writer_snapshot,
+                                            store.data(),
+                                        );
+                                        println!(
+                                            "learning_retracted generation={}",
+                                            commit.composition_generation
+                                        );
+                                    }
+                                    Err(error) => {
+                                        eprintln!("retyped commit could not be retracted: {error}");
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        PersonalizationWrite::Clear(reply) => {
+                            let result = store.clear_learned();
+                            if result.is_ok() {
+                                writer_epoch.fetch_add(1, Ordering::AcqRel);
+                                for decode in writer_recent
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .iter_mut()
+                                {
+                                    decode.feedback_recorded = true;
+                                }
+                                PersonalizationSnapshots::publish(&writer_snapshot, store.data());
+                                retractable.clear();
+                            }
+                            let _ = reply.send(result);
+                            continue;
+                        }
+                        PersonalizationWrite::Undo(reply) => {
+                            // An undo the user asks for is written before it is confirmed.
+                            let result = if let Some((_, previous)) = retractable.back() {
+                                store
+                                    .restore_learning_from(previous)
+                                    .and_then(|()| store.flush())
+                                    .map(|()| true)
+                            } else {
+                                Ok(false)
+                            };
+                            if matches!(result, Ok(true)) {
+                                writer_epoch.fetch_add(1, Ordering::AcqRel);
+                                for decode in writer_recent
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .iter_mut()
+                                {
+                                    decode.feedback_recorded = true;
+                                }
+                                PersonalizationSnapshots::publish(&writer_snapshot, store.data());
+                                retractable.clear();
+                            }
+                            let _ = reply.send(result);
+                            continue;
+                        }
+                        PersonalizationWrite::SetNodeId(node_id) => {
+                            store.set_node_id(node_id);
+                            continue;
+                        }
+                        PersonalizationWrite::RecordNextWordPair {
+                            prev_word,
+                            next_word,
+                        } => {
+                            if store.record_next_word_pair(
+                                &prev_word,
+                                &next_word,
+                                current_learning_time_bucket(),
+                            ) == LearningOutcome::Updated
+                            {
+                                PersonalizationSnapshots::publish(&writer_snapshot, store.data());
+                                if unsaved_since.is_none() {
+                                    unsaved_since = Some(Instant::now());
+                                }
+                                requests_since_save = requests_since_save.saturating_add(1);
+                                if requests_since_save >= LEARNING_SAVE_REQUESTS
+                                    || unsaved_since
+                                        .is_some_and(|s| s.elapsed() >= LEARNING_SAVE_INTERVAL)
+                                {
+                                    save(&mut store, &mut unsaved_since, &mut requests_since_save);
+                                }
+                            }
+                            continue;
+                        }
+                        PersonalizationWrite::SyncCrdt {
+                            incoming_chunks,
+                            since_bucket,
+                            reply,
+                        } => {
+                            let res = store.sync_crdt_chunks(&incoming_chunks, since_bucket);
+                            if let Ok((true, _)) = &res {
+                                PersonalizationSnapshots::publish(&writer_snapshot, store.data());
+                            }
+                            let _ = reply.send(res);
+                            continue;
+                        }
+                    };
+                    let enabled = if ime_preferences_windows::active() {
+                        ime_preferences_windows::current()
+                            .preferences
+                            .privacy
+                            .learning
+                    } else {
+                        learning_enabled
+                    };
+                    if !enabled || request.learning_epoch != writer_epoch.load(Ordering::Acquire) {
+                        let _ = request
+                            .reply
+                            .send(CandidateFeedbackOutcome::SuppressedDisabled);
+                        continue;
+                    }
+                    let time_bucket = current_learning_time_bucket();
+                    if let Err(error) = store.set_learning_enabled(true) {
+                        eprintln!("learning preference could not be persisted: {error}");
+                        let _ = request.reply.send(CandidateFeedbackOutcome::PersistFailed);
+                        continue;
+                    }
+                    let before = store.data().clone();
+                    let persisted = match request.contextual.as_ref() {
+                        _ if !request.record_selection => Ok(LearningOutcome::UnknownEntry),
+                        Some(feedback) => store.record_candidate_selection_with_context(
+                            request.stable_id,
+                            time_bucket,
+                            &feedback.context,
+                            &feedback.semantic_tokens,
+                            &feedback.raw_pinyin,
+                            &feedback.selected_text,
+                            &feedback.selected_pinyin,
+                            feedback.selected_is_composed_path,
+                            feedback.rejected_top_text.as_deref(),
+                        ),
+                        None => store.record_candidate_selection(request.stable_id, time_bucket),
+                    };
+                    let persisted = match persisted {
+                        Ok(mut outcome) if !request.composed.is_empty() => {
+                            let mut err = None;
+                            for term in &request.composed {
+                                match store.record_composed_term(
+                                    time_bucket,
+                                    &term.text,
+                                    &term.pinyin,
+                                ) {
+                                    Ok(LearningOutcome::Updated) => {
+                                        outcome = LearningOutcome::Updated;
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        err = Some(error);
+                                        break;
+                                    }
+                                }
+                            }
+                            match err {
+                                Some(error) => Err(error),
+                                None => Ok(outcome),
+                            }
+                        }
+                        other => other,
+                    };
+                    // A first row the user kept counts only where their own choices already
+                    // compete: elsewhere accepting our default is no evidence it was right.
+                    let persisted = match (persisted, request.choice.as_ref()) {
+                        (Ok(outcome), Some(choice))
+                            if choice.correction
+                                || std::iter::once(&request.stable_id)
+                                    .chain(&choice.rivals)
+                                    .any(|&id| {
+                                        store.data().candidate_choice_count(
+                                            id,
+                                            choice.with_context,
+                                            time_bucket,
+                                            false,
+                                        ) > 0.0
+                                    }) =>
+                        {
+                            store
+                                .record_candidate_choice(
+                                    request.stable_id,
+                                    choice.with_context,
+                                    time_bucket,
+                                )
+                                .map(|counted| {
+                                    if counted == LearningOutcome::Updated {
+                                        counted
+                                    } else {
+                                        outcome
+                                    }
+                                })
+                        }
+                        (persisted, _) => persisted,
+                    };
+                    // The composition's earlier parts, under the same rule, with this commit.
+                    let persisted = persisted.and_then(|mut outcome| {
+                        for (part_id, part) in &request.partial_choices {
+                            let competes = part.correction
+                                || std::iter::once(part_id).chain(&part.rivals).any(|&id| {
+                                    store.data().candidate_choice_count(
+                                        id,
+                                        part.with_context,
+                                        time_bucket,
+                                        false,
+                                    ) > 0.0
+                                });
+                            if competes
+                                && store.record_candidate_choice(
+                                    *part_id,
+                                    part.with_context,
+                                    time_bucket,
+                                )? == LearningOutcome::Updated
+                            {
+                                outcome = LearningOutcome::Updated;
+                            }
+                        }
+                        Ok(outcome)
+                    });
+                    let kept_first = request
+                        .choice
+                        .as_ref()
+                        .is_some_and(|choice| !choice.correction);
+                    let outcome = match persisted {
+                        Ok(outcome) => {
+                            PersonalizationSnapshots::publish(&writer_snapshot, store.data());
+                            if outcome == LearningOutcome::Updated {
+                                if retractable.len() == MAX_RETRACTABLE_COMMITS {
+                                    retractable.pop_front();
+                                }
+                                retractable.push_back((request.commit, before));
+                            }
+                            match outcome {
+                                LearningOutcome::Updated => CandidateFeedbackOutcome::Updated,
+                                LearningOutcome::SuppressedDisabled
+                                | LearningOutcome::SuppressedPrivate => {
+                                    CandidateFeedbackOutcome::SuppressedDisabled
+                                }
+                                LearningOutcome::UnknownEntry if kept_first => {
+                                    CandidateFeedbackOutcome::SuppressedDisabled
+                                }
+                                LearningOutcome::UnknownEntry => {
+                                    CandidateFeedbackOutcome::UnknownCandidate
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("candidate feedback persistence failed: {error}");
+                            CandidateFeedbackOutcome::PersistFailed
+                        }
+                    };
+                    let _ = request.reply.send(outcome);
+                }
+                if let Err(error) = store.flush() {
+                    eprintln!("learning could not be written before the writer stopped: {error}");
+                }
+            })?;
+        initialized_rx
+            .recv()
+            .map_err(|_| io::Error::other("personalization writer stopped during startup"))??;
+        Ok(Self {
+            writer: Some(writer),
+            writer_thread: Some(writer_thread),
+            snapshot,
+            learning_enabled,
+            learning_epoch,
+            daily_use_recorder,
+            recent_decodes,
+            composition_chains: Mutex::new(VecDeque::with_capacity(MAX_COMPOSITION_CHAINS)),
+            recent_commits: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    fn snapshot(&self) -> Arc<UserData> {
+        let snapshots = self
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(if self.learning_enabled() {
+            &snapshots.enabled
+        } else {
+            &snapshots.manual
+        })
+    }
+
+    fn record_next_word_pair(&self, prev_word: &str, next_word: &str) {
+        if !self.learning_enabled() || prev_word.is_empty() || next_word.is_empty() {
+            return;
+        }
+        if let Some(writer) = &self.writer {
+            let _ = writer.try_send(PersonalizationWrite::RecordNextWordPair {
+                prev_word: prev_word.to_owned(),
+                next_word: next_word.to_owned(),
+            });
+        }
+    }
+
+    /// The learning one decode is ranked with. A retype of a recent commit is ranked as if that
+    /// commit had not been learned, rather than offering the deleted word again; observing the
+    /// decode then takes it back.
+    fn decode_snapshot(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        composition_generation: u64,
+        raw_pinyin: &str,
+        document_context: &str,
+    ) -> Arc<UserData> {
+        if self.learning_enabled()
+            && let Some(before) = self
+                .recent_commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .rev()
+                .find(|trace| {
+                    trace.retyped_by(
+                        session_nonce,
+                        context_id,
+                        composition_generation,
+                        raw_pinyin,
+                        document_context,
+                    )
+                })
+                .map(|trace| Arc::clone(&trace.before))
+        {
+            return before;
+        }
+        self.snapshot()
+    }
+
+    fn learning_enabled(&self) -> bool {
+        if ime_preferences_windows::active() {
+            ime_preferences_windows::current()
+                .preferences
+                .privacy
+                .learning
+        } else {
+            self.learning_enabled
+        }
+    }
+    fn clear_learning(&self) -> io::Result<()> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.writer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("学习服务未启动"))?
+            .send(PersonalizationWrite::Clear(reply))
+            .map_err(|_| io::Error::other("学习服务已停止"))?;
+        response
+            .recv()
+            .map_err(|_| io::Error::other("学习服务未返回结果"))?
+    }
+    fn undo_learning(&self) -> io::Result<bool> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.writer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("学习服务未启动"))?
+            .send(PersonalizationWrite::Undo(reply))
+            .map_err(|_| io::Error::other("学习服务已停止"))?;
+        response
+            .recv()
+            .map_err(|_| io::Error::other("学习服务未返回结果"))?
+    }
+
+    fn set_node_id(&self, node_id: [u8; 8]) {
+        if let Some(writer) = &self.writer {
+            let _ = writer.send(PersonalizationWrite::SetNodeId(node_id));
+        }
+    }
+
+    fn sync_crdt_chunks(
+        &self,
+        incoming_chunks: &[Vec<u8>],
+        since_bucket: u32,
+    ) -> io::Result<(bool, Vec<Vec<u8>>)> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.writer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("学习服务未启动"))?
+            .send(PersonalizationWrite::SyncCrdt {
+                incoming_chunks: incoming_chunks.to_vec(),
+                since_bucket,
+                reply,
+            })
+            .map_err(|_| io::Error::other("学习服务已停止"))?;
+        response
+            .recv()
+            .map_err(|_| io::Error::other("学习服务未返回结果"))?
+    }
+
+    fn record_candidate_selection(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        composition_generation: u64,
+        stable_id: u64,
+    ) -> CandidateFeedbackOutcome {
+        if !self.learning_enabled() {
+            return CandidateFeedbackOutcome::SuppressedDisabled;
+        }
+        let (reply, response) = mpsc::sync_channel(1);
+        let Some(writer) = self.writer.as_ref() else {
+            return CandidateFeedbackOutcome::PersistFailed;
+        };
+        let learning_epoch = self.learning_epoch.load(Ordering::Acquire);
+        let chain =
+            self.composed_term(session_nonce, context_id, composition_generation, stable_id);
+        let commit = CommitToken {
+            session_nonce,
+            context_id,
+            composition_generation,
+        };
+        let (record_selection, contextual, choice) =
+            match self.contextual_feedback(commit, learning_epoch, stable_id) {
+                // A multi-character part waits on its composition chain and is learned with the
+                // commit that completes it (docs/155 review).
+                Ok(selection) if !selection.is_complete => {
+                    self.attach_partial_choice(session_nonce, context_id, stable_id, selection.choice);
+                    return CandidateFeedbackOutcome::UnknownCandidate;
+                }
+                Ok(selection) => (
+                    selection.choice.correction,
+                    selection.contextual,
+                    Some(selection.choice),
+                ),
+                // A part is no ranking evidence of its own; the word the parts built still is.
+                Err(_) if !chain.is_empty() => (false, None, None),
+                Err(outcome) => return outcome,
+            };
+        if writer
+            .send(PersonalizationWrite::Feedback(Box::new(
+                CandidateFeedbackWrite {
+                    stable_id,
+                    learning_epoch,
+                    record_selection,
+                    contextual,
+                    composed: chain.terms,
+                    choice,
+                    partial_choices: chain.partial_choices,
+                    commit,
+                    reply,
+                },
+            )))
+            .is_err()
+        {
+            return CandidateFeedbackOutcome::PersistFailed;
+        }
+        response
+            .recv()
+            .unwrap_or(CandidateFeedbackOutcome::PersistFailed)
+    }
+
+    fn matching_chain(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        prefix: &str,
+    ) -> Option<(String, Vec<String>)> {
+        if prefix.is_empty() {
+            return None;
+        }
+        let chains = self
+            .composition_chains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        chains
+            .iter()
+            .rev()
+            .find(|chain| {
+                chain.session_nonce == session_nonce
+                    && chain.context_id == context_id
+                    && chain.expected_prefix == prefix
+            })
+            .map(|chain| (chain.text.clone(), chain.pinyin.clone()))
+    }
+
+    /// A multi-character part's choice, kept on the chain the part just extended.
+    fn attach_partial_choice(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        stable_id: u64,
+        choice: ChoiceFeedback,
+    ) {
+        let mut chains = self
+            .composition_chains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(chain) = chains
+            .iter_mut()
+            .rev()
+            .find(|chain| chain.session_nonce == session_nonce && chain.context_id == context_id)
+        {
+            chain.partial_choices.push((stable_id, choice));
+        }
+    }
+
+    /// Chains the parts the user selects inside one composition: a selection covering only the
+    /// front of the pinyin (割 for geyin) is remembered against the prefix the next decode of the
+    /// same context must carry; the selection that completes the pinyin (引 for yin after 割)
+    /// returns the whole word, the dictionary words built from whole parts and the parts' choices.
+    /// Corrected or abbreviated readings, non-Han parts and prefixes this chain did not build end
+    /// the chain.
+    fn composed_term(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        composition_generation: u64,
+        stable_id: u64,
+    ) -> ChainLearning {
+        let Some((prefix, raw_bytes, consumed, text, pinyin, attested_sub_terms)) = (|| {
+            let recent = self
+                .recent_decodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let decode = recent.iter().rev().find(|decode| {
+                decode.session_nonce == session_nonce
+                    && decode.context_id == context_id
+                    && decode.composition_generation == composition_generation
+            })?;
+            let selected = decode
+                .candidates
+                .iter()
+                .find(|candidate| candidate.stable_id == stable_id)?;
+            // A part read exactly as typed is uncorrected even when the decode of the whole
+            // input corrected another stretch (了 of leshui beside 泪水; docs/116).
+            let typed = decode
+                .raw_pinyin
+                .get(..selected.consumed_input_bytes)
+                .unwrap_or_default();
+            let path = decode.recall_ledger.selected(stable_id).filter(|path| {
+                path.correction.count == 0 || path.normalized_pinyin.replace(' ', "") == typed
+            });
+            let attested = decode
+                .composed_sub_terms
+                .iter()
+                .find(|(id, _)| *id == stable_id)
+                .map(|(_, terms)| terms.clone())
+                .unwrap_or_default();
+            Some((
+                decode.converted_prefix.clone(),
+                decode.raw_pinyin.len(),
+                selected.consumed_input_bytes,
+                selected.text.clone(),
+                path.map(|path| path.normalized_pinyin.clone()),
+                attested,
+            ))
+        })() else {
+            return ChainLearning::default();
+        };
+        let mut chains = self
+            .composition_chains
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = chains
+            .iter()
+            .position(|chain| {
+                chain.session_nonce == session_nonce && chain.context_id == context_id
+            })
+            .and_then(|index| chains.remove(index))
+            .filter(|chain| chain.expected_prefix == prefix);
+        let Some(pinyin) = pinyin.filter(|pinyin| {
+            !text.is_empty()
+                && text.chars().all(is_han_character)
+                && pinyin.split_ascii_whitespace().count() == text.chars().count()
+        }) else {
+            return ChainLearning::default();
+        };
+        let mut chain = match previous {
+            Some(chain) => chain,
+            None if prefix.is_empty() => CompositionChain {
+                session_nonce,
+                context_id,
+                expected_prefix: String::new(),
+                text: String::new(),
+                pinyin: Vec::new(),
+                partial_choices: Vec::new(),
+            },
+            None => return ChainLearning::default(),
+        };
+        chain.text.push_str(&text);
+        chain.pinyin.push(pinyin);
+        if consumed < raw_bytes {
+            chain.expected_prefix = format!("{prefix}{text}");
+            if chains.len() == MAX_COMPOSITION_CHAINS {
+                chains.pop_front();
+            }
+            chains.push_back(chain);
+            return ChainLearning::default();
+        }
+        if chain.pinyin.len() < 2 {
+            return ChainLearning::default();
+        }
+        let mut learned = ChainLearning {
+            terms: Vec::new(),
+            partial_choices: std::mem::take(&mut chain.partial_choices),
+        };
+        // The store keeps built words of two to eight characters (docs/114).
+        if chain.text.chars().count() <= 8 {
+            learned.terms.push(ComposedTerm {
+                text: chain.text,
+                pinyin: chain.pinyin.join(" "),
+            });
+        }
+        for sub in attested_sub_terms {
+            if !learned
+                .terms
+                .iter()
+                .any(|existing| existing.text == sub.text && existing.pinyin == sub.pinyin)
+            {
+                learned.terms.push(sub);
+            }
+        }
+        learned
+    }
+
+    fn contextual_feedback(
+        &self,
+        commit: CommitToken,
+        learning_epoch: u64,
+        stable_id: u64,
+    ) -> Result<SelectionFeedback, CandidateFeedbackOutcome> {
+        let mut recent = self
+            .recent_decodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let decode = recent
+            .iter_mut()
+            .rev()
+            .find(|decode| {
+                decode.session_nonce == commit.session_nonce
+                    && decode.context_id == commit.context_id
+                    && decode.composition_generation == commit.composition_generation
+            })
+            .ok_or(CandidateFeedbackOutcome::UnknownCandidate)?;
+        if decode.feedback_recorded || decode.learning_epoch != learning_epoch {
+            return Err(CandidateFeedbackOutcome::UnknownCandidate);
+        }
+        let selected = decode
+            .candidates
+            .iter()
+            .find(|candidate| candidate.stable_id == stable_id)
+            .ok_or(CandidateFeedbackOutcome::UnknownCandidate)?;
+        let is_complete = selected.consumed_input_bytes == decode.raw_pinyin.len();
+        let is_multichar_partial = !is_complete
+            && selected.text.chars().count() >= 2
+            && selected.text.chars().all(is_han_character);
+        if !is_complete && !is_multichar_partial {
+            return Err(CandidateFeedbackOutcome::UnknownCandidate);
+        }
+        let target_consumed = selected.consumed_input_bytes;
+        let same_span_correction = decode
+            .candidates
+            .iter()
+            .take_while(|candidate| candidate.stable_id != stable_id)
+            .any(|candidate| candidate.consumed_input_bytes == target_consumed);
+        let correction = if is_complete {
+            selected.shown_rank > 1
+        } else {
+            same_span_correction
+        };
+        let choice = ChoiceFeedback {
+            with_context: !decode.document_context.is_empty(),
+            rivals: decode
+                .candidates
+                .iter()
+                .filter(|candidate| {
+                    candidate.consumed_input_bytes == target_consumed
+                        && candidate.stable_id != stable_id
+                })
+                .take(MAX_CHOICE_RIVALS)
+                .map(|candidate| candidate.stable_id)
+                .collect(),
+            correction,
+        };
+        if is_complete && !decode.document_context.is_empty() {
+            let mut commits = self
+                .recent_commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if commits.len() == MAX_RETRACTABLE_COMMITS {
+                commits.pop_front();
+            }
+            commits.push_back(CommitTrace {
+                token: commit,
+                raw_pinyin: decode.raw_pinyin.clone(),
+                document_context: decode.document_context.clone(),
+                committed: Instant::now(),
+                before: self.snapshot(),
+            });
+        }
+        if !is_complete || !correction {
+            // Accepting our own default (or a partial span's top choice) teaches no contextual
+            // correction; it only updates long-term choice counts where choices already compete.
+            decode.feedback_recorded = true;
+            return Ok(SelectionFeedback {
+                is_complete,
+                contextual: None,
+                choice,
+            });
+        }
+        let rejected_top = decode
+            .candidates
+            .first()
+            .ok_or(CandidateFeedbackOutcome::UnknownCandidate)?;
+        let selected_path = decode
+            .recall_ledger
+            .selected(stable_id)
+            .ok_or(CandidateFeedbackOutcome::UnknownCandidate)?;
+        let feedback = (!decode.document_context.is_empty()).then(|| ContextualFeedback {
+            context: decode.document_context.clone(),
+            semantic_tokens: decode.context_semantic_tokens.clone(),
+            raw_pinyin: decode.raw_pinyin.clone(),
+            selected_text: selected.text.clone(),
+            selected_pinyin: selected_path.normalized_pinyin.clone(),
+            // Repeated selections of a decoder-built path become a learned word.
+            selected_is_composed_path: selected_path.terms.len() > 1,
+            rejected_top_text: (selected.shown_rank > 1
+                && rejected_top.consumed_input_bytes == decode.raw_pinyin.len())
+            .then(|| rejected_top.text.clone()),
+        });
+        decode.feedback_recorded = true;
+        Ok(SelectionFeedback {
+            is_complete: true,
+            contextual: feedback,
+            choice,
+        })
+    }
+
+    fn observe_decode(&self, mut decode: ObservedDecode) {
+        if ime_preferences_windows::active() {
+            let config = ime_preferences_windows::current();
+            if !config.preferences.privacy.learning && !config.preferences.privacy.observations {
+                return;
+            }
+        }
+        let retyped = {
+            let mut commits = self
+                .recent_commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let same_field = |trace: &CommitTrace| {
+                trace.token.session_nonce == decode.session_nonce
+                    && trace.token.context_id == decode.context_id
+            };
+            let found = commits.iter().rposition(|trace| {
+                trace.retyped_by(
+                    decode.session_nonce,
+                    decode.context_id,
+                    decode.composition_generation,
+                    &decode.raw_pinyin,
+                    &decode.document_context,
+                )
+            });
+            found.and_then(|index| {
+                // The commits after it in this field were deleted with it.
+                let mut later = commits.split_off(index);
+                let retyped = later.pop_front()?.token;
+                commits.extend(later.into_iter().filter(|trace| !same_field(trace)));
+                Some(retyped)
+            })
+        };
+        if let Some(token) = retyped
+            && let Some(writer) = self.writer.as_ref()
+        {
+            // Never wait on the writer here; a full queue only loses this retraction.
+            let _ = writer.try_send(PersonalizationWrite::Retract(token));
+        }
+        let mut recent = self
+            .recent_decodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        decode.feedback_recorded = recent.iter().any(|previous| {
+            previous.session_nonce == decode.session_nonce
+                && previous.context_id == decode.context_id
+                && previous.composition_generation == decode.composition_generation
+                && previous.feedback_recorded
+        });
+        decode.observation_recorded = recent.iter().any(|previous| {
+            previous.session_nonce == decode.session_nonce
+                && previous.context_id == decode.context_id
+                && previous.composition_generation == decode.composition_generation
+                && previous.observation_recorded
+        });
+        if recent.len() == RECENT_DAILY_USE_DECODES {
+            recent.pop_front();
+        }
+        recent.push_back(decode);
+    }
+
+    fn record_daily_use_selection(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        source_generation: u64,
+        stable_id: u64,
+    ) {
+        let Some(recorder) = self.daily_use_recorder.as_ref() else {
+            return;
+        };
+        let observation = {
+            let mut recent = self
+                .recent_decodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(decode) = recent.iter_mut().rev().find(|decode| {
+                decode.session_nonce == session_nonce
+                    && decode.context_id == context_id
+                    && decode.composition_generation == source_generation
+                    && decode
+                        .candidates
+                        .iter()
+                        .any(|candidate| candidate.stable_id == stable_id)
+            }) else {
+                return;
+            };
+            if decode.observation_recorded {
+                return;
+            }
+            decode.observation_recorded = true;
+            let Some(selected) = decode
+                .candidates
+                .iter()
+                .find(|candidate| candidate.stable_id == stable_id)
+            else {
+                return;
+            };
+            let input_bytes = decode.raw_pinyin.len();
+            let complete_candidate_count = decode
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.consumed_input_bytes == input_bytes)
+                .count();
+            let selected_complete_rank = if selected.consumed_input_bytes == input_bytes {
+                decode
+                    .candidates
+                    .iter()
+                    .filter(|candidate| candidate.consumed_input_bytes == input_bytes)
+                    .position(|candidate| candidate.stable_id == stable_id)
+                    .map_or(0, |rank| rank + 1)
+            } else {
+                0
+            };
+            let selected_path = decode.recall_ledger.selected(stable_id);
+            let head_boundary_shadow_selected_rank = decode
+                .head_boundary_shadow_ranking
+                .iter()
+                .position(|candidate_id| *candidate_id == stable_id)
+                .map_or(0, |rank| rank + 1);
+            DailyUseObservation {
+                primary_auto_rerank_paused: decode.primary_auto_rerank_paused,
+                reranked_top1: decode.reranked_top1.clone(),
+                schema: "cnime-daily-use-observation-v6".to_owned(),
+                recorded_unix_ms: current_unix_ms(),
+                engine_generation: decode.engine_generation.clone(),
+                raw_pinyin: decode.raw_pinyin.clone(),
+                input_bytes,
+                left_context_chars: decode.left_context_chars,
+                document_context: decode.document_context.clone(),
+                context_source: decode.context_source.clone(),
+                context_snapshot_chars: decode.context_snapshot_chars,
+                context_immediate_chars: decode.context_immediate_chars,
+                context_recent_clause_chars: decode.context_recent_clause_chars,
+                context_model_suffix_chars: decode.context_model_suffix_chars,
+                context_character_backoff_chars: decode.context_character_backoff_chars,
+                context_topic_feature_count: decode.context_topic_feature_count,
+                context_content_epoch_current: decode.context_content_epoch_current,
+                context_feature_schema: decode.context_feature_schema.clone(),
+                context_normalized_clause_chars: decode.context_normalized_clause_chars,
+                context_unit_count: decode.context_unit_count,
+                context_semantic_token_count: decode.context_semantic_tokens.len(),
+                context_ascii_runs: decode.context_ascii_runs,
+                context_numeric_runs: decode.context_numeric_runs,
+                context_sentence_boundary_found: decode.context_sentence_boundary_found,
+                contextual_full_candidate_count: decode.contextual_full_candidate_count,
+                source_group_hash: private_source_group_hash(
+                    decode.session_nonce,
+                    decode.context_id,
+                ),
+                decode_elapsed_us: decode.decode_elapsed_us,
+                // The structured context model no longer runs (docs/104); the v6 schema keeps the
+                // fields so older records and readers stay comparable.
+                structured_shadow_submitted: false,
+                structured_shadow_available: false,
+                structured_shadow_top1_stable_id: 0,
+                structured_shadow_selected_rank: 0,
+                structured_shadow_inference_us: 0,
+                head_boundary_shadow_available: !decode.head_boundary_shadow_ranking.is_empty(),
+                head_boundary_shadow_top1_stable_id: decode
+                    .head_boundary_shadow_ranking
+                    .first()
+                    .copied()
+                    .unwrap_or(0),
+                head_boundary_shadow_selected_rank,
+                head_boundary_promoted: decode.head_boundary_promoted,
+                resolution: decode.resolution.clone(),
+                correction: decode.correction.clone(),
+                candidate_count: decode.candidates.len(),
+                selected_stable_id: selected.stable_id,
+                selected_text: selected.text.clone(),
+                selected_consumed_input_bytes: selected.consumed_input_bytes,
+                composition_end_observed: true,
+                complete_candidate_count,
+                selected_complete_rank,
+                selected_before_nextword_rank: selected.before_nextword_rank,
+                selected_before_personalization_rank: selected.before_personalization_rank,
+                selected_shown_rank: selected.shown_rank,
+                decoder_top1: decode.decoder_top1.clone(),
+                before_nextword_top1: decode.before_nextword_top1.clone(),
+                before_personalization_top1: decode.before_personalization_top1.clone(),
+                shown_top1: decode.shown_top1.clone(),
+                composition_promoted: decode.composition_promoted,
+                exact_context_promoted: decode.exact_context_promoted,
+                surface_recency_promoted: decode.surface_recency_promoted,
+                nextword_promoted: decode.nextword_promoted,
+                personalization_changed_top1: decode.personalization_changed_top1,
+                personalization_learning_enabled: self.learning_enabled(),
+                recall_budget: decode.recall_ledger.decoder_recall_budget(),
+                generation_recall_count: decode.recall_ledger.paths().len(),
+                selected_generation_rank: selected_path.map_or(0, |path| path.generation_rank),
+                selected_decoder_rank: selected_path
+                    .and_then(|path| path.decoder_rank)
+                    .unwrap_or(0),
+                selected_product_rank: selected_path
+                    .and_then(|path| path.product_rank)
+                    .unwrap_or(0),
+                selected_in_top64: selected_path.is_some_and(|path| path.generation_rank <= 64),
+                selected_in_top128: selected_path.is_some_and(|path| path.generation_rank <= 128),
+                selected_path_terms: selected_path.map_or_else(Vec::new, |path| path.terms.clone()),
+                selected_path_readings: selected_path
+                    .map_or_else(Vec::new, |path| path.term_pinyin.clone()),
+                selected_correction_cost: selected_path.map_or(0, |path| path.correction.cost),
+                selected_correction_count: selected_path.map_or(0, |path| path.correction.count),
+                selected_lexical_covered_syllables: selected_path
+                    .map_or(0, |path| path.lexical_covered_syllables),
+                selected_total_syllables: selected_path.map_or(0, |path| path.total_syllables),
+                candidate_paths: decode
+                    .recall_ledger
+                    .paths()
+                    .iter()
+                    .map(|path| DailyUseCandidatePath {
+                        stable_id: path.stable_id,
+                        text: path.text.clone(),
+                        normalized_pinyin: path.normalized_pinyin.clone(),
+                        word_boundary_after: path.word_boundary_after(),
+                        base_score: path.base_score,
+                        generation_rank: path.generation_rank,
+                        decoder_rank: path.decoder_rank.unwrap_or_default(),
+                        product_rank: path.product_rank.unwrap_or_default(),
+                        consumed_input_bytes: path.consumed_input_bytes,
+                        lexical_covered_syllables: path.lexical_covered_syllables,
+                        total_syllables: path.total_syllables,
+                        term_count: path.terms.len(),
+                        correction_kind: path.correction.kind.clone(),
+                        correction_cost: path.correction.cost,
+                        correction_count: path.correction.count,
+                    })
+                    .collect(),
+            }
+        };
+        recorder.try_record(observation);
+    }
+}
+
+impl Drop for PersonalizationState {
+    fn drop(&mut self) {
+        self.writer.take();
+        if let Some(writer_thread) = self.writer_thread.take() {
+            let _ = writer_thread.join();
+        }
+    }
+}
+
+fn current_learning_time_bucket() -> u32 {
+    let days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs() / 86_400);
+    u32::try_from(days).unwrap_or(u32::MAX)
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn private_source_group_hash(session_nonce: u64, context_id: u64) -> u64 {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for byte in session_nonce
+        .to_le_bytes()
+        .into_iter()
+        .chain(context_id.to_le_bytes())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash.max(1)
+}
+
+fn capabilities_for_minor(capabilities: u64, protocol_minor: u16) -> u64 {
+    let mut negotiated = capabilities;
+    if protocol_minor == 0 {
+        negotiated &= !(CAPABILITY_DECODE | ime_ipc_protocol::CAPABILITY_DOCUMENT_RIGHT_CONTEXT);
+    }
+    if protocol_minor < PARTIAL_DECODE_CANDIDATES_PROTOCOL_MINOR {
+        negotiated &= !CAPABILITY_PARTIAL_DECODE_CANDIDATES;
+    }
+    if protocol_minor < CANDIDATE_FEEDBACK_PROTOCOL_MINOR {
+        negotiated &= !CAPABILITY_CANDIDATE_FEEDBACK;
+    }
+    if protocol_minor < INPUT_CONFIG_PROTOCOL_MINOR {
+        negotiated &= !CAPABILITY_INPUT_CONFIG;
+    }
+    if protocol_minor < FRONTEND_STATUS_PROTOCOL_MINOR {
+        negotiated &= !CAPABILITY_FRONTEND_STATUS;
+    }
+    if protocol_minor < ime_ipc_protocol::CONTEXT_RANK_PROTOCOL_MINOR {
+        negotiated &= !ime_ipc_protocol::CAPABILITY_CONTEXT_RANK;
+    }
+    if protocol_minor < CONTEXT_SESSION_PROTOCOL_MINOR {
+        negotiated &= !CAPABILITY_CONTEXT_SESSION;
+    }
+    if protocol_minor < NEXT_WORD_PROTOCOL_MINOR {
+        negotiated &= !CAPABILITY_NEXT_WORD;
+    }
+    if protocol_minor < HOSTED_CANDIDATE_UI_PROTOCOL_MINOR {
+        negotiated &= !CAPABILITY_HOSTED_CANDIDATE_UI;
+    }
+    negotiated
+}
+
+fn process_context_snapshot_update(
+    frame: &Frame,
+    sessions: &mut ContextSessionStore,
+    dialogue_memory: Option<&Mutex<context_session::RecentDialogueMemory>>,
+) -> Result<(), Box<dyn Error>> {
+    let snapshot = ContextSnapshotPayload::decode(&frame.payload)?;
+    let previous_text = sessions
+        .view(frame.header.context_id)
+        .map(|view| view.recent_text);
+    let disposition = sessions
+        .update(frame.header.context_id, &snapshot)
+        .map_err(io::Error::other)?;
+    if let Some(memory) = dialogue_memory {
+        let now = Instant::now();
+        match disposition {
+            context_session::ContextUpdateDisposition::Appended { .. } => {
+                memory
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_document_snapshot(snapshot.source, &snapshot.text, now);
+            }
+            context_session::ContextUpdateDisposition::Reset => {
+                let text_to_record = if snapshot.text.trim().is_empty() {
+                    previous_text.as_deref().unwrap_or("")
+                } else {
+                    snapshot.text.as_str()
+                };
+                if !text_to_record.is_empty() {
+                    memory
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record_document_snapshot(snapshot.source, text_to_record, now);
+                }
+            }
+            _ => {}
+        }
+    }
+    if std::env::var_os("CNIME_TRACE_CONTEXT_SESSION").is_some() {
+        if let Some(view) = sessions.view(frame.header.context_id) {
+            eprintln!(
+                "context_session context_id={} epoch={} revision={} source={:?} recent_chars={} immediate_chars={} topic_features={} resets={} update={:?}",
+                frame.header.context_id,
+                view.context_epoch,
+                view.revision,
+                view.source,
+                view.recent_text.chars().count(),
+                view.immediate_suffix.chars().count(),
+                view.topic_sketch.len(),
+                view.reset_count,
+                disposition,
+            );
+        } else {
+            eprintln!(
+                "context_session context_id={} update={:?}",
+                frame.header.context_id, disposition
+            );
+        }
+    }
+    Ok(())
+}
+
+fn create_data_server(
+    endpoint_scope: Option<&str>,
+    first_instance: bool,
+) -> Result<PipeServer, TransportError> {
+    match (endpoint_scope, first_instance) {
+        (Some(scope), true) => PipeServer::create_scoped_current_user(scope),
+        (Some(scope), false) => PipeServer::create_additional_scoped_current_user(scope),
+        (None, true) => PipeServer::create_current_user(),
+        (None, false) => PipeServer::create_additional_current_user(),
+    }
+}
+
+fn create_control_server(endpoint_scope: Option<&str>) -> Result<PipeServer, TransportError> {
+    endpoint_scope.map_or_else(
+        PipeServer::create_control_current_user,
+        PipeServer::create_control_scoped_current_user,
+    )
+}
+
+fn connect_data_client(
+    endpoint_scope: Option<&str>,
+    timeout: Duration,
+) -> Result<PipeClient, TransportError> {
+    endpoint_scope.map_or_else(
+        || PipeClient::connect_current_user(timeout),
+        |scope| PipeClient::connect_scoped_current_user(scope, timeout),
+    )
+}
+
+fn connect_control_client(
+    endpoint_scope: Option<&str>,
+    timeout: Duration,
+) -> Result<PipeClient, TransportError> {
+    endpoint_scope.map_or_else(
+        || PipeClient::connect_control_current_user(timeout),
+        |scope| PipeClient::connect_control_scoped_current_user(scope, timeout),
+    )
+}
+
+fn connect_candidate_ui_client(
+    endpoint_scope: Option<&str>,
+    timeout: Duration,
+) -> Result<PipeClient, TransportError> {
+    endpoint_scope.map_or_else(
+        || PipeClient::connect_candidate_ui_current_user(timeout),
+        |scope| PipeClient::connect_candidate_ui_scoped_current_user(scope, timeout),
+    )
+}
+
+fn main() {
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    let result = if supervisor::requested(&arguments) {
+        supervisor::run(&arguments)
+    } else {
+        run(arguments.into_iter())
+    };
+    if let Err(error) = result {
+        eprintln!("ime-host-windows error: {error}");
+        std::process::exit(1);
+    }
+}
+
+/// Opts the service out of execution-speed power throttling. Without a visible window Windows may
+/// treat it as background work and, on hybrid CPUs, run it on efficiency cores, where requests took
+/// about twice as long (docs/103); high QoS keeps typing latency on the performance cores. A failure
+/// only costs speed, so it is logged and startup continues.
+fn request_high_qos() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the pointer and size describe a live PROCESS_POWER_THROTTLING_STATE.
+    let result = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    match result {
+        Ok(()) => println!("qos=high"),
+        Err(error) => println!("qos_error={error}"),
+    }
+}
+
+/// The per-user scheduled task starts the service with Task Scheduler's default priority 7, the
+/// background profile: below-normal CPU class, memory priority 2 and low I/O priority. Windows trims
+/// and repurposes such pages first, so after a pause the next keystroke had to fault thousands of
+/// lexicon and model pages back in, at low I/O priority (45-150 ms decodes, docs/104). Raise all
+/// three to normal, as for any interactive program; a priority deliberately set higher is kept.
+/// A failure only costs speed, so it is logged and startup continues.
+fn request_interactive_priority() {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{HANDLE, NTSTATUS};
+    use windows::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, GetProcessInformation,
+        IDLE_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL,
+        NORMAL_PRIORITY_CLASS, ProcessMemoryPriority, SetPriorityClass, SetProcessInformation,
+    };
+    // PROCESSINFOCLASS ProcessIoPriority and IO_PRIORITY_HINT IoPriorityNormal (winternl/wdm).
+    const PROCESS_IO_PRIORITY: i32 = 33;
+    const IO_PRIORITY_NORMAL: u32 = 2;
+    windows::core::link!("ntdll.dll" "system" fn NtQueryInformationProcess(process: HANDLE, class: i32, information: *mut c_void, length: u32, returned: *mut u32) -> NTSTATUS);
+    windows::core::link!("ntdll.dll" "system" fn NtSetInformationProcess(process: HANDLE, class: i32, information: *const c_void, length: u32) -> NTSTATUS);
+
+    // SAFETY: the pseudo handle always refers to this process and needs no cleanup.
+    let process = unsafe { GetCurrentProcess() };
+
+    // SAFETY: the handle is valid; the call only reads the priority class.
+    let class = unsafe { GetPriorityClass(process) };
+    let background_class = match class {
+        value if value == IDLE_PRIORITY_CLASS.0 => Some("idle"),
+        value if value == BELOW_NORMAL_PRIORITY_CLASS.0 => Some("below_normal"),
+        _ => None,
+    };
+    let cpu = match background_class {
+        // SAFETY: the handle is valid and NORMAL_PRIORITY_CLASS is a documented class.
+        Some(name) => match unsafe { SetPriorityClass(process, NORMAL_PRIORITY_CLASS) } {
+            Ok(()) => format!("{name}->normal"),
+            Err(error) => format!("error:{error}"),
+        },
+        None => "kept".to_owned(),
+    };
+
+    let size = std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32;
+    let mut current = MEMORY_PRIORITY_INFORMATION::default();
+    // SAFETY: the pointer and size describe a writable MEMORY_PRIORITY_INFORMATION.
+    let read = unsafe {
+        GetProcessInformation(
+            process,
+            ProcessMemoryPriority,
+            (&raw mut current).cast(),
+            size,
+        )
+    };
+    let memory = match read {
+        Ok(()) if current.MemoryPriority.0 < MEMORY_PRIORITY_NORMAL.0 => {
+            let normal = MEMORY_PRIORITY_INFORMATION {
+                MemoryPriority: MEMORY_PRIORITY_NORMAL,
+            };
+            // SAFETY: the pointer and size describe a live MEMORY_PRIORITY_INFORMATION.
+            match unsafe {
+                SetProcessInformation(
+                    process,
+                    ProcessMemoryPriority,
+                    (&raw const normal).cast(),
+                    size,
+                )
+            } {
+                Ok(()) => format!("{}->{}", current.MemoryPriority.0, MEMORY_PRIORITY_NORMAL.0),
+                Err(error) => format!("error:{error}"),
+            }
+        }
+        Ok(()) => "kept".to_owned(),
+        Err(error) => format!("error:{error}"),
+    };
+
+    let mut io_priority = 0_u32;
+    let mut returned = 0_u32;
+    // SAFETY: the buffer is a writable u32, the size of an IO_PRIORITY_HINT.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            process,
+            PROCESS_IO_PRIORITY,
+            (&raw mut io_priority).cast(),
+            4,
+            &raw mut returned,
+        )
+    };
+    let io = if status.0 < 0 {
+        format!("error:0x{:08X}", status.0)
+    } else if io_priority < IO_PRIORITY_NORMAL {
+        let normal = IO_PRIORITY_NORMAL;
+        // SAFETY: the buffer is a live u32 holding IoPriorityNormal; lowering or restoring the
+        // normal I/O priority of the calling process needs no privilege.
+        let status = unsafe {
+            NtSetInformationProcess(process, PROCESS_IO_PRIORITY, (&raw const normal).cast(), 4)
+        };
+        if status.0 < 0 {
+            format!("error:0x{:08X}", status.0)
+        } else {
+            format!("{io_priority}->{IO_PRIORITY_NORMAL}")
+        }
+    } else {
+        "kept".to_owned()
+    };
+    println!("priority=interactive cpu={cpu} memory={memory} io={io}");
+}
+
+/// Keeps the loaded lexicon and models in RAM (docs/134). When system commit runs out, Windows
+/// trims working sets while it grows the page file; a trimmed Host then faults its pages back in
+/// from a disk busy with page-file writes, and one keystroke's decode took seconds (11-05). A
+/// hard minimum working set of what is resident once loading finishes stops the memory manager
+/// from trimming the Host below it. That RAM stays taken while the Host runs, so this applies
+/// only where at least 16 GiB of physical memory is installed and to at most 1 GiB, and
+/// `CNIME_HOST_KEEP_RESIDENT=0` turns it off. An explicit EmptyWorkingSet call still bypasses it.
+fn keep_loaded_engine_resident() {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::SystemInformation::{
+        GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    const MIB: usize = 1024 * 1024;
+    const MAXIMUM_RESIDENT: usize = 1024 * MIB;
+    const QUOTA_LIMITS_HARDWS_MIN_ENABLE: u32 = 0x1;
+    const QUOTA_LIMITS_HARDWS_MAX_DISABLE: u32 = 0x8;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    windows::core::link!("kernel32.dll" "system" fn K32GetProcessMemoryInfo(process: HANDLE, counters: *mut ProcessMemoryCounters, size: u32) -> i32);
+    windows::core::link!("kernel32.dll" "system" fn SetProcessWorkingSetSizeEx(process: HANDLE, minimum: usize, maximum: usize, flags: u32) -> i32);
+
+    if !std::env::var("CNIME_HOST_KEEP_RESIDENT").is_ok_and(|value| value.trim() == "1") {
+        println!("resident=off reason=opt_in_only");
+        return;
+    }
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the structure is writable and carries its own size.
+    if let Err(error) = unsafe { GlobalMemoryStatusEx(&raw mut status) } {
+        println!("resident=off reason=memory_status_error error={error}");
+        return;
+    }
+    let physical_mb = status.ullTotalPhys / MIB as u64;
+    let mut installed_kb = 0_u64;
+    // SAFETY: the output is writable.
+    let installed = unsafe { GetPhysicallyInstalledSystemMemory(&raw mut installed_kb) }
+        .ok()
+        .map(|()| installed_kb.saturating_mul(1024));
+    if !enough_memory_to_stay_resident(installed, status.ullTotalPhys) {
+        println!(
+            "resident=off reason=small_ram physical_mb={physical_mb} installed_mb={}",
+            installed.map_or_else(
+                || "unknown".to_owned(),
+                |bytes| (bytes / MIB as u64).to_string()
+            )
+        );
+        return;
+    }
+    // SAFETY: the pseudo handle always refers to this process and needs no cleanup.
+    let process = unsafe { GetCurrentProcess() };
+    let mut counters = ProcessMemoryCounters {
+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the counters are writable and `cb` states their size.
+    if unsafe { K32GetProcessMemoryInfo(process, &raw mut counters, counters.cb) } == 0 {
+        println!(
+            "resident=off reason=working_set_unknown error={}",
+            std::io::Error::last_os_error()
+        );
+        return;
+    }
+    let minimum = (counters.working_set_size / MIB * MIB).min(MAXIMUM_RESIDENT);
+    if minimum < 64 * MIB {
+        println!("resident=off reason=nothing_loaded working_set_mb={}", counters.working_set_size / MIB);
+        return;
+    }
+    // SAFETY: plain sizes for this process; the maximum is advisory once disabled.
+    let applied = unsafe {
+        SetProcessWorkingSetSizeEx(
+            process,
+            minimum,
+            minimum + 256 * MIB,
+            QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        )
+    };
+    if applied == 0 {
+        println!(
+            "resident=off reason=set_failed minimum_mb={} error={}",
+            minimum / MIB,
+            std::io::Error::last_os_error()
+        );
+    } else {
+        println!(
+            "resident=on minimum_mb={} working_set_mb={} physical_mb={physical_mb}",
+            minimum / MIB,
+            counters.working_set_size / MIB
+        );
+    }
+}
+
+/// Whether the machine has the 16 GiB that [`keep_loaded_engine_resident`] asks for. Windows
+/// reports less than what is installed, because firmware and integrated graphics keep some back:
+/// 16 GB shows as about 15.8 GiB, or 13.9 where graphics take 2 GB. The installed size comes from
+/// the firmware tables instead. Where they give nothing usable, the visible size stands in, with
+/// 1 GiB allowed for what was kept back.
+fn enough_memory_to_stay_resident(installed: Option<u64>, visible: u64) -> bool {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let physical = match installed {
+        Some(installed) if installed >= visible => installed,
+        _ => visible.saturating_add(GIB),
+    };
+    physical >= 16 * GIB
+}
+
+fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
+    p2p_host_bridge::init_windows_local_timezone_offset();
+    let options = Options::parse(arguments)?;
+    if let (Some(input), Some(output)) = (
+        options.daily_use_export.as_deref(),
+        options.daily_use_export_output.as_deref(),
+    ) {
+        return daily_use_log::export_structured_cases(input, output).map_err(Into::into);
+    }
+    if let Some(path) = options.daily_use_report.as_deref() {
+        return daily_use_log::print_report(path).map_err(Into::into);
+    }
+    if options.shutdown_existing {
+        return shutdown_existing(&options);
+    }
+    if options.status_bar_preview {
+        return status_bar::run_preview();
+    }
+    request_high_qos();
+    request_interactive_priority();
+    let startup_begin = Instant::now();
+    let startup_tracing = std::env::var_os("CNIME_TRACE_STARTUP").is_some();
+    let trace_startup = |stage: &str| {
+        if startup_tracing {
+            eprintln!(
+                "trace=startup stage={stage} elapsed_us={}",
+                startup_begin.elapsed().as_micros()
+            );
+        }
+    };
+    let resolved_engine = options
+        .engine_current
+        .as_deref()
+        .map(engine_current::load)
+        .transpose()?;
+    if let Some(engine) = resolved_engine.as_ref() {
+        mixed_english::initialize_from_paths(&engine.english_tokens, &engine.english_associations)?;
+        ascii_adjacency::initialize_from_path(&engine.ascii_adjacency)?;
+        world_names::initialize_from_path(&engine.world_names)?;
+    }
+    trace_startup("validated-assets");
+    if let Some(path) = resolved_engine
+        .as_ref()
+        .and_then(|engine| engine.lattice_lm.as_deref())
+    {
+        let lm = Arc::new(ime_lexicon::hybrid_lm::HybridLanguageModel::open(path)?);
+        let bytes = lm.file_bytes();
+        LATTICE_LM
+            .set(lm)
+            .map_err(|_| "lattice language model already initialized")?;
+        println!("lattice_lm={} bytes={bytes} activation=validated-generation", path.display());
+    }
+    let neural_paths = match options.primary_neural_experiment.as_deref() {
+        Some(directory) => Some((
+            directory.join("primary-neural.onnx"),
+            directory.join("primary-neural-vocab.json"),
+            "scoped-experiment",
+        )),
+        None => resolved_engine
+            .as_ref()
+            .and_then(|engine| engine.primary_neural.as_ref())
+            .map(|neural| {
+                (
+                    neural.model.clone(),
+                    neural.vocabulary.clone(),
+                    "validated-generation",
+                )
+            }),
+    };
+    if let Some((model_path, vocabulary_path, activation)) = neural_paths {
+        let runtime = &resolved_engine
+            .as_ref()
+            .ok_or("the neural language model needs the engine's ONNX Runtime")?
+            .onnx_runtime;
+        let threads = options.primary_neural_threads.unwrap_or(1);
+        match ime_model_ort::NeuralLanguageModel::load(
+            runtime,
+            &model_path,
+            &vocabulary_path,
+            threads,
+        ) {
+            Ok(model) => {
+                PRIMARY_NEURAL
+                    .set(Mutex::new(model))
+                    .map_err(|_| "primary neural model already initialized")?;
+                // Production follows the user's enhanced-model preference per request.
+                let forced = options.primary_neural_experiment.is_some()
+                    || (options.endpoint_scope.is_some()
+                        && std::env::var_os("CNIME_TEST_ENHANCED_MODEL").is_some());
+                PRIMARY_NEURAL_FORCED.store(forced, std::sync::atomic::Ordering::Relaxed);
+                if !options.validate_engine_current {
+                    p2p_host_bridge::spawn_primary_neural_benchmark();
+                }
+                println!(
+                    "primary_neural={} activation={activation} enabled={} threads={threads}",
+                    model_path.display(),
+                    if forced { "forced" } else { "preference" }
+                );
+            }
+            Err(error) if options.primary_neural_experiment.is_some() => {
+                return Err(error.into());
+            }
+            Err(error) => {
+                println!("primary_neural_error={error} activation={activation}");
+            }
+        }
+    }
+    trace_startup("primary-language");
+    let abbreviation_lexicon = resolved_engine
+        .as_ref()
+        .and_then(|engine| engine.abbreviation_lexicon.as_deref())
+        .map(|path| Lexicon::open(path).map(Arc::new))
+        .transpose()?;
+    trace_startup("abbreviation-lexicon");
+    if options.validate_engine_current {
+        let resolved = resolved_engine
+            .as_ref()
+            .ok_or("--validate-engine-current requires --engine-current")?;
+        println!(
+            "status=passed generation={} lexicon={} abbreviation_lexicon={} runtime={} lattice_lm={} primary_neural={} nextword=retired",
+            resolved.generation_id,
+            resolved.lexicon.display(),
+            resolved
+                .abbreviation_lexicon
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
+            resolved.onnx_runtime.display(),
+            resolved
+                .lattice_lm
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), |path| path.display().to_string()),
+            resolved
+                .primary_neural
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |neural| neural.model.display().to_string()),
+        );
+        return Ok(());
+    }
+    let personalization = options
+        .user_data_store
+        .as_deref()
+        .map(|path| {
+            PersonalizationState::open_configured(
+                path,
+                options.personalization_learning,
+                options.daily_use_log.as_deref(),
+            )
+        })
+        .transpose()?
+        .map(Arc::new);
+    let input_config = options
+        .input_config
+        .as_deref()
+        .map(InputConfigStore::open)
+        .transpose()?
+        .map(|mut store| {
+            if store.recovered_corruption() {
+                eprintln!("input configuration was corrupt and has been quarantined");
+            }
+            if options.endpoint_scope.is_none() || store.has_preferences() {
+                store.enable_runtime();
+            }
+            Arc::new(Mutex::new(store))
+        });
+    let engine_generation = resolved_engine
+        .as_ref()
+        .map(|engine| engine.generation_id.clone());
+    let engine_generation_id = resolved_engine
+        .as_ref()
+        .map(|engine| engine.generation_id_bytes);
+    let mut lexicon = resolved_engine
+        .as_ref()
+        .map(|engine| Lexicon::open(&engine.lexicon).map(Arc::new))
+        .transpose()?;
+    if let Some(lexicon) = lexicon.as_mut() {
+        let rule = standalone_characters::DEFAULT_STANDALONE_TERMS;
+        let reach = standalone_characters::STANDALONE_REACH;
+        let characters = standalone_characters::characters(&rule);
+        println!(
+            "standalone_terms=on minimum_change={} increase_cap={} edges={} results={} reach={reach} characters={}",
+            rule.minimum_change,
+            rule.increase_cap,
+            rule.edges,
+            rule.results,
+            characters.len()
+        );
+        Arc::get_mut(lexicon)
+            .ok_or("the system lexicon is already shared")?
+            .set_standalone_extension(Some(ime_lexicon::StandaloneExtension {
+                characters,
+                reach,
+                edges: rule.edges,
+                results: rule.results,
+            }));
+    }
+    trace_startup("system-lexicon");
+    REPEATED_KEY_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_REPEATED_KEY_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    EXACT_POOLS.store(
+        options.endpoint_scope.is_some() && std::env::var_os("CNIME_TEST_EXACT_POOLS").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    TRAILING_SPACE_BOUNDARY.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_TRAILING_SPACE_BOUNDARY").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    ENTRY_IDENTITY.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_ENTRY_IDENTITY").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    ENTRY_HOLDS.store(
+        options.endpoint_scope.is_some() && std::env::var_os("CNIME_TEST_ENTRY_HOLDS").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    ENTRY_SCORE.store(
+        options.endpoint_scope.is_some() && std::env::var_os("CNIME_TEST_ENTRY_SCORE").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    ENTRY_YIELD_RULE_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_ENTRY_YIELD_RULE_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    DECODER_ENTRY_SYLLABLES.store(
+        if options.endpoint_scope.is_none() {
+            DECODER_ENTRY_MINIMUM_SYLLABLES
+        } else if std::env::var_os("CNIME_TEST_DECODER_ENTRY_OFF").is_some() {
+            0
+        } else if std::env::var_os("CNIME_TEST_DECODER_ENTRY3").is_some() {
+            3
+        } else {
+            DECODER_ENTRY_MINIMUM_SYLLABLES
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    VOWEL_REWRITE.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_VOWEL_REWRITE").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    OWN_TERM_SPANS.store(
+        options
+            .endpoint_scope
+            .as_ref()
+            .and_then(|_| std::env::var("CNIME_TEST_OWN_TERM_SPANS").ok())
+            .and_then(|mode| mode.parse::<u8>().ok())
+            .filter(|mode| *mode <= 5)
+            .unwrap_or(5),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    RESPLIT_PREDICTIONS.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_RESPLIT_PREDICTIONS").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    ABBREVIATION_HOMEPAGE.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_ABBREVIATION_HOMEPAGE").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    ABBREVIATION_ORDER_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_ABBREVIATION_ORDER_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    TYPO_TRACE.store(
+        options.endpoint_scope.is_some() && std::env::var_os("CNIME_TEST_TYPO_TRACE").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    TYPO_REPAIR_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_TYPO_REPAIR_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    SUBWORD_LEARNING_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_SUBWORD_LEARNING_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    COMPLETION_CONTEXT_ORDER_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_COMPLETION_CONTEXT_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    mixed_abbreviation::MIXED_ABBREVIATION_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_MIXED_ABBREVIATION_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    SOFT_TYPO_REPAIR_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_SOFT_TYPO_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    world_names::WORLD_NAMES_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_WORLD_NAMES_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    world_names::WORLD_NAMES_TOP1_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_WORLD_NAMES_TOP1_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    SERVED_PREFIX_WORDS_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_SERVED_PREFIX_WORDS_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    CHAT_CARRY_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_CHAT_CARRY_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if let Some(lexicon) = lexicon.as_mut()
+        && let Some(lexicon) = Arc::get_mut(lexicon)
+        && !(options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_SENTENCE_TRANSITIONS_OFF").is_some())
+        && let Some(lm) = LATTICE_LM.get()
+    {
+        lexicon.set_word_transition_model(
+            Arc::clone(lm) as Arc<dyn ime_lexicon::WordTransitionModel>,
+        );
+    }
+    let mut supported_capabilities = CAPABILITY_HEALTH;
+    if lexicon.is_some() && engine_generation_id.is_some() {
+        supported_capabilities |= CAPABILITY_DECODE
+            | CAPABILITY_PARTIAL_DECODE_CANDIDATES
+            | CAPABILITY_CONTEXT_SESSION
+            | ime_ipc_protocol::CAPABILITY_DOCUMENT_RIGHT_CONTEXT
+            | CAPABILITY_NEXT_WORD;
+    }
+    if personalization.is_some() {
+        supported_capabilities |= CAPABILITY_CANDIDATE_FEEDBACK;
+    }
+    if options.persistent {
+        trace_startup("before-listeners");
+        supported_capabilities |= CAPABILITY_SHUTDOWN;
+        return run_persistent(
+            options,
+            PersistentRuntime {
+                lexicon,
+                abbreviation_lexicon,
+                personalization,
+                input_config,
+                supported_capabilities,
+                engine_generation,
+                engine_generation_id,
+            },
+        );
+    }
+    let mut server = create_data_server(options.endpoint_scope.as_deref(), true)?;
+    println!(
+        "ready pipe={} session={} connections={} expected_client_pid={} capabilities={} engine_generation={}",
+        server.endpoint().pipe_name,
+        server.endpoint().session_id,
+        options.connections,
+        options
+            .expected_client_pid
+            .map_or_else(|| "any".to_owned(), |pid| pid.to_string()),
+        supported_capabilities,
+        engine_generation.as_deref().unwrap_or("none"),
+    );
+
+    let dialogue_memory = Mutex::new(context_session::RecentDialogueMemory::default());
+    let mut connection_index = 0_u32;
+    while connection_index < options.connections {
+        let client = server.accept(options.accept_timeout)?;
+        let hello_frame = server.read_frame(options.io_timeout)?;
+        if hello_frame.header.kind != MessageKind::Hello
+            || hello_frame.header.session_nonce != 0
+            || hello_frame.header.request_id != 0
+            || hello_frame.header.context_id != 0
+            || hello_frame.header.generation != 0
+        {
+            return Err("invalid Hello frame header".into());
+        }
+        let hello = Hello::decode(&hello_frame.payload)?;
+        if hello.process_id != client.process_id || hello.session_id != client.session_id {
+            return Err("Hello identity does not match kernel pipe identity".into());
+        }
+        if options
+            .expected_client_pid
+            .is_some_and(|expected| client.process_id != expected)
+        {
+            println!(
+                "ignored pid={} expected_client_pid={}",
+                client.process_id,
+                options.expected_client_pid.unwrap_or_default()
+            );
+            server.disconnect()?;
+            continue;
+        }
+
+        let nonce = random_session_nonce()?;
+        let selected_minor = hello_frame.header.protocol_minor;
+        let negotiated_max = hello.max_frame_bytes.min(MAX_FRAME_BYTES as u32);
+        let session_capabilities = capabilities_for_minor(supported_capabilities, selected_minor);
+        let ack = HelloAck {
+            status: 0,
+            selected_minor,
+            max_frame_bytes: negotiated_max,
+            capabilities: hello.capabilities & session_capabilities,
+            session_nonce: nonce,
+            // SAFETY: this Win32 function has no pointer preconditions.
+            process_id: unsafe { GetCurrentProcessId() },
+            session_id: server.endpoint().session_id,
+            build_id: HOST_BUILD_ID,
+            engine_generation_id,
+        };
+        let ack_frame = Frame::new_with_minor(
+            selected_minor,
+            MessageKind::HelloAck,
+            ack.encode_for_minor(selected_minor)?,
+            nonce,
+            0,
+            0,
+            0,
+        )?;
+        server.write_frame(&ack_frame, options.io_timeout)?;
+        let negotiated_capabilities = ack.capabilities;
+
+        let mut sequence = RequestSequence::new_with_minor(nonce, selected_minor)?;
+        let mut decoder = IncrementalDecoder::default();
+        let mut context_sessions = ContextSessionStore::default();
+        let mut health_count = 0_u32;
+        let mut decode_count = 0_u32;
+        loop {
+            let frame = server.read_frame(options.io_timeout)?;
+            sequence.accept(&frame.header)?;
+            match frame.header.kind {
+                MessageKind::Health => {
+                    let health = Health::decode(&frame.payload)?;
+                    let response = Frame::new_with_minor(
+                        selected_minor,
+                        MessageKind::HealthAck,
+                        health.encode().to_vec(),
+                        nonce,
+                        frame.header.request_id,
+                        frame.header.context_id,
+                        frame.header.generation,
+                    )?;
+                    server.write_frame(&response, options.io_timeout)?;
+                    health_count = health_count.saturating_add(1);
+                }
+                MessageKind::RankRequest => {
+                    return Err("legacy rank request is retired".into());
+                }
+                MessageKind::DecodeRequest if negotiated_capabilities & CAPABILITY_DECODE != 0 => {
+                    let lexicon = lexicon
+                        .as_deref()
+                        .ok_or("decode capability was negotiated without a lexicon")?;
+                    let generation = engine_generation_id
+                        .ok_or("decode capability was negotiated without a generation")?;
+                    let context_view = context_sessions.view(frame.header.context_id);
+                    let response = process_decode_request(
+                        &frame,
+                        nonce,
+                        selected_minor,
+                        lexicon,
+                        abbreviation_lexicon.as_deref(),
+                        &mut decoder,
+                        DecodeModels {
+                            engine_generation_id: generation,
+                            personalization: personalization.as_deref(),
+                            context_session: context_view.as_ref(),
+                            dialogue_memory: Some(&dialogue_memory),
+                        },
+                    )?;
+                    server.write_frame(&response, options.io_timeout)?;
+                    decode_count = decode_count.saturating_add(1);
+                }
+                MessageKind::ContextSnapshotUpdate
+                    if negotiated_capabilities & CAPABILITY_CONTEXT_SESSION != 0 =>
+                {
+                    process_context_snapshot_update(
+                        &frame,
+                        &mut context_sessions,
+                        Some(&dialogue_memory),
+                    )?;
+                }
+                MessageKind::CandidateFeedbackRequest
+                    if negotiated_capabilities & CAPABILITY_CANDIDATE_FEEDBACK != 0 =>
+                {
+                    if let Ok(req) = CandidateFeedbackRequestPayload::decode(&frame.payload) {
+                        dialogue_memory
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record_committed_candidate(req.stable_id, Instant::now());
+                    }
+                    let personalization = personalization
+                        .as_deref()
+                        .ok_or("candidate feedback negotiated without a user data store")?;
+                    let response = process_candidate_feedback_request(
+                        &frame,
+                        nonce,
+                        selected_minor,
+                        personalization,
+                    )?;
+                    server.write_frame(&response, options.io_timeout)?;
+                }
+                MessageKind::NextWordRequest
+                    if negotiated_capabilities & CAPABILITY_NEXT_WORD != 0 =>
+                {
+                    let response = process_next_word_request(
+                        &frame,
+                        nonce,
+                        selected_minor,
+                        personalization.as_deref(),
+                    )?;
+                    server.write_frame(&response, options.io_timeout)?;
+                }
+                MessageKind::Cancel if frame.payload.is_empty() => break,
+                _ => return Err("unexpected post-handshake message".into()),
+            }
+        }
+        server.disconnect()?;
+        println!(
+            "connection={} client_pid={} health={} rank=0 decode={} status=passed",
+            connection_index + 1,
+            client.process_id,
+            health_count,
+            decode_count,
+        );
+        connection_index = connection_index.saturating_add(1);
+    }
+    println!("status=passed");
+    Ok(())
+}
+
+struct PersistentRuntime {
+    lexicon: Option<Arc<Lexicon>>,
+    abbreviation_lexicon: Option<Arc<Lexicon>>,
+    personalization: Option<Arc<PersonalizationState>>,
+    input_config: Option<Arc<Mutex<InputConfigStore>>>,
+    supported_capabilities: u64,
+    engine_generation: Option<String>,
+    engine_generation_id: Option<[u8; 32]>,
+}
+
+fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Box<dyn Error>> {
+    let PersistentRuntime {
+        lexicon,
+        abbreviation_lexicon,
+        personalization,
+        input_config,
+        supported_capabilities,
+        engine_generation,
+        engine_generation_id,
+    } = runtime;
+    // Accepting clients and executing the engine are separate concerns. Connections stay
+    // available at the transport layer while expensive Decode work remains bounded, matching the
+    // proven broker pattern used by mature Windows IMEs.
+    let decode_gate = Arc::new(Mutex::new(()));
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let mut frontend_registry = status_bar::FrontendRegistry::default();
+    let desktop_surface = options.endpoint_scope.is_none();
+    let mut phone_link: Option<Arc<p2p_host_bridge::P2pSwitch>> = None;
+    if desktop_surface && let Some(store) = &input_config {
+        let directory = options
+            .input_config
+            .as_ref()
+            .and_then(|p| p.parent())
+            .unwrap_or(std::path::Path::new("."))
+            .to_owned();
+        if let Some(lua_ext) = p2p_host_bridge::HostLuaExtension::load_if_present(&directory) {
+            *HOST_LUA_EXTENSION
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lua_ext);
+        }
+        let p2p_bind = std::env::var("CNIME_P2P_BIND_ADDR")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| {
+                std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::UNSPECIFIED,
+                    p2p_host_bridge::DEFAULT_P2P_PORT,
+                ))
+            });
+        if let Some(ref p_state) = personalization {
+            if let Ok(Some(blob)) = p2p_credentials_store::load_credentials(&directory.join("p2p-credentials.dpapi")) {
+                p_state.set_node_id(ime_user_data::derive_node_id(&blob.device_id));
+            }
+        }
+        let crdt_sync_cb: Option<p2p_host_bridge::CrdtSyncHandler> =
+            personalization.as_ref().map(|p_state| {
+                let p_sync = Arc::clone(p_state);
+                Arc::new(move |incoming: &[Vec<u8>], since_bucket: u32| {
+                    p_sync.sync_crdt_chunks(incoming, since_bucket)
+                }) as p2p_host_bridge::CrdtSyncHandler
+            });
+        let node_id_cb: Option<p2p_host_bridge::NodeIdChangeHandler> =
+            personalization.as_ref().map(|p_state| {
+                let p_read = Arc::clone(p_state);
+                let _ = HOST_USER_DATA_READER.set(Arc::new(move || p_read.snapshot()));
+                let p_node = Arc::clone(p_state);
+                Arc::new(move |node_id: [u8; 8]| {
+                    p_node.set_node_id(node_id);
+                }) as p2p_host_bridge::NodeIdChangeHandler
+            });
+        let lua_apply_cb: p2p_host_bridge::LuaApplyHandler =
+            Arc::new(|script: &str| install_host_lua_extension(script));
+        // Phone collaboration listens only while the user's switch is on (off by default): until
+        // then no port is opened and no device credentials are created (docs/mobile-p2p M3).
+        let switch = Arc::new(p2p_host_bridge::P2pSwitch::new_with_all_hooks(
+            directory.clone(),
+            p2p_bind,
+            crdt_sync_cb,
+            Some(lua_apply_cb),
+            node_id_cb,
+        ));
+        let collab = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .document()
+            .preferences
+            .collaboration;
+        switch.apply_collaboration_config(collab.listen, collab.clipboard_sync);
+        phone_link = Some(Arc::clone(&switch));
+        let switch_for_actions = Arc::clone(&switch);
+        let speed = typing_speed::TypingSpeed::open(Some(
+            directory.join("stats").join("typing-speed-v1.json"),
+        ));
+        frontend_registry.attach_typing_speed(speed.clone());
+        let settings_personalization = personalization.clone();
+        let actions: Arc<settings_window::ActionHandler> = Arc::new(move |action| {
+            use settings_window::DataAction;
+            match action {
+                DataAction::UndoLearning => {
+                    let restored = settings_personalization
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("学习存储不可用"))?
+                        .undo_learning()?;
+                    Ok(if restored {
+                        "已撤销上次学习，手动词条保持不变"
+                    } else {
+                        "当前会话没有可撤销的学习记录"
+                    }
+                    .into())
+                }
+                DataAction::ClearLearning => {
+                    settings_personalization
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("学习存储不可用"))?
+                        .clear_learning()?;
+                    Ok("学习记录已清空".into())
+                }
+                DataAction::ClearObservations => {
+                    settings_personalization
+                        .as_ref()
+                        .and_then(|p| p.daily_use_recorder.as_ref())
+                        .ok_or_else(|| io::Error::other("观察记录服务不可用"))?
+                        .clear()?;
+                    Ok("观察记录已清空".into())
+                }
+                DataAction::ExportObservations(path) => {
+                    settings_personalization
+                        .as_ref()
+                        .and_then(|p| p.daily_use_recorder.as_ref())
+                        .ok_or_else(|| io::Error::other("观察记录服务不可用"))?
+                        .export_encrypted(path)?;
+                    Ok("加密记录已导出".into())
+                }
+                DataAction::ClearTypingStats => {
+                    speed.clear()?;
+                    Ok("测速记录已清空".into())
+                }
+                DataAction::TypingStatsSummary => Ok(speed.summary().settings_line()),
+                DataAction::Diagnostics => {
+                    let config = ime_preferences_windows::current();
+                    Ok(format!(
+                        "宿主进程：{}\n配置版本：{}\n个性化学习：{}\n观察记录：{}\n{}\n",
+                        std::process::id(),
+                        config.revision,
+                        config.preferences.privacy.learning,
+                        config.preferences.privacy.observations,
+                        switch_for_actions.status_line(),
+                    ))
+                }
+                DataAction::PhoneLinkStatus => Ok(switch_for_actions.status_line()),
+                DataAction::StartPhonePairing => {
+                    let ticket = switch_for_actions
+                        .begin_pairing_window(std::time::Duration::from_secs(120))?;
+                    serde_json::to_string(&ticket).map_err(io::Error::other)
+                }
+                DataAction::PollPhonePairing => {
+                    let state = switch_for_actions.poll_pairing_state();
+                    serde_json::to_string(&state).map_err(io::Error::other)
+                }
+                DataAction::RespondPhonePairing { request_id, accept } => {
+                    switch_for_actions.respond_pairing(request_id, accept)?;
+                    Ok("{\"ok\":true}".into())
+                }
+                DataAction::CancelPhonePairing => {
+                    switch_for_actions.cancel_pairing();
+                    Ok("{\"ok\":true}".into())
+                }
+                DataAction::ListPairedPhones => {
+                    let items = switch_for_actions.list_paired_phones()?;
+                    serde_json::to_string(&items).map_err(io::Error::other)
+                }
+                DataAction::UnpairPhone(device_id_hex) => {
+                    let removed = switch_for_actions.unpair_phone(&device_id_hex)?;
+                    Ok(format!("{{\"removed\":{removed}}}"))
+                }
+                DataAction::HubAccountStatus => {
+                    let view = switch_for_actions.hub_account_status()?;
+                    serde_json::to_string(&view).map_err(io::Error::other)
+                }
+                DataAction::StartHubAccountLink => {
+                    let view = switch_for_actions.start_hub_account_link()?;
+                    serde_json::to_string(&view).map_err(io::Error::other)
+                }
+                DataAction::PollHubAccountLink => {
+                    let view = switch_for_actions.poll_hub_account_link()?;
+                    serde_json::to_string(&view).map_err(io::Error::other)
+                }
+                DataAction::UnlinkHubAccount => {
+                    let unlinked = switch_for_actions.unlink_hub_account()?;
+                    Ok(format!("{{\"unlinked\":{unlinked}}}"))
+                }
+                DataAction::RespondPendingLua {
+                    accept,
+                    expected_sha384_hex,
+                } => {
+                    let applied =
+                        switch_for_actions.respond_pending_lua(accept, &expected_sha384_hex)?;
+                    Ok(format!("{{\"applied\":{applied}}}"))
+                }
+            }
+        });
+        let service = Arc::new(settings_window::SettingsService {
+            config: Arc::clone(store),
+            actions: Some(actions),
+            generation: engine_generation.clone().unwrap_or_else(|| "开发版".into()),
+            directory,
+            // The switch takes effect at once: saving it starts or stops the listener.
+            on_change: Some(Arc::new(move |config: &ime_preferences_windows::Configuration| {
+                switch.apply_collaboration_config(
+                    config.preferences.collaboration.listen,
+                    config.preferences.collaboration.clipboard_sync,
+                );
+            })),
+        });
+        frontend_registry.attach_settings(
+            Arc::clone(store),
+            Arc::new(move || {
+                settings_window::open(Arc::clone(&service));
+            }),
+            Arc::new(settings_window::close_owned),
+            Arc::new(settings_window::translate_message),
+        );
+    }
+    let enable_hosted_candidate_ui = desktop_surface
+        || (options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_HOSTED_CANDIDATE_UI").is_some());
+    let mut hosted_candidate_handle = None;
+    let hosted_candidate_hub = if enable_hosted_candidate_ui {
+        let hub = candidate_window::HostedCandidateHub::new(
+            options.engine_current.clone(),
+            input_config.clone(),
+        );
+        match candidate_window::HostedCandidateHandle::start(hub.clone()) {
+            Ok(handle) => {
+                hosted_candidate_handle = Some(handle);
+                Some(hub)
+            }
+            Err(error) => {
+                eprintln!("hosted candidate UI unavailable; falling back: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let effective_capabilities = if hosted_candidate_hub.is_some() {
+        supported_capabilities | CAPABILITY_HOSTED_CANDIDATE_UI
+    } else {
+        supported_capabilities
+    };
+    let mut status_bar = if desktop_surface {
+        match status_bar::StatusBarHandle::start(frontend_registry.clone()) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!("status bar unavailable; input remains active: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let data_shared = Arc::new(DataEndpointShared {
+        decode_gate,
+        lexicon,
+        abbreviation_lexicon,
+        personalization,
+        dialogue_memory: Arc::new(Mutex::new(context_session::RecentDialogueMemory::default())),
+        hosted_candidate_hub: hosted_candidate_hub.clone(),
+        shutting_down: Arc::clone(&shutting_down),
+        expected_client_pid: options.expected_client_pid,
+        io_timeout: options.io_timeout,
+        supported_capabilities: effective_capabilities,
+        endpoint_scope: options.endpoint_scope.clone(),
+        engine_generation_id,
+        next_connection_id: AtomicU64::new(1),
+    });
+    let control_endpoint = ControlEndpoint {
+        io_timeout: options.io_timeout,
+        endpoint_scope: options.endpoint_scope.clone(),
+        engine_generation_id,
+        input_config,
+        frontend_registry,
+        shutting_down: Arc::clone(&shutting_down),
+        allow_shutdown: true,
+        admit: None,
+    };
+    let listener = create_data_server(options.endpoint_scope.as_deref(), true)?;
+    let control_listener = create_control_server(options.endpoint_scope.as_deref())?;
+    let control_pipe_name = control_listener.endpoint().pipe_name.clone();
+    let desktop_control = control_endpoint.clone();
+    let control_handle = thread::Builder::new()
+        .name("cnime-host-control".to_owned())
+        .spawn(move || {
+            let endpoint_scope = desktop_control.endpoint_scope.clone();
+            run_control_listener(
+                control_listener,
+                &|| create_control_server(endpoint_scope.as_deref()),
+                &desktop_control,
+            )
+            .map_err(|error| error.to_string())
+        })?;
+    let candidate_ui_handle = if let Some(hub) = hosted_candidate_hub.clone() {
+        let cui_listener = PipeServer::create_candidate_ui(options.endpoint_scope.as_deref(), true)?;
+        let cui_scope = options.endpoint_scope.clone();
+        let cui_shutting_down = Arc::clone(&shutting_down);
+        let cui_io_timeout = options.io_timeout;
+        let cui_expected_pid = options.expected_client_pid;
+        Some(
+            thread::Builder::new()
+                .name("cnime-host-candidate-ui-pipe".to_owned())
+                .spawn(move || {
+                    let create = || PipeServer::create_candidate_ui(cui_scope.as_deref(), false);
+                    run_candidate_ui_listener(
+                        cui_listener,
+                        &create,
+                        &hub,
+                        &cui_shutting_down,
+                        cui_io_timeout,
+                        cui_expected_pid,
+                        engine_generation_id,
+                        effective_capabilities,
+                    )
+                    .map_err(|error| error.to_string())
+                })?,
+        )
+    } else {
+        None
+    };
+    // TIPs inside AppContainers (Windows Search, Xbox Game Bar, Store apps) reach the Host only
+    // through the AppContainer endpoints (docs/158). A failure there leaves desktop input intact.
+    let app_container_endpoints =
+        app_container::start(&options, &data_shared, &control_endpoint, effective_capabilities);
+    keep_loaded_engine_resident();
+    println!(
+        "ready pipe={} control_pipe={} session={} mode=persistent pipe_instance_limit={} connection_model=shared-per-tip-process expected_client_pid={} capabilities={} engine_generation={} tray=disabled-rime-compatible status_bar={}",
+        listener.endpoint().pipe_name,
+        control_pipe_name,
+        listener.endpoint().session_id,
+        MAX_PIPE_INSTANCES,
+        options
+            .expected_client_pid
+            .map_or_else(|| "any".to_owned(), |pid| pid.to_string()),
+        effective_capabilities,
+        engine_generation.as_deref().unwrap_or("none"),
+        if status_bar.is_some() {
+            "hosted"
+        } else {
+            "disabled"
+        },
+    );
+
+    let data_scope = options.endpoint_scope.clone();
+    let data_result = run_data_listener(
+        &data_shared,
+        listener,
+        &|| create_data_server(data_scope.as_deref(), false),
+        effective_capabilities,
+        None,
+    );
+
+    if data_result.is_err() {
+        shutting_down.store(true, Ordering::Release);
+        let _wake_control =
+            connect_control_client(options.endpoint_scope.as_deref(), options.io_timeout);
+    }
+    let control_result = control_handle
+        .join()
+        .map_err(|_| "control listener thread panicked".to_owned())?;
+    shutting_down.store(true, Ordering::Release);
+    if let Some(hub) = hosted_candidate_hub.as_ref() {
+        hub.notify_shutdown();
+    }
+    if let Some(handle) = candidate_ui_handle {
+        let _wake_cui =
+            connect_candidate_ui_client(options.endpoint_scope.as_deref(), options.io_timeout);
+        let _ = handle.join();
+    }
+    if let Some(switch) = phone_link {
+        switch.stop();
+    }
+    app_container::stop(app_container_endpoints, &options, options.io_timeout);
+    if let Some(handle) = hosted_candidate_handle.as_mut() {
+        handle.stop();
+    }
+    if let Some(handle) = status_bar.as_mut() {
+        handle.stop();
+    }
+    data_result?;
+    control_result.map_err(Box::<dyn Error>::from)?;
+    println!("status=shutdown");
+    Ok(())
+}
+
+/// What every data connection shares, whichever endpoint accepted it.
+struct DataEndpointShared {
+    decode_gate: Arc<Mutex<()>>,
+    lexicon: Option<Arc<Lexicon>>,
+    abbreviation_lexicon: Option<Arc<Lexicon>>,
+    personalization: Option<Arc<PersonalizationState>>,
+    dialogue_memory: Arc<Mutex<context_session::RecentDialogueMemory>>,
+    hosted_candidate_hub: Option<candidate_window::HostedCandidateHub>,
+    shutting_down: Arc<AtomicBool>,
+    expected_client_pid: Option<u32>,
+    io_timeout: Duration,
+    supported_capabilities: u64,
+    endpoint_scope: Option<String>,
+    engine_generation_id: Option<[u8; 32]>,
+    next_connection_id: AtomicU64,
+}
+
+/// Accepts data clients on one endpoint until shutdown. `create_instance` arms the next pipe
+/// instance; `capabilities` is what this endpoint may offer, so the AppContainer endpoint can
+/// withhold Shutdown; `admit` sees every client first and may turn it away. The endpoint name is
+/// held throughout: the next instance exists before a connected one is handed over, and a
+/// turned-away client's instance is reused.
+fn run_data_listener(
+    shared: &Arc<DataEndpointShared>,
+    mut listener: PipeServer,
+    create_instance: &dyn Fn() -> Result<PipeServer, TransportError>,
+    capabilities: u64,
+    admit: Option<&ClientAdmission>,
+) -> Result<(), Box<dyn Error>> {
+    let (finished_tx, finished_rx) = mpsc::channel::<(u64, String)>();
+    let mut connections = BTreeMap::<u64, JoinHandle<()>>::new();
+    'data: loop {
+        reap_finished_connections(&finished_rx, &mut connections, false)?;
+        let client = loop {
+            match listener.accept(PERSISTENT_WAIT) {
+                Ok(client) => break client,
+                Err(_) if shared.shutting_down.load(Ordering::Acquire) => {
+                    break 'data Ok(());
+                }
+                Err(error) if error.is_recoverable_listener_accept_error() => {
+                    eprintln!("data listener recovered transient peer disconnect: {error}");
+                    listener = create_instance()?;
+                }
+                Err(error) => break 'data Err(Box::<dyn Error>::from(error)),
+            }
+        };
+        if shared.shutting_down.load(Ordering::Acquire) {
+            break Ok(());
+        }
+        if admit.is_some_and(|admit| !admit(&client)) {
+            if listener.reset().is_err() {
+                listener = create_instance()?;
+            }
+            continue;
+        }
+        let connection_id = shared.next_connection_id.fetch_add(1, Ordering::Relaxed);
+        let connected_server = listener;
+        let connection = Arc::clone(shared);
+        let finished_tx = finished_tx.clone();
+        let handle = thread::Builder::new()
+            .name(format!("cnime-host-client-{connection_id}"))
+            .spawn(move || {
+                let result = serve_persistent_connection(
+                    connected_server,
+                    client,
+                    PersistentConnectionContext {
+                        expected_client_pid: connection.expected_client_pid,
+                        io_timeout: connection.io_timeout,
+                        supported_capabilities: connection.supported_capabilities & capabilities,
+                        endpoint_scope: connection.endpoint_scope.as_deref(),
+                        engine_generation_id: connection.engine_generation_id,
+                        decode_gate: &connection.decode_gate,
+                        lexicon: connection.lexicon.as_deref(),
+                        abbreviation_lexicon: connection.abbreviation_lexicon.as_deref(),
+                        personalization: connection.personalization.as_deref(),
+                        dialogue_memory: Some(&connection.dialogue_memory),
+                        hosted_candidate_hub: connection.hosted_candidate_hub.as_ref(),
+                        shutting_down: &connection.shutting_down,
+                    },
+                );
+                // A connection the Host itself ended with an error is reported at once: the
+                // listener only reaps finished connections when it runs out of pipe instances,
+                // so the reason a client lost its pipe used to stay out of the log (docs/143).
+                // A client that simply went away is the ordinary end and stays quiet.
+                let departed = result.as_ref().err().is_some_and(|error| {
+                    error
+                        .downcast_ref::<ime_ipc_windows::TransportError>()
+                        .is_some_and(ime_ipc_windows::TransportError::is_transient_peer_disconnect)
+                });
+                let status = match result {
+                    Ok(()) => "passed".to_owned(),
+                    Err(error) => format!("failed:{error}"),
+                };
+                if status != "passed" && !departed {
+                    println!("connection={connection_id} status={status}");
+                }
+                let _ = finished_tx.send((connection_id, status));
+            })?;
+        connections.insert(connection_id, handle);
+        let next_listener = loop {
+            match create_instance() {
+                Ok(listener) => break Some(listener),
+                Err(error) if error.is_pipe_capacity_exhausted() => {
+                    // This is the Windows kernel ceiling (currently 255), not the old
+                    // eight-client software gate. Reap one closed client and immediately arm
+                    // the next accept instead of terminating the host.
+                    reap_finished_connections(&finished_rx, &mut connections, true)?;
+                    if shared.shutting_down.load(Ordering::Acquire) {
+                        break None;
+                    }
+                }
+                Err(error) => return Err(Box::<dyn Error>::from(error)),
+            }
+        };
+        let Some(next_listener) = next_listener else {
+            break Ok(());
+        };
+        listener = next_listener;
+    }
+}
+
+/// Which clients an endpoint serves, beyond the user and session checks of the pipe itself. The
+/// AppContainer endpoints serve every client and use it to note which containers connected.
+type ClientAdmission = Arc<dyn Fn(&ClientIdentity) -> bool + Send + Sync>;
+
+/// What a control endpoint serves with. The AppContainer endpoint sets `allow_shutdown` to false.
+#[derive(Clone)]
+struct ControlEndpoint {
+    io_timeout: Duration,
+    endpoint_scope: Option<String>,
+    engine_generation_id: Option<[u8; 32]>,
+    input_config: Option<Arc<Mutex<InputConfigStore>>>,
+    frontend_registry: status_bar::FrontendRegistry,
+    shutting_down: Arc<AtomicBool>,
+    allow_shutdown: bool,
+    admit: Option<ClientAdmission>,
+}
+
+/// Serves the single-instance control endpoint. The one instance is disconnected and reused
+/// after every client instead of being closed and created again: closing it left the name absent
+/// for a moment (every 200 ms with a TIP's status updates), long enough for another process that
+/// may create pipes there to take it, after which creating it again failed and control stopped
+/// for good (docs/156). `create` is only the fallback for an instance that cannot be reset.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_candidate_ui_listener(
+    mut listener: PipeServer,
+    create: &dyn Fn() -> Result<PipeServer, TransportError>,
+    hub: &candidate_window::HostedCandidateHub,
+    shutting_down: &AtomicBool,
+    io_timeout: Duration,
+    expected_client_pid: Option<u32>,
+    engine_generation_id: Option<[u8; 32]>,
+    supported_capabilities: u64,
+) -> Result<(), Box<dyn Error>> {
+    let (finished_tx, finished_rx) = mpsc::channel::<(u64, String)>();
+    let mut connections = BTreeMap::<u64, JoinHandle<()>>::new();
+    let mut next_id = 1_u64;
+    'cui: loop {
+        reap_finished_connections(&finished_rx, &mut connections, false)?;
+        let client = loop {
+            match listener.accept(PERSISTENT_WAIT) {
+                Ok(client) => break client,
+                Err(_) if shutting_down.load(Ordering::Acquire) => break 'cui Ok(()),
+                Err(error) if error.is_recoverable_listener_accept_error() => {
+                    listener = create()?;
+                }
+                Err(error) => break 'cui Err(Box::<dyn Error>::from(error)),
+            }
+        };
+        if shutting_down.load(Ordering::Acquire) {
+            break Ok(());
+        }
+        let connection_id = next_id;
+        next_id = next_id.saturating_add(1);
+        let connected = listener;
+        let hub = hub.clone();
+        let finished_tx = finished_tx.clone();
+        // Wait flags on this pipe use an Arc<AtomicBool>? `shutting_down` is borrowed here, so check via hub or pass Arc?
+        // Actually `hub` holds `inner.shutting_down` too! So `serve_candidate_ui_connection` checks `hub` shutdown!
+        let handle = thread::Builder::new()
+            .name(format!("cnime-host-cui-{connection_id}"))
+            .spawn(move || {
+                let result = serve_candidate_ui_connection(
+                    connected,
+                    client,
+                    &hub,
+                    io_timeout,
+                    expected_client_pid,
+                    engine_generation_id,
+                    supported_capabilities,
+                );
+                let status = match result {
+                    Ok(()) => "passed".to_owned(),
+                    Err(error) => format!("failed:{error}"),
+                };
+                let _ = finished_tx.send((connection_id, status));
+            })?;
+        connections.insert(connection_id, handle);
+        let next_listener = loop {
+            match create() {
+                Ok(next) => break Some(next),
+                Err(error) if error.is_pipe_capacity_exhausted() => {
+                    reap_finished_connections(&finished_rx, &mut connections, true)?;
+                    if shutting_down.load(Ordering::Acquire) {
+                        break None;
+                    }
+                }
+                Err(error) => return Err(Box::<dyn Error>::from(error)),
+            }
+        };
+        let Some(next_listener) = next_listener else {
+            break Ok(());
+        };
+        listener = next_listener;
+    }
+}
+
+fn serve_candidate_ui_connection(
+    mut server: PipeServer,
+    client: ClientIdentity,
+    hub: &candidate_window::HostedCandidateHub,
+    io_timeout: Duration,
+    expected_client_pid: Option<u32>,
+    engine_generation_id: Option<[u8; 32]>,
+    supported_capabilities: u64,
+) -> Result<(), Box<dyn Error>> {
+    let hello_frame = server.read_frame(io_timeout)?;
+    if hello_frame.header.kind != MessageKind::Hello
+        || hello_frame.header.session_nonce != 0
+        || hello_frame.header.request_id != 0
+        || hello_frame.header.context_id != 0
+        || hello_frame.header.generation != 0
+    {
+        return Err("invalid CandidateUi Hello frame header".into());
+    }
+    let hello = Hello::decode(&hello_frame.payload)?;
+    if hello.process_id != client.process_id || hello.session_id != client.session_id {
+        return Err("CandidateUi Hello identity does not match kernel pipe identity".into());
+    }
+    if expected_client_pid.is_some_and(|expected| client.process_id != expected) {
+        server.disconnect()?;
+        return Ok(());
+    }
+    let nonce = random_session_nonce()?;
+    let selected_minor = hello_frame.header.protocol_minor;
+    let negotiated_max = hello.max_frame_bytes.min(MAX_FRAME_BYTES as u32);
+    let session_capabilities = capabilities_for_minor(supported_capabilities, selected_minor);
+    let ack = HelloAck {
+        status: 0,
+        selected_minor,
+        max_frame_bytes: negotiated_max,
+        capabilities: hello.capabilities & session_capabilities,
+        session_nonce: nonce,
+        // SAFETY: GetCurrentProcessId has no pointer preconditions.
+        process_id: unsafe { GetCurrentProcessId() },
+        session_id: server.endpoint().session_id,
+        build_id: HOST_BUILD_ID,
+        engine_generation_id,
+    };
+    let ack_frame = Frame::new_with_minor(
+        selected_minor,
+        MessageKind::HelloAck,
+        ack.encode_for_minor(selected_minor)?,
+        nonce,
+        0,
+        0,
+        0,
+    )?;
+    server.write_frame(&ack_frame, io_timeout)?;
+
+    let local_stop = AtomicBool::new(false);
+    let mut sequence = RequestSequence::new_with_minor(nonce, selected_minor)?;
+    loop {
+        let frame = match server.read_frame(PERSISTENT_CONNECTION_POLL) {
+            Ok(frame) => frame,
+            Err(TransportError::Timeout) if hub.is_shutting_down() => break,
+            Err(TransportError::Timeout) => continue,
+            Err(error) if error.is_transient_peer_disconnect() => break,
+            Err(error) => return Err(error.into()),
+        };
+        sequence.accept(&frame.header)?;
+        match frame.header.kind {
+            MessageKind::Health => {
+                let health = Health::decode(&frame.payload)?;
+                let response = Frame::new_with_minor(
+                    selected_minor,
+                    MessageKind::HealthAck,
+                    health.encode().to_vec(),
+                    nonce,
+                    frame.header.request_id,
+                    frame.header.context_id,
+                    frame.header.generation,
+                )?;
+                server.write_frame(&response, io_timeout)?;
+            }
+            MessageKind::CandidateUiActionWait
+                if ack.capabilities & CAPABILITY_HOSTED_CANDIDATE_UI != 0 =>
+            {
+                let wait = CandidateUiActionWaitPayload::decode(&frame.payload)?;
+                let action = hub.wait_action(client.process_id, wait, &local_stop);
+                let response = Frame::new_with_minor(
+                    selected_minor,
+                    MessageKind::CandidateUiAction,
+                    action.encode()?,
+                    nonce,
+                    frame.header.request_id,
+                    frame.header.context_id,
+                    frame.header.generation,
+                )?;
+                server.write_frame(&response, io_timeout)?;
+            }
+            MessageKind::Cancel if frame.payload.is_empty() => break,
+            _ => return Err("unexpected CandidateUi message".into()),
+        }
+    }
+    server.disconnect()?;
+    Ok(())
+}
+
+fn run_control_listener(
+    mut listener: PipeServer,
+    create: &dyn Fn() -> Result<PipeServer, TransportError>,
+    endpoint: &ControlEndpoint,
+) -> Result<(), Box<dyn Error>> {
+    let shutting_down = endpoint.shutting_down.as_ref();
+    loop {
+        let client = match listener.accept(PERSISTENT_WAIT) {
+            Ok(client) => client,
+            Err(_) if shutting_down.load(Ordering::Acquire) => return Ok(()),
+            Err(error) if error.is_recoverable_listener_accept_error() => {
+                eprintln!("control listener recovered transient peer disconnect: {error}");
+                if listener.reset().is_err() {
+                    // The control endpoint has a single instance, so the broken one has to be
+                    // gone before its replacement can be created.
+                    drop(listener);
+                    listener = create()?;
+                }
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if shutting_down.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if endpoint.admit.as_ref().is_some_and(|admit| !admit(&client)) {
+            if listener.reset().is_err() {
+                drop(listener);
+                listener = create()?;
+            }
+            continue;
+        }
+        let served = serve_control_connection(
+            &mut listener,
+            client,
+            endpoint.io_timeout,
+            ControlConnectionContext {
+                endpoint_scope: endpoint.endpoint_scope.as_deref(),
+                engine_generation_id: endpoint.engine_generation_id,
+                input_config: endpoint.input_config.as_deref(),
+                frontend_registry: &endpoint.frontend_registry,
+                shutting_down,
+                allow_shutdown: endpoint.allow_shutdown,
+            },
+        );
+        // Served or not, the instance goes back to listening for the next client.
+        if listener.reset().is_err() {
+            drop(listener);
+            listener = create()?;
+        }
+        match served {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("control connection rejected: {error}");
+            }
+        }
+        if shutting_down.load(Ordering::Acquire) {
+            return Ok(());
+        }
+    }
+}
+
+struct ControlConnectionContext<'a> {
+    endpoint_scope: Option<&'a str>,
+    engine_generation_id: Option<[u8; 32]>,
+    input_config: Option<&'a Mutex<InputConfigStore>>,
+    frontend_registry: &'a status_bar::FrontendRegistry,
+    shutting_down: &'a AtomicBool,
+    allow_shutdown: bool,
+}
+
+fn serve_control_connection(
+    server: &mut PipeServer,
+    client: ClientIdentity,
+    io_timeout: Duration,
+    context: ControlConnectionContext<'_>,
+) -> Result<bool, Box<dyn Error>> {
+    let ControlConnectionContext {
+        endpoint_scope,
+        engine_generation_id,
+        input_config,
+        frontend_registry,
+        shutting_down,
+        allow_shutdown,
+    } = context;
+    let hello_frame = server.read_frame(io_timeout)?;
+    if hello_frame.header.kind != MessageKind::Hello
+        || hello_frame.header.session_nonce != 0
+        || hello_frame.header.request_id != 0
+        || hello_frame.header.context_id != 0
+        || hello_frame.header.generation != 0
+    {
+        return Err("invalid control Hello frame header".into());
+    }
+    let hello = Hello::decode(&hello_frame.payload)?;
+    if hello.process_id != client.process_id || hello.session_id != client.session_id {
+        return Err("control Hello identity does not match kernel pipe identity".into());
+    }
+
+    let nonce = random_session_nonce()?;
+    let selected_minor = hello_frame.header.protocol_minor;
+    // An AppContainer endpoint serves a sandboxed shell's TIP, which never stops the Host.
+    let control_capabilities = CAPABILITY_HEALTH
+        | if allow_shutdown { CAPABILITY_SHUTDOWN } else { 0 }
+        | if input_config.is_some() && selected_minor >= INPUT_CONFIG_PROTOCOL_MINOR {
+            CAPABILITY_INPUT_CONFIG
+        } else {
+            0
+        }
+        | if selected_minor >= FRONTEND_STATUS_PROTOCOL_MINOR {
+            CAPABILITY_FRONTEND_STATUS
+        } else {
+            0
+        }
+        | if frontend_registry.counts_typing() && selected_minor >= FRONTEND_STATUS_PROTOCOL_MINOR {
+            CAPABILITY_TYPING_STATS
+        } else {
+            0
+        };
+    let ack = HelloAck {
+        status: 0,
+        selected_minor,
+        max_frame_bytes: hello.max_frame_bytes.min(MAX_FRAME_BYTES as u32),
+        capabilities: hello.capabilities & control_capabilities,
+        session_nonce: nonce,
+        // SAFETY: this Win32 function has no pointer preconditions.
+        process_id: unsafe { GetCurrentProcessId() },
+        session_id: server.endpoint().session_id,
+        build_id: HOST_BUILD_ID,
+        engine_generation_id,
+    };
+    let ack_frame = Frame::new_with_minor(
+        selected_minor,
+        MessageKind::HelloAck,
+        ack.encode_for_minor(selected_minor)?,
+        nonce,
+        0,
+        0,
+        0,
+    )?;
+    server.write_frame(&ack_frame, io_timeout)?;
+
+    let mut sequence = RequestSequence::new_with_minor(nonce, selected_minor)?;
+    let frame = server.read_frame(io_timeout)?;
+    sequence.accept(&frame.header)?;
+    let shutdown_requested = match frame.header.kind {
+        MessageKind::Health if ack.capabilities & CAPABILITY_HEALTH != 0 => {
+            let health = Health::decode(&frame.payload)?;
+            let response = Frame::new_with_minor(
+                selected_minor,
+                MessageKind::HealthAck,
+                health.encode().to_vec(),
+                nonce,
+                frame.header.request_id,
+                frame.header.context_id,
+                frame.header.generation,
+            )?;
+            server.write_frame(&response, io_timeout)?;
+            false
+        }
+        MessageKind::ShutdownRequest
+            if ack.capabilities & CAPABILITY_SHUTDOWN != 0 && frame.payload.is_empty() =>
+        {
+            let response = Frame::new_with_minor(
+                selected_minor,
+                MessageKind::ShutdownAck,
+                Vec::new(),
+                nonce,
+                frame.header.request_id,
+                frame.header.context_id,
+                frame.header.generation,
+            )?;
+            server.write_frame(&response, io_timeout)?;
+            shutting_down.store(true, Ordering::Release);
+            let _wake_listener = connect_data_client(endpoint_scope, io_timeout);
+            true
+        }
+        MessageKind::InputConfigGet
+            if ack.capabilities & CAPABILITY_INPUT_CONFIG != 0 && frame.payload.is_empty() =>
+        {
+            let snapshot = input_config
+                .ok_or("input configuration negotiated without a store")?
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .snapshot()?;
+            write_input_config_snapshot(
+                server,
+                selected_minor,
+                nonce,
+                &frame,
+                snapshot,
+                io_timeout,
+            )?;
+            false
+        }
+        MessageKind::InputConfigUpdate if ack.capabilities & CAPABILITY_INPUT_CONFIG != 0 => {
+            let command = InputConfigCommand::decode(&frame.payload)?;
+            let mut store = input_config
+                .ok_or("input configuration negotiated without a store")?
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let snapshot = if command.field == ime_ipc_protocol::InputConfigField::Mode {
+                if let Some(app) = settings_client_application(client.process_id) {
+                    store.remember_application_mode(app, command.enabled)?
+                } else {
+                    store.snapshot()?
+                }
+            } else {
+                store.apply(command)?
+            };
+            drop(store);
+            write_input_config_snapshot(
+                server,
+                selected_minor,
+                nonce,
+                &frame,
+                snapshot,
+                io_timeout,
+            )?;
+            false
+        }
+        MessageKind::FrontendStatusUpdate if ack.capabilities & CAPABILITY_FRONTEND_STATUS != 0 => {
+            let (status, typing) = if ack.capabilities & CAPABILITY_TYPING_STATS != 0 {
+                FrontendStatusPayload::decode_with_typing(&frame.payload)?
+            } else {
+                (FrontendStatusPayload::decode(&frame.payload)?, None)
+            };
+            let command = frontend_registry
+                .apply_status_with_typing(client.process_id, status, typing)
+                .map_err(std::io::Error::other)?;
+            write_frontend_command(
+                server,
+                selected_minor,
+                nonce,
+                &frame,
+                command,
+                io_timeout,
+            )?;
+            false
+        }
+        _ => return Err("non-management message on control endpoint".into()),
+    };
+    // DisconnectNamedPipe discards unread response bytes. Wait, within the existing IO budget, for
+    // the one-shot control client to consume the response and close its end before disconnecting.
+    let _ = server.read_frame(io_timeout);
+    server.disconnect()?;
+    Ok(shutdown_requested)
+}
+
+fn settings_client_application(process_id: u32) -> Option<String> {
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    let process =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id) }.ok()?;
+    let mut text = vec![0_u16; 32_768];
+    let mut length = text.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(text.as_mut_ptr()),
+            &raw mut length,
+        )
+    };
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(process) };
+    result.ok()?;
+    std::path::Path::new(&String::from_utf16_lossy(&text[..length as usize]))
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+}
+
+fn write_frontend_command(
+    server: &mut PipeServer,
+    protocol_minor: u16,
+    nonce: u64,
+    request: &Frame,
+    command: FrontendCommandPayload,
+    io_timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
+    let response = Frame::new_with_minor(
+        protocol_minor,
+        MessageKind::FrontendCommand,
+        command.encode()?.to_vec(),
+        nonce,
+        request.header.request_id,
+        request.header.context_id,
+        request.header.generation,
+    )?;
+    server.write_frame(&response, io_timeout)?;
+    Ok(())
+}
+
+fn write_input_config_snapshot(
+    server: &mut PipeServer,
+    protocol_minor: u16,
+    nonce: u64,
+    request: &Frame,
+    snapshot: InputConfigSnapshot,
+    io_timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
+    let response = Frame::new_with_minor(
+        protocol_minor,
+        MessageKind::InputConfigSnapshot,
+        snapshot.encode_for_minor(protocol_minor)?.to_vec(),
+        nonce,
+        request.header.request_id,
+        request.header.context_id,
+        request.header.generation,
+    )?;
+    server.write_frame(&response, io_timeout)?;
+    Ok(())
+}
+
+fn reap_finished_connections(
+    finished_rx: &mpsc::Receiver<(u64, String)>,
+    connections: &mut BTreeMap<u64, JoinHandle<()>>,
+    wait_for_one: bool,
+) -> Result<(), Box<dyn Error>> {
+    let first = if wait_for_one {
+        Some(finished_rx.recv()?)
+    } else {
+        finished_rx.try_recv().ok()
+    };
+    let Some((connection_id, status)) = first else {
+        return Ok(());
+    };
+    finish_connection(connection_id, status, connections);
+    while let Ok((connection_id, status)) = finished_rx.try_recv() {
+        finish_connection(connection_id, status, connections);
+    }
+    Ok(())
+}
+
+fn finish_connection(
+    connection_id: u64,
+    status: String,
+    connections: &mut BTreeMap<u64, JoinHandle<()>>,
+) {
+    if let Some(handle) = connections.remove(&connection_id) {
+        let joined = handle.join().is_ok();
+        println!("connection={connection_id} status={status} joined={joined}");
+    }
+}
+
+struct PersistentConnectionContext<'a> {
+    expected_client_pid: Option<u32>,
+    io_timeout: Duration,
+    supported_capabilities: u64,
+    endpoint_scope: Option<&'a str>,
+    engine_generation_id: Option<[u8; 32]>,
+    decode_gate: &'a Mutex<()>,
+    lexicon: Option<&'a Lexicon>,
+    abbreviation_lexicon: Option<&'a Lexicon>,
+    personalization: Option<&'a PersonalizationState>,
+    dialogue_memory: Option<&'a Mutex<context_session::RecentDialogueMemory>>,
+    hosted_candidate_hub: Option<&'a candidate_window::HostedCandidateHub>,
+    shutting_down: &'a AtomicBool,
+}
+
+struct CandidateDisconnectGuard<'a> {
+    client_pid: u32,
+    hub: Option<&'a candidate_window::HostedCandidateHub>,
+}
+
+impl Drop for CandidateDisconnectGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(hub) = self.hub {
+            hub.client_disconnected(self.client_pid);
+        }
+    }
+}
+
+fn serve_persistent_connection(
+    mut server: PipeServer,
+    client: ClientIdentity,
+    context: PersistentConnectionContext<'_>,
+) -> Result<(), Box<dyn Error>> {
+    let PersistentConnectionContext {
+        expected_client_pid,
+        io_timeout,
+        supported_capabilities,
+        endpoint_scope,
+        engine_generation_id,
+        decode_gate,
+        lexicon,
+        abbreviation_lexicon,
+        personalization,
+        dialogue_memory,
+        hosted_candidate_hub,
+        shutting_down,
+    } = context;
+    let _candidate_disconnect = CandidateDisconnectGuard {
+        client_pid: client.process_id,
+        hub: hosted_candidate_hub,
+    };
+    let hello_frame = server.read_frame(io_timeout)?;
+    if hello_frame.header.kind != MessageKind::Hello
+        || hello_frame.header.session_nonce != 0
+        || hello_frame.header.request_id != 0
+        || hello_frame.header.context_id != 0
+        || hello_frame.header.generation != 0
+    {
+        return Err("invalid Hello frame header".into());
+    }
+    let hello = Hello::decode(&hello_frame.payload)?;
+    if hello.process_id != client.process_id || hello.session_id != client.session_id {
+        return Err("Hello identity does not match kernel pipe identity".into());
+    }
+    if expected_client_pid.is_some_and(|expected| client.process_id != expected) {
+        server.disconnect()?;
+        return Ok(());
+    }
+
+    let nonce = random_session_nonce()?;
+    let selected_minor = hello_frame.header.protocol_minor;
+    let negotiated_max = hello.max_frame_bytes.min(MAX_FRAME_BYTES as u32);
+    let session_capabilities = capabilities_for_minor(supported_capabilities, selected_minor);
+    let ack = HelloAck {
+        status: 0,
+        selected_minor,
+        max_frame_bytes: negotiated_max,
+        capabilities: hello.capabilities & session_capabilities,
+        session_nonce: nonce,
+        // SAFETY: this Win32 function has no pointer preconditions.
+        process_id: unsafe { GetCurrentProcessId() },
+        session_id: server.endpoint().session_id,
+        build_id: HOST_BUILD_ID,
+        engine_generation_id,
+    };
+    let ack_frame = Frame::new_with_minor(
+        selected_minor,
+        MessageKind::HelloAck,
+        ack.encode_for_minor(selected_minor)?,
+        nonce,
+        0,
+        0,
+        0,
+    )?;
+    server.write_frame(&ack_frame, io_timeout)?;
+
+    let mut sequence = RequestSequence::new_with_minor(nonce, selected_minor)?;
+    let mut decoder = IncrementalDecoder::default();
+    let mut context_sessions = ContextSessionStore::default();
+    loop {
+        let frame = match server.read_frame(PERSISTENT_CONNECTION_POLL) {
+            Ok(frame) => frame,
+            Err(TransportError::Timeout) if shutting_down.load(Ordering::Acquire) => break,
+            Err(TransportError::Timeout) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        sequence.accept(&frame.header)?;
+        match frame.header.kind {
+            MessageKind::Health => {
+                let health = Health::decode(&frame.payload)?;
+                let response = Frame::new_with_minor(
+                    selected_minor,
+                    MessageKind::HealthAck,
+                    health.encode().to_vec(),
+                    nonce,
+                    frame.header.request_id,
+                    frame.header.context_id,
+                    frame.header.generation,
+                )?;
+                server.write_frame(&response, io_timeout)?;
+            }
+            MessageKind::RankRequest => {
+                return Err("legacy rank request is retired".into());
+            }
+            MessageKind::DecodeRequest if ack.capabilities & CAPABILITY_DECODE != 0 => {
+                let lexicon =
+                    lexicon.ok_or("decode capability was negotiated without a lexicon")?;
+                let generation = engine_generation_id
+                    .ok_or("decode capability was negotiated without a generation")?;
+                let gate = decode_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let context_view = context_sessions.view(frame.header.context_id);
+                let response = process_decode_request(
+                    &frame,
+                    nonce,
+                    selected_minor,
+                    lexicon,
+                    abbreviation_lexicon,
+                    &mut decoder,
+                    DecodeModels {
+                        engine_generation_id: generation,
+                        personalization,
+                        context_session: context_view.as_ref(),
+                        dialogue_memory,
+                    },
+                )?;
+                drop(gate);
+                server.write_frame(&response, io_timeout)?;
+            }
+            MessageKind::ContextSnapshotUpdate
+                if ack.capabilities & CAPABILITY_CONTEXT_SESSION != 0 =>
+            {
+                process_context_snapshot_update(&frame, &mut context_sessions, dialogue_memory)?;
+            }
+            MessageKind::CandidateFeedbackRequest
+                if ack.capabilities & CAPABILITY_CANDIDATE_FEEDBACK != 0 =>
+            {
+                if let Some(memory) = dialogue_memory
+                    && let Ok(req) = CandidateFeedbackRequestPayload::decode(&frame.payload)
+                {
+                    memory
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record_committed_candidate(req.stable_id, Instant::now());
+                }
+                let personalization = personalization
+                    .ok_or("candidate feedback negotiated without a user data store")?;
+                let response = process_candidate_feedback_request(
+                    &frame,
+                    nonce,
+                    selected_minor,
+                    personalization,
+                )?;
+                server.write_frame(&response, io_timeout)?;
+            }
+            MessageKind::NextWordRequest if ack.capabilities & CAPABILITY_NEXT_WORD != 0 => {
+                let response =
+                    process_next_word_request(&frame, nonce, selected_minor, personalization)?;
+                server.write_frame(&response, io_timeout)?;
+            }
+            MessageKind::CandidateUiUpdate
+                if ack.capabilities & CAPABILITY_HOSTED_CANDIDATE_UI != 0 =>
+            {
+                let update = CandidateUiUpdatePayload::decode(&frame.payload)?;
+                if let Some(hub) = hosted_candidate_hub {
+                    hub.apply_update(client.process_id, update);
+                }
+                let ack_frame = Frame::new_with_minor(
+                    selected_minor,
+                    MessageKind::CandidateUiAck,
+                    CandidateUiAckPayload {
+                        accepted: hosted_candidate_hub.is_some(),
+                    }
+                    .encode(),
+                    nonce,
+                    frame.header.request_id,
+                    frame.header.context_id,
+                    frame.header.generation,
+                )?;
+                server.write_frame(&ack_frame, io_timeout)?;
+            }
+            MessageKind::ShutdownRequest
+                if ack.capabilities & CAPABILITY_SHUTDOWN != 0 && frame.payload.is_empty() =>
+            {
+                let response = Frame::new_with_minor(
+                    selected_minor,
+                    MessageKind::ShutdownAck,
+                    Vec::new(),
+                    nonce,
+                    frame.header.request_id,
+                    frame.header.context_id,
+                    frame.header.generation,
+                )?;
+                server.write_frame(&response, io_timeout)?;
+                shutting_down.store(true, Ordering::Release);
+                let _wake_listener = connect_data_client(endpoint_scope, io_timeout);
+                let _wake_control = connect_control_client(endpoint_scope, io_timeout);
+                break;
+            }
+            MessageKind::Cancel if frame.payload.is_empty() => break,
+            _ => return Err("unexpected post-handshake message".into()),
+        }
+    }
+    server.disconnect()?;
+    Ok(())
+}
+
+fn shutdown_existing(options: &Options) -> Result<(), Box<dyn Error>> {
+    match shutdown_existing_via(options, true) {
+        Ok(()) => Ok(()),
+        Err(control_error) => {
+            eprintln!("control shutdown unavailable, trying legacy data endpoint: {control_error}");
+            shutdown_existing_via(options, false)
+        }
+    }
+}
+
+fn shutdown_existing_via(
+    options: &Options,
+    use_control_endpoint: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut failures = Vec::new();
+    for protocol_minor in (MIN_COMPATIBLE_PROTOCOL_MINOR..=PROTOCOL_MINOR).rev() {
+        match shutdown_existing_at_minor(options, use_control_endpoint, protocol_minor) {
+            Ok(()) => return Ok(()),
+            Err(error) => failures.push(format!("minor={protocol_minor}:{error}")),
+        }
+    }
+    Err(format!(
+        "all compatible shutdown handshakes failed: {}",
+        failures.join(", ")
+    )
+    .into())
+}
+
+fn shutdown_existing_at_minor(
+    options: &Options,
+    use_control_endpoint: bool,
+    protocol_minor: u16,
+) -> Result<(), Box<dyn Error>> {
+    let client = if use_control_endpoint {
+        connect_control_client(options.endpoint_scope.as_deref(), options.accept_timeout)?
+    } else {
+        connect_data_client(options.endpoint_scope.as_deref(), options.accept_timeout)?
+    };
+    let hello = Hello {
+        max_frame_bytes: MAX_FRAME_BYTES as u32,
+        capabilities: CAPABILITY_HEALTH | CAPABILITY_SHUTDOWN,
+        process_id: std::process::id(),
+        session_id: client.endpoint().session_id,
+        build_id: HOST_BUILD_ID,
+    };
+    let hello_frame = Frame::new_with_minor(
+        protocol_minor,
+        MessageKind::Hello,
+        hello.encode()?.to_vec(),
+        0,
+        0,
+        0,
+        0,
+    )?;
+    client.write_frame(&hello_frame, options.io_timeout)?;
+    let ack_frame = client.read_frame(options.io_timeout)?;
+    if ack_frame.header.kind != MessageKind::HelloAck || ack_frame.header.request_id != 0 {
+        return Err("invalid shutdown HelloAck frame header".into());
+    }
+    let ack = HelloAck::decode_for_minor(&ack_frame.payload, protocol_minor)?;
+    if ack.status != 0
+        || ack.selected_minor != protocol_minor
+        || ack_frame.header.protocol_minor != ack.selected_minor
+        || ack.session_nonce == 0
+        || ack.session_nonce != ack_frame.header.session_nonce
+        || ack.process_id != client.server().process_id
+        || ack.session_id != client.endpoint().session_id
+        || ack.capabilities & CAPABILITY_SHUTDOWN == 0
+    {
+        return Err("host did not negotiate the shutdown capability".into());
+    }
+    let request = Frame::new_with_minor(
+        ack.selected_minor,
+        MessageKind::ShutdownRequest,
+        Vec::new(),
+        ack.session_nonce,
+        1,
+        0,
+        0,
+    )?;
+    client.write_frame(&request, options.io_timeout)?;
+    let response = client.read_frame(options.io_timeout)?;
+    if response.header.kind != MessageKind::ShutdownAck
+        || response.header.session_nonce != ack.session_nonce
+        || response.header.request_id != 1
+        || response.header.context_id != 0
+        || response.header.generation != 0
+        || response.header.protocol_minor != ack.selected_minor
+        || !response.payload.is_empty()
+    {
+        return Err("invalid shutdown acknowledgement".into());
+    }
+    println!(
+        "status=shutdown_requested server_pid={} endpoint={}",
+        ack.process_id,
+        if use_control_endpoint {
+            "control"
+        } else {
+            "legacy_data"
+        }
+    );
+    Ok(())
+}
+
+fn process_next_word_request(
+    frame: &Frame,
+    nonce: u64,
+    protocol_minor: u16,
+    personalization: Option<&PersonalizationState>,
+) -> Result<Frame, Box<dyn Error>> {
+    if protocol_minor < NEXT_WORD_PROTOCOL_MINOR {
+        return Err("next-word request requires protocol minor 11".into());
+    }
+    let req = NextWordRequestPayload::decode(&frame.payload)?;
+    let resp = compute_next_word_response(&req, personalization);
+    Frame::new_with_minor(
+        protocol_minor,
+        MessageKind::NextWordResponse,
+        resp.encode()?,
+        nonce,
+        frame.header.request_id,
+        frame.header.context_id,
+        frame.header.generation,
+    )
+    .map_err(Into::into)
+}
+
+/// Shared dual-mode next-word prediction & neural reranking kernel serving both Windows local TIP
+/// Named Pipe (`candidates.is_empty()` -> full recall + neural rerank) and Android P2P QUIC
+/// datagrams (`!candidates.is_empty()` -> pure neural rerank + PC personal bigram boost).
+pub(crate) fn compute_next_word_response(
+    req: &NextWordRequestPayload,
+    personalization: Option<&PersonalizationState>,
+) -> NextWordResponsePayload {
+    const DESKTOP_MAX_PREDICTIONS: usize = 3;
+    const DESKTOP_PERSONAL_HABIT_MIN_BOOST: f32 = 0.85;
+
+    let started = Instant::now();
+    let bucket = current_learning_time_bucket();
+    let user_data_arc = personalization
+        .map(PersonalizationState::snapshot)
+        .or_else(|| HOST_USER_DATA_READER.get().map(|f| f()));
+
+    if req.candidates.is_empty() {
+        // Full recall + neural rerank mode (Windows desktop TIP).
+        if req.flags & NEXT_WORD_FLAG_RECORD_PAIR != 0
+            && !req.prev2.is_empty()
+            && !req.prev1.is_empty()
+            && !ime_lexicon::hybrid_lm::is_sentence_final_modal_tail(&req.prev2)
+            && let Some(p) = personalization
+        {
+            p.record_next_word_pair(&req.prev2, &req.prev1);
+        }
+
+        let lm = LATTICE_LM.get();
+        let (extracted_prev2, extracted_prev1) = if req.prev1.is_empty() || req.prev2.is_empty() {
+            lm.map_or((None, None), |m| m.extract_trailing_words(&req.left_context))
+        } else {
+            (None, None)
+        };
+        let prev1 = if !req.prev1.is_empty() {
+            req.prev1.as_str()
+        } else {
+            extracted_prev1.as_deref().unwrap_or("")
+        };
+        let prev2 = if !req.prev2.is_empty() {
+            Some(req.prev2.as_str())
+        } else {
+            extracted_prev2.as_deref()
+        };
+        if prev1.is_empty() {
+            return NextWordResponsePayload {
+                context_epoch: req.context_epoch,
+                pool_revision: req.pool_revision,
+                inference_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                entries: Vec::new(),
+            };
+        }
+
+        let mut merged: std::collections::HashMap<String, (f32, bool)> =
+            std::collections::HashMap::with_capacity(24);
+        if let Some(ud) = user_data_arc.as_deref() {
+            for (word, boost) in ud.predict_next_word_pairs(prev1, bucket, 16) {
+                if boost >= DESKTOP_PERSONAL_HABIT_MIN_BOOST {
+                    // Repeated personal habit sits above generic bigram baseline (-4.0).
+                    merged.insert(word, (-2.2 + boost, true));
+                }
+            }
+        }
+        let suppress_public_lm = prev1.chars().count() < 2
+            || ime_lexicon::hybrid_lm::is_sentence_final_modal_tail(prev1);
+        if suppress_public_lm && merged.is_empty() {
+            return NextWordResponsePayload {
+                context_epoch: req.context_epoch,
+                pool_revision: req.pool_revision,
+                inference_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                entries: Vec::new(),
+            };
+        }
+
+        if !suppress_public_lm && let Some(m) = lm {
+            for cand in m.predict_next_words(prev2, prev1, 16) {
+                let personal_boost = user_data_arc
+                    .as_deref()
+                    .map_or(0.0, |ud| ud.next_word_pair_boost(prev1, &cand.text, bucket));
+                let has_habit = personal_boost >= DESKTOP_PERSONAL_HABIT_MIN_BOOST;
+                let leading_de_fragment = cand.text.starts_with('的')
+                    && !matches!(cand.text.as_str(), "的确" | "的话" | "的士");
+                if ((cand.text.chars().count() == 1
+                    && ime_lexicon::hybrid_lm::NEXT_WORD_STOPWORDS.contains(&cand.text.as_str()))
+                    || leading_de_fragment)
+                    && !has_habit
+                {
+                    continue;
+                }
+                let combined = cand.score + personal_boost;
+                merged
+                    .entry(cand.text)
+                    .and_modify(|(s, fp)| {
+                        if combined > *s {
+                            *s = combined;
+                        }
+                        *fp |= has_habit;
+                    })
+                    .or_insert((combined, has_habit));
+            }
+        }
+
+        let mut pool: Vec<(String, f32, bool, f32)> = merged
+            .into_iter()
+            .map(|(text, (score, from_personal))| (text, score, from_personal, 0.0_f32))
+            .collect();
+        pool.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pool.truncate(ime_ipc_protocol::MAX_NEXT_WORD_CANDIDATES);
+
+        let mut used_neural = false;
+        if !pool.is_empty()
+            && p2p_host_bridge::HOST_COMPUTE_TELEMETRY.has_neural_active()
+            && let Some(neural_mtx) = PRIMARY_NEURAL.get()
+        {
+            let ctx_text = if !req.left_context.is_empty() {
+                req.left_context.as_str()
+            } else {
+                prev1
+            };
+            let cand_refs: Vec<&str> = pool.iter().map(|(t, _, _, _)| t.as_str()).collect();
+            let neural_started = Instant::now();
+            if let Ok(mut model) = neural_mtx.lock()
+                && let Ok(neural_scores) = model.score_with_first_edge(
+                    ctx_text,
+                    &cand_refs,
+                    ime_model_ort::MAX_NEURAL_CONTEXT_TOKENS,
+                )
+            {
+                let neural_us =
+                    u64::try_from(neural_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                p2p_host_bridge::HOST_COMPUTE_TELEMETRY.record_inference_sample(neural_us);
+                used_neural = true;
+                for ((text, score, from_personal, first_edge), (nl, e0)) in
+                    pool.iter_mut().zip(neural_scores.into_iter())
+                {
+                    if nl.is_finite() && e0.is_finite() {
+                        let chars = text.chars().count().max(1) as f32;
+                        let raw_blend = 0.65 * e0 + 0.35 * (nl / chars);
+                        let neural_blend = if *from_personal {
+                            raw_blend.max(-2.40)
+                        } else {
+                            raw_blend
+                        };
+                        *score += 1.25 * neural_blend;
+                        *first_edge = e0;
+                    }
+                }
+                pool.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            }
+        }
+
+        // Drop single-char prefix stubs (`共`) when a multi-char extension (`共和国`) scores competitively.
+        let snapshot_scores: Vec<(String, f32)> =
+            pool.iter().map(|(t, s, _, _)| (t.clone(), *s)).collect();
+        pool.retain(|(text, score, from_personal, _)| {
+            if *from_personal || text.chars().count() != 1 {
+                return true;
+            }
+            !snapshot_scores.iter().any(|(longer, longer_score)| {
+                longer.chars().count() >= 2
+                    && longer.starts_with(text.as_str())
+                    && *longer_score >= *score - 1.50
+            })
+        });
+
+        // Apply desktop confidence gate & tight margin pruning (`1..=3` high-confidence items).
+        if used_neural {
+            pool.retain(|(_, score, from_personal, first_edge)| {
+                *from_personal || (*score >= -4.75 && *first_edge >= -3.85)
+            });
+            if let Some(top_score) = pool.first().map(|entry| entry.1) {
+                pool.retain(|(_, score, from_personal, _)| {
+                    *from_personal || *score >= top_score - 1.50
+                });
+            }
+        } else {
+            pool.retain(|(_, score, from_personal, _)| *from_personal || *score >= -1.60);
+            if let Some(top_score) = pool.first().map(|entry| entry.1) {
+                pool.retain(|(_, score, from_personal, _)| {
+                    *from_personal || *score >= top_score - 1.20
+                });
+            }
+        }
+
+        let max_out = usize::from(req.max_candidates).min(DESKTOP_MAX_PREDICTIONS);
+        pool.truncate(max_out);
+        let entries = pool
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (text, score, from_personal, _))| {
+                let mut flags = 0_u8;
+                if from_personal {
+                    flags |= NEXT_WORD_RESULT_FLAG_PERSONAL;
+                }
+                if used_neural {
+                    flags |= NEXT_WORD_RESULT_FLAG_NEURAL;
+                }
+                NextWordResultEntryPayload {
+                    stable_id: (idx as u64) + 1,
+                    text,
+                    score,
+                    flags,
+                }
+            })
+            .collect();
+        let inference_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        return NextWordResponsePayload {
+            context_epoch: req.context_epoch,
+            pool_revision: req.pool_revision,
+            inference_us,
+            entries,
+        };
+    }
+
+    // Pure neural rerank mode (Android P2P QUIC datagram).
+    let mut scores: Vec<(u64, f32, u8)> = req
+        .candidates
+        .iter()
+        .map(|c| {
+            let p_boost = user_data_arc
+                .as_deref()
+                .filter(|_| !req.prev1.is_empty())
+                .map_or(0.0, |ud| ud.next_word_pair_boost(&req.prev1, &c.text, bucket));
+            let flags = if p_boost > 0.01 {
+                NEXT_WORD_RESULT_FLAG_PERSONAL
+            } else {
+                0
+            };
+            (c.stable_id, c.base_score + p_boost, flags)
+        })
+        .collect();
+
+    if p2p_host_bridge::HOST_COMPUTE_TELEMETRY.has_neural_active()
+        && let Some(neural_mtx) = PRIMARY_NEURAL.get()
+        && req.candidates.len() <= ime_model_ort::MAX_NEURAL_CANDIDATES
+    {
+        let cand_refs: Vec<&str> = req.candidates.iter().map(|c| c.text.as_str()).collect();
+        let neural_started = Instant::now();
+        if let Ok(mut model) = neural_mtx.lock()
+            && let Ok(neural_scores) = model.score_with_first_edge(
+                &req.left_context,
+                &cand_refs,
+                ime_model_ort::MAX_NEURAL_CONTEXT_TOKENS,
+            )
+        {
+            let neural_us =
+                u64::try_from(neural_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            p2p_host_bridge::HOST_COMPUTE_TELEMETRY.record_inference_sample(neural_us);
+            for ((cand, slot), (nl, e0)) in req
+                .candidates
+                .iter()
+                .zip(scores.iter_mut())
+                .zip(neural_scores.into_iter())
+            {
+                if nl.is_finite() && e0.is_finite() {
+                    let chars = cand.text.chars().count().max(1) as f32;
+                    let neural_blend = 0.65 * e0 + 0.35 * (nl / chars);
+                    slot.1 += 1.25 * neural_blend;
+                    slot.2 |= NEXT_WORD_RESULT_FLAG_NEURAL;
+                }
+            }
+        }
+    }
+
+    let entries = scores
+        .into_iter()
+        .map(|(stable_id, score, flags)| NextWordResultEntryPayload {
+            stable_id,
+            text: String::new(), // Compact QUIC datagram: client maps by stable_id.
+            score,
+            flags,
+        })
+        .collect();
+    let inference_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    NextWordResponsePayload {
+        context_epoch: req.context_epoch,
+        pool_revision: req.pool_revision,
+        inference_us,
+        entries,
+    }
+}
+
+fn process_candidate_feedback_request(
+    frame: &Frame,
+    nonce: u64,
+    protocol_minor: u16,
+    personalization: &PersonalizationState,
+) -> Result<Frame, Box<dyn Error>> {
+    if protocol_minor < CANDIDATE_FEEDBACK_PROTOCOL_MINOR {
+        return Err("candidate feedback requires protocol minor 3".into());
+    }
+    let request = CandidateFeedbackRequestPayload::decode(&frame.payload)?;
+    // TSF sends the successfully applied document action's generation. Core advances
+    // it once when committing/selecting; bind learning to the preceding decode.
+    let outcome = if let Some(source_generation) = frame.header.generation.checked_sub(1) {
+        personalization.record_daily_use_selection(
+            nonce,
+            frame.header.context_id,
+            source_generation,
+            request.stable_id,
+        );
+        personalization.record_candidate_selection(
+            nonce,
+            frame.header.context_id,
+            source_generation,
+            request.stable_id,
+        )
+    } else {
+        CandidateFeedbackOutcome::UnknownCandidate
+    };
+    Frame::new_with_minor(
+        protocol_minor,
+        MessageKind::CandidateFeedbackResponse,
+        CandidateFeedbackResponsePayload { outcome }
+            .encode()
+            .to_vec(),
+        nonce,
+        frame.header.request_id,
+        frame.header.context_id,
+        frame.header.generation,
+    )
+    .map_err(Into::into)
+}
+
+fn resolve_abbreviation(
+    abbreviation_lexicon: &Lexicon,
+    raw_pinyin: &str,
+) -> io::Result<Option<CandidateResolution>> {
+    if !(2..=MAX_ABBREVIATION_INPUT_BYTES).contains(&raw_pinyin.len())
+        || !raw_pinyin.bytes().all(|byte| byte.is_ascii_lowercase())
+    {
+        return Ok(None);
+    }
+    let initials = raw_pinyin
+        .bytes()
+        .map(|byte| char::from(byte).to_string())
+        .collect::<Vec<_>>();
+    let whole_key = initials.join(" ");
+    let whole_entries = abbreviation_lexicon
+        .query_abbreviation_key(&whole_key, MAX_ABBREVIATION_FINAL_CANDIDATES)?;
+    if !whole_entries.is_empty() {
+        return Ok(Some(abbreviation_resolution(
+            whole_entries,
+            initials.len(),
+            initials.len(),
+        )));
+    }
+    for prefix_len in (2..=initials.len().min(MAX_ABBREVIATION_PREFIX_INITIALS)).rev() {
+        let prefix_key = initials[..prefix_len].join(" ");
+        let prefix_entries = abbreviation_lexicon
+            .query_abbreviation_key(&prefix_key, MAX_ABBREVIATION_FINAL_CANDIDATES)?;
+        if !prefix_entries.is_empty() {
+            return Ok(Some(abbreviation_resolution(
+                prefix_entries,
+                initials.len(),
+                prefix_len,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn abbreviation_resolution(
+    entries: Vec<Candidate>,
+    total_initials: usize,
+    consumed_initials: usize,
+) -> CandidateResolution {
+    let candidates = entries
+        .into_iter()
+        .map(|entry| Candidate {
+            stable_id: stable_candidate_id(&entry.term, &entry.pinyin),
+            term: entry.term.clone(),
+            pinyin: entry.pinyin.clone(),
+            weight: entry.weight,
+            score_kind: entry.score_kind,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: consumed_initials,
+                total_syllables: total_initials,
+            },
+            terms: vec![entry.term],
+            term_pinyin: vec![entry.pinyin],
+        })
+        .collect();
+    CandidateResolution {
+        consumed_input_bytes: consumed_initials,
+        candidates,
+        // This is an exact abbreviation-key hit, but the raw request is not a full-pinyin
+        // dictionary key. Keep it in the decoded product tier so downstream code never queries
+        // the ordinary lexicon with initials such as `zg`.
+        kind: CandidateResolutionKind::Decoded,
+        correction: None,
+        correction_cost: 0,
+        correction_count: 0,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DecodeModels<'a> {
+    engine_generation_id: [u8; 32],
+    personalization: Option<&'a PersonalizationState>,
+    context_session: Option<&'a ContextSessionView>,
+    dialogue_memory: Option<&'a Mutex<context_session::RecentDialogueMemory>>,
+}
+
+impl DecodeModels<'_> {
+    #[cfg(test)]
+    fn empty(engine_generation_id: [u8; 32]) -> Self {
+        mixed_english::initialize_test_fixture();
+        ascii_adjacency::initialize_test_fixture();
+        world_names::initialize_test_fixture();
+        Self {
+            engine_generation_id,
+            personalization: None,
+            context_session: None,
+            dialogue_memory: None,
+        }
+    }
+}
+
+fn tokenize_context_units(context: &str) -> Vec<String> {
+    ContextFeaturesV2::extract(context).units().to_vec()
+}
+
+fn decode_immediate_context<'a>(
+    payload: &'a DecodeRequestPayload,
+    context_session: Option<&'a ContextSessionView>,
+) -> &'a str {
+    let Some(session) = context_session else {
+        return left_context_without_trailing_spaces(payload.left_context.as_str());
+    };
+    if session.source == ContextSnapshotSource::SensitiveBaseOnly {
+        return "";
+    }
+    left_context_without_trailing_spaces(if session.content_epoch == payload.context_epoch {
+        session.immediate_suffix.as_str()
+    } else {
+        payload.left_context.as_str()
+    })
+}
+
+/// The left context without the spaces typed after Chinese text (docs/143). A space there
+/// separates items (日报 周报 没生成); it does not start a sentence. Left in the context it hid the
+/// text before it from every context rule and from both language models, which then judged the
+/// input as a sentence start. A context that does not end "Han character, then spaces" is
+/// returned as it is, so a space after a Latin word or a digit still counts.
+fn left_context_without_trailing_spaces(context: &str) -> &str {
+    if TRAILING_SPACE_BOUNDARY.load(std::sync::atomic::Ordering::Relaxed) {
+        return context;
+    }
+    let trimmed = context.trim_end_matches([' ', '\u{3000}']);
+    if trimmed.len() != context.len() && standalone_characters::context_has_han_tail(trimmed) {
+        trimmed
+    } else {
+        context
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DecodeContextDiagnostics {
+    source: &'static str,
+    snapshot_chars: usize,
+    immediate_chars: usize,
+    recent_clause_chars: usize,
+    model_suffix_chars: usize,
+    character_backoff_chars: usize,
+    topic_feature_count: usize,
+    content_epoch_current: bool,
+}
+
+fn decode_context_diagnostics(
+    payload: &DecodeRequestPayload,
+    context_session: Option<&ContextSessionView>,
+    immediate_context: &str,
+    context_features: &ContextFeaturesV2,
+) -> DecodeContextDiagnostics {
+    let content_epoch_current =
+        context_session.is_some_and(|session| session.content_epoch == payload.context_epoch);
+    let source = match context_session {
+        Some(session) if session.source == ContextSnapshotSource::SensitiveBaseOnly => {
+            "sensitive-base-only"
+        }
+        Some(_) if content_epoch_current => "snapshot-current",
+        Some(_) if payload.left_context.is_empty() => "snapshot-stale-empty",
+        Some(_) => "legacy-fallback-stale-snapshot",
+        None if payload.left_context.is_empty() => "none",
+        None => "legacy-suffix",
+    };
+    let immediate_chars = immediate_context.chars().count();
+    DecodeContextDiagnostics {
+        source,
+        snapshot_chars: context_session.map_or(0, |session| session.recent_text.chars().count()),
+        immediate_chars,
+        recent_clause_chars: context_features.recent_clause_chars(),
+        model_suffix_chars: immediate_chars.min(8),
+        character_backoff_chars: immediate_chars.min(2),
+        topic_feature_count: context_session.map_or(0, |session| session.topic_sketch.len()),
+        content_epoch_current,
+    }
+}
+
+fn process_decode_request(
+    frame: &Frame,
+    nonce: u64,
+    protocol_minor: u16,
+    lexicon: &Lexicon,
+    abbreviation_lexicon: Option<&Lexicon>,
+    decoder: &mut IncrementalDecoder,
+    models: DecodeModels<'_>,
+) -> Result<Frame, Box<dyn Error>> {
+    if frame.header.context_id == 0 || frame.header.generation == 0 {
+        return Err("decode frame has a zero context or composition generation".into());
+    }
+    let started = Instant::now();
+    let payload = DecodeRequestPayload::decode(&frame.payload)?;
+    let immediate_context = decode_immediate_context(&payload, models.context_session);
+    let sensitive_base_only = models
+        .context_session
+        .is_some_and(|session| session.source == ContextSnapshotSource::SensitiveBaseOnly);
+    // One accidentally repeated key (docs/132): the whole decode runs on the repaired input, so it
+    // is ranked like clean typing, and the consumed bytes are mapped back to what was typed.
+    let rewriting = !REPEATED_KEY_OFF.load(std::sync::atomic::Ordering::Relaxed)
+        && payload.right_context.is_empty()
+        && (sensitive_base_only
+            || !ime_preferences_windows::active()
+            || configured_phrase_candidates(
+                &payload.raw_pinyin,
+                usize::from(payload.max_candidates),
+                &ime_preferences_windows::current(),
+            )
+            .is_empty());
+    let decode = |raw: Option<&str>, decoder: &mut IncrementalDecoder| {
+        let view_payload = raw.map(|raw| DecodeRequestPayload {
+            raw_pinyin: raw.to_owned(),
+            ..payload.clone()
+        });
+        decode_view(
+            frame,
+            nonce,
+            protocol_minor,
+            view_payload.as_ref().unwrap_or(&payload),
+            lexicon,
+            abbreviation_lexicon,
+            decoder,
+            models,
+        )
+    };
+    let rewrite = rewriting
+        .then(|| repeated_key::rewrite(lexicon, &payload.raw_pinyin))
+        .flatten();
+    let mut view = match rewrite.as_ref() {
+        Some(rewrite) => {
+            // Within the lexicon's own repair length the typed input is decoded too: the
+            // comparison column keeps what the reranking chain made of it (the lexicon's repair),
+            // and only the primary list comes from the repaired input.
+            let literal = (payload.raw_pinyin.len()
+                <= ime_lexicon::MAX_SYNCHRONOUS_TOLERANT_INPUT_BYTES)
+                .then(|| decode(None, decoder))
+                .transpose()?;
+            let mut view = decode(Some(&rewrite.corrected), decoder)?;
+            if repeated_key::has_complete_candidate(&view.response, rewrite.corrected.len()) {
+                rewrite.map_back(lexicon, &mut view.response);
+                if let Some(literal) = literal.as_ref().filter(|literal| {
+                    repeated_key::has_complete_candidate(
+                        &literal.response,
+                        payload.raw_pinyin.len(),
+                    )
+                }) {
+                    view.response.rerank_preview = literal
+                        .response
+                        .rerank_preview
+                        .clone()
+                        .map(|preview| repeated_key::rank_in(preview, &view.response.candidates));
+                }
+                println!(
+                    "repeated_key_rewrite request_id={}",
+                    frame.header.request_id
+                );
+                view
+            } else {
+                match literal {
+                    Some(literal) => literal,
+                    None => decode(None, decoder)?,
+                }
+            }
+        }
+        None => {
+            let mut literal = decode(None, decoder)?;
+            // Both repairs below rewrite what was typed: the user's 错拼纠正 setting turns them off
+            // with the lexicon's own tolerance (docs/155 review).
+            let repairing = rewriting && typo_correction_enabled();
+            // One mistyped key (rule T, docs/132): the chosen repair is decoded like clean typing.
+            let typo = (repairing && !TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed))
+                .then(|| {
+                    typo_repair_view(
+                        &payload,
+                        &format!("{immediate_context}{}", payload.converted_prefix),
+                        lexicon,
+                        decoder,
+                        &literal,
+                        |raw, decoder| decode(Some(raw), decoder),
+                    )
+                })
+                .transpose()?
+                .flatten();
+            if let Some(view) = typo {
+                println!("typo_repair_rewrite request_id={}", frame.header.request_id);
+                literal = view;
+            } else if repairing
+                && !TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
+                && !SOFT_TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
+                // A literal first the user chose before (by picking it back over a repair) is
+                // what they type; it is not repaired again.
+                && !literal.response.candidates.first().is_some_and(|first| {
+                    models.personalization.is_some_and(|personalization| {
+                        user_chose(
+                            &personalization.snapshot(),
+                            first.stable_id,
+                            current_learning_time_bucket(),
+                        )
+                    })
+                })
+                && let Some(soft) = soft_typo_repair_view(
+                    &payload,
+                    &format!("{immediate_context}{}", payload.converted_prefix),
+                    lexicon,
+                    decoder,
+                    &literal,
+                    |raw, decoder| decode(Some(raw), decoder),
+                )?
+            {
+                println!("soft_typo_rewrite request_id={}", frame.header.request_id);
+                literal = soft;
+            }
+            let vowel = (rewriting && VOWEL_REWRITE.load(std::sync::atomic::Ordering::Relaxed))
+                .then(|| {
+                    literal
+                        .first_reading
+                        .as_ref()
+                        .filter(|_| literal.response.correction == DecodeCorrectionKind::None)
+                        .and_then(|first| repeated_key::vowel_rewrite(&payload.raw_pinyin, first))
+                })
+                .flatten();
+            match vowel {
+                Some(rewrite) => {
+                    let mut view = decode(Some(&rewrite.corrected), decoder)?;
+                    let kept = repeated_key::has_complete_candidate(
+                        &view.response,
+                        rewrite.corrected.len(),
+                    ) && view.response.correction == DecodeCorrectionKind::None
+                        && view
+                            .first_reading
+                            .as_ref()
+                            .is_some_and(|first| rewrite.joins_a_word(first));
+                    if kept {
+                        if let (Some(before), Some(after)) = (
+                            literal.first_reading.as_ref(),
+                            view.first_reading.as_ref(),
+                        ) && has_host_language_model()
+                        {
+                            // Test endpoints only (the switch): the trace carries the input.
+                            let context = format!("{immediate_context}{}", payload.converted_prefix);
+                            let mut cache = std::collections::HashMap::new();
+                            if let (Some(literal_score), Some(rewrite_score)) = (
+                                score_host_text(&context, &before.text, &mut cache),
+                                score_host_text(&context, &after.text, &mut cache),
+                            ) {
+                                println!(
+                                    "trace=repeated_vowel {}",
+                                    serde_json::json!({
+                                        "raw": payload.raw_pinyin,
+                                        "context": immediate_context,
+                                        "literal": before.text,
+                                        "rewrite": after.text,
+                                        "literal_lp": literal_score.log_probability,
+                                        "rewrite_lp": rewrite_score.log_probability,
+                                        "unknown": literal_score.unknown_characters
+                                            || rewrite_score.unknown_characters,
+                                    })
+                                );
+                            }
+                        }
+                        rewrite.map_back(lexicon, &mut view.response);
+                        view.response.rerank_preview = literal
+                            .response
+                            .rerank_preview
+                            .clone()
+                            .map(|preview| repeated_key::rank_in(preview, &view.response.candidates));
+                        println!(
+                            "repeated_vowel_rewrite request_id={}",
+                            frame.header.request_id
+                        );
+                        view
+                    } else {
+                        literal
+                    }
+                }
+                None => literal,
+            }
+        }
+    };
+    if let (Some(observed), Some(personalization)) = (view.observed.take(), models.personalization)
+    {
+        personalization.observe_decode(observed);
+    }
+    if TYPO_TRACE.load(std::sync::atomic::Ordering::Relaxed)
+        && rewriting
+        && rewrite.is_none()
+        && typo_repair::broken(lexicon, &payload.raw_pinyin)
+    {
+        // Test endpoints only (the switch): the trace carries the input.
+        trace_typo_repairs(
+            &payload,
+            &format!("{immediate_context}{}", payload.converted_prefix),
+            lexicon,
+            decoder,
+            &view.response,
+            |raw, decoder| decode(Some(raw), decoder),
+        )?;
+    }
+    let mut response = view.response;
+    if !sensitive_base_only {
+        let lua_ext = HOST_LUA_EXTENSION
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(lua_ext) = lua_ext {
+            lua_ext.apply_to_decode_response(&payload.raw_pinyin, &immediate_context, &mut response);
+        }
+    }
+    response.elapsed_us = elapsed_us(started);
+    if std::env::var_os("CNIME_TRACE_DECODE").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        println!(
+            "trace=decode request_id={} context_id={} generation={} input_bytes={} context_chars={} prefix_chars={} candidates={} status={:?} elapsed_us={}",
+            frame.header.request_id,
+            frame.header.context_id,
+            frame.header.generation,
+            payload.raw_pinyin.len(),
+            immediate_context.chars().count(),
+            payload.converted_prefix.chars().count(),
+            response.candidates.len(),
+            response.status,
+            response.elapsed_us,
+        );
+    }
+    Frame::new_with_minor(
+        protocol_minor,
+        MessageKind::DecodeResponse,
+        response.encode_for_minor(protocol_minor)?,
+        nonce,
+        frame.header.request_id,
+        frame.header.context_id,
+        frame.header.generation,
+    )
+    .map_err(Into::into)
+}
+
+/// Rule T (docs/132): the decode of the chosen repair of one mistyped key, mapped back to the
+/// typed input, or `None` to keep the typed input's own decode. It applies when the typed input
+/// is broken (`typo_repair::broken`) and its own decode has no complete row or only the lexicon's
+/// own repair. Each repair is read by the lexicon alone (`typo_repair::FEATURE_PATHS`,
+/// `FEATURE_BEAM`) and scored by the character model after the context less its edit cost; the
+/// best is decoded in full, and so is the second when it is within `SECOND_DECODE_GAP`, the two
+/// then compared on their own first complete rows.
+fn typo_repair_view(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &DecodeView,
+    mut decode: impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<Option<DecodeView>, Box<dyn Error>> {
+    let raw = payload.raw_pinyin.as_str();
+    let literal_complete = repeated_key::has_complete_candidate(&literal.response, raw.len());
+    if (literal_complete
+        && literal.response.correction == DecodeCorrectionKind::None
+        && !literal.is_mixed_abbreviation)
+        || !typo_repair::broken(lexicon, raw)
+    {
+        return Ok(None);
+    }
+    if !has_host_language_model() {
+        return Ok(None);
+    }
+    let repairs = typo_repair::repairs(lexicon, raw);
+    if repairs.is_empty() {
+        return Ok(None);
+    }
+    let mut cache = std::collections::HashMap::new();
+    let mut language = |text: &str| {
+        score_host_text(context, text, &mut cache)
+            .map_or(-64.0, |s| s.log_probability)
+    };
+    let mut scored = repairs
+        .iter()
+        .filter_map(|repair| {
+            let best = lexicon
+                .decode_bounded(
+                    &repair.corrected,
+                    1,
+                    typo_repair::FEATURE_BEAM,
+                    typo_repair::FEATURE_PATHS,
+                )
+                .ok()?
+                .into_iter()
+                .next()?;
+            Some((typo_repair::score(language(&best.text), repair.edit), repair))
+        })
+        .collect::<Vec<_>>();
+    // Highest first; equal scores keep the repairs' own order (cheapest edit first).
+    scored.sort_by(|left, right| right.0.total_cmp(&left.0));
+    let mut best: Option<(f64, &typo_repair::Repair, DecodeView)> = None;
+    let leader = scored.first().map(|(score, _)| *score);
+    for (score, repair) in scored.into_iter().take(2) {
+        if leader.is_some_and(|leader| leader - score >= typo_repair::SECOND_DECODE_GAP) {
+            break;
+        }
+        let view = decode(&repair.corrected, decoder)?;
+        let Some(text) = view
+            .response
+            .candidates
+            .iter()
+            .find(|candidate| usize::from(candidate.consumed_input_bytes) == repair.corrected.len())
+            .map(|candidate| candidate.text.clone())
+        else {
+            continue;
+        };
+        let full = typo_repair::score(language(&text), repair.edit);
+        if best.as_ref().is_none_or(|(kept, _, _)| full > *kept) {
+            best = Some((full, repair, view));
+        }
+    }
+    let Some((rep_score, repair, mut view)) = best else {
+        return Ok(None);
+    };
+    if literal.is_mixed_abbreviation {
+        let Some(lit_text) = literal.response.candidates.iter().find_map(|c| {
+            (usize::from(c.consumed_input_bytes) == raw.len()).then(|| c.text.clone())
+        }) else {
+            return Ok(None);
+        };
+        let Some(rep_text) = view.response.candidates.iter().find_map(|c| {
+            (usize::from(c.consumed_input_bytes) == repair.corrected.len()).then(|| c.text.clone())
+        }) else {
+            return Ok(None);
+        };
+        if rep_text == lit_text {
+            return Ok(None);
+        }
+        // Either reading outside the model's characters leaves nothing to compare.
+        let mut unknown_cache = std::collections::HashMap::new();
+        if [&lit_text, &rep_text].iter().any(|text| {
+            score_host_text(context, text, &mut unknown_cache)
+                .is_none_or(|s| s.unknown_characters)
+        }) {
+            return Ok(None);
+        }
+        const MIXED_VS_TYPO_INIT_PENALTY: f64 = 7.5;
+        let lit_score =
+            language(&lit_text) - MIXED_VS_TYPO_INIT_PENALTY * (literal.mixed_abbr_tokens as f64);
+        let trailing_extra_on_single_init = matches!(repair.edit, typo_repair::Edit::Extra)
+            && repair.position + 1 == raw.len()
+            && literal.mixed_abbr_tokens == 1;
+        let margin = if trailing_extra_on_single_init { 3.0 } else { 0.0 };
+        if rep_score < lit_score + margin {
+            return Ok(None);
+        }
+    }
+    if !repair.map_back(lexicon, raw.len(), &mut view.response) {
+        return Ok(None);
+    }
+    if literal_complete {
+        // The comparison column keeps what the reranking chain made of the typed input (the
+        // lexicon's own repair), as for one repeated key.
+        view.response.rerank_preview = literal
+            .response
+            .rerank_preview
+            .clone()
+            .map(|preview| repeated_key::rank_in(preview, &view.response.candidates));
+    }
+    Ok(Some(view))
+}
+
+const SOFT_TYPO_MIN_INPUT_BYTES: usize = 6;
+const SOFT_TYPO_MAX_INPUT_BYTES: usize = 24;
+const SOFT_TYPO_PREFILTER_MARGIN: f64 = 1.5;
+const SOFT_TYPO_PROMOTE_MARGIN: f64 = 3.0;
+const SOFT_TYPO_EMPTY_SHORT_PROMOTE_MARGIN: f64 = 6.5;
+/// Repairs given a full lexicon decode per keystroke, cheapest edits first, and the time they may
+/// take together: each costs about a millisecond and the input already split (docs/155 review).
+const SOFT_TYPO_MAX_REPAIRS: usize = 24;
+const SOFT_TYPO_PREFILTER_BUDGET: Duration = Duration::from_millis(8);
+
+/// Soft-gated single-key repair for "accidental-valid-syllable" typos whose literal decode is
+/// complete and uncorrected, yet highly fragmented and implausible (`henbangxixie -> 很棒谢谢`).
+///
+/// Only finished `Decoded` input is repaired (not a completion still being typed), never a first
+/// the user's own learning put there or one the character model cannot score, and only within
+/// the single-syllable fragments: a word the reading already has is not an accidental split.
+fn soft_typo_repair_view(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &DecodeView,
+    mut decode: impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<Option<DecodeView>, Box<dyn Error>> {
+    let raw = payload.raw_pinyin.as_str();
+    if !(SOFT_TYPO_MIN_INPUT_BYTES..=SOFT_TYPO_MAX_INPUT_BYTES).contains(&raw.len())
+        || !raw.bytes().all(|byte| byte.is_ascii_lowercase())
+        || literal.is_mixed_abbreviation
+        || literal.response.correction != DecodeCorrectionKind::None
+        || literal.response.resolution != DecodeResolutionKind::Decoded
+        || !repeated_key::has_complete_candidate(&literal.response, raw.len())
+        || literal.observed.as_ref().is_some_and(|observed| {
+            observed.personalization_changed_top1
+                || observed.exact_context_promoted
+                || observed.surface_recency_promoted
+        })
+    {
+        return Ok(None);
+    }
+    let Some(first_reading) = literal.first_reading.as_ref() else {
+        return Ok(None);
+    };
+    let extra_classifier = |_num: &str, _clf: &str| false;
+    let (total_syls, lit_single_terms, win_first, win_last) = typo_repair::soft_typo_window(
+        raw,
+        &first_reading.text,
+        &first_reading.term_pinyin,
+        extra_classifier,
+    );
+    if total_syls < 3 || lit_single_terms < 2 {
+        return Ok(None);
+    }
+    if !has_host_language_model() {
+        return Ok(None);
+    }
+    let mut cache = std::collections::HashMap::new();
+    let Some(lit_score) = score_host_text(context, &first_reading.text, &mut cache) else {
+        return Ok(None);
+    };
+    let max_per_char_lp = -5.8;
+    let lit_chars = first_reading.text.chars().count().max(1) as f64;
+    // A literal the model cannot score is not implausible for it (character_language.rs).
+    if lit_score.unknown_characters
+        || lit_score.log_probability / lit_chars > max_per_char_lp
+    {
+        return Ok(None);
+    }
+    let (_, fragments) = typo_repair::soft_typo_fragments(
+        raw,
+        &first_reading.text,
+        &first_reading.term_pinyin,
+        extra_classifier,
+    );
+    let mut repairs = typo_repair::repairs_in_range(lexicon, raw, win_first, win_last);
+    repairs.retain(|repair| typo_repair::touches_only_fragments(repair, &fragments));
+    repairs.sort_by_key(|repair| (repair.edit.cost(), repair.position));
+    repairs.truncate(SOFT_TYPO_MAX_REPAIRS);
+    if repairs.is_empty() {
+        return Ok(None);
+    }
+    let prefilter_started = Instant::now();
+    let mut best_prefilter: Option<(f64, &typo_repair::Repair)> = None;
+    for repair in &repairs {
+        if prefilter_started.elapsed() > SOFT_TYPO_PREFILTER_BUDGET {
+            break;
+        }
+        let Ok(mut results) = lexicon.decode_bounded(
+            &repair.corrected,
+            1,
+            typo_repair::FEATURE_BEAM,
+            typo_repair::FEATURE_PATHS,
+        ) else {
+            continue;
+        };
+        let Some(best) = (!results.is_empty()).then(|| results.swap_remove(0)) else {
+            continue;
+        };
+        let (_, rep_single_terms, _, _) = typo_repair::soft_typo_window(
+            &repair.corrected,
+            &best.text,
+            &best.term_pinyin,
+            extra_classifier,
+        );
+        if rep_single_terms >= lit_single_terms {
+            continue;
+        }
+        let Some(s) = score_host_text(context, &best.text, &mut cache) else {
+            continue;
+        };
+        if s.unknown_characters {
+            continue;
+        }
+        let adj = typo_repair::score(s.log_probability, repair.edit);
+        if adj - lit_score.log_probability >= SOFT_TYPO_PREFILTER_MARGIN
+            && best_prefilter.is_none_or(|(kept, _)| adj > kept)
+        {
+            best_prefilter = Some((adj, repair));
+        }
+    }
+    let Some((_, repair)) = best_prefilter else {
+        return Ok(None);
+    };
+    let mut rep_view = decode(&repair.corrected, decoder)?;
+    let Some(rep_first) = rep_view.first_reading.as_ref() else {
+        return Ok(None);
+    };
+    if rep_first.text == first_reading.text
+        || !repeated_key::has_complete_candidate(&rep_view.response, repair.corrected.len())
+    {
+        return Ok(None);
+    }
+    let (_, rep_single_full, _, _) = typo_repair::soft_typo_window(
+        &repair.corrected,
+        &rep_first.text,
+        &rep_first.term_pinyin,
+        extra_classifier,
+    );
+    let rep_chars = rep_first.text.chars().count();
+    let short_empty_ctx = context.trim().is_empty() && lit_chars <= 4.0;
+    let lattice_extra = 1.5;
+    let required_margin = if short_empty_ctx {
+        if rep_chars == 3 && rep_single_full > 0 {
+            return Ok(None);
+        }
+        SOFT_TYPO_EMPTY_SHORT_PROMOTE_MARGIN + lattice_extra
+    } else {
+        SOFT_TYPO_PROMOTE_MARGIN + lattice_extra
+    };
+    if rep_single_full >= lit_single_terms {
+        return Ok(None);
+    }
+    let Some(full_score) = score_host_text(context, &rep_first.text, &mut cache) else {
+        return Ok(None);
+    };
+    if full_score.unknown_characters
+        || typo_repair::score(full_score.log_probability, repair.edit) - lit_score.log_probability
+            < required_margin
+    {
+        return Ok(None);
+    }
+    if !repair.map_back(lexicon, raw.len(), &mut rep_view.response) {
+        return Ok(None);
+    }
+    if let Some(lit_top) = literal
+        .response
+        .candidates
+        .first()
+        .filter(|c| usize::from(c.consumed_input_bytes) == raw.len())
+    {
+        typo_repair::preserve_literal_second_row(
+            &mut rep_view.response,
+            lit_top,
+            usize::from(payload.max_candidates),
+            candidate_page_size(),
+        );
+    }
+    observe_shown_rows(&mut rep_view, literal);
+    rep_view.response.rerank_preview = literal
+        .response
+        .rerank_preview
+        .clone()
+        .map(|preview| repeated_key::rank_in(preview, &rep_view.response.candidates));
+    Ok(Some(rep_view))
+}
+
+/// Makes a repaired view's observed decode describe the rows actually shown after the literal
+/// first was put back second: that row (from the literal decode) joins the observed candidates
+/// and the recall ledger, read as typed, and every row carries the rank it is shown at. Choosing
+/// the literal then teaches like choosing any row, instead of leaving the repair unteachable
+/// (docs/155 review).
+fn observe_shown_rows(repaired: &mut DecodeView, literal: &DecodeView) {
+    let (Some(observed), Some(literal_observed)) =
+        (repaired.observed.as_mut(), literal.observed.as_ref())
+    else {
+        return;
+    };
+    let complete = observed.raw_pinyin.len();
+    let literal_complete = literal_observed.raw_pinyin.len();
+    let mut shown = Vec::with_capacity(repaired.response.candidates.len());
+    for (index, row) in repaired.response.candidates.iter().enumerate() {
+        if let Some(existing) = observed
+            .candidates
+            .iter()
+            .find(|candidate| candidate.stable_id == row.stable_id)
+        {
+            let mut kept = existing.clone();
+            kept.shown_rank = index + 1;
+            shown.push(kept);
+        } else if let Some(adopted) = literal_observed.candidates.iter().find(|candidate| {
+            candidate.stable_id == row.stable_id
+                && candidate.consumed_input_bytes == literal_complete
+        }) {
+            let mut adopted = adopted.clone();
+            adopted.consumed_input_bytes = complete;
+            adopted.shown_rank = index + 1;
+            if let Some(path) = literal_observed.recall_ledger.selected(row.stable_id) {
+                observed.recall_ledger.adopt(path, complete);
+            }
+            shown.push(adopted);
+        }
+    }
+    observed.candidates = shown;
+}
+
+/// Rule T (docs/132), test endpoints only: every repair of a broken input with the features a
+/// choice could use (the lexicon's own best reading of it and the character model's score of
+/// that reading after the context) and the first complete row of its full decode.
+fn trace_typo_repairs(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &DecodeResponsePayload,
+    mut decode: impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    let first_complete = |response: &DecodeResponsePayload, bytes: usize| {
+        response
+            .candidates
+            .iter()
+            .find(|candidate| usize::from(candidate.consumed_input_bytes) == bytes)
+            .map(|candidate| candidate.text.clone())
+    };
+    let started = Instant::now();
+    let repairs = typo_repair::repairs(lexicon, &payload.raw_pinyin);
+    let generated_us = elapsed_us(started);
+    let mut cache = std::collections::HashMap::new();
+    let mut rows = Vec::new();
+    let mut feature_us = 0_u64;
+    let mut decode_us = 0_u64;
+    for repair in &repairs {
+        let feature_started = Instant::now();
+        let best = lexicon.decode(&repair.corrected, 1, 8).ok().and_then(|mut results| {
+            (!results.is_empty()).then(|| results.swap_remove(0))
+        });
+        let language =
+            |text: &str, cache: &mut std::collections::HashMap<u64, f64>| {
+                score_host_text(context, text, cache)
+            };
+        let best_language = best.as_ref().and_then(|best| language(&best.text, &mut cache));
+        feature_us += elapsed_us(feature_started);
+        let decode_started = Instant::now();
+        let view = decode(&repair.corrected, decoder)?;
+        decode_us += elapsed_us(decode_started);
+        let product = first_complete(&view.response, repair.corrected.len());
+        let product_language = product
+            .as_ref()
+            .and_then(|text| language(text, &mut cache));
+        // Cheaper feature decodes (segmentations, beam), each timed on its own.
+        let variants = [(8_usize, 8_usize), (8, 4), (4, 4), (2, 4), (1, 4)]
+            .iter()
+            .map(|&(paths, beam)| {
+                let variant_started = Instant::now();
+                let best = lexicon
+                    .decode_bounded(&repair.corrected, 1, beam, paths)
+                    .ok()
+                    .and_then(|mut results| (!results.is_empty()).then(|| results.swap_remove(0)));
+                let score = best.as_ref().and_then(|best| language(&best.text, &mut cache));
+                serde_json::json!({
+                    "paths": paths,
+                    "beam": beam,
+                    "text": best.as_ref().map(|best| best.text.clone()),
+                    "lp": score.as_ref().map(|score| score.log_probability),
+                    "us": elapsed_us(variant_started),
+                })
+            })
+            .collect::<Vec<_>>();
+        rows.push(serde_json::json!({
+            "variants": variants,
+            "corrected": repair.corrected,
+            "edit": repair.edit.name(),
+            "position": repair.position,
+            "cost": repair.edit.cost(),
+            "lex_text": best.as_ref().map(|best| best.text.clone()),
+            "lex_score": best.as_ref().map(|best| best.score),
+            "lex_covered": best.as_ref().map(|best| best.lexical_coverage.covered_syllables),
+            "lex_total": best.as_ref().map(|best| best.lexical_coverage.total_syllables),
+            "lex_lp": best_language.as_ref().map(|score| score.log_probability),
+            "lex_unknown": best_language.as_ref().map(|score| score.unknown_characters),
+            "product": product,
+            "product_lp": product_language.as_ref().map(|score| score.log_probability),
+            "product_correction": format!("{:?}", view.response.correction),
+            "product_us": view.response.elapsed_us,
+        }));
+    }
+    println!(
+        "trace=typo_repair {}",
+        serde_json::json!({
+            "raw": payload.raw_pinyin,
+            "context": context,
+            "stop": lexicon.exact_prefix_bytes(&payload.raw_pinyin),
+            "literal": first_complete(literal, payload.raw_pinyin.len()),
+            "literal_correction": format!("{:?}", literal.correction),
+            "repairs": rows,
+            "generated_us": generated_us,
+            "feature_us": feature_us,
+            "decode_us": decode_us,
+        })
+    );
+    Ok(())
+}
+
+/// One decode of one reading of the composition: the response and the learning observation that
+/// goes with it, which the caller records only for the decode it keeps.
+struct DecodeView {
+    response: DecodeResponsePayload,
+    observed: Option<ObservedDecode>,
+    /// The first complete candidate's reading, for the repeated-vowel rule (docs/132).
+    first_reading: Option<repeated_key::Reading>,
+    is_mixed_abbreviation: bool,
+    mixed_abbr_tokens: usize,
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn decode_view(
+    frame: &Frame,
+    nonce: u64,
+    protocol_minor: u16,
+    payload: &DecodeRequestPayload,
+    lexicon: &Lexicon,
+    abbreviation_lexicon: Option<&Lexicon>,
+    decoder: &mut IncrementalDecoder,
+    models: DecodeModels<'_>,
+) -> Result<DecodeView, Box<dyn Error>> {
+    let DecodeModels {
+        engine_generation_id,
+        personalization,
+        context_session,
+        dialogue_memory,
+    } = models;
+    let started = Instant::now();
+    let mut observed = None;
+    let mut first_reading = None;
+    let mut is_mixed_abbreviation = false;
+    let mut mixed_abbr_tokens = 0_usize;
+    let sensitive_base_only = context_session
+        .is_some_and(|session| session.source == ContextSnapshotSource::SensitiveBaseOnly);
+    // The wire suffix can be empty when the current application transiently rejects a TSF range
+    // read. Reuse the bounded in-memory suffix only when it was captured in this exact context
+    // epoch; older retained text remains available as weak input inertia, never as a strong
+    // grammatical continuation across a focus/window transition.
+    let immediate_context = decode_immediate_context(payload, context_session);
+    // One version of the user's learning for the whole decode.
+    let user_data = personalization.map(|personalization| {
+        personalization.decode_snapshot(
+            nonce,
+            frame.header.context_id,
+            frame.header.generation,
+            &payload.raw_pinyin,
+            immediate_context,
+        )
+    });
+    let context_features = ContextFeaturesV2::extract(immediate_context);
+    let context_diagnostics = decode_context_diagnostics(
+        &payload,
+        context_session,
+        immediate_context,
+        &context_features,
+    );
+    let custom_candidates = if !sensitive_base_only && ime_preferences_windows::active() {
+        configured_phrase_candidates(
+            &payload.raw_pinyin,
+            usize::from(payload.max_candidates),
+            &ime_preferences_windows::current(),
+        )
+    } else {
+        Vec::new()
+    };
+    let response = if payload
+        .expected_engine_generation_id
+        .is_some_and(|expected| expected != engine_generation_id)
+    {
+        DecodeResponsePayload {
+            rerank_preview: None,
+            context_rank_ticket: 0,
+            status: DecodeStatus::GenerationUnavailable,
+            resolution: DecodeResolutionKind::None,
+            correction: DecodeCorrectionKind::None,
+            correction_start: 0,
+            correction_end: 0,
+            corrected_syllable: String::new(),
+            context_epoch: payload.context_epoch,
+            elapsed_us: elapsed_us(started),
+            engine_generation_id,
+            lexicon_schema: LEXICON_SCHEMA_VERSION,
+            decoder_schema: DECODER_SCHEMA_VERSION,
+            consumed_input_bytes: 0,
+            candidates: Vec::new(),
+        }
+    } else if !custom_candidates.is_empty() {
+        DecodeResponsePayload {
+            rerank_preview: None,
+            context_rank_ticket: 0,
+            status: DecodeStatus::Ready,
+            resolution: DecodeResolutionKind::Exact,
+            correction: DecodeCorrectionKind::None,
+            correction_start: 0,
+            correction_end: 0,
+            corrected_syllable: String::new(),
+            context_epoch: payload.context_epoch,
+            elapsed_us: elapsed_us(started),
+            engine_generation_id,
+            lexicon_schema: LEXICON_SCHEMA_VERSION,
+            decoder_schema: DECODER_SCHEMA_VERSION,
+            consumed_input_bytes: payload.raw_pinyin.len() as u16,
+            candidates: custom_candidates,
+        }
+    } else {
+        let resolution_started = Instant::now();
+        let product_limit = usize::from(payload.max_candidates);
+        let mut resolution = decoder.resolve_with_policy(
+            lexicon,
+            &payload.raw_pinyin,
+            product_limit,
+            DEFAULT_BEAM_WIDTH,
+            runtime_tolerance_policy(),
+        )?;
+        if resolution.is_none()
+            && let Some(abbreviation_lexicon) = abbreviation_lexicon
+            && let Some(mut abbreviation) =
+                resolve_abbreviation(abbreviation_lexicon, &payload.raw_pinyin)?
+        {
+            // Rule S′ (docs/132): after a Han context the character model orders the entries.
+            if !sensitive_base_only
+                && !ABBREVIATION_ORDER_OFF.load(std::sync::atomic::Ordering::Relaxed)
+                && abbreviation.consumed_input_bytes == payload.raw_pinyin.len()
+                && has_host_language_model()
+            {
+                let context = format!("{immediate_context}{}", payload.converted_prefix);
+                if standalone_characters::context_has_han_tail(&context) {
+                    let mut cache = std::collections::HashMap::new();
+                    let language = abbreviation
+                        .candidates
+                        .iter()
+                        .map(|candidate| {
+                            score_host_text(&context, &candidate.term, &mut cache)
+                                .map_or(-64.0, |s| s.log_probability)
+                        })
+                        .collect::<Vec<_>>();
+                    abbreviation_order::order(&mut abbreviation.candidates, &language);
+                }
+            }
+            resolution = Some(abbreviation);
+        }
+        let mut mixed_request = mixed_english::MixedEnglishRequest::new(lexicon);
+        let mut mixed_prefix_candidates: Vec<(Candidate, usize)> = Vec::new();
+        let mut saved_partial_candidates: Vec<(Candidate, usize)> = Vec::new();
+        // The tolerant reading kept beside accepted mixed rows, with its own correction.
+        let mut mixed_corrected_row: Option<(u64, CandidateCorrectionPath)> = None;
+        if !mixed_abbreviation::MIXED_ABBREVIATION_OFF
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !mixed_english::is_english_word(&payload.raw_pinyin)
+        {
+            let mixed_context = format!("{immediate_context}{}", payload.converted_prefix);
+            let incomplete_or_missing = resolution.is_none()
+                || resolution.as_ref().is_some_and(|r| {
+                    r.consumed_input_bytes < payload.raw_pinyin.len() && r.correction_count == 0
+                });
+            let has_complete_mixed_english = if incomplete_or_missing
+                && !sensitive_base_only
+                && payload.raw_pinyin.len() >= 8
+            {
+                let mut probe = Vec::new();
+                let merge = mixed_request.merge(
+                    &payload.raw_pinyin,
+                    immediate_context,
+                    product_limit,
+                    &mut probe,
+                )?;
+                merge.inserted > 0
+                    && probe
+                        .iter()
+                        .any(|c| c.consumed_input_bytes == payload.raw_pinyin.len())
+            } else {
+                false
+            };
+            let multi_correction = !sensitive_base_only
+                && resolution.as_ref().is_some_and(|r| {
+                    r.consumed_input_bytes == payload.raw_pinyin.len() && r.correction_count >= 2
+                });
+            let mut mixed_score_cache = std::collections::HashMap::new();
+            let mut mixed_scorer = |ctx: &str, text: &str| -> (f64, bool) {
+                score_host_text(ctx, text, &mut mixed_score_cache)
+                    .map_or((-64.0, true), |s| (s.log_probability, s.unknown_characters))
+            };
+            if incomplete_or_missing
+                && !has_complete_mixed_english
+                && let Some(mut mixed) = mixed_abbreviation::resolve(
+                    lexicon,
+                    abbreviation_lexicon,
+                    &payload.raw_pinyin,
+                    &mixed_context,
+                    has_host_language_model().then_some(&mut mixed_scorer),
+                    product_limit,
+                )?
+            {
+                if let Some(prev) = resolution.as_ref()
+                    && prev.consumed_input_bytes < payload.raw_pinyin.len()
+                {
+                    saved_partial_candidates.extend(
+                        prev.candidates
+                            .iter()
+                            .take(4)
+                            .cloned()
+                            .map(|c| (c, prev.consumed_input_bytes)),
+                    );
+                }
+                let has_partials =
+                    !mixed.prefix_candidates.is_empty() || !saved_partial_candidates.is_empty();
+                // Leave the first page room for the words the user can take one at a time.
+                mixed.resolution.candidates.truncate(if has_partials {
+                    3
+                } else {
+                    MAX_PRODUCT_WHOLE_CANDIDATES
+                });
+                is_mixed_abbreviation = true;
+                mixed_abbr_tokens = mixed.abbr_tokens;
+                mixed_prefix_candidates = mixed.prefix_candidates;
+                resolution = Some(mixed.resolution);
+            } else if multi_correction
+                && let Some(mut mixed) = mixed_abbreviation::resolve(
+                    lexicon,
+                    abbreviation_lexicon,
+                    &payload.raw_pinyin,
+                    &mixed_context,
+                    has_host_language_model().then_some(&mut mixed_scorer),
+                    product_limit,
+                )?
+                && let Some(prev) = resolution.as_ref()
+                && let Some(tol_top) = prev.candidates.first()
+                && let Some(mixed_top) = mixed.resolution.candidates.first()
+            {
+                const MIXED_VS_MULTICORR_INIT_COST: f64 = 0.8;
+                const MULTICORR_EDIT_COST: f64 = 2.5;
+                // Only a character model that can score both readings may overturn the
+                // corrected one; a reading it cannot score is no evidence either way.
+                let accept = has_host_language_model() && {
+                    let mut cache = std::collections::HashMap::new();
+                    let s_mixed = score_host_text(&mixed_context, &mixed_top.term, &mut cache);
+                    let s_tol = score_host_text(&mixed_context, &tol_top.term, &mut cache);
+                    matches!((s_mixed, s_tol), (Some(sm), Some(st))
+                        if !sm.unknown_characters
+                            && !st.unknown_characters
+                            && sm.log_probability
+                                - MIXED_VS_MULTICORR_INIT_COST * (mixed.abbr_tokens as f64)
+                                > st.log_probability
+                                    - MULTICORR_EDIT_COST * (prev.correction_count as f64))
+                };
+                if accept {
+                    let has_partials = !mixed.prefix_candidates.is_empty();
+                    mixed.resolution.candidates.truncate(if has_partials {
+                        3
+                    } else {
+                        MAX_PRODUCT_WHOLE_CANDIDATES - 1
+                    });
+                    if !mixed
+                        .resolution
+                        .candidates
+                        .iter()
+                        .any(|c| c.term == tol_top.term)
+                    {
+                        // The corrected reading stays last: on the mixed rows' scale, so a later
+                        // sort by weight cannot lift it, and learned as the correction it is.
+                        let floor = mixed
+                            .resolution
+                            .candidates
+                            .iter()
+                            .map(|c| c.weight)
+                            .fold(f32::INFINITY, f32::min);
+                        let mut corrected = tol_top.clone();
+                        corrected.weight = if floor.is_finite() { floor - 1.0 } else { -1.0 };
+                        corrected.score_kind = ime_lexicon::CandidateScoreKind::DecoderLogScore;
+                        mixed_corrected_row = Some((
+                            corrected.stable_id,
+                            CandidateCorrectionPath {
+                                kind: prev.correction.as_ref().map_or_else(
+                                    || "none".to_owned(),
+                                    |correction| {
+                                        format!("{:?}", correction.kind).to_ascii_lowercase()
+                                    },
+                                ),
+                                cost: prev.correction_cost,
+                                count: prev.correction_count,
+                            },
+                        ));
+                        mixed.resolution.candidates.push(corrected);
+                    }
+                    is_mixed_abbreviation = true;
+                    mixed_abbr_tokens = mixed.abbr_tokens;
+                    mixed_prefix_candidates = mixed.prefix_candidates;
+                    resolution = Some(mixed.resolution);
+                }
+            }
+        }
+        let resolution_elapsed_us = elapsed_us(resolution_started);
+        match resolution {
+            Some(mut resolution) => {
+                let mut tail_predictions = if sensitive_base_only {
+                    Vec::new()
+                } else {
+                    decoder.compatible_tail_predictions().to_vec()
+                };
+                // Rule C (docs/132): a prediction may lengthen the last typed syllable or add new
+                // ones, but it does not split a syllable the user typed in full (yue -> yu er).
+                if !RESPLIT_PREDICTIONS.load(std::sync::atomic::Ordering::Relaxed) {
+                    tail_predictions.retain(|candidate| {
+                        !completion_policy::splits_a_typed_syllable(
+                            &payload.raw_pinyin,
+                            &candidate.pinyin,
+                            |text| {
+                                lexicon
+                                    .segment(text, 8)
+                                    .is_ok_and(|paths| paths.iter().any(|path| path.len() == 1))
+                            },
+                        )
+                    });
+                }
+                let personal_term_ids = match user_data.as_ref() {
+                    Some(user) if !sensitive_base_only => {
+                        let mut own = merge_user_terms_into_resolution(user, &mut resolution)?;
+                        let context = format!("{immediate_context}{}", payload.converted_prefix);
+                        let mut cache = std::collections::HashMap::new();
+                        splice_own_terms_into_resolution(
+                            lexicon,
+                            user,
+                            &payload.raw_pinyin,
+                            &mut resolution,
+                            &mut own,
+                            OWN_TERM_SPANS.load(std::sync::atomic::Ordering::Relaxed),
+                            &mut |text| {
+                                score_host_text(&context, text, &mut cache)
+                                    .map(|s| s.log_probability as f32)
+                            },
+                        )?;
+                        own
+                    }
+                    _ => HashSet::new(),
+                };
+                let is_abbreviation_resolution = is_mixed_abbreviation
+                    || product_candidates::is_abbreviation_input(&payload.raw_pinyin, &resolution);
+                // Widen only a genuinely ambiguous exact decode, reusing the bounded beam caches
+                // already built by the normal resolver. This preserves the historical correction
+                // and ranking cost while allowing a strong alternate segmentation below wire K.
+                let exact_full_input_can_use_cached_compositions = resolution.kind
+                    == CandidateResolutionKind::Exact
+                    && resolution.correction_count == 0
+                    && resolution.consumed_input_bytes == payload.raw_pinyin.len()
+                    && resolution.candidates.first().is_some_and(|candidate| {
+                        candidate.pinyin.split_ascii_whitespace().count() >= 2
+                    });
+                let exact_cached_recall_candidates = if exact_full_input_can_use_cached_compositions
+                {
+                    cached_recall_for_resolution(
+                        decoder,
+                        &payload.raw_pinyin,
+                        &resolution,
+                        ACTIVE_DECODER_RECALL_BUDGET,
+                    )
+                } else {
+                    Vec::new()
+                };
+                let mut hidden_candidates = if !is_abbreviation_resolution
+                    && resolution.kind == CandidateResolutionKind::Decoded
+                    && resolution.correction_count == 0
+                    && resolution.consumed_input_bytes == payload.raw_pinyin.len()
+                    && decoder.has_cached_competing_segmentations()
+                {
+                    decoder
+                        .cached_best_segmentation_candidates()
+                        .into_iter()
+                        .filter(|candidate| {
+                            candidate_reading_matches_raw_pinyin(candidate, &payload.raw_pinyin)
+                                && !resolution
+                                    .candidates
+                                    .iter()
+                                    .any(|current| same_candidate_path(current, candidate))
+                        })
+                        .collect()
+                } else if exact_full_input_can_use_cached_compositions {
+                    exact_cached_recall_candidates
+                        .iter()
+                        .cloned()
+                        .filter(|candidate| {
+                            !resolution
+                                .candidates
+                                .iter()
+                                .any(|current| same_candidate_path(current, candidate))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                resolution.candidates.append(&mut hidden_candidates);
+                // Freeze the input to the primary list before any model/context reranking.
+                // The independent copy below remains available for the comparison column.
+                let baseline_resolution = resolution.clone();
+                trace_candidate_stage("generated", &payload.raw_pinyin, &resolution.candidates);
+                let decoder_top1 = resolution
+                    .candidates
+                    .first()
+                    .map_or_else(String::new, |candidate| candidate.term.clone());
+                let mut recall_candidates = resolution.candidates.clone();
+                for candidate in cached_recall_for_resolution(
+                    decoder,
+                    &payload.raw_pinyin,
+                    &resolution,
+                    ACTIVE_DECODER_RECALL_BUDGET,
+                )
+                .into_iter()
+                {
+                    if recall_candidates.len() == ACTIVE_DECODER_RECALL_BUDGET {
+                        break;
+                    }
+                    if !recall_candidates
+                        .iter()
+                        .any(|current| same_candidate_path(current, &candidate))
+                    {
+                        recall_candidates.push(candidate);
+                    }
+                }
+                recall_candidates.truncate(ACTIVE_DECODER_RECALL_BUDGET);
+                let contextual_full_candidates = contextual_full_candidate_pool(
+                    &recall_candidates,
+                    &payload.raw_pinyin,
+                    MAX_CONTEXTUAL_FULL_CANDIDATES,
+                );
+                let contextual_full_candidate_count = contextual_full_candidates.len();
+                let recall_correction = CandidateCorrectionPath {
+                    kind: resolution.correction.as_ref().map_or_else(
+                        || "none".to_owned(),
+                        |correction| format!("{:?}", correction.kind).to_ascii_lowercase(),
+                    ),
+                    cost: resolution.correction_cost,
+                    count: resolution.correction_count,
+                };
+                if !tail_predictions.is_empty() {
+                    trace_candidate_stage("predicted", &payload.raw_pinyin, &tail_predictions);
+                    recall_candidates.truncate(
+                        ACTIVE_DECODER_RECALL_BUDGET.saturating_sub(tail_predictions.len()),
+                    );
+                    recall_candidates.extend(tail_predictions.iter().cloned());
+                }
+                let mut recall_ledger = CandidateRecallLedger::from_decoder_candidates(
+                    &payload.raw_pinyin,
+                    &recall_candidates,
+                    resolution.consumed_input_bytes,
+                    recall_correction,
+                );
+                if let Some((stable_id, correction)) = mixed_corrected_row.as_ref() {
+                    recall_ledger.set_correction(*stable_id, correction);
+                }
+                let resolution_kind = match resolution.kind {
+                    CandidateResolutionKind::Exact => DecodeResolutionKind::Exact,
+                    CandidateResolutionKind::Decoded => DecodeResolutionKind::Decoded,
+                    CandidateResolutionKind::Completion => DecodeResolutionKind::Completion,
+                };
+                let (correction, correction_start, correction_end, corrected_syllable) =
+                    resolution.correction.as_ref().map_or(
+                        (DecodeCorrectionKind::None, 0, 0, String::new()),
+                        |correction| {
+                            let kind = match correction.kind {
+                                CorrectionKind::KeyboardNeighbor => {
+                                    DecodeCorrectionKind::KeyboardNeighbor
+                                }
+                                // Protocol v1 exposes only the original correction taxonomy.
+                                // Preserve wire compatibility while the decoder keeps the richer
+                                // internal edit type for scoring and tests.
+                                CorrectionKind::TransposedLetters => {
+                                    DecodeCorrectionKind::KeyboardNeighbor
+                                }
+                                CorrectionKind::MissingLetter => {
+                                    DecodeCorrectionKind::MissingLetter
+                                }
+                                CorrectionKind::ExtraLetter => DecodeCorrectionKind::MissingLetter,
+                                CorrectionKind::FuzzyInitial => DecodeCorrectionKind::FuzzyInitial,
+                                CorrectionKind::FuzzyFinal => DecodeCorrectionKind::FuzzyFinal,
+                            };
+                            (
+                                kind,
+                                u16::try_from(correction.input_start).unwrap_or(u16::MAX),
+                                u16::try_from(correction.input_end).unwrap_or(u16::MAX),
+                                correction.corrected_syllable.clone(),
+                            )
+                        },
+                    );
+                let selection_started = Instant::now();
+                static TRACE_SELECTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let mut phase_start = TRACE_SELECTION
+                    .get_or_init(|| {
+                        std::env::var_os("CNIME_TRACE_SELECTION_TIMING").as_deref()
+                            == Some(std::ffi::OsStr::new("1"))
+                    })
+                    .then(Instant::now);
+                let mut phase_times = Vec::<(&str, u64)>::new();
+                macro_rules! selection_phase {
+                    ($name:literal) => {
+                        if let Some(begin) = phase_start {
+                            phase_times.push(($name, elapsed_us(begin) as u64));
+                            phase_start = Some(Instant::now());
+                        }
+                    };
+                }
+                let trace_decode_enabled = std::env::var_os("CNIME_TRACE_DECODE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"));
+                let compute_rerank_preview = !sensitive_base_only
+                    && protocol_minor >= ime_ipc_protocol::RERANK_PREVIEW_PROTOCOL_MINOR
+                    && (cfg!(test)
+                        || trace_decode_enabled
+                        || std::env::var_os("CNIME_ENABLE_RERANK_PREVIEW").as_deref()
+                            == Some(std::ffi::OsStr::new("1"))
+                        || (ime_preferences_windows::active()
+                            && ime_preferences_windows::current()
+                                .preferences
+                                .appearance
+                                .diagnostics));
+                let head_boundary_shadow_ranking = Vec::new();
+                let exact_context_promoted = false;
+                let before_nextword_top1 = String::new();
+                let before_personalization_top1 = String::new();
+                let reranked_top1 = String::new();
+                let personalization_changed_top1 = false;
+                let mut primary_candidates = baseline_product_candidates_in_request(
+                    lexicon,
+                    &payload.raw_pinyin,
+                    &baseline_resolution,
+                    product_limit,
+                    !sensitive_base_only,
+                    &mut mixed_request,
+                )?;
+                if is_mixed_abbreviation {
+                    append_mixed_abbreviation_partials(
+                        &mut primary_candidates,
+                        &mixed_prefix_candidates,
+                        &saved_partial_candidates,
+                        product_limit,
+                    );
+                }
+                // The user's own word for the whole reading leads the list even where a sentence
+                // frame (a final 的, say) chose another decoded first (docs/116).
+                if baseline_resolution.correction_count == 0
+                    && let Some(own) = baseline_resolution.candidates.first().filter(|candidate| {
+                        personal_term_ids.contains(&candidate.stable_id)
+                            && candidate_reading_matches_raw_pinyin(candidate, &payload.raw_pinyin)
+                    })
+                    && primary_candidates
+                        .first()
+                        .is_none_or(|choice| choice.candidate.stable_id != own.stable_id)
+                {
+                    primary_candidates.retain(|choice| choice.candidate.stable_id != own.stable_id);
+                    primary_candidates.insert(
+                        0,
+                        ProductDecodeCandidate {
+                            candidate: own.clone(),
+                            consumed_input_bytes: payload.raw_pinyin.len(),
+                        },
+                    );
+                    primary_candidates.truncate(product_limit);
+                }
+                selection_phase!("primary-build");
+                let baseline_preview_candidates =
+                    compute_rerank_preview.then(|| primary_candidates.clone());
+                let baseline_first = primary_identity(&primary_candidates);
+                let primary_context_tokens = tokenize_context_units(immediate_context);
+                let primary_user = user_data.clone().unwrap_or_default();
+                if !sensitive_base_only && !is_abbreviation_resolution {
+                    let completion_context =
+                        format!("{immediate_context}{}", payload.converted_prefix);
+                    let use_completion_context = !COMPLETION_CONTEXT_ORDER_OFF
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        && standalone_characters::context_has_han_tail(&completion_context);
+                    let mut completion_lang_cache = std::collections::HashMap::new();
+                    let mut completion_scorer =
+                        (use_completion_context && has_host_language_model())
+                            .then_some(())
+                            .map(|()| {
+                                move |text: &str| {
+                                    score_host_text(
+                                        &completion_context,
+                                        text,
+                                        &mut completion_lang_cache,
+                                    )
+                                    .map_or((-64.0, 1usize), |score| {
+                                        (score.log_probability, usize::from(score.unknown_characters))
+                                    })
+                                }
+                            });
+                    if resolution_kind == DecodeResolutionKind::Completion
+                        && let Some(scorer) = completion_scorer.as_mut()
+                    {
+                        completion_policy::promote_direct_completion_by_context(
+                            &payload.raw_pinyin,
+                            &mut primary_candidates,
+                            |text| scorer(text),
+                        );
+                    }
+                }
+                selection_phase!("completion");
+                let mut decision_locked = false;
+                if !sensitive_base_only
+                    && !is_abbreviation_resolution
+                    && resolution_kind != DecodeResolutionKind::Completion
+                    && baseline_resolution.correction_count == 0
+                    && baseline_resolution.consumed_input_bytes == payload.raw_pinyin.len()
+                    && matches!(
+                        baseline_resolution.kind,
+                        CandidateResolutionKind::Decoded | CandidateResolutionKind::Exact
+                    )
+                    && let Some(hybrid_lm) = LATTICE_LM.get()
+                {
+                    let before_engine_first = primary_identity(&primary_candidates);
+                    let personal_first = primary_candidates.first().is_some_and(|choice| {
+                        choice.consumed_input_bytes == payload.raw_pinyin.len()
+                            && personal_term_ids.contains(&choice.candidate.stable_id)
+                    });
+                    let lock_first = before_engine_first != baseline_first || personal_first;
+                    decision_locked = lock_first;
+                    let explicit_literal_in_context = primary_candidates.iter().any(|choice| {
+                        choice.consumed_input_bytes == payload.raw_pinyin.len()
+                            && primary_personalization::explicit_reference(
+                                immediate_context,
+                                &choice.candidate.term,
+                            )
+                    });
+                    let baseline_pairs: Vec<(Candidate, usize)> = primary_candidates
+                        .iter()
+                        .map(|c| (c.candidate.clone(), c.consumed_input_bytes))
+                        .collect();
+                    let (soft_carry_context, soft_carry_weight) = if !sensitive_base_only
+                        && !CHAT_CARRY_OFF.load(std::sync::atomic::Ordering::Relaxed)
+                        && immediate_context.is_empty()
+                        && payload.converted_prefix.is_empty()
+                        && let Some(memory) = dialogue_memory
+                    {
+                        memory
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .active_carry(Instant::now())
+                            .unwrap_or_default()
+                    } else {
+                        (String::new(), 0.0)
+                    };
+                    let ranked_rows = ime_engine::rank_and_format_with_soft_carry(
+                        ime_engine::EngineRequest {
+                            lexicon,
+                            hybrid_lm: hybrid_lm.as_ref(),
+                            neural: PRIMARY_NEURAL.get(),
+                            user_data: user_data.as_deref(),
+                            time_bucket: current_learning_time_bucket(),
+                            personal_term_ids: &personal_term_ids,
+                            raw_pinyin: &payload.raw_pinyin,
+                            context: immediate_context,
+                            converted_prefix: &payload.converted_prefix,
+                            document_right_context: &payload.document_right_context,
+                            baseline: &baseline_resolution,
+                            recall_candidates: &recall_candidates,
+                            baseline_rows: &baseline_pairs,
+                            limit: product_limit,
+                            weights: ime_engine::EngineWeights::default(),
+                            locks_first: lock_first,
+                            locks_homepage: false,
+                            association_scorer: None,
+                            explicit_literal_in_context,
+                        },
+                        &soft_carry_context,
+                        soft_carry_weight,
+                    )?;
+                    primary_candidates = ranked_rows
+                        .into_iter()
+                        .map(|(candidate, consumed_input_bytes)| ProductDecodeCandidate {
+                            candidate,
+                            consumed_input_bytes,
+                        })
+                        .collect();
+                }
+                selection_phase!("primary-language-decision");
+                let before_primary_personalization = product_candidate_top1(&primary_candidates);
+                let primary_promotion = if !sensitive_base_only && !is_abbreviation_resolution {
+                    primary_personalization::apply(
+                        &mut primary_candidates,
+                        &payload.raw_pinyin,
+                        immediate_context,
+                        &primary_context_tokens,
+                        &primary_user,
+                        current_learning_time_bucket(),
+                    )
+                } else {
+                    primary_personalization::Promotion::None
+                };
+                if primary_promotion != primary_personalization::Promotion::None {
+                    println!(
+                        "primary_evidence_promoted request_id={} source={primary_promotion:?}",
+                        frame.header.request_id
+                    );
+                }
+                selection_phase!("primary-learning");
+                if !sensitive_base_only
+                    && !is_abbreviation_resolution
+                    && baseline_resolution.correction_count == 0
+                    && baseline_resolution.kind == CandidateResolutionKind::Decoded
+                    && primary_identity(&primary_candidates) != baseline_first
+                    && product_candidates::refresh_partial_rows_for_new_first(
+                        lexicon,
+                        &payload.raw_pinyin,
+                        &mut primary_candidates,
+                        product_limit,
+                    )?
+                {
+                    println!(
+                        "primary_partial_rows_refreshed request_id={}",
+                        frame.header.request_id
+                    );
+                }
+                selection_phase!("right-context");
+                // Explicit ASCII inside the composition (jishiGB, PPTzuohaole) is chosen together
+                // with the pinyin beside it; only the first row can change. This runs before the
+                // comparison payload records primary ranks.
+                let ascii_language_context =
+                    format!("{immediate_context}{}", payload.converted_prefix);
+                let mut ascii_language_cache = std::collections::HashMap::new();
+                let mut ascii_language = |text: &str| {
+                    score_host_text(&ascii_language_context, text, &mut ascii_language_cache)
+                        .and_then(|score| {
+                            (!score.unknown_characters).then_some(score.log_probability as f32)
+                        })
+                };
+                if !sensitive_base_only
+                    && promote_ascii_neighbor(
+                        &payload.converted_prefix,
+                        &payload.right_context,
+                        payload.raw_pinyin.len(),
+                        &mut primary_candidates,
+                        Some(&mut ascii_language),
+                    )
+                {
+                    println!(
+                        "ascii_neighbor_promoted request_id={}",
+                        frame.header.request_id
+                    );
+                }
+                if !sensitive_base_only && !is_abbreviation_resolution {
+                    let world_index = world_names::global_index();
+                    let world_context = format!("{immediate_context}{}", payload.converted_prefix);
+                    let bucket = current_learning_time_bucket();
+                    let mut world_score_cache = std::collections::HashMap::new();
+                    let mut world_scorer = |ctx: &str, text: &str| -> (f64, bool) {
+                        score_host_text(ctx, text, &mut world_score_cache)
+                            .map_or((-64.0, true), |s| (s.log_probability, s.unknown_characters))
+                    };
+                    let outcome = world_names::apply(
+                        world_index,
+                        &payload.raw_pinyin,
+                        &world_context,
+                        baseline_resolution.kind,
+                        resolution_kind,
+                        usize::from(baseline_resolution.correction_count),
+                        decision_locked,
+                        primary_promotion,
+                        // The evidence the alternative window keeps, plus any single choice of the
+                        // row over others: one correction back to a first already holds it
+                        // (the global boost needs two selections).
+                        |candidate| {
+                            personal_term_ids.contains(&candidate.stable_id)
+                                || user_chose(&primary_user, candidate.stable_id, bucket)
+                                || primary_user.contextual_candidate_boost_with_tokens(
+                                    bucket,
+                                    immediate_context,
+                                    &primary_context_tokens,
+                                    &payload.raw_pinyin,
+                                    &candidate.term,
+                                    false,
+                                ) > 0.0
+                        },
+                        has_host_language_model().then_some(&mut world_scorer),
+                        product_limit,
+                        candidate_page_size(),
+                        &mut primary_candidates,
+                    );
+                    if outcome != world_names::ApplyOutcome::None {
+                        println!(
+                            "world_name_applied request_id={} outcome={outcome:?}",
+                            frame.header.request_id
+                        );
+                        if outcome == world_names::ApplyOutcome::Promoted
+                            && baseline_resolution.kind == CandidateResolutionKind::Decoded
+                        {
+                            let _ = product_candidates::refresh_partial_rows_for_new_first(
+                                lexicon,
+                                &payload.raw_pinyin,
+                                &mut primary_candidates,
+                                product_limit,
+                            )?;
+                        }
+                    }
+                }
+                // The first page's other prefix word offers a word no complete row of the page
+                // gives (docs/159).
+                if !sensitive_base_only
+                    && !is_abbreviation_resolution
+                    && baseline_resolution.correction_count == 0
+                    && baseline_resolution.kind == CandidateResolutionKind::Decoded
+                    && !SERVED_PREFIX_WORDS_OFF.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    let replaced = product_candidates::replace_served_prefix_words(
+                        lexicon,
+                        &payload.raw_pinyin,
+                        &mut primary_candidates,
+                        candidate_page_size(),
+                        |candidate| personal_term_ids.contains(&candidate.stable_id),
+                    )?;
+                    if replaced > 0 {
+                        println!(
+                            "served_prefix_words_replaced request_id={} count={replaced}",
+                            frame.header.request_id
+                        );
+                    }
+                }
+                let repeated = product_candidates::keep_first_of_each_text(&mut primary_candidates);
+                let rerank_preview = baseline_preview_candidates.map(|baseline_preview| {
+                    rerank_comparison_payload(&primary_candidates, &baseline_preview)
+                });
+                let mut product_candidates = primary_candidates;
+                if repeated > 0 {
+                    println!(
+                        "duplicate_candidate_text_removed request_id={} count={repeated}",
+                        frame.header.request_id
+                    );
+                }
+                let consumed_input_bytes = u16::try_from(
+                    product_candidates
+                        .iter()
+                        .map(|choice| choice.consumed_input_bytes)
+                        .fold(baseline_resolution.consumed_input_bytes, usize::max),
+                )?;
+                let shown_top1 = product_candidate_top1(&product_candidates);
+                if protocol_minor < PARTIAL_DECODE_CANDIDATES_PROTOCOL_MINOR {
+                    product_candidates.retain(|choice| {
+                        choice.consumed_input_bytes == usize::from(consumed_input_bytes)
+                    });
+                    if product_candidates.is_empty()
+                        && let Some(candidate) = baseline_resolution.candidates.first()
+                    {
+                        product_candidates.push(ProductDecodeCandidate {
+                            candidate: candidate.clone(),
+                            consumed_input_bytes: baseline_resolution.consumed_input_bytes,
+                        });
+                    }
+                }
+                selection_phase!("preview-and-compat");
+                if !sensitive_base_only && let Some(personalization) = personalization {
+                    // Only the baseline column is actionable; record actual displayed ranks.
+                    recall_ledger.clear_product_ranks();
+                    for (index, choice) in product_candidates.iter().enumerate() {
+                        recall_ledger.record_product_candidate(
+                            &choice.candidate,
+                            choice.consumed_input_bytes,
+                            index + 1,
+                        );
+                    }
+                    let observed_candidates = product_candidates
+                        .iter()
+                        .enumerate()
+                        .map(|(shown_index, choice)| ObservedCandidate {
+                            stable_id: choice.candidate.stable_id,
+                            text: choice.candidate.term.clone(),
+                            consumed_input_bytes: choice.consumed_input_bytes,
+                            before_nextword_rank: shown_index + 1,
+                            before_personalization_rank: shown_index + 1,
+                            shown_rank: shown_index + 1,
+                        })
+                        .collect::<Vec<_>>();
+                    let composed_sub_terms = if SUBWORD_LEARNING_OFF.load(Ordering::Relaxed) {
+                        Vec::new()
+                    } else {
+                        collect_composed_sub_terms(
+                            lexicon,
+                            personalization,
+                            nonce,
+                            frame.header.context_id,
+                            &payload.converted_prefix,
+                            &payload.raw_pinyin,
+                            &product_candidates,
+                            &recall_ledger,
+                        )
+                    };
+                    observed = Some(ObservedDecode {
+                        composition_generation: frame.header.generation,
+                        learning_epoch: personalization.learning_epoch.load(Ordering::Acquire),
+                        feedback_recorded: false,
+                        observation_recorded: false,
+                        primary_auto_rerank_paused: false,
+                        reranked_top1: reranked_top1.clone(),
+                        session_nonce: nonce,
+                        context_id: frame.header.context_id,
+                        engine_generation: bytes_to_upper_hex(&engine_generation_id),
+                        raw_pinyin: payload.raw_pinyin.clone(),
+                        converted_prefix: payload.converted_prefix.clone(),
+                        left_context_chars: immediate_context.chars().count(),
+                        document_context: immediate_context.to_owned(),
+                        context_semantic_tokens: primary_context_tokens,
+                        context_source: context_diagnostics.source.to_owned(),
+                        context_snapshot_chars: context_diagnostics.snapshot_chars,
+                        context_immediate_chars: context_diagnostics.immediate_chars,
+                        context_recent_clause_chars: context_diagnostics.recent_clause_chars,
+                        context_model_suffix_chars: context_diagnostics.model_suffix_chars,
+                        context_character_backoff_chars: context_diagnostics
+                            .character_backoff_chars,
+                        context_topic_feature_count: context_diagnostics.topic_feature_count,
+                        context_content_epoch_current: context_diagnostics.content_epoch_current,
+                        context_feature_schema: context_features.schema().to_owned(),
+                        context_normalized_clause_chars: context_features
+                            .normalized_clause()
+                            .chars()
+                            .count(),
+                        context_unit_count: context_features.units().len(),
+                        context_ascii_runs: context_features.ascii_runs(),
+                        context_numeric_runs: context_features.numeric_runs(),
+                        context_sentence_boundary_found: context_features.sentence_boundary_found(),
+                        contextual_full_candidate_count,
+                        decode_elapsed_us: elapsed_us(started),
+                        head_boundary_shadow_ranking,
+                        resolution: format!("{resolution_kind:?}").to_ascii_lowercase(),
+                        correction: format!("{correction:?}").to_ascii_lowercase(),
+                        decoder_top1: decoder_top1.clone(),
+                        before_nextword_top1: shown_top1.clone(),
+                        before_personalization_top1: before_primary_personalization,
+                        shown_top1: shown_top1.clone(),
+                        composition_promoted: false,
+                        exact_context_promoted: matches!(
+                            primary_promotion,
+                            primary_personalization::Promotion::Literal
+                        ),
+                        head_boundary_promoted: false,
+                        nextword_promoted: false,
+                        personalization_changed_top1: primary_promotion.personal(),
+                        surface_recency_promoted: false,
+                        candidates: observed_candidates,
+                        recall_ledger,
+                        composed_sub_terms,
+                    });
+                }
+                selection_phase!("observe");
+                if phase_start.is_some() {
+                    println!(
+                        "trace=selection_timing request_id={} phases={}",
+                        frame.header.request_id,
+                        serde_json::to_string(&phase_times)?
+                    );
+                }
+                let selection_elapsed_us = elapsed_us(selection_started);
+                first_reading = product_candidates
+                    .iter()
+                    .find(|choice| choice.consumed_input_bytes == payload.raw_pinyin.len())
+                    .map(|choice| repeated_key::Reading {
+                        text: choice.candidate.term.clone(),
+                        pinyin: choice.candidate.pinyin.clone(),
+                        term_pinyin: choice.candidate.term_pinyin.clone(),
+                    });
+                let candidates = product_candidates
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, choice)| {
+                        Ok(DecodeCandidatePayload {
+                            stable_id: choice.candidate.stable_id,
+                            text: choice.candidate.term,
+                            score: choice.candidate.weight,
+                            base_rank: u8::try_from(index)?,
+                            consumed_input_bytes: u16::try_from(choice.consumed_input_bytes)?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+                if !sensitive_base_only && let Some(memory) = dialogue_memory {
+                    let observed_pairs: Vec<(u64, String)> = candidates
+                        .iter()
+                        .take(16)
+                        .map(|c| (c.stable_id, c.text.clone()))
+                        .collect();
+                    memory
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .observe_served_candidates(&observed_pairs);
+                }
+                if std::env::var_os("CNIME_TRACE_DECODE").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    println!(
+                        "trace=decode_stages request_id={} resolve_us={} selection_us={} decoder_top1={} product_top1={} nextword_top1={} shown_top1={} surface_recency={} composition={} exact_context={} head_boundary={} nextword={} personalization={} head_boundary_shadow_top1_stable_id={} primary_order={} reranked_top1={}",
+                        frame.header.request_id,
+                        resolution_elapsed_us,
+                        selection_elapsed_us,
+                        decoder_top1,
+                        before_nextword_top1,
+                        before_personalization_top1,
+                        shown_top1,
+                        false,
+                        false,
+                        exact_context_promoted,
+                        false,
+                        false,
+                        personalization_changed_top1,
+                        0,
+                        "lattice-lm",
+                        reranked_top1,
+                    );
+                }
+                DecodeResponsePayload {
+                    rerank_preview,
+                    context_rank_ticket: 0,
+                    status: DecodeStatus::Ready,
+                    resolution: resolution_kind,
+                    correction,
+                    correction_start,
+                    correction_end,
+                    corrected_syllable,
+                    context_epoch: payload.context_epoch,
+                    elapsed_us: elapsed_us(started),
+                    engine_generation_id,
+                    lexicon_schema: LEXICON_SCHEMA_VERSION,
+                    decoder_schema: DECODER_SCHEMA_VERSION,
+                    consumed_input_bytes,
+                    candidates,
+                }
+            }
+            None => DecodeResponsePayload {
+                rerank_preview: None,
+                context_rank_ticket: 0,
+                status: DecodeStatus::NoCandidates,
+                resolution: DecodeResolutionKind::None,
+                correction: DecodeCorrectionKind::None,
+                correction_start: 0,
+                correction_end: 0,
+                corrected_syllable: String::new(),
+                context_epoch: payload.context_epoch,
+                elapsed_us: elapsed_us(started),
+                engine_generation_id,
+                lexicon_schema: LEXICON_SCHEMA_VERSION,
+                decoder_schema: DECODER_SCHEMA_VERSION,
+                consumed_input_bytes: 0,
+                candidates: Vec::new(),
+            },
+        }
+    };
+    Ok(DecodeView {
+        response,
+        observed,
+        first_reading,
+        is_mixed_abbreviation,
+        mixed_abbr_tokens,
+    })
+}
+
+fn append_mixed_abbreviation_partials(
+    candidates: &mut Vec<ProductDecodeCandidate>,
+    prefix_candidates: &[(Candidate, usize)],
+    saved_partials: &[(Candidate, usize)],
+    product_limit: usize,
+) {
+    let abbr_limit = product_limit.min(MAX_PRODUCT_WHOLE_CANDIDATES);
+    candidates.truncate(abbr_limit);
+    for (cand, consumed) in prefix_candidates.iter().chain(saved_partials.iter()) {
+        push_product_decode_candidate(candidates, cand.clone(), *consumed, abbr_limit);
+    }
+}
+
+fn configured_phrase_candidates(
+    raw: &str,
+    limit: usize,
+    config: &ime_preferences_windows::Configuration,
+) -> Vec<DecodeCandidatePayload> {
+    let mut candidates: Vec<DecodeCandidatePayload> = Vec::new();
+    if limit == 0 {
+        return candidates;
+    }
+    for phrase in &config.preferences.phrases {
+        let code: String = phrase
+            .code
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '\'')
+            .collect();
+        if code != raw || candidates.iter().any(|c| c.text == phrase.text) {
+            continue;
+        }
+        let mut id = 0xcbf29ce484222325_u64;
+        for byte in code.bytes().chain([0]).chain(phrase.text.bytes()) {
+            id = (id ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+        candidates.push(DecodeCandidatePayload {
+            stable_id: id.max(1),
+            text: phrase.text.clone(),
+            score: 1.0,
+            base_rank: candidates.len() as u8,
+            consumed_input_bytes: raw.len() as u16,
+        });
+        if candidates.len() >= limit {
+            break;
+        }
+    }
+    candidates
+}
+
+/// The user picked this candidate over others at least once (a choice count, with or without
+/// context), or selected it often enough for the global boost.
+fn user_chose(user: &UserData, stable_id: u64, bucket: u32) -> bool {
+    user.candidate_choice_count(stable_id, true, bucket, false) > 0.0
+        || user.candidate_choice_count(stable_id, false, bucket, false) > 0.0
+        || user.candidate_boost(stable_id, false) > 0.0
+}
+
+/// The user's 错拼纠正 setting (on when no settings are published).
+fn typo_correction_enabled() -> bool {
+    !ime_preferences_windows::active()
+        || ime_preferences_windows::current()
+            .preferences
+            .general
+            .correction
+}
+
+fn runtime_tolerance_policy() -> TolerancePolicy {
+    if !ime_preferences_windows::active() {
+        return TolerancePolicy::joint_v1();
+    }
+    let settings = ime_preferences_windows::current();
+    let general = &settings.preferences.general;
+    let policy = if general.correction {
+        TolerancePolicy::joint_v1()
+    } else {
+        TolerancePolicy::disabled()
+    };
+    policy.with_fuzzy(general.fuzzy_initials, general.fuzzy_finals)
+}
+
+/// Returns the stable IDs of the user's own words (added or learned, not imported) now in the
+/// resolution; the primary column keeps such a word first once it is there (docs/116).
+fn merge_user_terms_into_resolution(
+    user_data: &UserData,
+    resolution: &mut CandidateResolution,
+) -> io::Result<HashSet<u64>> {
+    let readings = resolution
+        .candidates
+        .iter()
+        // A complete decode can have more syllables than a stored personal term,
+        // including alternate zero-edit segmentations of a shorter sentence.
+        // Such paths remain valid base candidates; they only skip this optional lookup.
+        .filter(|candidate| {
+            candidate.pinyin.len() <= ime_user_data::MAX_PINYIN_BYTES
+                && candidate.pinyin.split_ascii_whitespace().count()
+                    <= ime_user_data::MAX_PINYIN_SYLLABLES
+        })
+        .map(|candidate| (candidate.pinyin.clone(), ()))
+        .collect::<BTreeMap<_, ()>>();
+    let base_anchor = resolution
+        .candidates
+        .first()
+        .map_or(0.0, |candidate| candidate.weight);
+    let mut changed = false;
+    let mut own = HashSet::new();
+    for reading in readings.keys().take(8) {
+        for ranked in user_data.query(reading, 16, false)? {
+            let syllables = ranked.entry.pinyin.split_ascii_whitespace().count();
+            let stable_id = stable_candidate_id(&ranked.entry.text, &ranked.entry.pinyin);
+            let boosted_weight = base_anchor + ranked.score;
+            if ranked.entry.origin != ime_user_data::TermOrigin::Imported {
+                own.insert(stable_id);
+            }
+            if ranked.entry.origin == ime_user_data::TermOrigin::Learned {
+                // Automatic memory must not replace an existing word path. Lexical admission
+                // applies when repeated decoder paths are collected (contextual_feedback); a word
+                // the user built from its parts is offered as built (docs/114). A decoded path with
+                // the learned text keeps its own segmentation and takes the preference a new
+                // learned word gets; skipping it left 偏|个人|向 deep in the pool (docs/116).
+                if let Some(existing) = resolution
+                    .candidates
+                    .iter_mut()
+                    .filter(|c| c.stable_id == stable_id)
+                    .max_by(|left, right| {
+                        left.lexical_coverage
+                            .covered_syllables
+                            .cmp(&right.lexical_coverage.covered_syllables)
+                            .then_with(|| left.weight.total_cmp(&right.weight))
+                    })
+                {
+                    existing.weight = existing.weight.max(boosted_weight);
+                    existing.source_role = LexiconLayerRole::Trusted;
+                    existing.lexical_coverage = ime_lexicon::DecodedLexicalCoverage {
+                        covered_syllables: syllables,
+                        total_syllables: syllables,
+                    };
+                    changed = true;
+                    continue;
+                }
+            }
+            if let Some(existing) = resolution.candidates.iter_mut().find(|candidate| {
+                candidate.stable_id == stable_id
+                    || (candidate.term == ranked.entry.text
+                        && candidate.pinyin == ranked.entry.pinyin)
+            }) {
+                existing.weight = existing.weight.max(boosted_weight);
+                existing.source_role = LexiconLayerRole::Trusted;
+                existing.terms = vec![ranked.entry.text.clone()];
+                existing.term_pinyin = vec![ranked.entry.pinyin.clone()];
+                existing.lexical_coverage = ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: syllables,
+                    total_syllables: syllables,
+                };
+                changed = true;
+                continue;
+            }
+            resolution.candidates.push(Candidate {
+                stable_id,
+                term: ranked.entry.text.clone(),
+                pinyin: ranked.entry.pinyin.clone(),
+                weight: boosted_weight,
+                score_kind: resolution.candidates.first().map_or(
+                    ime_lexicon::CandidateScoreKind::LexiconFrequency,
+                    |candidate| candidate.score_kind,
+                ),
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: syllables,
+                    total_syllables: syllables,
+                },
+                terms: vec![ranked.entry.text],
+                term_pinyin: vec![ranked.entry.pinyin],
+            });
+            changed = true;
+        }
+    }
+    if changed {
+        resolution.candidates.sort_by(|left, right| {
+            right
+                .weight
+                .total_cmp(&left.weight)
+                .then_with(|| left.term.cmp(&right.term))
+                .then_with(|| left.stable_id.cmp(&right.stable_id))
+        });
+    }
+    Ok(own)
+}
+
+/// docs/150: a word of the user's own (added or learned, not imported) inside a longer input. The
+/// lookup above only meets a word whose reading is the whole input, so 连库 built for lianku was
+/// not offered in bulianku (不恋苦 first) or xianbulianku (先不连哭). Where the decoder's first reads
+/// the word's syllables over whole terms (不|链库), that path with the word in their place (不|连库)
+/// becomes the user's own choice as well. A first that is a dictionary entry of the whole input,
+/// or reads the syllables inside a longer word (连裤袜 for 连库), is left as it is.
+fn splice_own_terms_into_resolution(
+    lexicon: &Lexicon,
+    user_data: &UserData,
+    raw_pinyin: &str,
+    resolution: &mut CandidateResolution,
+    own: &mut HashSet<u64>,
+    mode: u8,
+    language: &mut dyn FnMut(&str) -> Option<f32>,
+) -> io::Result<()> {
+    if mode == 0
+        || resolution.kind != CandidateResolutionKind::Decoded
+        || resolution.correction_count != 0
+        || resolution.consumed_input_bytes != raw_pinyin.len()
+    {
+        return Ok(());
+    }
+    let Some(first) = resolution.candidates.first().cloned() else {
+        return Ok(());
+    };
+    if own.contains(&first.stable_id)
+        || first.terms.len() < 2
+        || first.terms.len() != first.term_pinyin.len()
+    {
+        return Ok(());
+    }
+    let counts = first
+        .term_pinyin
+        .iter()
+        .map(|reading| reading.split_ascii_whitespace().count())
+        .collect::<Vec<_>>();
+    let mut bounds = vec![0_usize];
+    for count in &counts {
+        bounds.push(bounds[bounds.len() - 1] + count);
+    }
+    // Spans of whole terms, longest first: a longer own word wins over a shorter one inside it.
+    let mut spans = Vec::new();
+    for start in 0..first.terms.len() {
+        for end in start + 1..=first.terms.len() {
+            let syllables = bounds[end] - bounds[start];
+            if (start, end) != (0, first.terms.len())
+                && (2..=ime_user_data::MAX_PINYIN_SYLLABLES).contains(&syllables)
+            {
+                spans.push((start, end, syllables));
+            }
+        }
+    }
+    spans.sort_by(|left, right| right.2.cmp(&left.2).then(left.0.cmp(&right.0)));
+    let mut taken = vec![false; first.terms.len()];
+    let mut replacements = Vec::new();
+    for (start, end, _) in spans {
+        if taken[start..end].iter().any(|taken| *taken) {
+            continue;
+        }
+        let reading = first.term_pinyin[start..end].join(" ");
+        if reading.len() > ime_user_data::MAX_PINYIN_BYTES {
+            continue;
+        }
+        let Some(word) = user_data
+            .query(&reading, 4, false)?
+            .into_iter()
+            .find(|ranked| ranked.entry.origin != ime_user_data::TermOrigin::Imported)
+        else {
+            continue;
+        };
+        let text = first.terms[start..end].concat();
+        if word.entry.text != text {
+            let strong = |term: &str| -> io::Result<bool> {
+                Ok(lexicon
+                    .query_dictionary_key(&reading, 16)?
+                    .iter()
+                    .any(|entry| {
+                        entry.term == term
+                            && entry.source_role.is_trusted()
+                            && entry.weight >= MIN_PRODUCT_HOMEPAGE_WHOLE_WEIGHT
+                    }))
+            };
+            let guarded = match mode {
+                2 => end - start == 1 && strong(&text)?,
+                3 => lexicon
+                    .query_dictionary_key(&reading, 16)?
+                    .iter()
+                    .any(|entry| {
+                        entry.term != word.entry.text
+                            && entry.source_role.is_trusted()
+                            && entry.weight >= MIN_PRODUCT_HOMEPAGE_WHOLE_WEIGHT
+                    }),
+                // A two-syllable word stands only for one weak dictionary word (链库), or for single
+                // characters where the dictionary has no word of that reading at all: two characters
+                // the first reads apart are mostly a word boundary (海|的 is not 还得).
+                4 | 5 if bounds[end] - bounds[start] == 2 => {
+                    if end - start == 1 {
+                        strong(&text)?
+                    } else {
+                        !lexicon.query_dictionary_key(&reading, 1)?.is_empty()
+                    }
+                }
+                4 | 5 => end - start == 1 && strong(&text)?,
+                _ => false,
+            };
+            if guarded {
+                continue;
+            }
+            replacements.push((start, end, word));
+        }
+        taken[start..end].iter_mut().for_each(|taken| *taken = true);
+    }
+    if replacements.is_empty() {
+        return Ok(());
+    }
+    let score = replacements
+        .iter()
+        .map(|(_, _, word)| word.score)
+        .fold(0.0_f32, f32::max);
+    // The words stay where the first reads them: as input byte spans, so that another path of the
+    // pool with term boundaries at the same bytes and the same readings can carry them too.
+    let byte_bounds = |path: &Candidate| {
+        let mut out = vec![0_usize];
+        for reading in &path.term_pinyin {
+            out.push(out[out.len() - 1] + reading.bytes().filter(|b| *b != b' ').count());
+        }
+        out
+    };
+    let first_bytes = byte_bounds(&first);
+    let wanted = replacements
+        .iter()
+        .map(|(start, end, word)| (first_bytes[*start], first_bytes[*end], word))
+        .collect::<Vec<_>>();
+    let variant = |path: &Candidate| -> Option<(Vec<String>, Vec<String>, usize)> {
+        if path.terms.len() != path.term_pinyin.len() || path.pinyin != first.pinyin {
+            return None;
+        }
+        let bytes = byte_bounds(path);
+        let mut terms = Vec::with_capacity(path.terms.len());
+        let mut term_pinyin = Vec::with_capacity(path.terms.len());
+        let mut covered = path.lexical_coverage.covered_syllables;
+        let mut index = 0;
+        while index < path.terms.len() {
+            if let Some((_, end_byte, word)) = wanted.iter().find(|(start, ..)| *start == bytes[index]) {
+                let end = bytes.iter().position(|b| b == end_byte)?;
+                if path.term_pinyin[index..end].join(" ") != word.entry.pinyin {
+                    return None;
+                }
+                let replaced_words = path.term_pinyin[index..end]
+                    .iter()
+                    .map(|reading| reading.split_ascii_whitespace().count())
+                    .filter(|count| *count >= 2)
+                    .sum::<usize>();
+                covered = covered.saturating_sub(replaced_words)
+                    + word.entry.pinyin.split_ascii_whitespace().count();
+                terms.push(word.entry.text.clone());
+                term_pinyin.push(word.entry.pinyin.clone());
+                index = end;
+            } else {
+                if wanted
+                    .iter()
+                    .any(|(start, end, _)| bytes[index] < *start && *start < bytes[index + 1]
+                        || bytes[index] < *end && *end < bytes[index + 1])
+                {
+                    return None;
+                }
+                terms.push(path.terms[index].clone());
+                term_pinyin.push(path.term_pinyin[index].clone());
+                index += 1;
+            }
+        }
+        (term_pinyin.len() < path.term_pinyin.len()
+            || terms.iter().zip(&path.terms).any(|(a, b)| a != b))
+        .then_some((terms, term_pinyin, covered))
+    };
+    // Mode 5: the rest of the sentence is not frozen to the decoder's first. Every path of the pool
+    // that reads the words at the same place carries them, and the character model picks the one
+    // that reads best (三口齐活, not the first's 三口齐或).
+    let (terms, term_pinyin, covered) = if mode == 5 {
+        let mut best: Option<(f32, (Vec<String>, Vec<String>, usize))> = None;
+        let mut seen = HashSet::new();
+        for path in resolution.candidates.iter().take(MAX_OWN_SPAN_VARIANTS) {
+            let Some(built) = variant(path) else {
+                continue;
+            };
+            let text = built.0.concat();
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            let Some(fit) = language(&text) else {
+                best.get_or_insert((f32::NEG_INFINITY, built));
+                break;
+            };
+            if best.as_ref().is_none_or(|(score, _)| fit > *score) {
+                best = Some((fit, built));
+            }
+        }
+        match best.or_else(|| variant(&first).map(|built| (0.0, built))) {
+            Some((_, built)) => built,
+            None => return Ok(()),
+        }
+    } else {
+        match variant(&first) {
+            Some(built) => built,
+            None => return Ok(()),
+        }
+    };
+    let text = terms.concat();
+    let pinyin = first.pinyin.clone();
+    let stable_id = stable_candidate_id(&text, &pinyin);
+    let weight = first.weight + score;
+    let lexical_coverage = ime_lexicon::DecodedLexicalCoverage {
+        covered_syllables: covered.min(first.lexical_coverage.total_syllables),
+        total_syllables: first.lexical_coverage.total_syllables,
+    };
+    if let Some(existing) = resolution
+        .candidates
+        .iter_mut()
+        .find(|candidate| {
+            candidate.stable_id == stable_id
+                || (candidate.term == text && candidate.pinyin == pinyin)
+        })
+    {
+        existing.weight = existing.weight.max(weight);
+        existing.source_role = LexiconLayerRole::Trusted;
+        existing.terms = terms;
+        existing.term_pinyin = term_pinyin;
+        existing.lexical_coverage = lexical_coverage;
+        own.insert(existing.stable_id);
+    } else {
+        resolution.candidates.push(Candidate {
+            stable_id,
+            term: text,
+            pinyin,
+            weight,
+            score_kind: first.score_kind,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage,
+            terms,
+            term_pinyin,
+        });
+        own.insert(stable_id);
+    }
+    resolution.candidates.sort_by(|left, right| {
+        right
+            .weight
+            .total_cmp(&left.weight)
+            .then_with(|| left.term.cmp(&right.term))
+            .then_with(|| left.stable_id.cmp(&right.stable_id))
+    });
+    Ok(())
+}
+
+fn primary_identity(candidates: &[ProductDecodeCandidate]) -> Option<(u64, usize)> {
+    candidates
+        .first()
+        .map(|choice| (choice.candidate.stable_id, choice.consumed_input_bytes))
+}
+
+/// Rows on one candidate page: the user's setting, and five rows where no settings apply (a test
+/// endpoint).
+fn candidate_page_size() -> usize {
+    if ime_preferences_windows::active() {
+        usize::from(
+            ime_preferences_windows::current()
+                .preferences
+                .appearance
+                .page_size,
+        )
+    } else {
+        5
+    }
+}
+
+fn organize_decoded_product_homepage(
+    candidates: &mut Vec<ProductDecodeCandidate>,
+    full_consumed_input_bytes: usize,
+    association_homepage_candidate_ids: &[u64],
+) {
+    let mut complete = Vec::<ProductDecodeCandidate>::new();
+    let mut partial = Vec::<ProductDecodeCandidate>::new();
+    for candidate in std::mem::take(candidates) {
+        if candidate.consumed_input_bytes == full_consumed_input_bytes {
+            complete.push(candidate);
+        } else {
+            partial.push(candidate);
+        }
+    }
+
+    let mut organized = Vec::<ProductDecodeCandidate>::with_capacity(
+        MAX_PRODUCT_HOMEPAGE_COMPOSITION_CANDIDATES + partial.len(),
+    );
+    if !complete.is_empty() {
+        organized.push(complete.remove(0));
+    }
+    for stable_id in association_homepage_candidate_ids {
+        if organized.len() == MAX_PRODUCT_HOMEPAGE_COMPOSITION_CANDIDATES {
+            break;
+        }
+        if let Some(index) = complete
+            .iter()
+            .position(|candidate| candidate.candidate.stable_id == *stable_id)
+        {
+            organized.push(complete.remove(index));
+        }
+    }
+    for candidate in complete {
+        if organized.len() == MAX_PRODUCT_HOMEPAGE_COMPOSITION_CANDIDATES {
+            break;
+        }
+        organized.push(candidate);
+    }
+    organized.extend(partial);
+    *candidates = organized;
+}
+
+fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+struct Options {
+    connections: u32,
+    persistent: bool,
+    shutdown_existing: bool,
+    validate_engine_current: bool,
+    endpoint_scope: Option<String>,
+    primary_neural_experiment: Option<PathBuf>,
+    primary_neural_threads: Option<usize>,
+    expected_client_pid: Option<u32>,
+    accept_timeout: Duration,
+    io_timeout: Duration,
+    engine_current: Option<PathBuf>,
+    user_data_store: Option<PathBuf>,
+    input_config: Option<PathBuf>,
+    daily_use_log: Option<PathBuf>,
+    daily_use_report: Option<PathBuf>,
+    daily_use_export: Option<PathBuf>,
+    daily_use_export_output: Option<PathBuf>,
+    personalization_learning: bool,
+    status_bar_preview: bool,
+}
+
+impl Options {
+    fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Self, Box<dyn Error>> {
+        let mut options = Self {
+            connections: 1,
+            persistent: false,
+            shutdown_existing: false,
+            validate_engine_current: false,
+            endpoint_scope: None,
+            primary_neural_experiment: None,
+            primary_neural_threads: None,
+            expected_client_pid: None,
+            accept_timeout: Duration::from_secs(10),
+            io_timeout: Duration::from_millis(500),
+            engine_current: None,
+            user_data_store: None,
+            input_config: None,
+            daily_use_log: None,
+            daily_use_report: None,
+            daily_use_export: None,
+            daily_use_export_output: None,
+            personalization_learning: true,
+            status_bar_preview: false,
+        };
+        while let Some(argument) = arguments.next() {
+            let value = arguments
+                .next()
+                .ok_or_else(|| format!("missing value for {argument}"))?;
+            match argument.as_str() {
+                "--connections" => options.connections = value.parse()?,
+                "--persistent" => options.persistent = value.parse()?,
+                "--shutdown-existing" => options.shutdown_existing = value.parse()?,
+                "--validate-engine-current" => options.validate_engine_current = value.parse()?,
+                "--test-endpoint-scope" => options.endpoint_scope = Some(value),
+                "--primary-neural-experiment" => {
+                    options.primary_neural_experiment = Some(PathBuf::from(value))
+                }
+                "--primary-neural-threads" => options.primary_neural_threads = Some(value.parse()?),
+                "--engine-current" => options.engine_current = Some(PathBuf::from(value)),
+                "--user-data-store" => options.user_data_store = Some(PathBuf::from(value)),
+                "--input-config" => options.input_config = Some(PathBuf::from(value)),
+                "--daily-use-log" => options.daily_use_log = Some(PathBuf::from(value)),
+                "--daily-use-report" => options.daily_use_report = Some(PathBuf::from(value)),
+                "--daily-use-export" => options.daily_use_export = Some(PathBuf::from(value)),
+                "--daily-use-export-output" => {
+                    options.daily_use_export_output = Some(PathBuf::from(value));
+                }
+                "--personalization-learning" => options.personalization_learning = value.parse()?,
+                "--status-bar-preview" => options.status_bar_preview = value.parse()?,
+                "--expected-client-pid" => options.expected_client_pid = Some(value.parse()?),
+                "--accept-timeout-ms" => {
+                    options.accept_timeout = Duration::from_millis(value.parse()?)
+                }
+                "--io-timeout-ms" => options.io_timeout = Duration::from_millis(value.parse()?),
+                _ => return Err(format!("unknown argument: {argument}").into()),
+            }
+        }
+        if options.connections == 0 {
+            return Err("--connections must be positive".into());
+        }
+        if (options.primary_neural_experiment.is_some() || options.primary_neural_threads.is_some())
+            && options.endpoint_scope.is_none()
+        {
+            return Err("language experiments require a private test endpoint".into());
+        }
+        if options.expected_client_pid == Some(0) {
+            return Err("--expected-client-pid must be positive".into());
+        }
+        if options
+            .endpoint_scope
+            .as_ref()
+            .is_some_and(|scope| scope.is_empty() || scope.len() > 128)
+        {
+            return Err("--test-endpoint-scope must contain 1..=128 UTF-8 bytes".into());
+        }
+        let export_requested =
+            options.daily_use_export.is_some() || options.daily_use_export_output.is_some();
+        if export_requested {
+            if options.daily_use_export.is_none() || options.daily_use_export_output.is_none() {
+                return Err(
+                    "--daily-use-export and --daily-use-export-output must be provided together"
+                        .into(),
+                );
+            }
+            if options.connections != 1
+                || options.persistent
+                || options.shutdown_existing
+                || options.validate_engine_current
+                || options.endpoint_scope.is_some()
+                || options.expected_client_pid.is_some()
+                || options.accept_timeout != Duration::from_secs(10)
+                || options.io_timeout != Duration::from_millis(500)
+                || options.engine_current.is_some()
+                || options.user_data_store.is_some()
+                || options.input_config.is_some()
+                || options.daily_use_log.is_some()
+                || options.daily_use_report.is_some()
+                || !options.personalization_learning
+                || options.status_bar_preview
+            {
+                return Err("--daily-use-export must be used alone with its output path".into());
+            }
+        }
+        if options.shutdown_existing
+            && (options.persistent
+                || options.validate_engine_current
+                || options.expected_client_pid.is_some()
+                || options.user_data_store.is_some()
+                || options.input_config.is_some()
+                || options.daily_use_log.is_some()
+                || options.daily_use_report.is_some()
+                || !options.personalization_learning
+                || options.status_bar_preview)
+        {
+            return Err("--shutdown-existing cannot be combined with server/model options".into());
+        }
+        if options.validate_engine_current
+            && (options.engine_current.is_none()
+                || options.persistent
+                || options.expected_client_pid.is_some()
+                || options.user_data_store.is_some()
+                || options.input_config.is_some()
+                || options.daily_use_log.is_some()
+                || options.daily_use_report.is_some()
+                || !options.personalization_learning
+                || options.status_bar_preview)
+        {
+            return Err(
+                "--validate-engine-current requires only --engine-current and timeout/test-scope options"
+                    .into(),
+            );
+        }
+        if options.input_config.is_some() && !options.persistent {
+            return Err("--input-config requires --persistent true".into());
+        }
+        if options.status_bar_preview
+            && (options.connections != 1
+                || options.persistent
+                || options.shutdown_existing
+                || options.validate_engine_current
+                || options.endpoint_scope.is_some()
+                || options.expected_client_pid.is_some()
+                || options.engine_current.is_some()
+                || options.user_data_store.is_some()
+                || options.input_config.is_some()
+                || options.daily_use_log.is_some()
+                || options.daily_use_report.is_some()
+                || !options.personalization_learning)
+        {
+            return Err("--status-bar-preview must be used alone".into());
+        }
+        if options.daily_use_log.is_some()
+            && (!options.persistent || options.user_data_store.is_none())
+        {
+            return Err("--daily-use-log requires --persistent true and --user-data-store".into());
+        }
+        if !options.personalization_learning && options.user_data_store.is_none() {
+            return Err("--personalization-learning false requires --user-data-store".into());
+        }
+        if options.daily_use_report.is_some()
+            && (options.connections != 1
+                || options.persistent
+                || options.expected_client_pid.is_some()
+                || options.engine_current.is_some()
+                || options.user_data_store.is_some()
+                || options.input_config.is_some()
+                || options.daily_use_log.is_some()
+                || options.daily_use_export.is_some()
+                || options.daily_use_export_output.is_some()
+                || !options.personalization_learning
+                || options.endpoint_scope.is_some()
+                || options.accept_timeout != Duration::from_secs(10)
+                || options.io_timeout != Duration::from_millis(500))
+        {
+            return Err("--daily-use-report must be used alone".into());
+        }
+        Ok(options)
+    }
+}
+
+#[cfg(test)]
+mod tests;

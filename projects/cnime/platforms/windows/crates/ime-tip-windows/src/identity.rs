@@ -1,0 +1,12 @@
+use windows::core::GUID;
+
+pub const TIP_CLSID: GUID = GUID::from_u128(0x98cc7bdb_f291_488c_a132_845d403d5df9);
+pub const LANGUAGE_PROFILE_GUID: GUID = GUID::from_u128(0xb960e341_d89c_4189_ba51_df9ba1b7912f);
+pub const DISPLAY_ATTRIBUTE_GUID: GUID = GUID::from_u128(0x33cd6e01_2f91_4cc5_81ac_bf7a126d1b7f);
+pub const CANDIDATE_UI_GUID: GUID = GUID::from_u128(0x2f555463_4dd7_4e2a_82b9_9bdcc55eb7d2);
+pub const ENGINEERING_DISPLAY_NAME: &str = "当码农想要个输入法";
+pub const PRODUCT_ICON_RESOURCE_ID: u16 = 101;
+pub const CHINESE_MODE_ICON_RESOURCE_ID: u16 = 102;
+pub const DIRECT_MODE_ICON_RESOURCE_ID: u16 = 103;
+pub const PRODUCT_ICON_RESOURCE_INDEX: u32 = 0;
+pub const SIMPLIFIED_CHINESE_LANGID: u16 = 0x0804;

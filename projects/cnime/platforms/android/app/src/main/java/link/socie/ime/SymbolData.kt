@@ -1,0 +1,278 @@
+package link.socie.ime
+
+import link.socie.ime.ui.SymbolCategory
+
+/**
+ * Hand-picked tables behind the symbol panels: symbol categories, kaomoji, pinyin shortcuts that
+ * bring up emoji and symbols as candidates, accented letters for long presses, and the Unicode
+ * blocks browsed under 全部分区 (the Office symbol dialog's "subset" list).
+ */
+object SymbolData {
+
+    private fun s(text: String) = text.split(' ').filter { it.isNotEmpty() }
+
+    val CATEGORIES: List<SymbolCategory> = listOf(
+        SymbolCategory("常用", s("， 。 ？ ！ 、 ： ； … ～ “” （） 《》 @ # % & * / - + = _ · ¥")),
+        SymbolCategory("中文", s("， 。 ？ ！ 、 ： ； “ ” ‘ ’ （ ） 《 》 〈 〉 【 】 「 」 『 』 〔 〕 … — ～ · ￥ ％ ＃ ＠ ＆")),
+        SymbolCategory("英文", s(", . ? ! : ; ' \" ( ) [ ] { } < > @ # \$ % & * ~ ^ ` | \\ / - _ + ="), mono = true),
+        SymbolCategory(
+            "码农",
+            s("` ~ | \\ ^ _ { } [ ] < > -> => :: != == === !== && || ?? ?. // /* */ \${} </> #! += -= ++ -- << >> <= >= %d %s \\n \\t"),
+            mono = true,
+        ),
+        SymbolCategory("数学", s("+ − × ÷ ± ∓ = ≠ ≈ ≡ ≤ ≥ < > ≪ ≫ ∞ ∝ √ ∛ ∑ ∏ ∫ ∬ ∮ ∂ ∇ ∆ ∈ ∉ ⊂ ⊃ ⊆ ⊇ ∪ ∩ ∅ ∀ ∃ ¬ ∧ ∨ ⊕ ⊗ ∴ ∵ ∠ ⊥ ∥ ° ′ ″ % ‰ ‱ π")),
+        SymbolCategory("上下标", s("⁰ ¹ ² ³ ⁴ ⁵ ⁶ ⁷ ⁸ ⁹ ⁺ ⁻ ⁼ ⁽ ⁾ ⁿ ⁱ ₀ ₁ ₂ ₃ ₄ ₅ ₆ ₇ ₈ ₉ ₊ ₋ ₌ ₍ ₎ ½ ⅓ ⅔ ¼ ¾ ⅕ ⅙ ⅛ ⅜ ⅝ ⅞")),
+        SymbolCategory("希腊", s("α β γ δ ε ζ η θ ι κ λ μ ν ξ ο π ρ σ τ υ φ χ ψ ω Α Β Γ Δ Ε Ζ Η Θ Ι Κ Λ Μ Ν Ξ Ο Π Ρ Σ Τ Υ Φ Χ Ψ Ω")),
+        SymbolCategory("箭头", s("← → ↑ ↓ ↔ ↕ ↖ ↗ ↘ ↙ ⇐ ⇒ ⇑ ⇓ ⇔ ⇕ ↩ ↪ ↺ ↻ ➜ ➔ ⟵ ⟶ ⟷ ⟹ ⇄ ⇆ ↞ ↠ ↤ ↦")),
+        SymbolCategory("单位", s("℃ ℉ ° ㎎ ㎏ ㎜ ㎝ ㎞ ㎡ ㏄ ㎖ ㎗ ㎘ ㏒ ㏑ ‰ ¥ \$ € £ ¢ ₩ ₹ ₽ ₿ ฿ ¤ ℓ Ω µ")),
+        SymbolCategory(
+            "序号",
+            s("① ② ③ ④ ⑤ ⑥ ⑦ ⑧ ⑨ ⑩ ⑪ ⑫ ⑬ ⑭ ⑮ ⑯ ⑰ ⑱ ⑲ ⑳ ⑴ ⑵ ⑶ ⑷ ⑸ ⑹ ⑺ ⑻ ⑼ ⑽ ⒈ ⒉ ⒊ ⒋ ⒌ ⒍ ⒎ ⒏ ⒐ ⒑ " +
+                "Ⅰ Ⅱ Ⅲ Ⅳ Ⅴ Ⅵ Ⅶ Ⅷ Ⅸ Ⅹ ⅰ ⅱ ⅲ ⅳ ⅴ ⅵ ⅶ ⅷ ⅸ ⅹ ㈠ ㈡ ㈢ ㈣ ㈤ ㈥ ㈦ ㈧ ㈨ ㈩ ❶ ❷ ❸ ❹ ❺ ❻ ❼ ❽ ❾ ❿ Ⓐ Ⓑ Ⓒ Ⓓ ⓐ ⓑ ⓒ ⓓ"),
+        ),
+        // Each row: the plain letter, then tones 1-4.
+        SymbolCategory("拼音", s("a ā á ǎ à o ō ó ǒ ò e ē é ě è i ī í ǐ ì u ū ú ǔ ù ü ǖ ǘ ǚ ǜ"), columns = 5, headColumn = true),
+        SymbolCategory("注音", s("ㄅ ㄆ ㄇ ㄈ ㄉ ㄊ ㄋ ㄌ ㄍ ㄎ ㄏ ㄐ ㄑ ㄒ ㄓ ㄔ ㄕ ㄖ ㄗ ㄘ ㄙ ㄧ ㄨ ㄩ ㄚ ㄛ ㄜ ㄝ ㄞ ㄟ ㄠ ㄡ ㄢ ㄣ ㄤ ㄥ ㄦ ˉ ˊ ˇ ˋ ˙")),
+        SymbolCategory(
+            "日文",
+            s("あ い う え お か き く け こ さ し す せ そ た ち つ て と な に ぬ ね の は ひ ふ へ ほ ま み む め も や ゆ よ ら り る れ ろ わ を ん " +
+                "ア イ ウ エ オ カ キ ク ケ コ サ シ ス セ ソ タ チ ツ テ ト ナ ニ ヌ ネ ノ ハ ヒ フ ヘ ホ マ ミ ム メ モ ヤ ユ ヨ ラ リ ル レ ロ ワ ヲ ン ー"),
+        ),
+        SymbolCategory("制表", s("─ │ ┌ ┐ └ ┘ ├ ┤ ┬ ┴ ┼ ═ ║ ╔ ╗ ╚ ╝ ╠ ╣ ╦ ╩ ╬ ■ □ ▪ ▫ ▲ △ ▼ ▽ ◆ ◇ ○ ● ◎ ★ ☆ ♠ ♥ ♣ ♦ ✓ ✔ ✗ ✘")),
+        SymbolCategory("特殊", s("© ® ™ § ¶ † ‡ • ※ № ℡ ♀ ♂ ☀ ☁ ☂ ☎ ✉ ♪ ♫ ⌘ ⌥ ⇧ ⌃ ⏎ ⌫ ⇥ ⎋ ␣ ⌀")),
+        SymbolCategory("全部分区", emptyList()),
+    )
+    const val CATEGORY_COMMON = 0
+    const val CATEGORY_CODER = 3
+    val CATEGORY_BLOCKS = CATEGORIES.indexOfFirst { it.name == "全部分区" }
+
+    class Block(val name: String, val start: Int, val end: Int)
+
+    /** Unicode blocks, as in the Office symbol dialog's subset list. */
+    val BLOCKS = listOf(
+        Block("拉丁补充", 0x00A0, 0x00FF),
+        Block("拉丁扩展-A", 0x0100, 0x017F),
+        Block("国际音标", 0x0250, 0x02AF),
+        Block("希腊字母", 0x0370, 0x03FF),
+        Block("西里尔字母", 0x0400, 0x04FF),
+        Block("通用标点", 0x2010, 0x205E),
+        Block("上标下标", 0x2070, 0x209C),
+        Block("货币符号", 0x20A0, 0x20C0),
+        Block("类字母符号", 0x2100, 0x214F),
+        Block("数字形式", 0x2150, 0x218B),
+        Block("箭头", 0x2190, 0x21FF),
+        Block("数学运算符", 0x2200, 0x22FF),
+        Block("杂项技术", 0x2300, 0x23FF),
+        Block("带圈字母数字", 0x2460, 0x24FF),
+        Block("制表符", 0x2500, 0x257F),
+        Block("方块元素", 0x2580, 0x259F),
+        Block("几何图形", 0x25A0, 0x25FF),
+        Block("杂项符号", 0x2600, 0x26FF),
+        Block("装饰符号", 0x2700, 0x27BF),
+        Block("补充箭头", 0x27F0, 0x27FF),
+        Block("补充数学运算符", 0x2A00, 0x2AFF),
+        Block("CJK 符号和标点", 0x3000, 0x303F),
+        Block("平假名", 0x3041, 0x309F),
+        Block("片假名", 0x30A0, 0x30FF),
+        Block("注音符号", 0x3105, 0x312F),
+        Block("带圈 CJK", 0x3200, 0x32FF),
+        Block("CJK 兼容", 0x3300, 0x33FF),
+        Block("全角半角", 0xFF01, 0xFFEE),
+    )
+
+    class KaomojiGroup(val name: String, val items: List<String>)
+
+    private fun k(vararg items: String) = items.toList()
+
+    val KAOMOJI = listOf(
+        KaomojiGroup(
+            "开心",
+            k("(◕‿◕)", "(≧▽≦)", "٩(◕‿◕)۶", "＼(^o^)／", "(๑•̀ㅂ•́)و✧", "ヾ(≧▽≦*)o", "(*^▽^*)", "o(*￣▽￣*)o",
+                "(￣▽￣)ノ", "(｡♥‿♥｡)", "(★ω★)", "ヽ(✿ﾟ▽ﾟ)ノ", "(^_^)", "(^▽^)", "(＾▽＾)", "(⌒▽⌒)",
+                "(◍•ᴗ•◍)", "ヽ(・∀・)ﾉ", "(ﾉ◕ヮ◕)ﾉ*:･ﾟ✧", "＼(★^∀^★)／", "(๑˃ᴗ˂)ﻭ", "(o^▽^o)"),
+        ),
+        KaomojiGroup(
+            "难过",
+            k("(╥﹏╥)", "(ಥ_ಥ)", "(T_T)", "(；へ：)", "(´；ω；｀)", "(ノД`)", "(｡•́︿•̀｡)", "(ㄒoㄒ)",
+                "(´-ω-`)", "(个_个)", "(。﹏。*)", "(இ﹏இ)", "(ノ_<)", "(︶︹︺)", "(ಡ‸ಡ)", "(；´д｀)"),
+        ),
+        KaomojiGroup(
+            "生气",
+            k("(╬ Ò﹏Ó)", "(＃｀д´)ﾉ", "ヽ(`Д´)ﾉ", "(｀へ´)", "(￣^￣)", "(#`皿´)", "凸(￣ヘ￣)", "(╬￣皿￣)凸",
+                "(◣_◢)", "(ò_óˇ)", "(≖_≖ )", "(ノಠ益ಠ)ノ", "(╯‵□′)╯", "(｀Д´)"),
+        ),
+        KaomojiGroup(
+            "惊讶",
+            k("(⊙_⊙)", "Σ(°△°|||)", "(°ロ°) !", "(O_O)", "(゜-゜)", "Σ(っ °Д °;)っ", "(ﾟДﾟ*)", "w(ﾟДﾟ)w",
+                "(⊙o⊙)", "Σ(ﾟдﾟ)", "∑(っ°Д°;)っ", "(◎_◎;)", "(°o°)", "(ʘ‿ʘ)"),
+        ),
+        KaomojiGroup(
+            "无语",
+            k("(－_－)", "(￣_￣)", "(¬_¬)", "(=_=)", "(・_・;)", "┐(￣ヘ￣)┌", "╮(╯▽╰)╭", "┑(￣Д ￣)┍",
+                "(￣～￣;)", "(-_-;)", "¯\\_(ツ)_/¯", "(－‸ლ)", "(￣.￣)", "(•_•)"),
+        ),
+        KaomojiGroup(
+            "卖萌",
+            k("(｡･ω･｡)", "(=^･ω･^=)", "ฅ^•ﻌ•^ฅ", "(｡◕‿◕｡)", "ʕ•ᴥ•ʔ", "(〃∀〃)", "(✿◡‿◡)", "(｡>﹏<｡)",
+                "(*/ω＼*)", "(ฅ´ω`ฅ)", "(◕ᴗ◕✿)", "(*≧ω≦)", "(っ´ω`c)", "(⁄ ⁄•⁄ω⁄•⁄ ⁄)", "(｡•ᴗ-)✧", "(=・ω・=)"),
+        ),
+        KaomojiGroup(
+            "动作",
+            k("¯\\_(ツ)_/¯", "(づ｡◕‿‿◕｡)づ", "(っ´▽`)っ", "( ´ ▽ ` )ﾉ", "ヾ(•ω•`)o", "(ノ゜▽゜)ノ", "┏(＾0＾)┛",
+                "(*￣3￣)╭", "m(_ _)m", "(ง •̀_•́)ง", "ε=ε=(ノ≧∇≦)ノ", "(｀・ω・´)ゞ", "ヾ(￣▽￣)Bye~", "(っ˘ω˘ς)"),
+        ),
+        KaomojiGroup(
+            "码农",
+            k("(╯°□°）╯︵ ┻━┻", "┬─┬ノ( º _ ºノ)", "(⌐■_■)", "ʕノ•ᴥ•ʔノ ︵ ┻━┻", "(╯‵□′)╯︵┻━┻", "(o_O)",
+                "(-_-)zzz", "(×_×)", "(；一_一)", "(⊙_☉)", "(•̀ᴗ•́)و", "ᕦ(ò_óˇ)ᕤ", "(☞ﾟヮﾟ)☞", "( •_•)>⌐■-■"),
+        ),
+    )
+
+    /** Pinyin (letters only) that also offers these as candidates, after the first few words. */
+    val PINYIN_SYMBOLS: Map<String, List<String>> = mapOf(
+        "xiaolian" to s("😊 😄 ^_^"),
+        "kaixin" to s("😄 😁 (≧▽≦)"),
+        "haha" to s("😂 🤣 (≧▽≦)"),
+        "hehe" to s("😊 🙂"),
+        "weixiao" to s("🙂 😊"),
+        "xiaoku" to s("😂 🤣"),
+        "daku" to s("😭 (╥﹏╥)"),
+        "nanguo" to s("😢 😞 (╥﹏╥)"),
+        "shangxin" to s("😢 💔"),
+        "shengqi" to s("😠 😡 (╬ Ò﹏Ó)"),
+        "fennu" to s("😡 💢"),
+        "jingya" to s("😮 😲 (⊙_⊙)"),
+        "wuyu" to s("😑 (－_－)"),
+        "ganga" to s("😅 😓"),
+        "haixiu" to s("😳 (〃∀〃)"),
+        "keai" to s("🥰 (｡･ω･｡)"),
+        "aixin" to s("❤️ 💕 💖"),
+        "xinsui" to s("💔"),
+        "dianzan" to s("👍"),
+        "zan" to s("👍"),
+        "guzhang" to s("👏"),
+        "xiexie" to s("🙏"),
+        "baoqian" to s("🙏 🙇"),
+        "jiayou" to s("💪 ✊"),
+        "woshou" to s("🤝"),
+        "yongbao" to s("🤗"),
+        "zaijian" to s("👋"),
+        "shengri" to s("🎂 🎉"),
+        "dangao" to s("🎂 🍰"),
+        "liwu" to s("🎁"),
+        "qingzhu" to s("🎉 🎊"),
+        "xianhua" to s("💐 🌹 🌸"),
+        "meigui" to s("🌹"),
+        "taiyang" to s("☀️ 🌞"),
+        "yueliang" to s("🌙 🌕"),
+        "xingxing" to s("⭐ ✨ ★"),
+        "xiayu" to s("🌧️ ☔"),
+        "xiaxue" to s("❄️ ☃️"),
+        "huoyan" to s("🔥"),
+        "zhadan" to s("💣"),
+        "shandian" to s("⚡"),
+        "maomi" to s("🐱 🐈"),
+        "xiaogou" to s("🐶 🐕"),
+        "zhutou" to s("🐷"),
+        "laohu" to s("🐯"),
+        "tuzi" to s("🐰"),
+        "xiongmao" to s("🐼"),
+        "kafei" to s("☕"),
+        "naicha" to s("🧋"),
+        "pijiu" to s("🍺 🍻"),
+        "ganbei" to s("🍻 🥂"),
+        "pingguo" to s("🍎"),
+        "xigua" to s("🍉"),
+        "miantiao" to s("🍜"),
+        "huoguo" to s("🍲"),
+        "shouji" to s("📱"),
+        "diannao" to s("💻 🖥️"),
+        "jianpan" to s("⌨️"),
+        "daima" to s("💻 </>"),
+        "chongdian" to s("🔋"),
+        "qianbao" to s("💰 👛"),
+        "feiji" to s("✈️"),
+        "qiche" to s("🚗"),
+        "huoche" to s("🚄"),
+        "duihao" to s("✓ ✔ ☑️"),
+        "cuohao" to s("✗ ✘ ❌"),
+        "wenhao" to s("？ ❓"),
+        "tanhao" to s("！ ❗"),
+        "jiantou" to s("→ ← ↑ ↓ ⇒"),
+        "youjiantou" to s("→ ⇒"),
+        "zuojiantou" to s("← ⇐"),
+        "shangjiantou" to s("↑"),
+        "xiajiantou" to s("↓"),
+        "pingfang" to s("²"),
+        "lifang" to s("³"),
+        "sheshidu" to s("℃"),
+        "huashidu" to s("℉"),
+        "renminbi" to s("¥ ￥"),
+        "meiyuan" to s("\$"),
+        "ouyuan" to s("€"),
+        "yingbang" to s("£"),
+        "bitebi" to s("₿"),
+        "jiahao" to s("+"),
+        "chenghao" to s("×"),
+        "chuhao" to s("÷"),
+        "dengyu" to s("="),
+        "budengyu" to s("≠"),
+        "dayudengyu" to s("≥"),
+        "xiaoyudengyu" to s("≤"),
+        "yuedengyu" to s("≈"),
+        "zhengfu" to s("±"),
+        "wuqiong" to s("∞"),
+        "genhao" to s("√"),
+        "qiuhe" to s("∑"),
+        "jifen" to s("∫"),
+        "yuanzhoulv" to s("π"),
+        "baifenhao" to s("% ％"),
+        "qianfenhao" to s("‰"),
+        "xinghao" to s("★ ☆ *"),
+        "yuanquan" to s("○ ● ◎"),
+        "fangkuai" to s("■ □"),
+        "sanjiao" to s("▲ △"),
+        "banquan" to s("©"),
+        "shangbiao" to s("™ ®"),
+        "shenglvehao" to s("…… …"),
+        "pozhehao" to s("——"),
+        "dunhao" to s("、"),
+        "shuminghao" to s("《》"),
+        "yinhao" to s("“” ‘’"),
+        "kuohao" to s("（） () 【】"),
+        "fangkuohao" to s("【】 []"),
+        "dakuohao" to s("{}"),
+        "aerfa" to s("α"),
+        "beita" to s("β"),
+        "gama" to s("γ"),
+        "deerta" to s("δ Δ"),
+        "xita" to s("θ"),
+        "lamuda" to s("λ"),
+        "miu" to s("μ"),
+        "xigema" to s("σ Σ"),
+        "aomiga" to s("ω Ω"),
+        "yanwenzi" to listOf("(◕‿◕)", "(≧▽≦)", "¯\\_(ツ)_/¯"),
+        "xianzhuo" to listOf("(╯°□°）╯︵ ┻━┻"),
+        "tanshou" to listOf("¯\\_(ツ)_/¯", "🤷"),
+        "yinfu" to s("♪ ♫ 🎵"),
+        "dianhua" to s("☎ 📞"),
+        "youjian" to s("✉ 📧"),
+        "nanxing" to s("♂"),
+        "nvxing" to s("♀"),
+    )
+
+    /** Long press on an English letter: pinyin tones first, then other Latin letters. */
+    val ACCENTS: Map<Char, List<String>> = mapOf(
+        'a' to s("ā á ǎ à ä â å æ ã"),
+        'e' to s("ē é ě è ë ê"),
+        'i' to s("ī í ǐ ì ï î"),
+        'o' to s("ō ó ǒ ò ö ô ø õ œ"),
+        'u' to s("ū ú ǔ ù ü ǖ ǘ ǚ ǜ"),
+        'v' to s("ü ǖ ǘ ǚ ǜ"),
+        'c' to s("ç ć č"),
+        'n' to s("ñ ń ň"),
+        's' to s("ß ś š"),
+        'y' to s("ý ÿ"),
+        'z' to s("ž ź ż"),
+    )
+}

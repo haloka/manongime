@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">当码农想要个输入法</string>
+    <string name="subtype_pinyin_zh">拼音（码农协同）</string>
+</resources>

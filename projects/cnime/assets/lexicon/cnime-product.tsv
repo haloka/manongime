@@ -1,0 +1,7 @@
+term	pinyin	weight
+# CNIME-owned product terminology overlay.
+# License: GPL-3.0-only (same repository); source_class=project-authored.
+# Strictly restricted to genuine IME product terminology; never add benchmark/smoke sentences.
+候选词	hou xuan ci	3500
+本地模型	ben di mo xing	50000
+下一词	xia yi ci	20000

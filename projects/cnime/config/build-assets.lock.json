@@ -1,0 +1,74 @@
+{
+  "schema": "manongime-build-assets-lock-v1",
+  "bundle_id": "data-2026.12.03",
+  "license": "GPL-3.0-only",
+  "created_utc": "2026-12-03T03:13:41.9669976Z",
+  "archive_name": "manongime-data-data-2026.12.03.7z",
+  "archive_bytes": 38097571,
+  "archive_sha256": "D52BF73EE020F7A9DFAA2D8BC0A8454AA5AA15A2FFD582E6CAFAD9F127CB12FE",
+  "urls": [
+    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.03/manongime-data-data-2026.12.03.7z"
+  ],
+  "files": [
+    {
+      "path": "abbreviation.lexicon",
+      "bytes": 4756129,
+      "sha256": "2E07504F9FA641128A1E6E6F7D63DBCB01A9F93F47942B8E8E346DB4A9572A87"
+    },
+    {
+      "path": "lexicon-source-manifest.json",
+      "bytes": 470,
+      "sha256": "F9F118CAED252CB4D9C28E4B440C723958E2EE7FBF9D4F75ABA7E91D8D2D1731"
+    },
+    {
+      "path": "licenses/opencc/LICENSE.txt",
+      "bytes": 9723,
+      "sha256": "62C7A1E35F56406896D7AA7CA52D0CC0D272AC022B5D2796E7D6905DB8A3636A"
+    },
+    {
+      "path": "licenses/opencc/NOTICE.txt",
+      "bytes": 596,
+      "sha256": "70BED42B7336204BE3CB40134F7DE6A34232C3D3B0334197C3B90C63FD20214C"
+    },
+    {
+      "path": "model-runtime/cnime-ascii-adjacency.tsv",
+      "bytes": 365259,
+      "sha256": "D3B2BA4608200245705E3144CB762360E2384E3DBE716A4A8B136C90741F4282"
+    },
+    {
+      "path": "model-runtime/cnime-english-token-associations.tsv",
+      "bytes": 165966,
+      "sha256": "D28443D474290B70A5FA6267F82E70FA6C1EB2DBEB84E7E0E662814FB4234740"
+    },
+    {
+      "path": "model-runtime/cnime-english-tokens.tsv",
+      "bytes": 680824,
+      "sha256": "436F8F0E0A5179EFACACF7F8D6B5BC08A98211DCF306CA1BFC56A1A6D10DC052"
+    },
+    {
+      "path": "model-runtime/cnime-world-names.bin",
+      "bytes": 2657390,
+      "sha256": "DAB94397D263A8F51BB5DCBE60F5B19D55691B5486312D4778E50300475AC06C"
+    },
+    {
+      "path": "model-runtime/lattice-lm.bin",
+      "bytes": 25822181,
+      "sha256": "76245D4CC9F2F9B970EBB7991938F9042C0BD0A0A7C4E6C25702A7FB6DE487C2"
+    },
+    {
+      "path": "model-runtime/primary-neural-vocab.json",
+      "bytes": 57354,
+      "sha256": "A6037CA68311311D74F4B1BF82EDB3F707AA16A9BE467E74224B8AF168F0524A"
+    },
+    {
+      "path": "model-runtime/primary-neural.onnx",
+      "bytes": 7579585,
+      "sha256": "ACCE9321DEBED25E17A388215CC599E7FCE6CDA36DCFA3AA7C7A98AE0E077065"
+    },
+    {
+      "path": "system.lexicon",
+      "bytes": 28909876,
+      "sha256": "17452933E83683EF2E7B925AB6297A928B442957095B7F17AA03C5D943335E9C"
+    }
+  ]
+}

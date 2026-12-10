@@ -1,0 +1,326 @@
+package link.socie.ime.ui
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import link.socie.ime.R
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.max
+
+/**
+ * Expanded candidates: a scrolling 4-column grid plus collapse / 重输 / delete on the right.
+ * With 注音 on, each candidate carries its tone-marked pinyin underneath; a long press opens a
+ * menu to type the candidate, its pinyin or its zhuyin instead.
+ */
+@SuppressLint("ViewConstructor")
+class CandidatePanel(context: Context, private val listener: Listener) : LinearLayout(context) {
+
+    interface Listener {
+        fun onCandidatePicked(index: Int)
+        fun onCollapseCandidates()
+        fun onResetComposition()
+        fun onPanelBackspace()
+        /** What a long press on candidate [index] offers, or null for nothing. */
+        fun candidateMenu(index: Int): PopupOverlay.Menu?
+        fun onCandidateMenuPicked(index: Int, item: Int)
+        fun hapticsEnabled(): Boolean
+    }
+
+    private val density = resources.displayMetrics.density
+    private fun dp(v: Float) = v * density
+    private fun dpi(v: Float) = (v * density + 0.5f).toInt()
+
+    /** Where the long-press menu is drawn (named so the grid's own View.getOverlay() cannot shadow it). */
+    var popups: PopupOverlay? = null
+
+    private var theme: KeyboardTheme = Skins.of(Skins.COSMIC, false)
+    private val scroll = ScrollView(context)
+    private val grid = Grid(context)
+    private val side = LinearLayout(context)
+    private val collapse = ImageView(context)
+    private val reset = TextView(context)
+    private val backspace = ImageView(context)
+
+    init {
+        orientation = HORIZONTAL
+        scroll.isVerticalScrollBarEnabled = false
+        scroll.overScrollMode = OVER_SCROLL_NEVER
+        scroll.addView(grid, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(scroll, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+
+        side.orientation = VERTICAL
+        side.setPadding(dpi(6f), dpi(8f), dpi(4f), dpi(8f))
+        collapse.scaleType = ImageView.ScaleType.CENTER
+        collapse.contentDescription = "收起候选"
+        collapse.setOnClickListener { listener.onCollapseCandidates() }
+        reset.text = "重输"
+        reset.gravity = Gravity.CENTER
+        reset.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+        reset.setOnClickListener { listener.onResetComposition() }
+        backspace.scaleType = ImageView.ScaleType.CENTER
+        backspace.contentDescription = "删除"
+        backspace.setOnClickListener { listener.onPanelBackspace() }
+        side.addView(collapse, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        side.addView(reset, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpi(8f) })
+        side.addView(backspace, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dpi(8f) })
+        addView(side, LayoutParams(dpi(64f), LayoutParams.MATCH_PARENT))
+    }
+
+    fun applyTheme(t: KeyboardTheme) {
+        theme = t
+        setBackgroundColor(t.board)
+        collapse.background = keyBackground(t)
+        reset.background = keyBackground(t)
+        backspace.background = keyBackground(t)
+        collapse.setImageDrawable(context.getDrawable(R.drawable.ic_chevron_up)!!.mutate().apply { setTint(t.text) })
+        backspace.setImageDrawable(context.getDrawable(R.drawable.ic_backspace)!!.mutate().apply { setTint(t.text) })
+        reset.setTextColor(t.text)
+        grid.invalidate()
+    }
+
+    /** [ruby]: tone-marked pinyin per candidate (null where there is none), or null with 注音 off. */
+    fun setCandidates(items: List<TopBar.Candidate>, ruby: List<String?>?) {
+        val sameItems = items == grid.items
+        if (!sameItems) {
+            grid.cancelTouch()
+            popups?.hideAll()
+        }
+        grid.ruby = ruby
+        grid.items = items
+        if (!sameItems) scroll.scrollTo(0, 0)
+    }
+
+    fun cancelTouch() = grid.cancelTouch()
+
+    /** Landscape: shorter rows, and as many columns as the width holds (4 to 10) instead of 4. */
+    var compact: Boolean = false
+        set(value) {
+            if (value == field) return
+            field = value
+            val pad = dpi(if (value) 6f else 8f)
+            side.setPadding(dpi(6f), pad, dpi(4f), pad)
+            grid.requestLayout()
+            grid.invalidate()
+        }
+
+    private fun keyBackground(t: KeyboardTheme) = GradientDrawable().apply {
+        setColor(t.fn)
+        cornerRadius = dp(t.radiusDp)
+        t.keyBorder?.let { setStroke(dpi(1f), it) }
+    }
+
+    private inner class Grid(context: Context) : View(context) {
+        private var cols = 4
+        private val rowH get() = dp(if (compact) 44f else 52f)
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+        private val rubyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+        private val cells = ArrayList<kotlin.Pair<Int, RectF>>()
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private var downX = 0f
+        private var downY = 0f
+        private var downIndex = -1
+        private var pressedIndex = -1
+        private var menuIndex = -1
+        private val longPress = Runnable { openMenu() }
+
+        var ruby: List<String?>? = null
+
+        var items: List<TopBar.Candidate> = emptyList()
+            set(value) {
+                field = value
+                requestLayout()
+                invalidate()
+            }
+
+        private fun rubyOf(i: Int): String? = ruby?.getOrNull(i)
+
+        private fun faceOf(c: TopBar.Candidate): Typeface = if (c.emoji) EmojiFont.typeface else Typeface.DEFAULT
+
+        private fun pack(width: Float): Float {
+            cells.clear()
+            if (width <= 0f) return 0f
+            cols = if (compact) (width / dp(92f)).toInt().coerceIn(4, 10) else 4
+            val cellW = width / cols
+            textPaint.textSize = dp(19f)
+            rubyPaint.textSize = dp(11f)
+            var col = 0
+            var row = 0
+            for ((i, c) in items.withIndex()) {
+                textPaint.typeface = faceOf(c)
+                val textW = textPaint.measureText(c.text)
+                val rubyW = rubyOf(i)?.let { rubyPaint.measureText(it) } ?: 0f
+                val need = max(textW, rubyW) + dp(28f)
+                val span = ceil(need / cellW).toInt().coerceIn(1, cols)
+                if (col + span > cols) {
+                    col = 0
+                    row++
+                }
+                cells += i to RectF(col * cellW, row * rowH, (col + span) * cellW, (row + 1) * rowH)
+                col += span
+            }
+            return if (items.isEmpty()) 0f else (row + 1) * rowH
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val w = MeasureSpec.getSize(widthMeasureSpec)
+            val h = pack(w.toFloat())
+            setMeasuredDimension(w, h.toInt())
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            pack(w.toFloat())
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            canvas.drawColor(theme.board)
+            textPaint.textSize = dp(19f)
+            rubyPaint.textSize = dp(11f)
+            rubyPaint.color = theme.preedit
+            val fm = textPaint.fontMetrics
+            val rfm = rubyPaint.fontMetrics
+            val pillR = dp(theme.pillRadiusDp)
+            for ((i, r) in cells) {
+                if (i == pressedIndex || i == menuIndex) {
+                    paint.color = theme.pressed
+                    canvas.drawRect(r, paint)
+                }
+                paint.color = theme.sep
+                canvas.drawRect(r.right - dp(1f), r.top, r.right, r.bottom, paint)
+                canvas.drawRect(r.left, r.bottom - dp(1f), r.right, r.bottom, paint)
+                val c = items[i]
+                textPaint.typeface = faceOf(c)
+                val text = if (c.fromPc) c.text + " PC" else c.text
+                val rubyText = rubyOf(i)
+                // With pinyin underneath, the word moves up to make room.
+                val textCy = if (rubyText != null) r.centerY() - dp(7f) else r.centerY()
+                val baseline = textCy - (fm.ascent + fm.descent) / 2f
+                if (i == 0) {
+                    val tw = textPaint.measureText(text)
+                    paint.color = theme.pillBg
+                    val half = if (rubyText != null) dp(14f) else dp(15f)
+                    canvas.drawRoundRect(
+                        RectF(r.centerX() - tw / 2f - dp(10f), textCy - half, r.centerX() + tw / 2f + dp(10f), textCy + half),
+                        pillR,
+                        pillR,
+                        paint,
+                    )
+                    textPaint.color = theme.pillText
+                } else {
+                    textPaint.color = theme.text
+                }
+                canvas.drawText(text, r.centerX(), baseline, textPaint)
+                if (rubyText != null) {
+                    canvas.drawText(rubyText, r.centerX(), r.centerY() + dp(15f) - (rfm.ascent + rfm.descent) / 2f, rubyPaint)
+                }
+            }
+        }
+
+        private fun indexAt(x: Float, y: Float): Int = cells.firstOrNull { it.second.contains(x, y) }?.first ?: -1
+
+        private fun openMenu() {
+            val i = downIndex
+            if (i < 0) return
+            val ov = popups ?: return
+            val menu = listener.candidateMenu(i) ?: return
+            val r = cells.firstOrNull { it.first == i }?.second ?: return
+            // Keep the scroll view from taking the finger while it slides over the menu.
+            parent?.requestDisallowInterceptTouchEvent(true)
+            menuIndex = i
+            pressedIndex = -1
+            val (ox, oy) = ov.offsetOf(this)
+            ov.showMenu(RectF(r).apply { offset(ox, oy) }, menu)
+            if (listener.hapticsEnabled()) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            invalidate()
+        }
+
+        fun cancelTouch() {
+            mainHandler.removeCallbacks(longPress)
+            if (menuIndex >= 0) popups?.hideAll()
+            downIndex = -1
+            pressedIndex = -1
+            menuIndex = -1
+            invalidate()
+        }
+
+        override fun onDetachedFromWindow() {
+            cancelTouch()
+            super.onDetachedFromWindow()
+        }
+
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = ev.x
+                    downY = ev.y
+                    downIndex = indexAt(ev.x, ev.y)
+                    pressedIndex = downIndex
+                    menuIndex = -1
+                    mainHandler.removeCallbacks(longPress)
+                    if (downIndex >= 0) mainHandler.postDelayed(longPress, 380L)
+                    invalidate()
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val ov = popups
+                    if (menuIndex >= 0 && ov != null) {
+                        val (ox, oy) = ov.offsetOf(this)
+                        ov.selectMenuAt(ev.x + ox, ev.y + oy)
+                    } else if (abs(ev.x - downX) >= slop || abs(ev.y - downY) >= slop) {
+                        mainHandler.removeCallbacks(longPress)
+                        if (pressedIndex >= 0) {
+                            pressedIndex = -1
+                            invalidate()
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    mainHandler.removeCallbacks(longPress)
+                    val ov = popups
+                    val menuFor = menuIndex
+                    pressedIndex = -1
+                    menuIndex = -1
+                    invalidate()
+                    if (menuFor >= 0 && ov != null) {
+                        val picked = ov.selectedMenuItem()
+                        if (picked >= 0) {
+                            ov.hideAll()
+                            listener.onCandidateMenuPicked(menuFor, picked)
+                        } else {
+                            // Let go without sliding onto an item: the menu stays up for a tap.
+                            ov.pinMenu { listener.onCandidateMenuPicked(menuFor, it) }
+                        }
+                    } else if (abs(ev.x - downX) < slop && abs(ev.y - downY) < slop) {
+                        indexAt(ev.x, ev.y).takeIf { it >= 0 }?.let { listener.onCandidatePicked(it) }
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPress)
+                    if (menuIndex >= 0) popups?.hideAll()
+                    pressedIndex = -1
+                    menuIndex = -1
+                    invalidate()
+                }
+            }
+            return true
+        }
+    }
+}

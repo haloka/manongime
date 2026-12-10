@@ -1,0 +1,17 @@
+{
+  "schema": "cnime-world-names-v1",
+  "license": "CC0-1.0",
+  "sources": [
+    "wikidata-labels (CC0-1.0)",
+    "wikimedia-zh-pageviews (CC0-1.0)",
+    "system.lexicon (first-party phonetic readings)"
+  ],
+  "min_views": 300,
+  "max_per_key": 2,
+  "max_entries": 50000,
+  "key_count": 37708,
+  "entry_count": 38270,
+  "bytes": 2657390,
+  "crc32": "80809ebe",
+  "sha256": "dab94397d263a8f51bb5dcbe60f5b19d55691b5486312d4778e50300475ac06c"
+}

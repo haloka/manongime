@@ -1,0 +1,521 @@
+#![forbid(unsafe_code)]
+
+use std::fmt::{self, Display, Formatter};
+use std::sync::Arc;
+
+use aws_lc_rs::digest::{SHA384, digest};
+use aws_lc_rs::rand as aws_rand;
+use aws_lc_rs::signature::{
+    KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+pub const MLDSA87_SEED_BYTES: usize = 32;
+pub const MLDSA87_PUBKEY_BYTES: usize = 2592;
+pub const MLDSA87_SIG_BYTES: usize = 4627;
+pub const SHA384_BYTES: usize = 48;
+pub const DEVICE_TOKEN_BYTES: usize = 32;
+pub const MDNS_SECRET_BYTES: usize = 32;
+pub const POP_DOMAIN_PREFIX: &[u8] = b"cnime-link-pop-v1";
+pub const DEFAULT_HUB_BASE_URL: &str = "https://imehub.socie.link";
+
+/// OID 2.16.840.1.101.3.4.3.19 (id-ml-dsa-87) DER-encoded TLV.
+const MLDSA87_OID_TLV: &[u8] = &[
+    0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CryptoError {
+    KeyGeneration,
+    InvalidSeedLength(usize),
+    InvalidPublicKeyLength(usize),
+    InvalidSignatureLength(usize),
+    SigningFailed,
+    VerificationFailed,
+    CertificateEncoding(String),
+    UnsupportedCertificateKey,
+    Manifest(String),
+}
+
+impl Display for CryptoError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::KeyGeneration => write!(f, "ML-DSA-87 key generation failed"),
+            Self::InvalidSeedLength(n) => write!(f, "invalid ML-DSA-87 seed length: {n}"),
+            Self::InvalidPublicKeyLength(n) => write!(f, "invalid ML-DSA-87 pubkey length: {n}"),
+            Self::InvalidSignatureLength(n) => write!(f, "invalid ML-DSA-87 signature length: {n}"),
+            Self::SigningFailed => write!(f, "ML-DSA-87 signing failed"),
+            Self::VerificationFailed => write!(f, "ML-DSA-87 verification failed"),
+            Self::CertificateEncoding(msg) => write!(f, "certificate error: {msg}"),
+            Self::UnsupportedCertificateKey => {
+                write!(f, "certificate does not carry a valid ML-DSA-87 public key")
+            }
+            Self::Manifest(msg) => write!(f, "manifest verification error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CryptoError {}
+
+pub struct MlDsa87Identity {
+    seed: [u8; MLDSA87_SEED_BYTES],
+    key_pair: PqdsaKeyPair,
+}
+
+impl Drop for MlDsa87Identity {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl MlDsa87Identity {
+    pub fn generate() -> Result<Self, CryptoError> {
+        let mut seed = [0_u8; MLDSA87_SEED_BYTES];
+        aws_rand::fill(&mut seed).map_err(|_| CryptoError::KeyGeneration)?;
+        let res = Self::from_seed(seed);
+        seed.zeroize();
+        res
+    }
+
+    pub fn from_seed(seed: [u8; MLDSA87_SEED_BYTES]) -> Result<Self, CryptoError> {
+        let key_pair = PqdsaKeyPair::from_seed(&ML_DSA_87_SIGNING, &seed)
+            .map_err(|_| CryptoError::KeyGeneration)?;
+        Ok(Self { seed, key_pair })
+    }
+
+    pub fn from_seed_slice(seed: &[u8]) -> Result<Self, CryptoError> {
+        let mut arr: [u8; MLDSA87_SEED_BYTES] = seed
+            .try_into()
+            .map_err(|_| CryptoError::InvalidSeedLength(seed.len()))?;
+        let res = Self::from_seed(arr);
+        arr.zeroize();
+        res
+    }
+
+    #[must_use]
+    pub fn seed(&self) -> &[u8; MLDSA87_SEED_BYTES] {
+        &self.seed
+    }
+
+    #[must_use]
+    pub fn public_key_bytes(&self) -> &[u8] {
+        self.key_pair.public_key().as_ref()
+    }
+
+    #[must_use]
+    pub fn public_key_array(&self) -> [u8; MLDSA87_PUBKEY_BYTES] {
+        self.public_key_bytes()
+            .try_into()
+            .expect("aws-lc-rs ML-DSA-87 public key must be 2592 bytes")
+    }
+
+    #[must_use]
+    pub fn fingerprint_sha384(&self) -> [u8; SHA384_BYTES] {
+        sha384_bytes(self.public_key_bytes())
+    }
+
+    pub fn sign(&self, message: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        let mut sig = vec![0_u8; MLDSA87_SIG_BYTES];
+        let written = self
+            .key_pair
+            .sign(message, &mut sig)
+            .map_err(|_| CryptoError::SigningFailed)?;
+        sig.truncate(written);
+        if sig.len() != MLDSA87_SIG_BYTES {
+            return Err(CryptoError::InvalidSignatureLength(sig.len()));
+        }
+        Ok(sig)
+    }
+
+    pub fn sign_link_pop(
+        &self,
+        link_id: &[u8; 16],
+        challenge: &[u8; SHA384_BYTES],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let msg = build_pop_message(link_id, challenge);
+        self.sign(&msg)
+    }
+
+    pub fn generate_self_signed_cert(
+        &self,
+        subject_alt_name: &str,
+    ) -> Result<(CertificateDer<'static>, Arc<PrivateKeyDer<'static>>), CryptoError> {
+        let pkcs8 = self
+            .key_pair
+            .to_pkcs8v1()
+            .map_err(|_| CryptoError::CertificateEncoding("to_pkcs8v1 failed".to_owned()))?;
+        let pkcs8_der = PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec());
+
+        let mut params = rcgen::CertificateParams::new(vec![subject_alt_name.to_owned()])
+            .map_err(|e| CryptoError::CertificateEncoding(e.to_string()))?;
+        params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2036, 1, 1);
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, subject_alt_name);
+        let cert = params
+            .self_signed(&MlDsa87RcgenSigner(self))
+            .map_err(|e| CryptoError::CertificateEncoding(e.to_string()))?;
+        Ok((
+            cert.der().clone(),
+            Arc::new(PrivateKeyDer::Pkcs8(pkcs8_der)),
+        ))
+    }
+}
+
+struct MlDsa87RcgenSigner<'a>(&'a MlDsa87Identity);
+
+impl rcgen::PublicKeyData for MlDsa87RcgenSigner<'_> {
+    fn der_bytes(&self) -> &[u8] {
+        self.0.public_key_bytes()
+    }
+
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ML_DSA_87
+    }
+}
+
+impl rcgen::SigningKey for MlDsa87RcgenSigner<'_> {
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
+        self.0.sign(msg).map_err(|_| rcgen::Error::RemoteKeyError)
+    }
+}
+
+#[must_use]
+pub fn sha384_bytes(data: &[u8]) -> [u8; SHA384_BYTES] {
+    let out = digest(&SHA384, data);
+    out.as_ref()
+        .try_into()
+        .expect("SHA-384 digest must be 48 bytes")
+}
+
+pub fn generate_device_id() -> Result<[u8; 16], CryptoError> {
+    let mut id = [0_u8; 16];
+    aws_rand::fill(&mut id).map_err(|_| CryptoError::KeyGeneration)?;
+    // Stamp UUIDv4 version (4) and RFC 4122 variant (10xx).
+    id[6] = (id[6] & 0x0F) | 0x40;
+    id[8] = (id[8] & 0x3F) | 0x80;
+    Ok(id)
+}
+
+pub fn generate_mdns_secret() -> Result<[u8; MDNS_SECRET_BYTES], CryptoError> {
+    let mut secret = [0_u8; MDNS_SECRET_BYTES];
+    aws_rand::fill(&mut secret).map_err(|_| CryptoError::KeyGeneration)?;
+    Ok(secret)
+}
+
+#[must_use]
+pub fn build_pop_message(link_id: &[u8; 16], challenge: &[u8; SHA384_BYTES]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(POP_DOMAIN_PREFIX.len() + 16 + SHA384_BYTES);
+    msg.extend_from_slice(POP_DOMAIN_PREFIX);
+    msg.extend_from_slice(link_id);
+    msg.extend_from_slice(challenge);
+    msg
+}
+
+pub fn verify_mldsa87(pubkey: &[u8], message: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
+    if pubkey.len() != MLDSA87_PUBKEY_BYTES {
+        return Err(CryptoError::InvalidPublicKeyLength(pubkey.len()));
+    }
+    if signature.len() != MLDSA87_SIG_BYTES {
+        return Err(CryptoError::InvalidSignatureLength(signature.len()));
+    }
+    let pk = UnparsedPublicKey::new(&ML_DSA_87, pubkey);
+    pk.verify(message, signature)
+        .map_err(|_| CryptoError::VerificationFailed)
+}
+
+pub fn verify_link_pop(
+    pubkey: &[u8],
+    link_id: &[u8; 16],
+    challenge: &[u8; SHA384_BYTES],
+    signature: &[u8],
+) -> Result<(), CryptoError> {
+    let msg = build_pop_message(link_id, challenge);
+    verify_mldsa87(pubkey, &msg, signature)
+}
+
+/// Extracts a raw 2592-byte ML-DSA-87 public key from an X.509 DER certificate's SubjectPublicKeyInfo.
+pub fn extract_mldsa87_pubkey_from_cert(
+    cert_der: &[u8],
+) -> Result<[u8; MLDSA87_PUBKEY_BYTES], CryptoError> {
+    let (cert_body, _) = der_read_tlv(cert_der, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("outer cert".to_owned()))?;
+    let (tbs_tlv, _) = der_read_tlv_with_outer(cert_body, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("tbs outer".to_owned()))?;
+    let (mut tbs, _) = der_read_tlv(tbs_tlv, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("tbs body".to_owned()))?;
+
+    // Optional explicit [0] version
+    if tbs.first().copied() == Some(0xA0) {
+        let (_, rest) = der_read_tlv_with_outer(tbs, 0xA0)
+            .map_err(|_| CryptoError::CertificateEncoding("version".to_owned()))?;
+        tbs = rest;
+    }
+    // serialNumber (INTEGER)
+    let (_, rest) = der_read_tlv_with_outer(tbs, 0x02)
+        .map_err(|_| CryptoError::CertificateEncoding("serial".to_owned()))?;
+    // signature AlgorithmIdentifier (SEQUENCE)
+    let (_, rest) = der_read_tlv_with_outer(rest, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("sig_alg".to_owned()))?;
+    // issuer (SEQUENCE)
+    let (_, rest) = der_read_tlv_with_outer(rest, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("issuer".to_owned()))?;
+    // validity (SEQUENCE)
+    let (_, rest) = der_read_tlv_with_outer(rest, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("validity".to_owned()))?;
+    // subject (SEQUENCE)
+    let (_, rest) = der_read_tlv_with_outer(rest, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("subject".to_owned()))?;
+    // subjectPublicKeyInfo (SEQUENCE)
+    let (spki_tlv, _) = der_read_tlv_with_outer(rest, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("spki".to_owned()))?;
+    let (spki_body, _) = der_read_tlv(spki_tlv, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("spki body".to_owned()))?;
+
+    let (alg_tlv, after_alg) = der_read_tlv_with_outer(spki_body, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("spki alg".to_owned()))?;
+    let (alg_seq_body, _) = der_read_tlv(alg_tlv, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("spki alg body".to_owned()))?;
+    if !alg_seq_body.starts_with(MLDSA87_OID_TLV) {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+
+    let (bit_str_body, _) = der_read_tlv(after_alg, 0x03)
+        .map_err(|_| CryptoError::CertificateEncoding("spki bitstring".to_owned()))?;
+    if bit_str_body.len() != 1 + MLDSA87_PUBKEY_BYTES || bit_str_body[0] != 0x00 {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+    let pk: [u8; MLDSA87_PUBKEY_BYTES] = bit_str_body[1..]
+        .try_into()
+        .map_err(|_| CryptoError::UnsupportedCertificateKey)?;
+    Ok(pk)
+}
+
+fn der_read_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), CryptoError> {
+    if input.is_empty() || input[0] != expected_tag {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+    let (len, hdr_len) = der_read_len(&input[1..])?;
+    let start = 1 + hdr_len;
+    let end = start
+        .checked_add(len)
+        .ok_or(CryptoError::UnsupportedCertificateKey)?;
+    if end > input.len() {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+    Ok((&input[start..end], &input[end..]))
+}
+
+fn der_read_tlv_with_outer(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8]), CryptoError> {
+    if input.is_empty() || input[0] != expected_tag {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+    let (len, hdr_len) = der_read_len(&input[1..])?;
+    let end = 1usize
+        .checked_add(hdr_len)
+        .and_then(|v| v.checked_add(len))
+        .ok_or(CryptoError::UnsupportedCertificateKey)?;
+    if end > input.len() {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+    Ok((&input[..end], &input[end..]))
+}
+
+fn der_read_len(input: &[u8]) -> Result<(usize, usize), CryptoError> {
+    let first = *input.first().ok_or(CryptoError::UnsupportedCertificateKey)?;
+    if first & 0x80 == 0 {
+        return Ok((usize::from(first), 1));
+    }
+    let num_bytes = usize::from(first & 0x7F);
+    if num_bytes == 0 || num_bytes > std::mem::size_of::<usize>() || input.len() < 1 + num_bytes {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+    let mut len = 0usize;
+    for &b in &input[1..1 + num_bytes] {
+        len = (len << 8) | usize::from(b);
+    }
+    Ok((len, 1 + num_bytes))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PlatformKind {
+    Windows,
+    MacOS,
+    Android,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedPeer {
+    pub device_id: [u8; 16],
+    pub device_name: String,
+    pub platform: PlatformKind,
+    pub can_serve_compute: bool,
+    pub pubkey_sha384: Vec<u8>,
+    pub mldsa87_pubkey: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdns_secret: Option<[u8; MDNS_SECRET_BYTES]>,
+}
+
+impl fmt::Debug for TrustedPeer {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrustedPeer")
+            .field("device_id", &encode_hex(&self.device_id))
+            .field("device_name", &self.device_name)
+            .field("platform", &self.platform)
+            .field("can_serve_compute", &self.can_serve_compute)
+            .field("pubkey_sha384_len", &self.pubkey_sha384.len())
+            .field("mldsa87_pubkey_len", &self.mldsa87_pubkey.len())
+            .field(
+                "mdns_secret",
+                &self.mdns_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for TrustedPeer {
+    fn drop(&mut self) {
+        if let Some(sec) = &mut self.mdns_secret {
+            sec.zeroize();
+        }
+    }
+}
+
+impl TrustedPeer {
+    pub fn validate(&self) -> Result<(), CryptoError> {
+        if self.pubkey_sha384.len() != SHA384_BYTES {
+            return Err(CryptoError::UnsupportedCertificateKey);
+        }
+        if self.mldsa87_pubkey.len() != MLDSA87_PUBKEY_BYTES {
+            return Err(CryptoError::InvalidPublicKeyLength(
+                self.mldsa87_pubkey.len(),
+            ));
+        }
+        if sha384_bytes(&self.mldsa87_pubkey).as_slice() != self.pubkey_sha384.as_slice() {
+            return Err(CryptoError::VerificationFailed);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCredentialsBlob {
+    pub version: u16,
+    pub device_id: [u8; 16],
+    pub mldsa87_seed: [u8; MLDSA87_SEED_BYTES],
+    pub device_token: Option<[u8; DEVICE_TOKEN_BYTES]>,
+    pub hub_base_url: String,
+    pub trusted_peers: Vec<TrustedPeer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdns_secret: Option<[u8; MDNS_SECRET_BYTES]>,
+}
+
+impl fmt::Debug for DeviceCredentialsBlob {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCredentialsBlob")
+            .field("version", &self.version)
+            .field("device_id", &encode_hex(&self.device_id))
+            .field("mldsa87_seed", &"<redacted>")
+            .field(
+                "device_token",
+                &self.device_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("hub_base_url", &self.hub_base_url)
+            .field("trusted_peers_len", &self.trusted_peers.len())
+            .field(
+                "mdns_secret",
+                &self.mdns_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for DeviceCredentialsBlob {
+    fn drop(&mut self) {
+        self.mldsa87_seed.zeroize();
+        if let Some(tok) = &mut self.device_token {
+            tok.zeroize();
+        }
+        if let Some(sec) = &mut self.mdns_secret {
+            sec.zeroize();
+        }
+    }
+}
+
+impl DeviceCredentialsBlob {
+    pub fn new_unlinked(device_id: [u8; 16], identity: &MlDsa87Identity) -> Self {
+        Self {
+            version: 1,
+            device_id,
+            mldsa87_seed: *identity.seed(),
+            device_token: None,
+            hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
+            trusted_peers: Vec::new(),
+            mdns_secret: generate_mdns_secret().ok(),
+        }
+    }
+
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(raw)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqcManifestPayload {
+    pub product: String,
+    pub version: String,
+    pub artifact_name: String,
+    pub size: u64,
+    pub sha384_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PqcSignedManifest {
+    pub payload: PqcManifestPayload,
+    pub mldsa87_sig: Vec<u8>,
+}
+
+impl PqcSignedManifest {
+    pub fn sign(payload: PqcManifestPayload, identity: &MlDsa87Identity) -> Result<Self, CryptoError> {
+        let canonical = serde_json::to_vec(&payload)
+            .map_err(|e| CryptoError::Manifest(e.to_string()))?;
+        let sig = identity.sign(&canonical)?;
+        Ok(Self {
+            payload,
+            mldsa87_sig: sig,
+        })
+    }
+
+    pub fn verify(&self, release_pubkey: &[u8], artifact_bytes: &[u8]) -> Result<(), CryptoError> {
+        if artifact_bytes.len() as u64 != self.payload.size {
+            return Err(CryptoError::Manifest("artifact byte size mismatch".to_owned()));
+        }
+        let actual_hex = encode_hex(&sha384_bytes(artifact_bytes));
+        if !actual_hex.eq_ignore_ascii_case(&self.payload.sha384_hex) {
+            return Err(CryptoError::Manifest("artifact SHA-384 mismatch".to_owned()));
+        }
+        let canonical = serde_json::to_vec(&self.payload)
+            .map_err(|e| CryptoError::Manifest(e.to_string()))?;
+        verify_mldsa87(release_pubkey, &canonical, &self.mldsa87_sig)
+    }
+}
+
+#[must_use]
+pub fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}

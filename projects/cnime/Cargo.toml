@@ -1,0 +1,68 @@
+[workspace]
+members = [
+    "core/crates/ime-context",
+    "core/crates/ime-core",
+    "core/crates/ime-engine",
+    "core/crates/ime-ffi",
+    "core/crates/ime-lexicon",
+    "core/crates/ime-lua",
+    "core/crates/ime-model-api",
+    "core/crates/ime-model-ort",
+    "core/crates/ime-p2p-quic",
+    "core/crates/ime-pinyin",
+    "core/crates/ime-types",
+    "core/crates/ime-user-data",
+    "platforms/windows/crates/ime-host-windows",
+    "platforms/windows/crates/ime-preferences-windows",
+    "platforms/windows/crates/ime-ipc-protocol",
+    "platforms/windows/crates/ime-ipc-windows",
+    "platforms/windows/crates/ime-tip-windows",
+    "platforms/windows/tools/cnime-ipc-probe",
+    "platforms/windows/tools/cnime-ipc-fault-host",
+    "platforms/windows/tools/cnime-tip-worker-probe",
+    "platforms/windows/tools/cnime-boundary-probe",
+    "platforms/windows/tools/cnime-rank-ipc-probe",
+    "platforms/windows/tools/cnime-tipctl",
+    "platforms/windows/tools/manongime-launcher",
+    "tools/cnime-dataset",
+    "tools/cnime-decode-ipc-probe",
+    "tools/cnime-eval",
+    "tools/cnime-lexicon",
+    "tools/cnime-ngram",
+    "tools/cnime-personalize-sim",
+    "tools/cnime-replay",
+    "tools/cnime-script-convert",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-only"
+rust-version = "1.88"
+
+[workspace.dependencies]
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+base64 = { version = "0.22" }
+memmap2 = { version = "=0.9.10" }
+mlua = { version = "0.12.3", default-features = false, features = ["lua54", "vendored", "send"] }
+libloading = { version = "=0.9.0" }
+mdns-sd = { version = "0.22.1", default-features = false }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "load-dynamic", "ndarray", "std"] }
+ort-sys = { version = "=2.0.0-rc.12", default-features = false, features = ["api-24", "disable-linking", "std"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
+rqrr = { version = "0.11.0", default-features = false }
+rustls = { version = "0.23.47", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+rustls-platform-verifier = { version = "0.7.1", default-features = false }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151" }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
+uniffi = { version = "0.33.0" }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "_aws-lc-rs", "platform-verifier", "json"] }
+windows = { version = "=0.62.2", default-features = false }
+windows-core = { version = "=0.62.2" }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+[profile.release]
+strip = "symbols"

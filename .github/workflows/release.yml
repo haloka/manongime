@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    outputs:
+      release_tag: ${{ steps.mode.outputs.release_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Determine release mode
+        id: mode
+        run: |
+          $isTag = '${{ github.ref_type }}' -eq 'tag'
+          $tag = if ($isTag) { '${{ github.ref_name }}' } else { 'preview-' + (Get-Date -Format 'yyyyMMdd-HHmm') }
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/cnime
+
+      - name: Build dynamic-CRT first-party Rust binaries
+        working-directory: projects/cnime
+        run: |
+          . .\scripts\lib\rust-build-env.ps1
+          $env:RUSTFLAGS = $null
+          $env:CARGO_ENCODED_RUSTFLAGS = Get-CnimeReleaseRustFlags
+          cargo build --release -p ime-host-windows -p cnime-tipctl
+          if ($LASTEXITCODE -ne 0) { throw 'Dynamic-CRT release build failed.' }
+
+      - name: Build static-CRT TIP, launcher, and lexicon inspector
+        working-directory: projects/cnime
+        run: |
+          . .\scripts\lib\rust-build-env.ps1
+          $env:RUSTFLAGS = $null
+          $env:CARGO_ENCODED_RUSTFLAGS = Get-CnimeReleaseRustFlags -ExtraFlags @('-C', 'target-feature=+crt-static')
+          cargo build --release -p ime-tip-windows -p manongime-launcher -p cnime-lexicon --target-dir target/static-crt
+          if ($LASTEXITCODE -ne 0) { throw 'Static-CRT release build failed.' }
+
+      - name: Compile standalone payload-free uninstaller
+        run: |
+          $sources = Join-Path $PWD 'projects\cnime\platforms\windows\installer'
+          $icon = Join-Path $PWD 'projects\cnime\platforms\windows\crates\ime-tip-windows\resources\icons\app.ico'
+          $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $references = @('System.Web.Extensions.dll', 'System.Core.dll', 'Microsoft.CSharp.dll', 'System.Xml.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll') | ForEach-Object { "/reference:$_" }
+          $common = @('/nologo', '/codepage:65001', '/platform:x64', '/optimize+', '/warnaserror+') + $references
+          $outDir = Join-Path $env:RUNNER_TEMP 'first-party-binaries'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          $manifest = Join-Path $env:RUNNER_TEMP 'uninstaller.manifest'
+          @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
+            <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false" /></requestedPrivileges></security></trustInfo>
+            <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" /></application></compatibility>
+            <application xmlns="urn:schemas-microsoft-com:asm.v3">
+              <windowsSettings>
+                <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+              </windowsSettings>
+            </application>
+          </assembly>
+          '@ | Set-Content -LiteralPath $manifest -Encoding utf8
+
+          $uninstallerSources = @('Uninstaller.cs', 'InstallerUi.cs', 'MachineUninstall.cs', 'User.cs', 'Native.cs') | ForEach-Object { Join-Path $sources $_ }
+          & $compiler @common /target:winexe /main:Uninstaller "/out:$(Join-Path $outDir 'MaNongIme-Uninstall.exe')" "/win32manifest:$manifest" "/win32icon:$icon" @uninstallerSources
+          if ($LASTEXITCODE -ne 0) { throw 'Uninstaller compilation failed.' }
+
+          # Stage the 6 first-party PE files (zero third-party DLLs).
+          Copy-Item 'projects\cnime\target\static-crt\release\ime_tip_windows.dll' (Join-Path $outDir 'MaNongImeTip.dll')
+          Copy-Item 'projects\cnime\target\release\ime-host-windows.exe' (Join-Path $outDir 'MaNongImeHost.exe')
+          Copy-Item 'projects\cnime\target\static-crt\release\manongime-launcher.exe' (Join-Path $outDir 'MaNongImeLauncher.exe')
+          Copy-Item 'projects\cnime\target\release\cnime-settings.exe' (Join-Path $outDir 'MaNongIme.exe')
+          Copy-Item 'projects\cnime\target\release\cnime-tipctl.exe' (Join-Path $outDir 'MaNongImeControl.exe')
+
+      - name: Upload first-party binaries
+        id: upload-binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: first-party-binaries
+          path: ${{ runner.temp }}\first-party-binaries\*
+          if-no-files-found: error
+
+      - name: Upload lexicon inspector tool (for Setup.exe --verify)
+        uses: actions/upload-artifact@v7
+        with:
+          name: lexicon-tool
+          path: projects\cnime\target\static-crt\release\cnime-lexicon.exe
+          if-no-files-found: error
+
+  pack-installer:
+    needs: build-binaries
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Download first-party binaries
+        uses: actions/download-artifact@v7
+        with:
+          name: first-party-binaries
+          path: ${{ runner.temp }}\binaries
+
+      - name: Download lexicon inspector tool
+        uses: actions/download-artifact@v7
+        with:
+          name: lexicon-tool
+          path: ${{ runner.temp }}\tools
+
+      - name: Fetch and SHA-256-verify data bundle, ONNX Runtime, and Windows font licenses
+        id: assets
+        run: |
+          $fetched = & .\projects\cnime\scripts\fetch-build-assets.ps1 `
+            -CacheRoot (Join-Path $env:RUNNER_TEMP 'build-assets-cache') `
+            -RuntimeOutputRoot (Join-Path $env:RUNNER_TEMP 'onnx-runtime') `
+            -FontOutputRoot (Join-Path $env:RUNNER_TEMP 'windows-font') | ConvertFrom-Json
+          if (-not $fetched.passed) { throw 'Asset fetch failed.' }
+          "data_dir=$($fetched.data_directory)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "onnx_root=$($fetched.onnx_runtime.runtime_root)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "font_root=$($fetched.windows_font.font_root)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Assemble validated install set and build Setup.exe
+        id: pack
+        run: |
+          $assembleArgs = @{
+            BinariesDirectory = (Join-Path $env:RUNNER_TEMP 'binaries')
+            DataDirectory = '${{ steps.assets.outputs.data_dir }}'
+            OnnxRuntimeRoot = '${{ steps.assets.outputs.onnx_root }}'
+            OutputRoot = (Join-Path $env:RUNNER_TEMP 'install-sets')
+          }
+          $installSet = & .\projects\cnime\scripts\assemble-release-install-set.ps1 @assembleArgs | ConvertFrom-Json
+
+          $buildOut = Join-Path $env:RUNNER_TEMP 'installer-build'
+          & .\projects\cnime\scripts\build-windows-installer.ps1 `
+            -InstallSetPath $installSet.package_directory `
+            -OutputRoot $buildOut `
+            -LexiconToolPath (Join-Path $env:RUNNER_TEMP 'tools\cnime-lexicon.exe') `
+            -PrebuiltUninstallerPath (Join-Path $env:RUNNER_TEMP 'binaries\MaNongIme-Uninstall.exe') `
+            -FontRoot '${{ steps.assets.outputs.font_root }}' `
+            -Verify
+          if ($LASTEXITCODE -ne 0) { throw 'build-windows-installer.ps1 failed.' }
+          $built = Get-Content -LiteralPath (Join-Path $buildOut 'build-result.json') -Raw | ConvertFrom-Json
+
+          $installerFile = Get-Item -LiteralPath $built.installer
+          $outDir = Join-Path $env:RUNNER_TEMP 'release-out'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          $finalPath = Join-Path $outDir $installerFile.Name
+          Copy-Item -LiteralPath $installerFile.FullName -Destination $finalPath
+
+          $hash = (Get-FileHash -LiteralPath $finalPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($installerFile.Name)" | Set-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Encoding ascii
+
+      - name: Upload Windows installer and checksums
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer
+          path: ${{ runner.temp }}\release-out\*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-binaries, pack-installer]
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download release installer and checksums
+        uses: actions/download-artifact@v7
+        with:
+          name: windows-installer
+          path: ${{ runner.temp }}\release-out
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-binaries.outputs.release_tag }}
+          prerelease: ${{ inputs.prerelease == true }}
+          generate_release_notes: true
+          body: |
+            - **官网首页**：https://ime.socie.link
+            - **隐私说明**：[PRIVACY.md](https://github.com/haloka/manongime/blob/main/PRIVACY.md)（默认 100% 本机离线、零遥测，可选开启后量子多端协同）
+            - **安装提示**：下载下方 `Setup.exe` 双击安装即可，单文件已包含所需运行库与离线词库。由于尚未购买商业代码签名证书，首次运行如遇 Windows SmartScreen 拦截，可先对照 `SHA256SUMS.txt` 校验文件哈希，再点击「更多信息 → 仍要运行」。
+            - **关于更新**：单机默认不联网、不会自动检查更新，欢迎收藏本页不定期回来看看～
+          files: |
+            ${{ runner.temp }}\release-out\*.exe
+            ${{ runner.temp }}\release-out\SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

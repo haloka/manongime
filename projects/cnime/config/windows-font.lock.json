@@ -1,0 +1,78 @@
+{
+  "schema": "manongime-windows-font-lock-v2",
+  "default_font_id": "lxgw-wenkai",
+  "fonts": [
+    {
+      "id": "lxgw-wenkai",
+      "display_name": "霞鹜文楷",
+      "component": "LxgwWenKai",
+      "version": "v1.530",
+      "license": "OFL-1.1",
+      "family_name": "LXGW WenKai",
+      "aliases": [
+        "LXGW WenKai",
+        "霞鹜文楷",
+        "霞鶩文楷"
+      ],
+      "registry_value_name": "LXGW WenKai (TrueType)",
+      "format": "ttf",
+      "font_file": {
+        "name": "LXGWWenKai-Regular.ttf",
+        "urls": [
+          "https://github.com/lxgw/LxgwWenKai/releases/download/v1.530/LXGWWenKai-Regular.ttf",
+          "https://gh-proxy.com/https://github.com/lxgw/LxgwWenKai/releases/download/v1.530/LXGWWenKai-Regular.ttf"
+        ],
+        "bytes": 25928940,
+        "sha256": "2D73EEA94AD808999D90C0000C239A84A33B09D4BC6AB6C5B8BBF1EDA8A7FC8B"
+      },
+      "license_file": {
+        "name": "lxgw-wenkai-OFL.txt",
+        "payload_path": "fonts/lxgw-wenkai-OFL.txt",
+        "relative_install_path": "licenses\\lxgw-wenkai\\OFL.txt",
+        "urls": [
+          "https://raw.githubusercontent.com/lxgw/LxgwWenKai/v1.530/OFL.txt",
+          "https://cdn.jsdelivr.net/gh/lxgw/LxgwWenKai@v1.530/OFL.txt"
+        ],
+        "bytes": 5171,
+        "sha256": "1A25E35DA1031C6C3436FDE545BB9CB5ACA954E9873AFE510C834B8B79BD21A0"
+      }
+    },
+    {
+      "id": "source-han-sans",
+      "display_name": "思源黑体",
+      "component": "SourceHanSansSC",
+      "version": "2.005R",
+      "license": "OFL-1.1",
+      "family_name": "Source Han Sans SC",
+      "aliases": [
+        "Source Han Sans SC",
+        "思源黑体",
+        "Source Han Sans CN",
+        "思源黑体 CN"
+      ],
+      "registry_value_name": "Source Han Sans SC (OpenType)",
+      "format": "otf",
+      "font_file": {
+        "name": "SourceHanSansSC-Regular.otf",
+        "urls": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/2.005R/OTF/SimplifiedChinese/SourceHanSansSC-Regular.otf",
+          "https://cdn.jsdelivr.net/gh/adobe-fonts/source-han-sans@2.005R/OTF/SimplifiedChinese/SourceHanSansSC-Regular.otf",
+          "https://fastly.jsdelivr.net/gh/adobe-fonts/source-han-sans@2.005R/OTF/SimplifiedChinese/SourceHanSansSC-Regular.otf"
+        ],
+        "bytes": 16529832,
+        "sha256": "F1D8611151880C6C336AABEAC4640EF434FA13CBFBF1FFE82D0A71B2A5637256"
+      },
+      "license_file": {
+        "name": "source-han-sans-OFL.txt",
+        "payload_path": "fonts/source-han-sans-OFL.txt",
+        "relative_install_path": "licenses\\source-han-sans\\OFL.txt",
+        "urls": [
+          "https://raw.githubusercontent.com/adobe-fonts/source-han-sans/2.005R/LICENSE.txt",
+          "https://cdn.jsdelivr.net/gh/adobe-fonts/source-han-sans@2.005R/LICENSE.txt"
+        ],
+        "bytes": 4463,
+        "sha256": "FCAC737E761EC63DBFBDCE11030A1780161920D80315EDBA9C8BEFF1C2BAC5A2"
+      }
+    }
+  ]
+}

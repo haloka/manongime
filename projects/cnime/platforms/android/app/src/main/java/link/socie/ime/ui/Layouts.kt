@@ -1,0 +1,669 @@
+package link.socie.ime.ui
+
+enum class KeyKind {
+    CHAR, FN, ACCENT, SPACE,
+    /** No key face, as for emoji; pressed it gets one. */
+    BARE,
+    /** A section title inside a scrolling grid: drawn, never pressed. */
+    HEADER,
+    /** Several choices side by side in one key (表情｜颜文字｜符号); see [KeySpec.segments]. */
+    SEGMENTED,
+    /** A left-aligned list entry (Unicode blocks); LIST_ON is the selected one. */
+    LIST,
+    LIST_ON,
+}
+
+enum class KeyIcon { BACKSPACE, SHIFT, SHIFT_ON, SHIFT_LOCK, SPACE, ENTER, LEFT, RIGHT, UP, DOWN }
+
+enum class EditOp { LEFT, RIGHT, UP, DOWN, HOME, END, SELECT, SELECT_ALL, COPY, CUT, PASTE }
+
+enum class ShiftState { OFF, ON, LOCKED }
+
+/** The three kinds of thing the symbol panel offers, switched along its bottom row. */
+enum class SymbolFamily(val label: String) { EMOJI("表情"), KAOMOJI("颜文字"), SYMBOL("符号") }
+
+sealed interface KeyAction {
+    /** A letter for composing or, in English, for direct input. Always lower case here. */
+    data class Letter(val ch: Char) : KeyAction
+    data class T9Digit(val digit: Char) : KeyAction
+    data object T9One : KeyAction
+    data class T9LockSyllable(val syllable: String, val consumedDigits: Int) : KeyAction
+    data object ClearComposition : KeyAction
+    data class Text(val text: String) : KeyAction
+    /** An opening and closing pair, inserted with the cursor left between them. */
+    data class Pair(val open: String, val close: String) : KeyAction
+    data class Edit(val op: EditOp) : KeyAction
+    data object Backspace : KeyAction
+    data object Space : KeyAction
+    data object Enter : KeyAction
+    data object Shift : KeyAction
+    data object Separator : KeyAction
+    data object ToggleLang : KeyAction
+    data object ShowNumbers : KeyAction
+    data object ShowSymbols : KeyAction
+    data object ShowLetters : KeyAction
+    data object MoreSymbols : KeyAction
+    /** An emoji, kaomoji or symbol from the symbol panel; remembered as recently used. */
+    data class Pick(val family: SymbolFamily, val text: String) : KeyAction
+    data class Family(val family: SymbolFamily) : KeyAction
+    /** A symbol category chosen from the 全部分类 picker. */
+    data class Category(val index: Int) : KeyAction
+    data class Block(val index: Int) : KeyAction
+    /** 大写 on the 拼音 category. */
+    data object ToggleCase : KeyAction
+    data class HexDigit(val digit: Char) : KeyAction
+    data object HexClear : KeyAction
+    data object HexInsert : KeyAction
+    data object HexClose : KeyAction
+}
+
+/** One choice of a [KeyKind.SEGMENTED] key. */
+data class Segment(val label: String, val action: KeyAction)
+
+data class KeySpec(
+    val action: KeyAction,
+    val label: String? = null,
+    val kind: KeyKind = KeyKind.CHAR,
+    /** Fixed width in letter-key units; ignored when [fill] is above 0. */
+    val units: Float = 1f,
+    /** Share of whatever width the fixed keys leave. */
+    val fill: Float = 0f,
+    /** Small corner character; a long press types it. */
+    val hint: String? = null,
+    /** Choices offered on a long press; [longPressSelected] starts selected. */
+    val longPress: List<String> = emptyList(),
+    val longPressSelected: Int = 0,
+    val icon: KeyIcon? = null,
+    /** Small text before / after the label, as in 中/英. */
+    val pre: String? = null,
+    val sub: String? = null,
+    val caption: String? = null,
+    val labelDp: Float = 21f,
+    /** Size of [pre] and [sub]. */
+    val subDp: Float = 11f,
+    val captionDp: Float = 10.5f,
+    val mutedLabel: Boolean = false,
+    val mono: Boolean = false,
+    val segments: List<Segment> = emptyList(),
+    val selected: Int = -1,
+    /** A long press asks the listener for a menu (收藏, 复制, 码位). */
+    val menu: Boolean = false,
+)
+
+data class RowSpec(val keys: List<KeySpec>, val heightDp: Float = 46f, val gapDp: Float = 6f)
+
+/**
+ * Rows from top to bottom. The first [scrollRows] rows scroll vertically in a [viewportHeightDp]
+ * tall area above the remaining fixed rows. [side] rows, if any, scroll on their own in a
+ * [sideWidthDp] wide column to the left of them (the Unicode block list).
+ */
+data class KeyboardLayout(
+    val rows: List<RowSpec>,
+    val scrollRows: Int = 0,
+    val viewportHeightDp: Float = 0f,
+    val scrollRowGapDp: Float = 8f,
+    /** Scrolling row where each top-bar tab's section starts. */
+    val sections: List<Int> = emptyList(),
+    val side: List<RowSpec> = emptyList(),
+    val sideWidthDp: Float = 0f,
+    val sideRowGapDp: Float = 2f,
+    /** Whether the [MAIN] pane in a scrolling layout actually scrolls (false for fixed T9 keypad). */
+    val mainScrollable: Boolean = true,
+    /** A new layout with the same key keeps the old one's scroll position. */
+    val scrollKey: String? = null,
+)
+
+data class EnterSpec(val label: String?, val icon: KeyIcon?, val accent: Boolean)
+
+/**
+ * A symbol category. [columns] overrides the grid's column count (拼音 is 5: the letter and its four
+ * tones); with [headColumn] the first of every [columns] cells is that plain letter, shown muted.
+ */
+data class SymbolCategory(
+    val name: String,
+    val items: List<String>,
+    val mono: Boolean = false,
+    val columns: Int = 0,
+    val headColumn: Boolean = false,
+)
+
+object Layouts {
+    /** Corner characters a long press types: digits, then symbols; Chinese gets full-width punctuation. */
+    private val H1 = "1234567890".map { it.toString() }
+    private val H2 = "@#$%&*-+=".map { it.toString() }
+    private val H3_EN = listOf("(", ")", "'", "\"", ":", ";", "?")
+    private val H3_ZH = listOf("（", "）", "、", "“”", "：", "；", "？")
+
+    val ZH_COMMA_CHOICES = listOf("，", "。", "？", "！", "、", "：", "；", "…")
+    val ZH_PERIOD_CHOICES = listOf("。", "？", "！", "…", "·", "～")
+    val EN_COMMA_CHOICES = listOf(",", ".", "?", "!", "'", "\"", ":", ";")
+    val EN_PERIOD_CHOICES = listOf(".", "?", "!", "…", "@", "/")
+
+    private val PAIRS = setOf(
+        "（）", "《》", "【】", "「」", "『』", "〔〕", "“”", "‘’", "()", "[]", "{}", "<>",
+        "〈〉", "［］", "｛｝", "''", "\"\"", "``",
+    )
+
+    /** Scrolling area of the symbol panels: what three 46 dp key rows took before. */
+    private const val GRID_DP = 154f
+    private const val CELL_GAP_DP = 4f
+
+    fun actionForSymbol(symbol: String): KeyAction =
+        if (symbol in PAIRS) {
+            val split = symbol.offsetByCodePoints(0, 1)
+            KeyAction.Pair(symbol.substring(0, split), symbol.substring(split))
+        } else {
+            KeyAction.Text(symbol)
+        }
+
+    private fun letters(
+        row: String,
+        hints: List<String>?,
+        upper: Boolean,
+        accents: Map<Char, List<String>> = emptyMap(),
+    ): List<KeySpec> =
+        row.mapIndexed { i, ch ->
+            val hint = hints?.getOrNull(i)
+            val extra = accents[ch].orEmpty().map { if (upper) upperOf(it) else it }
+            KeySpec(
+                action = KeyAction.Letter(ch),
+                label = if (upper) ch.uppercaseChar().toString() else ch.toString(),
+                hint = hint,
+                // The corner character stays first, so a plain long press still types it.
+                longPress = if (extra.isEmpty()) emptyList() else listOfNotNull(hint) + extra,
+            )
+        }
+
+    /** ā → Ā, but ß stays ß rather than becoming SS. */
+    private fun upperOf(s: String): String = s.uppercase().takeIf { it.length == s.length } ?: s
+
+    /** 中/英 at one size, the active half in full colour (drawn by the key view), the other muted. */
+    private fun langKey(chinese: Boolean) = if (chinese) {
+        KeySpec(KeyAction.ToggleLang, "中", KeyKind.FN, units = 1.3f, sub = "/英", labelDp = 16f, subDp = 16f)
+    } else {
+        KeySpec(KeyAction.ToggleLang, "英", KeyKind.FN, units = 1.3f, pre = "中/", labelDp = 16f, subDp = 16f)
+    }
+
+    private fun fn(label: String, action: KeyAction, units: Float = 1.3f, fill: Float = 0f) =
+        KeySpec(action = action, label = label, kind = KeyKind.FN, units = units, fill = fill, labelDp = 15f)
+
+    private fun backspace(fill: Float = 1f) =
+        KeySpec(action = KeyAction.Backspace, kind = KeyKind.FN, fill = fill, icon = KeyIcon.BACKSPACE)
+
+    private fun enter(spec: EnterSpec, units: Float = 1.3f, fill: Float = 0f) = KeySpec(
+        action = KeyAction.Enter,
+        label = spec.label,
+        icon = spec.icon,
+        kind = if (spec.accent) KeyKind.ACCENT else KeyKind.FN,
+        units = units,
+        fill = fill,
+        labelDp = 15f,
+    )
+
+    private fun space(label: String?) = KeySpec(
+        action = KeyAction.Space, label = label, kind = KeyKind.SPACE, fill = 1f, labelDp = 12f, mutedLabel = true,
+    )
+
+    /** [halfPunct]: the 「,.」 toolbar switch is on, so Chinese types half-width punctuation too. */
+    fun chinese(enter: EnterSpec, halfPunct: Boolean = false): KeyboardLayout = KeyboardLayout(
+        listOf(
+            RowSpec(letters("qwertyuiop", H1, upper = false)),
+            RowSpec(letters("asdfghjkl", H2, upper = false)),
+            RowSpec(
+                listOf(fn("分词", KeyAction.Separator, fill = 1f)) +
+                    letters("zxcvbnm", if (halfPunct) H3_EN else H3_ZH, upper = false) +
+                    backspace(),
+            ),
+            RowSpec(
+                listOf(
+                    fn("符号", KeyAction.ShowSymbols),
+                    fn("123", KeyAction.ShowNumbers),
+                    if (halfPunct) {
+                        KeySpec(KeyAction.Text(","), ",", labelDp = 26f, longPress = EN_COMMA_CHOICES)
+                    } else {
+                        KeySpec(KeyAction.Text("，"), "，", labelDp = 26f, longPress = ZH_COMMA_CHOICES)
+                    },
+                    space("码农拼音"),
+                    langKey(chinese = true),
+                    if (halfPunct) {
+                        KeySpec(KeyAction.Text("."), ".", labelDp = 26f, longPress = EN_PERIOD_CHOICES)
+                    } else {
+                        KeySpec(KeyAction.Text("。"), "。", labelDp = 26f, longPress = ZH_PERIOD_CHOICES)
+                    },
+                    enter(enter),
+                ),
+            ),
+        ),
+    )
+
+    private val T9_ZH_SIDE_PUNCTS = listOf("，", "。", "？", "！", "、", "：", "；", "…", "～", "（", "）", "“”", "@", ".")
+    private val T9_EN_SIDE_PUNCTS = listOf(",", ".", "?", "!", ":", ";", "'", "\"", "/", "-", "_", "@")
+
+    private fun t9DigitKey(digit: Char, letters: String) = KeySpec(
+        action = KeyAction.T9Digit(digit),
+        label = digit.toString(),
+        caption = letters,
+        fill = 1f,
+        labelDp = 20f,
+        captionDp = 10.5f,
+        longPress = listOf(digit.toString()) + letters.lowercase().map { it.toString() },
+    )
+
+    /**
+     * Chinese 9-key (T9) layout reusing [KeyboardLayout.side] (64 dp scrolling left column):
+     * - Idle: common punctuation list (`scrollKey = "t9_punct"` preserves scroll offset).
+     * - Composing: candidate pinyin prefix syllables & initials for locking left-to-right.
+     */
+    fun chineseT9(
+        enter: EnterSpec,
+        halfPunct: Boolean,
+        composing: Boolean,
+        sidebar: List<String>,
+        sidebarConsumed: List<Int>,
+    ): KeyboardLayout {
+        val sideRows = if (composing && sidebar.isNotEmpty()) {
+            sidebar.mapIndexed { i, syl ->
+                val consumed = sidebarConsumed.getOrElse(i) { 0 }
+                RowSpec(
+                    listOf(
+                        KeySpec(
+                            KeyAction.T9LockSyllable(syl, consumed),
+                            syl,
+                            if (i == 0) KeyKind.LIST_ON else KeyKind.LIST,
+                            fill = 1f,
+                            labelDp = 15f,
+                        ),
+                    ),
+                    heightDp = 36f,
+                    gapDp = 0f,
+                )
+            }
+        } else {
+            val marks = if (halfPunct) T9_EN_SIDE_PUNCTS else T9_ZH_SIDE_PUNCTS
+            marks.map { sym ->
+                RowSpec(
+                    listOf(KeySpec(actionForSymbol(sym), sym, KeyKind.LIST, fill = 1f, labelDp = 16f)),
+                    heightDp = 36f,
+                    gapDp = 0f,
+                )
+            }
+        }
+
+        val oneKey = KeySpec(
+            action = KeyAction.T9One,
+            label = if (composing) "分词" else if (halfPunct) "," else "，",
+            caption = if (composing) "'" else "1",
+            fill = 1f,
+            labelDp = if (composing) 15f else 20f,
+            captionDp = 10.5f,
+            longPress = listOf("1") + (if (halfPunct) EN_COMMA_CHOICES else ZH_COMMA_CHOICES),
+        )
+        val rightMidKey = if (composing) {
+            KeySpec(KeyAction.ClearComposition, "重输", KeyKind.FN, units = 1.35f, labelDp = 15f)
+        } else {
+            KeySpec(
+                KeyAction.Text("@"),
+                "@",
+                KeyKind.FN,
+                units = 1.35f,
+                labelDp = 18f,
+                longPress = listOf("@", ".", "/", ":", "_", "-"),
+            )
+        }
+        val row1 = RowSpec(
+            listOf(oneKey, t9DigitKey('2', "ABC"), t9DigitKey('3', "DEF"), backspace(fill = 0f).copy(units = 1.35f)),
+            heightDp = 46f,
+            gapDp = 6f,
+        )
+        val row2 = RowSpec(
+            listOf(t9DigitKey('4', "GHI"), t9DigitKey('5', "JKL"), t9DigitKey('6', "MNO"), rightMidKey),
+            heightDp = 46f,
+            gapDp = 6f,
+        )
+        val row3 = RowSpec(
+            listOf(t9DigitKey('7', "PQRS"), t9DigitKey('8', "TUV"), t9DigitKey('9', "WXYZ"), enter(enter, units = 1.35f)),
+            heightDp = 46f,
+            gapDp = 6f,
+        )
+        val row4 = RowSpec(
+            listOf(
+                fn("符号", KeyAction.ShowSymbols, units = 1.4f),
+                fn("123", KeyAction.ShowNumbers, units = 1.3f),
+                space("码农九宫").copy(fill = 1.6f),
+                KeySpec(KeyAction.Text("0"), "0", KeyKind.FN, units = 1.0f, labelDp = 18f),
+                langKey(chinese = true).copy(units = 1.35f),
+            ),
+            heightDp = 46f,
+            gapDp = 6f,
+        )
+        return KeyboardLayout(
+            rows = listOf(row1, row2, row3, row4),
+            scrollRows = 3,
+            viewportHeightDp = GRID_DP,
+            scrollRowGapDp = 8f,
+            side = sideRows,
+            sideWidthDp = 64f,
+            sideRowGapDp = 4f,
+            mainScrollable = false,
+            scrollKey = if (composing) null else "t9_punct",
+        )
+    }
+
+    /** [accents]: long-press choices per letter (a → ā á ǎ à ä …), after its corner character. */
+    fun english(shift: ShiftState, enter: EnterSpec, accents: Map<Char, List<String>> = emptyMap()): KeyboardLayout {
+        val upper = shift != ShiftState.OFF
+        val shiftIcon = when (shift) {
+            ShiftState.OFF -> KeyIcon.SHIFT
+            ShiftState.ON -> KeyIcon.SHIFT_ON
+            ShiftState.LOCKED -> KeyIcon.SHIFT_LOCK
+        }
+        return KeyboardLayout(
+            listOf(
+                RowSpec(letters("qwertyuiop", H1, upper, accents)),
+                RowSpec(letters("asdfghjkl", H2, upper, accents)),
+                RowSpec(
+                    listOf(KeySpec(KeyAction.Shift, kind = KeyKind.FN, fill = 1f, icon = shiftIcon)) +
+                        letters("zxcvbnm", H3_EN, upper, accents) +
+                        backspace(),
+                ),
+                RowSpec(
+                    listOf(
+                        fn("符号", KeyAction.ShowSymbols),
+                        fn("123", KeyAction.ShowNumbers),
+                        KeySpec(KeyAction.Text(","), ",", labelDp = 24f, longPress = EN_COMMA_CHOICES),
+                        space("码农 English"),
+                        langKey(chinese = false),
+                        KeySpec(KeyAction.Text("."), ".", labelDp = 24f, longPress = EN_PERIOD_CHOICES),
+                        enter(enter),
+                    ),
+                ),
+            ),
+        )
+    }
+
+    fun password(shift: ShiftState, enter: EnterSpec): KeyboardLayout {
+        val upper = shift != ShiftState.OFF
+        val shiftIcon = when (shift) {
+            ShiftState.OFF -> KeyIcon.SHIFT
+            ShiftState.ON -> KeyIcon.SHIFT_ON
+            ShiftState.LOCKED -> KeyIcon.SHIFT_LOCK
+        }
+        return KeyboardLayout(
+            listOf(
+                RowSpec(H1.map { KeySpec(KeyAction.Text(it), it, labelDp = 18f) }, 40f),
+                RowSpec(letters("qwertyuiop", null, upper)),
+                RowSpec(letters("asdfghjkl", H2, upper)),
+                RowSpec(
+                    listOf(KeySpec(KeyAction.Shift, kind = KeyKind.FN, fill = 1f, icon = shiftIcon)) +
+                        letters("zxcvbnm", H3_EN, upper) +
+                        backspace(),
+                ),
+                RowSpec(
+                    listOf(
+                        fn("123", KeyAction.ShowNumbers),
+                        KeySpec(KeyAction.Text(","), ",", labelDp = 24f),
+                        space("码农 English"),
+                        KeySpec(KeyAction.Text("."), ".", labelDp = 24f),
+                        enter(enter),
+                    ),
+                ),
+            ),
+        )
+    }
+
+    fun numbers(enter: EnterSpec): KeyboardLayout {
+        fun chars(s: String, dp: Float) = s.map { KeySpec(KeyAction.Text(it.toString()), it.toString(), labelDp = dp) }
+        return KeyboardLayout(
+            listOf(
+                RowSpec(chars("1234567890", 22f)),
+                RowSpec(chars("@#$%&-+()/", 22f)),
+                RowSpec(
+                    listOf(fn("=\\<", KeyAction.MoreSymbols, fill = 1f).copy(labelDp = 15f)) +
+                        chars("*\"':;!?", 23f) +
+                        backspace(),
+                ),
+                RowSpec(
+                    listOf(
+                        fn("返回", KeyAction.ShowLetters),
+                        fn("符号", KeyAction.ShowSymbols),
+                        KeySpec(KeyAction.Text(","), ",", labelDp = 24f),
+                        space(null),
+                        KeySpec(KeyAction.Text("."), ".", labelDp = 24f),
+                        enter(enter),
+                    ),
+                ),
+            ),
+        )
+    }
+
+    fun numberPad(enter: EnterSpec): KeyboardLayout {
+        fun digit(d: String) = KeySpec(KeyAction.Text(d), d, fill = 1f, labelDp = 24f)
+        fun side(spec: KeySpec) = spec.copy(kind = KeyKind.FN, fill = 0.75f, labelDp = 20f)
+        return KeyboardLayout(
+            listOf(
+                RowSpec(listOf(digit("1"), digit("2"), digit("3"), side(KeySpec(KeyAction.Text("-"), "-")))),
+                RowSpec(listOf(digit("4"), digit("5"), digit("6"), side(KeySpec(KeyAction.Space, icon = KeyIcon.SPACE)))),
+                RowSpec(listOf(digit("7"), digit("8"), digit("9"), side(KeySpec(KeyAction.Backspace, icon = KeyIcon.BACKSPACE)))),
+                RowSpec(
+                    listOf(
+                        KeySpec(KeyAction.Text(","), ",", KeyKind.FN, fill = 1f, labelDp = 22f),
+                        digit("0"),
+                        KeySpec(KeyAction.Text("."), ".", KeyKind.FN, fill = 1f, labelDp = 22f),
+                        enter(enter, fill = 0.75f),
+                    ),
+                ),
+            ),
+        )
+    }
+
+    fun edit(selecting: Boolean, enter: EnterSpec): KeyboardLayout {
+        fun op(label: String?, op: EditOp, icon: KeyIcon? = null, kind: KeyKind = KeyKind.FN) =
+            KeySpec(KeyAction.Edit(op), label, kind, fill = 1f, icon = icon, labelDp = 15f)
+        return KeyboardLayout(
+            listOf(
+                RowSpec(listOf(op("行首", EditOp.HOME), op(null, EditOp.UP, KeyIcon.UP), op("行尾", EditOp.END), op("复制", EditOp.COPY))),
+                RowSpec(
+                    listOf(
+                        op(null, EditOp.LEFT, KeyIcon.LEFT),
+                        op(if (selecting) "选择中" else "选择", EditOp.SELECT, kind = if (selecting) KeyKind.ACCENT else KeyKind.FN),
+                        op(null, EditOp.RIGHT, KeyIcon.RIGHT),
+                        op("剪切", EditOp.CUT),
+                    ),
+                ),
+                RowSpec(listOf(op("全选", EditOp.SELECT_ALL), op(null, EditOp.DOWN, KeyIcon.DOWN), backspace(), op("粘贴", EditOp.PASTE))),
+                RowSpec(listOf(fn("返回", KeyAction.ShowLetters, fill = 1f), space(null).copy(fill = 2f), enter(enter, fill = 1f))),
+            ),
+        )
+    }
+
+    // ------------------------------------------------------------------ symbol panels
+
+    /** A titled run of cells in a symbol panel; [extra] sits at the right end of the title row. */
+    class Section(val title: String, val cells: List<KeySpec>, val columns: Int, val extra: KeySpec? = null)
+
+    private fun placeholder() = KeySpec(KeyAction.Text(""), null, KeyKind.SPACE, fill = 1f)
+
+    private fun headerRow(title: String, extra: KeySpec?) = RowSpec(
+        listOfNotNull(KeySpec(KeyAction.Text(""), title, KeyKind.HEADER, fill = 1f, labelDp = 11f), extra),
+        heightDp = 18f,
+        gapDp = CELL_GAP_DP,
+    )
+
+    private fun gridRows(cells: List<KeySpec>, columns: Int, heightDp: Float): List<RowSpec> =
+        cells.chunked(columns).map { chunk ->
+            RowSpec(chunk + List(columns - chunk.size) { placeholder() }, heightDp, CELL_GAP_DP)
+        }
+
+    /** 返回 · 表情｜颜文字｜符号 · 删除, under every symbol panel. */
+    private fun familyRow(family: SymbolFamily) = RowSpec(
+        listOf(
+            fn("返回", KeyAction.ShowLetters, units = 1.5f),
+            KeySpec(
+                KeyAction.Family(family),
+                kind = KeyKind.SEGMENTED,
+                fill = 1f,
+                labelDp = 14f,
+                segments = SymbolFamily.entries.map { Segment(it.label, KeyAction.Family(it)) },
+                selected = family.ordinal,
+            ),
+            backspace(fill = 0f).copy(units = 1.5f),
+        ),
+    )
+
+    /**
+     * One continuously scrolling panel: every tab's sections, each under its title row, then the
+     * family row. Tapping a tab scrolls to its section; scrolling moves the tab highlight.
+     */
+    private fun panel(family: SymbolFamily, tabs: List<List<Section>>, cellDp: Float, scrollKey: String): KeyboardLayout {
+        val rows = ArrayList<RowSpec>()
+        val starts = ArrayList<Int>()
+        for (tab in tabs) {
+            starts += rows.size
+            for (section in tab) {
+                rows += headerRow(section.title, section.extra)
+                rows += gridRows(section.cells, section.columns, cellDp)
+            }
+        }
+        return KeyboardLayout(
+            rows + familyRow(family),
+            scrollRows = rows.size,
+            viewportHeightDp = GRID_DP,
+            scrollRowGapDp = CELL_GAP_DP,
+            sections = starts,
+            scrollKey = scrollKey,
+        )
+    }
+
+    /** An emoji cell showing [shown]; [tones] (plain first, then five skin tones) on a long press. */
+    fun emojiCell(shown: String, tones: List<String>) = KeySpec(
+        KeyAction.Pick(SymbolFamily.EMOJI, shown),
+        shown,
+        KeyKind.BARE,
+        fill = 1f,
+        labelDp = 26f,
+        longPress = tones,
+        longPressSelected = tones.indexOf(shown).coerceAtLeast(0),
+    )
+
+    /** [groups]: (title, cells) with 最近 first; one tab per group. */
+    fun emoji(groups: List<kotlin.Pair<String, List<KeySpec>>>, columns: Int): KeyboardLayout =
+        panel(
+            SymbolFamily.EMOJI,
+            groups.map { (title, cells) -> listOf(Section(title, cells, columns)) },
+            40f,
+            "emoji/$columns",
+        )
+
+    fun kaomoji(groups: List<kotlin.Pair<String, List<String>>>, columns: Int): KeyboardLayout =
+        panel(
+            SymbolFamily.KAOMOJI,
+            groups.map { (title, items) ->
+                listOf(Section(title, items.map { KeySpec(KeyAction.Pick(SymbolFamily.KAOMOJI, it), it, fill = 1f, labelDp = 15f) }, columns))
+            },
+            40f,
+            "kaomoji/$columns",
+        )
+
+    private fun symbolCell(s: String, mono: Boolean, muted: Boolean = false) = KeySpec(
+        KeyAction.Pick(SymbolFamily.SYMBOL, s),
+        s,
+        if (muted) KeyKind.FN else KeyKind.CHAR,
+        fill = 1f,
+        labelDp = if (s.length > 2) 17f else 21f,
+        mono = mono,
+        mutedLabel = muted,
+        menu = true,
+    )
+
+    /**
+     * Every symbol category but 全部分区 in one scroll. 常用 opens with 收藏 and 最近 when there are any;
+     * [upperPinyin] shows the 拼音 letters in capitals. [columns]: 6 in portrait, more in landscape.
+     */
+    fun symbols(
+        categories: List<SymbolCategory>,
+        favorites: List<String>,
+        recent: List<String>,
+        upperPinyin: Boolean,
+        columns: Int,
+    ): KeyboardLayout {
+        val tabs = categories.mapIndexed { i, cat ->
+            val cols = if (cat.columns > 0) cat.columns * (columns / 6).coerceAtLeast(1) else columns
+            if (cat.headColumn) {
+                val items = if (upperPinyin) cat.items.map { upperOf(it) } else cat.items
+                val cells = items.mapIndexed { j, s -> symbolCell(s, cat.mono, muted = j % cat.columns == 0) }
+                val chip = KeySpec(
+                    KeyAction.ToggleCase,
+                    "大写",
+                    if (upperPinyin) KeyKind.ACCENT else KeyKind.FN,
+                    units = 1.3f,
+                    labelDp = 11f,
+                )
+                listOf(Section("${cat.name} · 每行原字母加四声", cells, cols, chip))
+            } else if (i == 0) {
+                listOfNotNull(
+                    favorites.takeIf { it.isNotEmpty() }?.let { Section("收藏", it.map { s -> symbolCell(s, false) }, cols) },
+                    recent.takeIf { it.isNotEmpty() }?.let { Section("最近", it.map { s -> symbolCell(s, false) }, cols) },
+                    Section(cat.name, cat.items.map { symbolCell(it, cat.mono) }, cols),
+                )
+            } else {
+                listOf(Section(cat.name, cat.items.map { symbolCell(it, cat.mono) }, cols))
+            }
+        }
+        return panel(SymbolFamily.SYMBOL, tabs, 40f, "symbols/$columns")
+    }
+
+    /** 全部分类: every category as a key, the current one highlighted, over the family row. */
+    fun symbolPicker(names: List<String>, current: Int, columns: Int): KeyboardLayout {
+        val keys = names.mapIndexed { i, name ->
+            KeySpec(KeyAction.Category(i), name, if (i == current) KeyKind.ACCENT else KeyKind.FN, fill = 1f, labelDp = 15f)
+        }
+        val rows = keys.chunked(columns).map { chunk -> RowSpec(chunk + List(columns - chunk.size) { placeholder() }) }
+        return KeyboardLayout(rows + familyRow(SymbolFamily.SYMBOL))
+    }
+
+    /**
+     * 全部分区: the Unicode block list on the left, the chosen block's characters on the right,
+     * like the subset list of Office's symbol dialog.
+     */
+    fun blocks(names: List<String>, selected: Int, title: String, chars: List<String>, columns: Int): KeyboardLayout {
+        val side = names.mapIndexed { i, name ->
+            RowSpec(
+                listOf(KeySpec(KeyAction.Block(i), name, if (i == selected) KeyKind.LIST_ON else KeyKind.LIST, fill = 1f, labelDp = 13f)),
+                heightDp = 28f,
+                gapDp = 0f,
+            )
+        }
+        val cells = chars.map { symbolCell(it, false).copy(labelDp = 18f) }
+        val rows = listOf(headerRow(title, null)) + gridRows(cells, columns, 30f)
+        return KeyboardLayout(
+            rows + familyRow(SymbolFamily.SYMBOL),
+            scrollRows = rows.size,
+            viewportHeightDp = GRID_DP,
+            scrollRowGapDp = CELL_GAP_DP,
+            side = side,
+            sideWidthDp = 104f,
+            sideRowGapDp = 2f,
+            // The same key for every block: the list keeps its place when another block is picked.
+            scrollKey = "blocks/$columns",
+        )
+    }
+
+    /** Typing a code point in hex (U+2192): digits, 清空, 返回 and 插入. */
+    fun hexPad(): KeyboardLayout {
+        fun d(c: Char) = KeySpec(KeyAction.HexDigit(c), c.toString(), fill = 1f, labelDp = 21f, mono = true)
+        return KeyboardLayout(
+            listOf(
+                RowSpec("1234AB".map { d(it) }),
+                RowSpec("5678CD".map { d(it) }),
+                RowSpec("90EF".map { d(it) } + backspace(fill = 2f)),
+                RowSpec(
+                    listOf(
+                        fn("返回", KeyAction.HexClose, fill = 1f),
+                        fn("清空", KeyAction.HexClear, fill = 1f),
+                        KeySpec(KeyAction.HexInsert, "插入", KeyKind.ACCENT, fill = 2f, labelDp = 15f),
+                    ),
+                ),
+            ),
+        )
+    }
+}

@@ -1,0 +1,432 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+// Isolated checks of Setup.exe's per-user steps (docs/124), compiled by check-windows-installer.ps1
+// with the build's Setup.generated.cs. A test task name, endpoint scope, data directory and
+// shortcut stand in for the real ones, so the input method in use is not touched.
+//   InstallerChecks.exe INSTALL_ROOT OUTPUT_DIRECTORY [EXTRACTED_INSTALL_SET]
+// INSTALL_ROOT holds hard links and is never written to; EXTRACTED_INSTALL_SET, a copy that
+// Setup.exe --verify extracted, is altered and restored to check that verification notices.
+internal static class InstallerChecks
+{
+    delegate object Step();
+
+    static readonly JObject Checks = new JObject();
+    static bool passed = true;
+
+    [STAThread]
+    static int Main(string[] args)
+    {
+        Native.RestrictDllSearch();
+        if (args.Length == 2 && args[0] == "--unit") {
+            string unitOutput = Native.FullPath(args[1]);
+            Directory.CreateDirectory(unitOutput);
+            Log.Create(Path.Combine(unitOutput, "checks.log"));
+            RunUnitChecks(unitOutput);
+            return Finish(unitOutput);
+        }
+        if (args.Length != 2 && args.Length != 3) {
+            Console.Error.WriteLine("Usage: InstallerChecks.exe [--unit OUTPUT_DIRECTORY | INSTALL_ROOT OUTPUT_DIRECTORY [EXTRACTED_INSTALL_SET]]");
+            return 2;
+        }
+        string root = Native.FullPath(args[0]);
+        string output = Native.FullPath(args[1]);
+        Directory.CreateDirectory(output);
+        Log.Create(Path.Combine(output, "checks.log"));
+        string versionDirectory = Path.Combine(root, "versions", Setup.PayloadId);
+        InstallSet set = null;
+        Check("install_set_verified", delegate {
+            set = new InstallSet(File.ReadAllBytes(Path.Combine(versionDirectory, InstallSet.ManifestName)), Setup.InstallSetManifestSha256, Setup.PayloadId);
+            set.Verify(versionDirectory);
+            // An extra file is refused; the copy is hard-linked, so nothing is modified in place.
+            string extra = Path.Combine(versionDirectory, "unexpected.txt");
+            File.WriteAllText(extra, "extra");
+            try {
+                set.Verify(versionDirectory);
+                throw new InvalidOperationException("Verify accepted an unexpected file.");
+            }
+            catch (InvalidDataException) { }
+            finally { File.Delete(extra); }
+            return true;
+        });
+        if (set == null) return Finish(output);
+        if (args.Length == 3) {
+            string extracted = Native.FullPath(args[2]);
+            Check("altered_file_rejected", delegate {
+                set.Verify(extracted);
+                string file = Path.Combine(extracted, "candidate-skin.json");
+                byte[] original = File.ReadAllBytes(file);
+                byte[] altered = (byte[])original.Clone();
+                altered[altered.Length - 1] ^= 0x20;
+                File.WriteAllBytes(file, altered);
+                try {
+                    set.Verify(extracted);
+                    throw new InvalidOperationException("Verify accepted an altered file.");
+                }
+                catch (InvalidDataException) { }
+                finally { File.WriteAllBytes(file, original); }
+                set.Verify(extracted);
+                return true;
+            });
+        }
+        Check("engine_current_written", delegate {
+            string path = Path.Combine(root, Machine.EngineCurrentName);
+            Json.WriteAtomically(path, Machine.EngineCurrent(root, versionDirectory, set, null));
+            Machine.CheckEngineCurrent(root, path, versionDirectory, set);
+            return path;
+        });
+        Check("launch_arguments", delegate { return Hosts.LaunchArguments(root, versionDirectory, set, UserData.Directory_); });
+        Check("host_stop_not_installed", delegate {
+            JObject stop = Hosts.Stop(Path.Combine(output, "missing-host.exe"));
+            Require(Json.Write(stop).Contains("host-not-installed"), "Stopping a missing host should do nothing.");
+            return stop;
+        });
+        CheckTask(root, output, versionDirectory, set);
+        CheckRestoreOfInstalledTask();
+        Check("shortcut", delegate {
+            string file = Path.Combine(output, "设置.lnk");
+            string target = Path.Combine(versionDirectory, set.Has("MaNongIme.exe") ? "MaNongIme.exe" : "cnime-settings.exe");
+            Shortcut.Write(file, target, versionDirectory);
+            string read = Shortcut.Target(file);
+            Require(Native.SamePath(read, target), "The shortcut points at " + read);
+            return read;
+        });
+        Check("user_data_directory", delegate {
+            string expected = Path.Combine(UserData.LocalAppData, "MaNongIme");
+            Require(Native.SamePath(UserData.Directory_, expected), "Unexpected user data directory: " + UserData.Directory_);
+            return UserData.Directory_;
+        });
+        Check("language_list_read", delegate { return new JObject { { "tip_present", UserLanguage.TipPresent() } }; });
+        Check("loaded_tip_scan", delegate {
+            string tipPath = Path.Combine(versionDirectory, set.TipName);
+            JObject scan = TipScan.Scan(tipPath, File.Exists(tipPath) ? Native.Sha256(tipPath) : null);
+            return new JObject {
+                { "stale_host_names", TipScan.StaleNames(scan) },
+                { "stale_user_apps", TipScan.StaleUserAppNames(scan) },
+                { "stale_shell_hosts", TipScan.StaleShellHostNames(scan) }
+            };
+        });
+        RunUnitChecks(output);
+        return Finish(output);
+    }
+
+    static void RunUnitChecks(string output)
+    {
+        Check("tip_scan_hash_and_shell_classification", delegate {
+            Require(TipScan.IsShellOrSystemHost("explorer"), "explorer must be classified as shell host.");
+            Require(TipScan.IsShellOrSystemHost("SearchHost.exe"), "SearchHost.exe must be classified as shell host.");
+            Require(TipScan.IsShellOrSystemHost("TextInputHost"), "TextInputHost must be classified as shell host.");
+            Require(!TipScan.IsShellOrSystemHost("chrome"), "chrome must not be classified as shell host.");
+            Require(!TipScan.IsShellOrSystemHost("Code"), "Code must not be classified as shell host.");
+            return true;
+        });
+        Check("evict_locked_dll_to_trash_and_sweep", delegate {
+            string scratchRoot = Path.Combine(output, "evict-check");
+            string versionsDir = Path.Combine(scratchRoot, "versions");
+            string oldVerDir = Path.Combine(versionsDir, "OLDGEN001");
+            string trashDir = Path.Combine(scratchRoot, Machine.TrashDirName);
+            Directory.CreateDirectory(oldVerDir);
+            string unlockedBig = Path.Combine(oldVerDir, "system.lexicon");
+            File.WriteAllBytes(unlockedBig, new byte[4096]);
+            string lockedDll = Path.Combine(oldVerDir, "MaNongImeTip.dll");
+            File.Copy(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "version.dll"), lockedDll, true);
+            List<string> trashed;
+            bool evictedCleanly;
+            IntPtr loaded = LoadLibraryExW(lockedDll, IntPtr.Zero, 1);
+            Require(loaded != IntPtr.Zero, "LoadLibraryExW failed to map test DLL as image section.");
+            try {
+                evictedCleanly = Machine.EvictDirectoryTree(scratchRoot, oldVerDir, trashDir, out trashed);
+                Require(!File.Exists(unlockedBig), "Unlocked lexicon should be deleted immediately.");
+                Require(!Directory.Exists(oldVerDir), "Old version directory should disappear immediately once locked file moves to .trash.");
+                Require(evictedCleanly, "EvictDirectoryTree should return true when target dir is gone.");
+                Require(trashed.Count == 1 && File.Exists(trashed[0]), "Locked file should be moved into .trash.");
+                Require(trashed[0].StartsWith(trashDir + "\\", StringComparison.OrdinalIgnoreCase), "Locked file should live under .trash.");
+                JObject trashedScan = TipScan.Scan(Path.Combine(scratchRoot, "tips", "NEW", "MaNongImeTip.dll"), new string('0', 64));
+                Require(TipScan.StaleUserPids(trashedScan).Contains(Process.GetCurrentProcess().Id) || !File.Exists(lockedDll),
+                    "TipScan should track stale user PID when inspecting renamed DLL.");
+                Require(TipScan.StaleDllPaths(trashedScan).Count >= 1,
+                    "TipScan should include .trash DLL path even after old version directory was evicted.");
+            }
+            finally {
+                FreeLibrary(loaded);
+            }
+            Machine.SweepTrash(scratchRoot);
+            Require(!Directory.Exists(trashDir), "SweepTrash should remove .trash once the lock handle is released.");
+            return new JObject { { "trashed_count", trashed.Count }, { "swept_clean", !Directory.Exists(trashDir) } };
+        });
+        Check("user_preferences_seed_and_merge", delegate {
+            string prefPath = Path.Combine(output, "prefs-check", "input-config.json");
+            JObject seeded = UserPreferences.Apply(prefPath, new InstallerUserChoice {
+                Orientation = 1,
+                SizePreset = InstallerSizePreset.Compact
+            });
+            ExistingUserAppearance first = UserPreferences.Inspect(prefPath);
+            Require(first.Exists && first.Orientation == 1 && first.UiScale == 85 && first.HeaderHeight == 30 && first.CandidateSize == 14 && first.RowHeight == 28,
+                "Seeded preferences did not match Compact horizontal expectations.");
+            JObject mergedKeep = UserPreferences.Apply(prefPath, new InstallerUserChoice {
+                Orientation = 0,
+                SizePreset = InstallerSizePreset.KeepExisting,
+                FontChoice = InstallerFontChoice.KeepExisting
+            });
+            ExistingUserAppearance second = UserPreferences.Inspect(prefPath);
+            Require(second.Exists && second.Orientation == 0 && second.UiScale == 85 && second.HeaderHeight == 30,
+                "KeepExisting merge overwrote prior compact metrics.");
+            JObject mergedLarge = UserPreferences.Apply(prefPath, new InstallerUserChoice {
+                Orientation = 1,
+                SizePreset = InstallerSizePreset.Large,
+                FontChoice = InstallerFontChoice.KeepExisting
+            });
+            ExistingUserAppearance third = UserPreferences.Inspect(prefPath);
+            Require(third.Exists && third.Orientation == 1 && third.UiScale == 110 && third.HeaderHeight == 52 && third.RowHeight == 44,
+                "Large preset merge did not update dimensions.");
+            Dictionary<string, object> seededDoc = Json.ReadObject(prefPath);
+            Dictionary<string, object> seededApp = Json.Obj(Json.Obj(seededDoc, "preferences"), "appearance");
+            Require(Json.Str(seededApp, "font") == UserPreferences.DefaultFontFamily &&
+                Json.Long(seededApp, "font_generation") == UserPreferences.CurrentFontGeneration,
+                "Seeded preferences did not set LXGW WenKai and font_generation=1.");
+
+            UserPreferences.Apply(prefPath, new InstallerUserChoice {
+                Orientation = 0,
+                SizePreset = InstallerSizePreset.KeepExisting,
+                FontChoice = InstallerFontChoice.SourceHanSans
+            });
+            Require(UserPreferences.Inspect(prefPath).Font == UserPreferences.SourceHanSansFontFamily,
+                "Explicit SourceHanSans choice did not persist Source Han Sans SC.");
+
+            UserPreferences.Apply(prefPath, new InstallerUserChoice {
+                Orientation = 0,
+                SizePreset = InstallerSizePreset.KeepExisting,
+                FontChoice = InstallerFontChoice.SystemYaHei
+            });
+            Require(UserPreferences.Inspect(prefPath).Font == UserPreferences.LegacyDefaultFontFamily,
+                "Explicit SystemYaHei choice did not persist Microsoft YaHei UI.");
+
+            Require(UserPreferences.TargetFontFamilyFor(new InstallerUserChoice {
+                FontChoice = InstallerFontChoice.SourceHanSans,
+                ResolvedFontFamily = "Source Han Sans CN"
+            }) == "Source Han Sans CN", "TargetFontFamilyFor should honor matched Source Han Sans CN alias.");
+            Require(UserPreferences.TargetFontFamilyFor(new InstallerUserChoice {
+                FontChoice = InstallerFontChoice.LxgwWenKai
+            }) == UserPreferences.DefaultFontFamily, "TargetFontFamilyFor default should be LXGW WenKai.");
+
+            string legacyPath = Path.Combine(output, "prefs-check", "legacy-input-config.json");
+            Json.WriteAtomically(legacyPath, new JObject {
+                { "schema_version", 1 },
+                { "revision", 3 },
+                { "chinese_mode", true },
+                { "full_width_punctuation", true },
+                { "shift_toggle", true },
+                { "traditional", false },
+                { "preferences", new JObject {
+                    { "appearance", new JObject {
+                        { "orientation", 0 },
+                        { "font", UserPreferences.LegacyDefaultFontFamily }
+                    } }
+                } }
+            });
+            JObject legacyMerged = UserPreferences.Apply(legacyPath, new InstallerUserChoice {
+                Orientation = 0,
+                SizePreset = InstallerSizePreset.KeepExisting,
+                FontChoice = InstallerFontChoice.KeepExisting
+            });
+            Dictionary<string, object> migratedDoc = Json.ReadObject(legacyPath);
+            Dictionary<string, object> migratedApp = Json.Obj(Json.Obj(migratedDoc, "preferences"), "appearance");
+            Require(Json.Str(migratedApp, "font") == UserPreferences.DefaultFontFamily &&
+                Json.Long(migratedApp, "font_generation") == UserPreferences.CurrentFontGeneration,
+                "Legacy default font was not migrated once to LXGW WenKai.");
+
+            migratedApp["font"] = UserPreferences.LegacyDefaultFontFamily;
+            Json.WriteAtomically(legacyPath, migratedDoc);
+            JObject manualKept = UserPreferences.Apply(legacyPath, new InstallerUserChoice {
+                Orientation = 0,
+                SizePreset = InstallerSizePreset.KeepExisting,
+                FontChoice = InstallerFontChoice.KeepExisting
+            });
+            Dictionary<string, object> keptDoc = Json.ReadObject(legacyPath);
+            Dictionary<string, object> keptApp = Json.Obj(Json.Obj(keptDoc, "preferences"), "appearance");
+            bool manualChanged = false;
+            foreach (KeyValuePair<string, object> field in manualKept.Fields) {
+                if (field.Key == "changed" && field.Value is bool) manualChanged = (bool)field.Value;
+            }
+            Require(!manualChanged &&
+                Json.Str(keptApp, "font") == UserPreferences.LegacyDefaultFontFamily,
+                "Explicitly chosen Microsoft YaHei UI at font_generation=1 was overwritten.");
+            return new JObject {
+                { "seeded", seeded },
+                { "merged_keep", mergedKeep },
+                { "merged_large", mergedLarge },
+                { "legacy_migrated", legacyMerged },
+                { "manual_kept", manualKept }
+            };
+        });
+        Check("downloadable_fonts_and_license_tombstones", delegate {
+            Require(Machine.FindDownloadableFont("lxgw-wenkai") != null, "Missing lxgw-wenkai spec.");
+            Require(Machine.FindDownloadableFont("source-han-sans") != null, "Missing source-han-sans spec.");
+            foreach (Machine.DownloadableFontSpec spec in Machine.DownloadableFonts) {
+                Require(spec.Bytes > 0 && spec.Sha256.Length == 64 && spec.Urls.Length >= 2,
+                    "Incomplete downloadable font spec: " + spec.Id);
+            }
+            Require(Machine.HasValidFontHeader(new byte[] { 0x00, 0x01, 0x00, 0x00 }, false), "TrueType header should pass.");
+            Require(Machine.HasValidFontHeader(new byte[] { 0x4F, 0x54, 0x54, 0x4F }, true), "OpenType OTTO header should pass.");
+            Require(!Machine.HasValidFontHeader(new byte[] { 0x3C, 0x68, 0x74, 0x6D }, false), "HTML error body must be rejected as TTF.");
+            Require(!Machine.HasValidFontHeader(new byte[] { 0x3C, 0x68, 0x74, 0x6D }, true), "HTML error body must be rejected as OTF.");
+
+            string tombRoot = Path.Combine(output, "license-tombstone-check");
+            foreach (Machine.DownloadableFontSpec spec in Machine.DownloadableFonts) {
+                string lic = Path.Combine(tombRoot, spec.LicenseRelativePath);
+                Directory.CreateDirectory(Path.GetDirectoryName(lic));
+                File.WriteAllText(lic, "OFL");
+            }
+            Require(Machine.ContainsOnlyTombstones(tombRoot), "Both font license folders should be accepted as known tombstones.");
+            return new JObject { { "font_count", Machine.DownloadableFonts.Length } };
+        });
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool FreeLibrary(IntPtr hLibModule);
+
+    // The logon task runs the launcher, which starts the host and waits for its ready line.
+    static void CheckTask(string root, string output, string versionDirectory, InstallSet set)
+    {
+        string scope = "installer-check-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+        string task = "MaNongImeInstallerCheck-" + scope.Substring(16);
+        string runtime = Path.Combine(versionDirectory, "model-runtime");
+        string hostPath = Path.Combine(runtime, set.HostName);
+        string state = Path.Combine(output, "state");
+        string stdout = Path.Combine(output, @"logs\model-host.stdout.log");
+        Directory.CreateDirectory(state);
+        List<string> host = Hosts.LaunchArguments(root, versionDirectory, set, state);
+        // One supervisor per session and the user's own is running, so the check starts the worker.
+        int supervise = host.IndexOf("--supervise");
+        if (supervise >= 0) host.RemoveRange(supervise, 2);
+        host.AddRange(new[] { "--test-endpoint-scope", scope });
+        var arguments = new List<string> { "--stdout", stdout, "--stderr", Path.Combine(output, @"logs\model-host.stderr.log"), "--" };
+        arguments.AddRange(host);
+        string line = Native.JoinArguments(arguments);
+        Startup.Snapshot before = Startup.Capture(task);
+        if (before.Tasks[task] != null || before.Run[task] != null) throw new InvalidOperationException("The test task name is in use: " + task);
+        try {
+            Check("task_registered", delegate {
+                Startup.Register(task, Path.Combine(runtime, "MaNongImeLauncher.exe"), line, runtime);
+                return new JObject { { "name", task }, { "action", Startup.Action(Startup.TaskXml(task)) } };
+            });
+            Check("task_started_host_ready", delegate { return Startup.StartAndWait(task, hostPath, stdout, 60000); });
+            Check("task_running_after_ready", delegate {
+                Require(Startup.TaskRunning(task), "The task is not running while its host is.");
+                return true;
+            });
+            Startup.Snapshot registered = Startup.Capture(task);
+            Check("host_shutdown_ends_task", delegate {
+                ProcessResult shutdown = Native.Run(hostPath, new[] { "--shutdown-existing", "true", "--accept-timeout-ms", "500", "--io-timeout-ms", "500", "--test-endpoint-scope", scope }, 30000);
+                Require(shutdown.ExitCode == 0, "Shutdown exited with " + shutdown.ExitCode + ": " + shutdown.Output);
+                Require(WaitFor(delegate { return Hosts.Owned(hostPath).Count == 0 && !Startup.TaskRunning(task); }, 15000), "The host or the launcher did not exit.");
+                return true;
+            });
+            Check("restore_removes_new_task", delegate {
+                Startup.Restore(before);
+                Require(Startup.TaskXml(task) == null && Startup.RunValue(task) == null, "The restored state still has the task.");
+                return true;
+            });
+            Check("restore_reregisters_saved_task", delegate {
+                Startup.Restore(registered);
+                string[] action = Startup.Action(Startup.TaskXml(task));
+                Require(action[1] == line, "The re-registered task has different arguments.");
+                return true;
+            });
+            Check("run_value_restored", delegate {
+                // A Run value of the test name, as CNIME-M0.1 used before its logon task.
+                const string command = "\"C:\\MaNongImeInstallerCheck\\missing.exe\" --never-runs";
+                Startup.Snapshot withRun = Startup.Capture(task);
+                withRun.Run[task] = command;
+                Startup.Restore(withRun);
+                Require(Startup.RunValue(task) == command, "The Run value was not restored.");
+                Startup.Remove(task);
+                Require(Startup.RunValue(task) == null && Startup.TaskXml(task) == null, "Remove left startup entries.");
+                return true;
+            });
+        }
+        finally {
+            try { Startup.Remove(task); }
+            catch (Exception error) { Log.Write("Cleanup of {0} failed: {1}", task, error); passed = false; }
+            foreach (Process leftover in Hosts.Owned(hostPath)) {
+                try { leftover.Kill(); }
+                catch (Exception) { }
+            }
+        }
+    }
+
+    // A rollback re-registers the XML that Register-ScheduledTask created before docs/124. The
+    // check registers that XML under a test name and deletes it at once; the real task is only read.
+    static void CheckRestoreOfInstalledTask()
+    {
+        string xml = Startup.TaskXml(Startup.TaskName);
+        if (xml == null) {
+            Checks.Add("restore_installed_task_xml", "skipped: no " + Startup.TaskName + " task here");
+            return;
+        }
+        string task = "MaNongImeInstallerCheck-" + Guid.NewGuid().ToString("N").Substring(0, 12);
+        Startup.Snapshot copy = Startup.Capture(task);
+        // Restoring under its own name, the saved URI matches the task; so it does here.
+        copy.Tasks[task] = xml.Replace("<URI>\\" + Startup.TaskName + "</URI>", "<URI>\\" + task + "</URI>");
+        try {
+            Check("restore_installed_task_xml", delegate {
+                Startup.Restore(copy);
+                Require(Startup.Action(Startup.TaskXml(task))[1] == Startup.Action(xml)[1], "The restored task has different arguments.");
+                Require(!Startup.TaskRunning(task), "Registering the task started it.");
+                return true;
+            });
+        }
+        finally {
+            try { Startup.Remove(task); }
+            catch (Exception error) { Log.Write("Cleanup of {0} failed: {1}", task, error); passed = false; }
+        }
+    }
+
+    static bool WaitFor(Func<bool> condition, int timeoutMilliseconds)
+    {
+        DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMilliseconds);
+        while (!condition()) {
+            if (DateTime.UtcNow >= deadline) return false;
+            Thread.Sleep(100);
+        }
+        return true;
+    }
+
+    static void Check(string name, Step step)
+    {
+        try { Checks.Add(name, step()); }
+        catch (Exception error) {
+            Log.Write("{0} failed: {1}", name, error);
+            Checks.Add(name, new JObject { { "error", error.GetType().Name + ": " + error.Message } });
+            passed = false;
+        }
+    }
+
+    static void Require(bool condition, string message)
+    {
+        if (!condition) throw new InvalidOperationException(message);
+    }
+
+    static int Finish(string output)
+    {
+        var result = new JObject {
+            { "schema", "cnime-windows-installer-checks-v1" },
+            { "passed", passed },
+            { "payload_id", Setup.PayloadId },
+            { "version", Setup.Version },
+            { "checks", Checks } };
+        string text = Json.Write(result);
+        File.WriteAllText(Path.Combine(output, "result.json"), text + Environment.NewLine, new UTF8Encoding(false));
+        Console.WriteLine(text);
+        return passed ? 0 : 1;
+    }
+}

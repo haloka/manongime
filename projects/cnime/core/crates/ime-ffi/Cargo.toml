@@ -1,0 +1,44 @@
+[package]
+name = "ime-ffi"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+name = "cnime_ffi"
+path = "src/lib.rs"
+
+[dependencies]
+base64.workspace = true
+camino = { version = "1.2.6", optional = true }
+ime-context = { path = "../ime-context" }
+ime-engine = { path = "../ime-engine", default-features = false }
+ime-ipc-protocol = { path = "../../../platforms/windows/crates/ime-ipc-protocol" }
+ime-lexicon = { path = "../ime-lexicon" }
+ime-lua = { path = "../ime-lua" }
+ime-p2p-quic = { path = "../ime-p2p-quic" }
+ime-pinyin = { path = "../ime-pinyin" }
+ime-user-data = { path = "../ime-user-data" }
+rqrr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.22", default-features = false }
+rustls-platform-verifier.workspace = true
+
+[dev-dependencies]
+qrcode.workspace = true
+
+[features]
+bindgen = ["uniffi/bindgen", "dep:camino"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]

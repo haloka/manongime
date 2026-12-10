@@ -1,0 +1,37 @@
+{
+  "schema": "cnime-data-layout-v1",
+  "environment_variable": "CNIME_DATA_ROOT",
+  "default_root": "data-local",
+  "directories": {
+    "sources": "immutable raw downloads and user-provided training material",
+    "datasets": "audited, normalized, split and tokenized snapshots",
+    "lexicons": "source dictionaries, reviewed overlays and compiled lexicons",
+    "models": "teacher, shortlist and other trained model assets",
+    "indexes": "compact mmap phrase and n-gram indexes",
+    "evidence": "compact final manifests, selections, closures and receipts",
+    "releases": "complete content-addressed software data payloads",
+    "channels": "atomic pointers such as candidate, local-research and current",
+    "runs": "rebuildable staging and intermediate output",
+    "cache": "rebuildable downloads and derived caches",
+    "trash": "recoverable cleanup quarantine before final deletion"
+  },
+  "retention": {
+    "keep": [
+      "sources with provenance and license declarations",
+      "promoted models, indexes and release payloads",
+      "untouched frozen seals and compact final evidence",
+      "the immediately previous product generation"
+    ],
+    "rebuildable": [
+      "training bundles",
+      "candidate JSONL and TSV streams",
+      "grid-search reports other than the selected receipt",
+      "temporary checkpoints",
+      "Rust target and Python caches"
+    ],
+    "never_mix": [
+      "local-research-only and release-eligible sources",
+      "train or validation data with untouched frozen identities"
+    ]
+  }
+}

@@ -1,0 +1,4314 @@
+// Native, modeless settings window. Its controls edit the same revisioned store
+// used by the host and asynchronously cached by TIP workers.
+use crate::input_config_store::InputConfigStore;
+use ime_preferences_windows::{
+    Configuration, Phrase, Preferences, SKIN_NAMES, SPEED_COLORS, SPEED_PRESETS,
+    SPEED_STYLE_CUSTOM, SPEED_STYLE_MATRIX, SPEED_STYLE_SKIN, SpeedPanel, format_color,
+};
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    io,
+    mem::size_of,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicIsize, Ordering},
+    },
+};
+use windows::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
+    SetScrollInfo,
+};
+mod rendering {
+    include!("settings_rendering.rs");
+}
+include!("settings_pairing_dialog.rs");
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
+use windows::core::BOOL;
+use windows::{
+    Win32::{
+        Foundation::*,
+        Graphics::{Dwm::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Controls::Dialogs::*, HiDpi::*, Shell::ShellExecuteW, WindowsAndMessaging::*},
+    },
+    core::{PCWSTR, PWSTR, w},
+};
+
+const CLASS: PCWSTR = w!("MaNongIme.Settings.v1");
+const SIDEBAR_W: i32 = 216;
+const SIDEBAR_MIN_H: i32 = 440;
+const HEADER_H: i32 = 66;
+const TABS: [&str; 7] = [
+    "常规",
+    "外观与候选",
+    "工具条",
+    "词库与短语",
+    "学习与记录",
+    "备份恢复",
+    "关于",
+];
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+static UI_FAULTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone)]
+pub(crate) enum DataAction {
+    ClearLearning,
+    UndoLearning,
+    ClearObservations,
+    ExportObservations(PathBuf),
+    ClearTypingStats,
+    /// Read-only: today's typing-speed totals for the toolbar page (docs/121).
+    TypingStatsSummary,
+    Diagnostics,
+    /// Read-only: whether the phone-collaboration listener runs, for the 关于 page.
+    PhoneLinkStatus,
+    StartPhonePairing,
+    PollPhonePairing,
+    RespondPhonePairing { request_id: u64, accept: bool },
+    CancelPhonePairing,
+    ListPairedPhones,
+    UnpairPhone(String),
+    HubAccountStatus,
+    StartHubAccountLink,
+    PollHubAccountLink,
+    UnlinkHubAccount,
+    RespondPendingLua {
+        accept: bool,
+        expected_sha384_hex: String,
+    },
+}
+pub(crate) type ActionHandler = dyn Fn(DataAction) -> io::Result<String> + Send + Sync;
+pub(crate) type ChangeHook = dyn Fn(&Configuration) + Send + Sync;
+pub(crate) struct SettingsService {
+    pub config: Arc<Mutex<InputConfigStore>>,
+    pub actions: Option<Arc<ActionHandler>>,
+    pub generation: String,
+    pub directory: PathBuf,
+    /// Told about every configuration saved from this window, after the store's lock is released
+    /// (the host starts or stops the phone-collaboration listener here).
+    pub on_change: Option<Arc<ChangeHook>>,
+}
+impl SettingsService {
+    fn snapshot(&self) -> Configuration {
+        self.config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .document()
+    }
+    fn save(&self, value: Configuration) -> io::Result<()> {
+        let saved = {
+            let mut store = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if value.revision != store.document().revision {
+                return Err(io::Error::other(
+                    "设置已由其他操作更新，请重试；尚未覆盖任何内容。",
+                ));
+            }
+            store.replace_document(value)?;
+            store.document()
+        };
+        self.notify(&saved);
+        Ok(())
+    }
+    fn import(&self, value: Configuration) -> io::Result<()> {
+        let saved = {
+            let mut store = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store.replace_document(value)?;
+            store.document()
+        };
+        self.notify(&saved);
+        Ok(())
+    }
+    fn change(&self, key: &str, value: Value) -> io::Result<()> {
+        let saved = {
+            let mut store = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let old = store.document();
+            let candidate = if key == "shift_choice" {
+                let choice = value
+                    .as_u64()
+                    .ok_or_else(|| io::Error::other("按键选项无效"))?;
+                let mut next = old;
+                next.shift_toggle = choice != 3;
+                next.preferences.general.shift_keys = choice.min(2) as u8;
+                next
+            } else {
+                old.changed(key, value)?
+            };
+            store.replace_document(candidate)?;
+            store.document()
+        };
+        self.notify(&saved);
+        Ok(())
+    }
+    fn notify(&self, saved: &Configuration) {
+        if let Some(hook) = &self.on_change {
+            hook(saved);
+        }
+    }
+}
+
+/// The 关于 page's switch for listening to paired phones (docs/mobile-p2p M3).
+const PHONE_LINK_KEY: &str = "preferences.collaboration.listen";
+
+#[derive(Clone)]
+enum BindingKind {
+    Toggle(&'static str),
+    Choice(&'static str, Vec<(String, Value)>),
+    Radio(bool),
+    Tab(usize),
+    Action(u16),
+    Text,
+    List,
+    Skin(u8),
+    /// A custom speed-panel colour (docs/122): dark toolbar or not, and the slot in
+    /// `SPEED_SWATCHES` order.
+    Color(bool, usize),
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlSurface {
+    Window,
+    Sidebar,
+    Card,
+    Recessed,
+}
+#[derive(Clone)]
+struct Binding {
+    hwnd: HWND,
+    id: u16,
+    label: String,
+    kind: BindingKind,
+    area: RECT,
+    pinned_y: bool,
+    surface: ControlSurface,
+}
+#[derive(Clone, Copy)]
+enum CardTone {
+    Surface,
+    Recessed,
+    PreviewStage(bool),
+    OkBanner,
+    DangerSurface,
+}
+#[derive(Clone, Copy)]
+struct CardSpec {
+    area: RECT,
+    radius: i32,
+    tone: CardTone,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelTone {
+    Primary,
+    Secondary,
+    Muted,
+    Ok,
+}
+#[derive(Clone)]
+struct LabelSpec {
+    text: String,
+    area: RECT,
+    size: i32,
+    bold: bool,
+    tone: LabelTone,
+}
+struct FieldBrush(HBRUSH);
+impl Drop for FieldBrush {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+type SceneSlot = Rc<RefCell<Option<Rc<PaintSnapshot>>>>;
+struct ModelCell {
+    state: RefCell<Model>,
+    scene: SceneSlot,
+}
+impl ModelCell {
+    fn borrow(&self) -> std::cell::Ref<'_, Model> {
+        self.state.borrow()
+    }
+    fn borrow_mut(&self) -> std::cell::RefMut<'_, Model> {
+        self.state.borrow_mut()
+    }
+    fn try_borrow(&self) -> Result<std::cell::Ref<'_, Model>, std::cell::BorrowError> {
+        self.state.try_borrow()
+    }
+    fn try_borrow_mut(&self) -> Result<std::cell::RefMut<'_, Model>, std::cell::BorrowMutError> {
+        self.state.try_borrow_mut()
+    }
+    fn snapshot(&self) -> Option<Rc<PaintSnapshot>> {
+        self.scene.borrow().clone()
+    }
+}
+struct PaintSnapshot {
+    config: Configuration,
+    page: usize,
+    controls: Vec<Binding>,
+    cards: Vec<CardSpec>,
+    labels: Vec<LabelSpec>,
+    brush: Rc<FieldBrush>,
+    list_brush: Rc<FieldBrush>,
+    dark: bool,
+    dpi: u32,
+    width: i32,
+    height: i32,
+    visible_height: i32,
+    footer: String,
+    generation: String,
+    scroll_x: i32,
+    scroll_y: i32,
+    observation_bytes: u64,
+}
+impl From<&Model> for PaintSnapshot {
+    fn from(s: &Model) -> Self {
+        Self {
+            config: s.config.clone(),
+            page: s.page,
+            controls: s.controls.clone(),
+            cards: s.cards.clone(),
+            labels: s.labels.clone(),
+            brush: Rc::clone(&s.brush),
+            list_brush: Rc::clone(&s.list_brush),
+            dark: s.dark,
+            dpi: s.dpi,
+            width: s.width,
+            height: s.height,
+            visible_height: s.visible_height,
+            footer: s.footer.clone(),
+            generation: s.service.generation.clone(),
+            scroll_x: s.scroll_x,
+            scroll_y: s.scroll_y,
+            observation_bytes: s.observation_bytes,
+        }
+    }
+}
+impl PaintSnapshot {
+    fn bg(&self) -> COLORREF {
+        if self.dark {
+            rgb(28, 28, 27)
+        } else {
+            rgb(248, 247, 244)
+        }
+    }
+    fn sidebar_bg(&self) -> COLORREF {
+        if self.dark {
+            rgb(23, 23, 22)
+        } else {
+            rgb(243, 241, 236)
+        }
+    }
+    fn card_bg(&self) -> COLORREF {
+        if self.dark {
+            rgb(35, 35, 33)
+        } else {
+            rgb(255, 255, 255)
+        }
+    }
+    fn recessed_bg(&self) -> COLORREF {
+        if self.dark {
+            rgb(44, 44, 41)
+        } else {
+            rgb(240, 238, 233)
+        }
+    }
+    fn text(&self) -> COLORREF {
+        if self.dark {
+            rgb(242, 239, 234)
+        } else {
+            rgb(24, 24, 23)
+        }
+    }
+    fn secondary(&self) -> COLORREF {
+        if self.dark {
+            rgb(166, 164, 157)
+        } else {
+            rgb(100, 98, 92)
+        }
+    }
+    fn muted(&self) -> COLORREF {
+        if self.dark {
+            rgb(138, 136, 130)
+        } else {
+            rgb(134, 131, 124)
+        }
+    }
+    fn border(&self) -> COLORREF {
+        if self.dark {
+            rgb(56, 56, 52)
+        } else {
+            rgb(227, 224, 216)
+        }
+    }
+    fn border_strong(&self) -> COLORREF {
+        if self.dark {
+            rgb(84, 84, 79)
+        } else {
+            rgb(198, 194, 184)
+        }
+    }
+    fn field(&self) -> COLORREF {
+        self.recessed_bg()
+    }
+    fn accent(&self) -> COLORREF {
+        if self.dark {
+            rgb(220, 84, 46)
+        } else {
+            rgb(209, 71, 34)
+        }
+    }
+    fn accent_soft(&self) -> COLORREF {
+        if self.dark {
+            rgb(56, 34, 28)
+        } else {
+            rgb(252, 236, 231)
+        }
+    }
+    fn accent_text(&self) -> COLORREF {
+        // Keep light text < 180 on every channel and dark text > 120 on every channel so
+        // automated native-control contrast probes measure clear glyph ink in both themes.
+        if self.dark {
+            rgb(246, 152, 128)
+        } else {
+            rgb(168, 53, 22)
+        }
+    }
+    fn ok_bg(&self) -> COLORREF {
+        if self.dark {
+            rgb(24, 51, 37)
+        } else {
+            rgb(227, 246, 236)
+        }
+    }
+    fn ok_text(&self) -> COLORREF {
+        if self.dark {
+            rgb(63, 185, 122)
+        } else {
+            rgb(25, 123, 72)
+        }
+    }
+    fn danger(&self) -> COLORREF {
+        rgb(223, 84, 69)
+    }
+    fn danger_bg(&self) -> COLORREF {
+        if self.dark {
+            rgb(58, 32, 32)
+        } else {
+            rgb(253, 236, 235)
+        }
+    }
+    fn danger_text(&self) -> COLORREF {
+        if self.dark {
+            rgb(242, 139, 130)
+        } else {
+            rgb(172, 46, 32)
+        }
+    }
+    fn backdrop_color(&self, surface: ControlSurface) -> COLORREF {
+        match surface {
+            ControlSurface::Window => self.bg(),
+            ControlSurface::Sidebar => self.sidebar_bg(),
+            ControlSurface::Card => self.card_bg(),
+            ControlSurface::Recessed => self.recessed_bg(),
+        }
+    }
+    fn sidebar_subtitle(&self) -> String {
+        if self.generation.is_empty() {
+            return format!("v{} · 本地引擎", env!("CARGO_PKG_VERSION"));
+        }
+        let trimmed = self.generation.trim();
+        let ver = trimmed.split('-').next().unwrap_or(trimmed);
+        if ver.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            format!("v{ver} · 本地引擎")
+        } else if ver.starts_with('v') && ver.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+            format!("{ver} · 本地引擎")
+        } else {
+            format!("{trimmed} · 本地引擎")
+        }
+    }
+    fn value(&self, key: &str) -> Value {
+        if key == "shift_choice" {
+            return json!(if self.config.shift_toggle {
+                self.config.preferences.general.shift_keys
+            } else {
+                3
+            });
+        }
+        let mut value = serde_json::to_value(&self.config).unwrap_or(Value::Null);
+        for name in key.split('.') {
+            value = value.get(name).cloned().unwrap_or(Value::Null);
+        }
+        value
+    }
+}
+struct Model {
+    hwnd: HWND,
+    service: Arc<SettingsService>,
+    config: Configuration,
+    page: usize,
+    controls: Vec<Binding>,
+    reusable_controls: Vec<Binding>,
+    phrase_draft: [String; 2],
+    cards: Vec<CardSpec>,
+    labels: Vec<LabelSpec>,
+    font: HFONT,
+    font_dpi: u32,
+    layout_revision: u64,
+    brush: Rc<FieldBrush>,
+    list_brush: Rc<FieldBrush>,
+    scene: SceneSlot,
+    dark: bool,
+    advanced: bool,
+    dpi: u32,
+    width: i32,
+    height: i32,
+    footer: String,
+    quit: bool,
+    selected_phrase: Option<usize>,
+    attached: bool,
+    visible_width: i32,
+    visible_height: i32,
+    scroll_x: i32,
+    scroll_y: i32,
+    next_surface: ControlSurface,
+    observation_bytes: u64,
+    typing_summary: String,
+    phone_link_status: String,
+}
+impl Drop for Model {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.font.0));
+        }
+    }
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    COLORREF(r as u32 | ((g as u32) << 8) | ((b as u32) << 16))
+}
+fn scale(n: i32, dpi: u32) -> i32 {
+    ((i64::from(n) * i64::from(dpi) + 48) / 96) as i32
+}
+fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
+    RECT {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    }
+}
+fn theme_dark(config: &Configuration) -> bool {
+    if config.preferences.appearance.theme == 1 {
+        return false;
+    }
+    if config.preferences.appearance.theme == 2 {
+        return true;
+    }
+    use windows::Win32::System::Registry::*;
+    let mut light = 0_u32;
+    let mut bytes = 4_u32;
+    let _ = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut light).cast()),
+            Some(&raw mut bytes),
+        )
+    };
+    light == 0
+}
+fn sidebar_scroll_y(scroll_y: i32, visible_height: i32) -> i32 {
+    scroll_y.min((SIDEBAR_MIN_H - visible_height).max(0))
+}
+fn active_screen_preset(app: &ime_preferences_windows::Appearance) -> Option<u16> {
+    match (
+        app.ui_scale,
+        app.header_height,
+        app.preedit_size,
+        app.candidate_size,
+        app.row_height,
+    ) {
+        (85, 30, 14, 14, 28) => Some(23),
+        (100, 48, 20, 18, 38) => Some(24),
+        (110, 52, 22, 20, 44) => Some(25),
+        _ => None,
+    }
+}
+impl Model {
+    fn publish_scene(&self) {
+        *self.scene.borrow_mut() = Some(Rc::new(PaintSnapshot::from(self)));
+    }
+    fn field(&self) -> COLORREF {
+        if self.dark {
+            rgb(44, 44, 41)
+        } else {
+            rgb(240, 238, 233)
+        }
+    }
+    fn card_bg(&self) -> COLORREF {
+        if self.dark {
+            rgb(35, 35, 33)
+        } else {
+            rgb(255, 255, 255)
+        }
+    }
+    fn value(&self, key: &str) -> Value {
+        if key == "shift_choice" {
+            return json!(if self.config.shift_toggle {
+                self.config.preferences.general.shift_keys
+            } else {
+                3
+            });
+        }
+        let mut value = serde_json::to_value(&self.config).unwrap_or(Value::Null);
+        for name in key.split('.') {
+            value = value.get(name).cloned().unwrap_or(Value::Null);
+        }
+        value
+    }
+    fn card(&mut self, area: RECT, radius: i32, tone: CardTone) {
+        self.cards.push(CardSpec { area, radius, tone });
+    }
+    fn label(&mut self, text: &str, area: RECT, size: i32, bold: bool) {
+        let tone = if size <= 13 {
+            LabelTone::Secondary
+        } else {
+            LabelTone::Primary
+        };
+        self.label_toned(text, area, size, bold, tone);
+    }
+    fn label_toned(&mut self, text: &str, area: RECT, size: i32, bold: bool, tone: LabelTone) {
+        self.labels.push(LabelSpec {
+            text: text.into(),
+            area,
+            size,
+            bold,
+            tone,
+        });
+    }
+    fn child(
+        &mut self,
+        label: &str,
+        class: PCWSTR,
+        style: u32,
+        area: RECT,
+        kind: BindingKind,
+    ) -> HWND {
+        let id = 100 + self.controls.len() as u16;
+        let pinned_y = matches!(kind, BindingKind::Tab(_));
+        let surface = if pinned_y {
+            ControlSurface::Sidebar
+        } else {
+            self.next_surface
+        };
+        let pos_y = if pinned_y {
+            sidebar_scroll_y(self.scroll_y, self.visible_height)
+        } else {
+            self.scroll_y
+        };
+        let caption = match &kind {
+            BindingKind::Toggle(key) => format!(
+                "{label}：{}",
+                if self.value(key).as_bool().unwrap_or(false) {
+                    "启用"
+                } else {
+                    "关闭"
+                }
+            ),
+            BindingKind::Choice(key, values) => format_choice_caption(label, values, &self.value(key)),
+            BindingKind::Radio(value) => format!(
+                "{label}：{}",
+                if self.config.traditional == *value {
+                    "已选"
+                } else {
+                    "未选"
+                }
+            ),
+            BindingKind::Skin(skin_id) => format!(
+                "{}{}",
+                SKIN_NAMES.get(usize::from(*skin_id)).copied().unwrap_or("奶油宇宙"),
+                if self.config.preferences.appearance.skin == *skin_id {
+                    "（当前）"
+                } else {
+                    ""
+                }
+            ),
+            BindingKind::Color(dark, slot) => format!(
+                "{label}：{}",
+                format_color(speed_color(&self.config, *dark, *slot))
+            ),
+            BindingKind::Text => self.phrase_draft[self
+                .controls
+                .iter()
+                .filter(|b| matches!(b.kind, BindingKind::Text))
+                .count()
+                .min(1)]
+            .clone(),
+            _ => label.to_owned(),
+        };
+        let text = wide(&caption);
+        let reused = self
+            .reusable_controls
+            .iter()
+            .position(|old| same_binding(old, label, &kind));
+        let hwnd = if let Some(index) = reused {
+            let old = self.reusable_controls.swap_remove(index);
+            unsafe {
+                SetWindowLongPtrW(old.hwnd, GWLP_ID, id as isize);
+                let _ = SetWindowPos(
+                    old.hwnd,
+                    None,
+                    scale(area.left - self.scroll_x, self.dpi),
+                    scale(area.top - pos_y, self.dpi),
+                    scale(area.right - area.left, self.dpi),
+                    scale(area.bottom - area.top, self.dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+                );
+                if !matches!(kind, BindingKind::Text) && control_text(old.hwnd) != caption {
+                    let _ = SetWindowTextW(old.hwnd, PCWSTR(text.as_ptr()));
+                }
+            }
+            old.hwnd
+        } else {
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    PCWSTR(text.as_ptr()),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_TABSTOP.0 | style),
+                    scale(area.left - self.scroll_x, self.dpi),
+                    scale(area.top - pos_y, self.dpi),
+                    scale(area.right - area.left, self.dpi),
+                    scale(area.bottom - area.top, self.dpi),
+                    Some(self.hwnd),
+                    Some(HMENU(id as usize as *mut _)),
+                    None,
+                    None,
+                )
+            }
+            .unwrap_or_default()
+        };
+        if !hwnd.is_invalid() {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETFONT,
+                    Some(WPARAM(self.font.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+                if matches!(kind, BindingKind::List) {
+                    SendMessageW(
+                        hwnd,
+                        LB_SETITEMHEIGHT,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(scale(38, self.dpi) as isize)),
+                    );
+                }
+            }
+        }
+        if !matches!(kind, BindingKind::Text | BindingKind::List) {
+            rendering::install_button(hwnd);
+        }
+        self.controls.push(Binding {
+            hwnd,
+            id,
+            label: label.into(),
+            kind,
+            area,
+            pinned_y,
+            surface,
+        });
+        hwnd
+    }
+    fn button(&mut self, label: &str, area: RECT, kind: BindingKind) -> HWND {
+        self.child(label, w!("BUTTON"), BS_OWNERDRAW as u32, area, kind)
+    }
+    fn toggle_row(&mut self, label: &str, key: &'static str, x: i32, y: i32, width: i32) {
+        let toggle_w = 104;
+        self.label(label, rect(x, y, x + width - toggle_w - 8, y + 32), 14, false);
+        let area = rect(x + width - toggle_w, y, x + width, y + 32);
+        self.button(label, area, BindingKind::Toggle(key));
+    }
+    fn labeled_choice<S: Into<String>>(
+        &mut self,
+        label: &str,
+        key: &'static str,
+        x: i32,
+        y: i32,
+        width: i32,
+        options: Vec<(S, Value)>,
+    ) {
+        self.label_toned(label, rect(x, y, x + width, y + 18), 12, false, LabelTone::Secondary);
+        let area = rect(x, y + 20, x + width, y + 50);
+        self.button(
+            label,
+            area,
+            BindingKind::Choice(
+                key,
+                options
+                    .into_iter()
+                    .map(|(s, v)| (s.into(), v))
+                    .collect(),
+            ),
+        );
+    }
+    fn inline_choice(
+        &mut self,
+        label: &str,
+        key: &'static str,
+        x: i32,
+        y: i32,
+        label_w: i32,
+        ctrl_w: i32,
+        options: Vec<(&str, Value)>,
+    ) {
+        self.label(label, rect(x, y, x + label_w, y + 30), 14, false);
+        let area = rect(x + label_w + 6, y, x + label_w + 6 + ctrl_w, y + 30);
+        self.button(
+            label,
+            area,
+            BindingKind::Choice(
+                key,
+                options
+                    .into_iter()
+                    .map(|(s, v)| (s.to_owned(), v))
+                    .collect(),
+            ),
+        );
+    }
+    fn action(&mut self, text: &str, x: i32, y: i32, width: i32, height: i32, id: u16) {
+        self.button(
+            text,
+            rect(x, y, x + width, y + height),
+            BindingKind::Action(id),
+        );
+    }
+    /// The appearance page grows by a row for each toolbar theme with custom speed-panel colours
+    /// (docs/122).
+    fn content_height(&self) -> i32 {
+        let appearance = &self.config.preferences.appearance;
+        let custom = [&appearance.speed_light, &appearance.speed_dark]
+            .into_iter()
+            .filter(|panel| panel.style == SPEED_STYLE_CUSTOM)
+            .count() as i32;
+        match self.page {
+            1 => 658 + 44 * custom,
+            _ => 640,
+        }
+    }
+    fn choices(values: &[(&'static str, u8)]) -> Vec<(&'static str, Value)> {
+        values.iter().map(|(s, v)| (*s, json!(v))).collect()
+    }
+    fn layout(&mut self) {
+        self.layout_revision += 1;
+        let redraw = rendering::RedrawBatch::begin(self.hwnd, self.controls.iter().map(|b| b.hwnd));
+        let edits: Vec<_> = self
+            .controls
+            .iter()
+            .filter(|c| matches!(c.kind, BindingKind::Text))
+            .map(|c| control_text(c.hwnd))
+            .collect();
+        if edits.len() == 2 {
+            self.phrase_draft = [edits[0].clone(), edits[1].clone()];
+        }
+        self.reusable_controls = std::mem::take(&mut self.controls);
+        self.cards.clear();
+        self.labels.clear();
+        self.next_surface = ControlSurface::Card;
+        let mut client = RECT::default();
+        let _ = unsafe { GetClientRect(self.hwnd, &raw mut client) };
+        self.dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+        for _ in 0..3 {
+            let _ = unsafe { GetClientRect(self.hwnd, &raw mut client) };
+            self.visible_width = client.right * 96 / self.dpi as i32;
+            self.visible_height = client.bottom * 96 / self.dpi as i32;
+            self.width = self.visible_width.max(960);
+            self.height = self.visible_height.max(self.content_height());
+            self.scroll_x = self.scroll_x.clamp(0, self.width - self.visible_width);
+            self.scroll_y = self.scroll_y.clamp(0, self.height - self.visible_height);
+            for (bar, total, visible, pos) in [
+                (SB_HORZ, self.width, self.visible_width, self.scroll_x),
+                (SB_VERT, self.height, self.visible_height, self.scroll_y),
+            ] {
+                let info = SCROLLINFO {
+                    cbSize: size_of::<SCROLLINFO>() as u32,
+                    fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+                    nMin: 0,
+                    nMax: total - 1,
+                    nPage: visible as u32,
+                    nPos: pos,
+                    ..Default::default()
+                };
+                unsafe {
+                    SetScrollInfo(self.hwnd, bar, &info, true);
+                }
+            }
+        }
+        let dark = theme_dark(&self.config);
+        let changed_theme = self.layout_revision == 1
+            || self.dark != dark
+            || self.brush.0.is_invalid()
+            || self.list_brush.0.is_invalid();
+        self.dark = dark;
+        let old_font = if self.font_dpi != self.dpi {
+            self.font
+        } else {
+            HFONT::default()
+        };
+        unsafe {
+            if changed_theme {
+                self.brush = Rc::new(FieldBrush(CreateSolidBrush(self.field())));
+                self.list_brush = Rc::new(FieldBrush(CreateSolidBrush(self.card_bg())));
+            }
+            if self.font.is_invalid() || self.font_dpi != self.dpi {
+                self.font_dpi = self.dpi;
+                self.font = CreateFontW(
+                    -scale(14, self.dpi),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    w!("Microsoft YaHei UI"),
+                );
+            }
+            if changed_theme {
+                let value = BOOL::from(dark);
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const value).cast(),
+                    size_of::<BOOL>() as u32,
+                );
+            }
+        }
+        self.observation_bytes =
+            std::fs::metadata(self.service.directory.join("daily-use-observations.dpapi"))
+                .map_or(0, |m| m.len());
+        self.typing_summary = match &self.service.actions {
+            Some(handler) => handler(DataAction::TypingStatsSummary)
+                .unwrap_or_else(|_| "暂时读不到测速记录".into()),
+            None => "预览模式：今日累计 0 字 · 实时统计在正常输入后显示".into(),
+        };
+        self.phone_link_status = match &self.service.actions {
+            Some(handler) => handler(DataAction::PhoneLinkStatus)
+                .unwrap_or_else(|error| format!("手机协同：状态读取失败（{error}）")),
+            None => "手机协同：设置预览不启动监听".to_owned(),
+        };
+
+        let w = self.width;
+        let left = SIDEBAR_W + 26;
+        let right_edge = w - 26;
+        let inner_w = right_edge - left;
+        for (index, tab) in TABS.iter().enumerate() {
+            let y = 84 + index as i32 * 40;
+            self.button(
+                tab,
+                rect(12, y, SIDEBAR_W - 12, y + 36),
+                BindingKind::Tab(index),
+            );
+        }
+
+        self.label(TABS[self.page], rect(left, 12, right_edge - 230, 38), 20, true);
+        let subtitle = match self.page {
+            0 => "输入习惯、简繁输出、快捷键与语言模型选项",
+            1 => "字号、皮肤与布局在下一次输入时立即生效",
+            2 => "控制桌面浮动状态栏的显示项、位置与测速统计",
+            3 => "管理你自己的快捷短语与输入缩写，支持导入导出",
+            4 => "个性化词频学习与本地诊断观察记录均仅留存本机",
+            5 => "跨设备迁移配置与自定义短语，或将偏好恢复默认",
+            _ => "本机输入服务状态、版本信息与手机跨端协同",
+        };
+        self.label_toned(
+            subtitle,
+            rect(left, 39, right_edge - 230, 58),
+            12,
+            false,
+            LabelTone::Secondary,
+        );
+        self.next_surface = ControlSurface::Window;
+        if matches!(self.page, 0 | 1 | 2 | 4) {
+            self.action("恢复本页默认", right_edge - 126, 17, 126, 32, 15);
+        } else if self.page == 3 {
+            self.action("导入短语", right_edge - 224, 17, 108, 32, 5);
+            self.action("导出短语", right_edge - 108, 17, 108, 32, 6);
+        }
+
+        self.next_surface = ControlSurface::Card;
+        match self.page {
+            0 => {
+                let col_gap = 28;
+                let col_w = (inner_w - col_gap) / 2;
+                let col2_x = left + col_w + col_gap;
+
+                self.card(rect(left, 80, right_edge, 246), 10, CardTone::Surface);
+                self.label("输入模式与简繁输出", rect(left + 18, 92, right_edge - 18, 114), 14, true);
+                self.toggle_row("默认中文输入", "chinese_mode", left + 18, 120, col_w - 18);
+                self.toggle_row("中文全角标点", "full_width_punctuation", left + 18, 156, col_w - 18);
+                self.toggle_row(
+                    "按应用记忆中英文",
+                    "preferences.general.remember_app_mode",
+                    col2_x,
+                    120,
+                    col_w - 18,
+                );
+                self.toggle_row(
+                    "下一词联想",
+                    "preferences.general.next_word_prediction",
+                    col2_x,
+                    156,
+                    col_w - 18,
+                );
+                self.label("输出文字", rect(left + 18, 202, left + 90, 232), 14, false);
+                self.button(
+                    "简体中文",
+                    rect(left + 96, 202, left + 206, 234),
+                    BindingKind::Radio(false),
+                );
+                self.button(
+                    "繁體中文",
+                    rect(left + 214, 202, left + 324, 234),
+                    BindingKind::Radio(true),
+                );
+                let sample_box = rect(right_edge - 216, 204, right_edge - 18, 232);
+                self.card(sample_box, 6, CardTone::Recessed);
+
+                self.card(rect(left, 260, right_edge, 370), 10, CardTone::Surface);
+                self.label("快捷键与翻页习惯", rect(left + 18, 272, right_edge - 18, 294), 14, true);
+                let key_w = (inner_w - 36 - 24) / 3;
+                self.labeled_choice(
+                    "Shift 切换",
+                    "shift_choice",
+                    left + 18,
+                    302,
+                    key_w,
+                    Self::choices(&[
+                        ("左右 Shift", 0),
+                        ("左 Shift", 1),
+                        ("右 Shift", 2),
+                        ("关闭", 3),
+                    ]),
+                );
+                self.labeled_choice(
+                    "翻页方式",
+                    "preferences.general.page_keys",
+                    left + 18 + key_w + 12,
+                    302,
+                    key_w,
+                    Self::choices(&[
+                        ("- / = 与 PageUp / PageDown", 0),
+                        ("仅 PageUp / PageDown", 1),
+                        ("仅 - / =（含 +）", 2),
+                    ]),
+                );
+                self.labeled_choice(
+                    "输入中按 Shift",
+                    "preferences.general.shift_raw",
+                    left + 18 + (key_w + 12) * 2,
+                    302,
+                    key_w,
+                    vec![
+                        ("原样提交拼音", json!(true)),
+                        ("提交当前候选", json!(false)),
+                    ],
+                );
+
+                let adv_bottom = if self.advanced { 576 } else { 476 };
+                self.card(rect(left, 384, right_edge, adv_bottom), 10, CardTone::Surface);
+                self.label(
+                    "高级输入选项：拼写纠错、模糊音、增强语言模型",
+                    rect(left + 18, 396, right_edge - 150, 422),
+                    14,
+                    true,
+                );
+                self.action(
+                    if self.advanced { "收起选项 ▲" } else { "展开选项 ▼" },
+                    right_edge - 134,
+                    395,
+                    116,
+                    28,
+                    1,
+                );
+                if self.advanced {
+                    self.toggle_row("错拼纠正", "preferences.general.correction", left + 18, 440, col_w - 18);
+                    self.toggle_row("模糊声母", "preferences.general.fuzzy_initials", col2_x, 440, col_w - 18);
+                    self.toggle_row(
+                        "增强语言模型",
+                        "preferences.general.enhanced_model",
+                        left + 18,
+                        482,
+                        col_w - 18,
+                    );
+                    self.toggle_row("模糊韵母", "preferences.general.fuzzy_finals", col2_x, 482, col_w - 18);
+                    self.label_toned(
+                        "增强语言模型：整句候选更准确，会稍增内存与首次启动耗时，可随时关闭。",
+                        rect(left + 18, 530, right_edge - 18, 560),
+                        12,
+                        false,
+                        LabelTone::Secondary,
+                    );
+                } else {
+                    self.label_toned(
+                        "当前配置包含拼音纠错、模糊音容错与整句增强模型，点击右上角即可展开调整。",
+                        rect(left + 18, 434, right_edge - 18, 460),
+                        12,
+                        false,
+                        LabelTone::Secondary,
+                    );
+                }
+            }
+            1 => {
+                let stage_dark = match self.config.preferences.appearance.theme {
+                    1 => false,
+                    2 => true,
+                    _ => self.dark,
+                };
+                self.card(rect(left, 76, right_edge, 198), 10, CardTone::PreviewStage(stage_dark));
+
+                self.card(rect(left, 208, right_edge, 304), 10, CardTone::Surface);
+                self.inline_choice(
+                    "候选排列",
+                    "preferences.appearance.orientation",
+                    left + 18,
+                    220,
+                    70,
+                    118,
+                    Self::choices(&[("竖排", 0), ("横排", 1)]),
+                );
+                self.inline_choice(
+                    "整体缩放",
+                    "preferences.appearance.ui_scale",
+                    left + 18,
+                    260,
+                    70,
+                    118,
+                    Self::choices(&[
+                        ("75%", 75),
+                        ("85% (13寸推荐)", 85),
+                        ("90%", 90),
+                        ("100% (标准)", 100),
+                        ("110% (24寸推荐)", 110),
+                        ("125%", 125),
+                        ("140%", 140),
+                    ]),
+                );
+                let preset_x = left + 236;
+                let preset_w = (right_edge - 18 - preset_x - 16) / 3;
+                self.label("屏幕尺寸预设（高亮当前生效项）", rect(preset_x, 222, right_edge - 18, 246), 13, true);
+                self.action("13寸紧凑 85%", preset_x, 256, preset_w, 34, 23);
+                self.action("标准桌面 100%", preset_x + preset_w + 8, 256, preset_w, 34, 24);
+                self.action(
+                    "24寸舒展 110%",
+                    preset_x + (preset_w + 8) * 2,
+                    256,
+                    right_edge - 18 - (preset_x + (preset_w + 8) * 2),
+                    34,
+                    25,
+                );
+
+                self.card(rect(left, 314, right_edge, 410), 10, CardTone::Surface);
+                self.label("皮肤与明暗主题", rect(left + 18, 326, right_edge - 210, 350), 14, true);
+                self.inline_choice(
+                    "明暗主题",
+                    "preferences.appearance.theme",
+                    right_edge - 210,
+                    322,
+                    64,
+                    128,
+                    Self::choices(&[("跟随系统", 0), ("浅色", 1), ("深色", 2)]),
+                );
+                let skin_gap = 10;
+                let skin_w = (inner_w - 36 - skin_gap * 3) / 4;
+                for skin_id in 0..ime_preferences_windows::SKINS {
+                    let sx = left + 18 + i32::from(skin_id) * (skin_w + skin_gap);
+                    self.button(
+                        SKIN_NAMES.get(usize::from(skin_id)).copied().unwrap_or("奶油宇宙"),
+                        rect(sx, 360, sx + skin_w, 400),
+                        BindingKind::Skin(skin_id),
+                    );
+                }
+
+                let app_cfg = &self.config.preferences.appearance;
+                let custom_count = [&app_cfg.speed_light, &app_cfg.speed_dark]
+                    .into_iter()
+                    .filter(|p| p.style == SPEED_STYLE_CUSTOM)
+                    .count() as i32;
+                let font_choices = crate::system_fonts::installed_chinese_font_choices(&app_cfg.font);
+                let card3_bottom = 640 + 44 * custom_count;
+                self.card(rect(left, 420, right_edge, card3_bottom), 10, CardTone::Surface);
+                self.label("字体排版与测速读数板", rect(left + 18, 430, right_edge - 200, 454), 14, true);
+                self.toggle_row("候选注解", "preferences.appearance.annotations", right_edge - 190, 426, 172);
+
+                let g_gap = 12;
+                let cell_w = (inner_w - 36 - g_gap * 2) / 3;
+                let cx1 = left + 18;
+                let cx2 = cx1 + cell_w + g_gap;
+                let cx3 = cx2 + cell_w + g_gap;
+                self.labeled_choice(
+                    "字体",
+                    "preferences.appearance.font",
+                    cx1,
+                    462,
+                    cell_w,
+                    font_choices,
+                );
+                self.labeled_choice(
+                    "拼音字号",
+                    "preferences.appearance.preedit_size",
+                    cx2,
+                    462,
+                    cell_w,
+                    Self::choices(&[
+                        ("11", 11),
+                        ("12", 12),
+                        ("13", 13),
+                        ("14", 14),
+                        ("16", 16),
+                        ("18", 18),
+                        ("20", 20),
+                        ("22", 22),
+                        ("24", 24),
+                        ("28", 28),
+                        ("32", 32),
+                    ]),
+                );
+                self.labeled_choice(
+                    "候选字号",
+                    "preferences.appearance.candidate_size",
+                    cx3,
+                    462,
+                    cell_w,
+                    Self::choices(&[
+                        ("11", 11),
+                        ("12", 12),
+                        ("13", 13),
+                        ("14", 14),
+                        ("16", 16),
+                        ("18", 18),
+                        ("20", 20),
+                        ("22", 22),
+                        ("24", 24),
+                        ("28", 28),
+                        ("32", 32),
+                    ]),
+                );
+                self.labeled_choice(
+                    "输入框高度",
+                    "preferences.appearance.header_height",
+                    cx1,
+                    518,
+                    cell_w,
+                    Self::choices(&[
+                        ("极紧凑 (26)", 26),
+                        ("紧凑 (30)", 30),
+                        ("适中 (38)", 38),
+                        ("标准 (48)", 48),
+                        ("舒展 (52)", 52),
+                        ("宽松 (56)", 56),
+                    ]),
+                );
+                self.labeled_choice(
+                    "候选行高",
+                    "preferences.appearance.row_height",
+                    cx2,
+                    518,
+                    cell_w,
+                    Self::choices(&[
+                        ("极紧凑 (24)", 24),
+                        ("紧凑 (28)", 28),
+                        ("适中 (32)", 32),
+                        ("标准 (38)", 38),
+                        ("宽松 (44)", 44),
+                        ("舒展 (48)", 48),
+                        ("大号 (60)", 60),
+                    ]),
+                );
+                self.labeled_choice(
+                    "每页候选数",
+                    "preferences.appearance.page_size",
+                    cx3,
+                    518,
+                    cell_w,
+                    Self::choices(&[("3 个", 3), ("5 个", 5), ("7 个", 7), ("9 个", 9)]),
+                );
+
+                let styles = Self::choices(&[
+                    ("色调底板", 0),
+                    ("灰色面板", 1),
+                    ("细框", 2),
+                    ("黑底霓虹", 3),
+                    ("跟随皮肤", SPEED_STYLE_SKIN),
+                    ("点阵", SPEED_STYLE_MATRIX),
+                    ("自定义", SPEED_STYLE_CUSTOM),
+                ]);
+                self.labeled_choice(
+                    "显示模式",
+                    "preferences.appearance.diagnostics",
+                    cx1,
+                    574,
+                    cell_w,
+                    vec![("日常", json!(false)), ("调试对照", json!(true))],
+                );
+                self.labeled_choice(
+                    "浅色测速读数板",
+                    "preferences.appearance.speed_light.style",
+                    cx2,
+                    574,
+                    cell_w,
+                    styles.clone(),
+                );
+                self.labeled_choice(
+                    "深色测速读数板",
+                    "preferences.appearance.speed_dark.style",
+                    cx3,
+                    574,
+                    cell_w,
+                    styles,
+                );
+
+                let mut cy = 636;
+                for (dark_mode, name, reset_id) in [(false, "浅色配色", 18), (true, "深色配色", 19)] {
+                    let appearance = &self.config.preferences.appearance;
+                    let panel = if dark_mode {
+                        &appearance.speed_dark
+                    } else {
+                        &appearance.speed_light
+                    };
+                    if panel.style != SPEED_STYLE_CUSTOM {
+                        continue;
+                    }
+                    self.label(name, rect(left + 18, cy, left + 92, cy + 32), 13, false);
+                    let sw_w = ((inner_w - 36 - 80 - 94) / SPEED_COLORS as i32 - 4).clamp(48, 66);
+                    for (slot, swatch) in SPEED_SWATCHES.iter().enumerate() {
+                        let sx = left + 96 + slot as i32 * (sw_w + 4);
+                        self.button(
+                            swatch,
+                            rect(sx, cy, sx + sw_w, cy + 32),
+                            BindingKind::Color(dark_mode, slot),
+                        );
+                    }
+                    self.action("恢复预设", right_edge - 104, cy, 86, 32, reset_id);
+                    cy += 44;
+                }
+            }
+            2 => {
+                let stage_dark = match self.config.preferences.appearance.theme {
+                    1 => false,
+                    2 => true,
+                    _ => self.dark,
+                };
+                self.card(rect(left, 80, right_edge, 174), 10, CardTone::PreviewStage(stage_dark));
+
+                self.card(rect(left, 188, right_edge, 422), 10, CardTone::Surface);
+                self.label("工具条行为与显示项", rect(left + 18, 200, right_edge - 18, 224), 14, true);
+                let col_gap = 28;
+                let col_w = (inner_w - 36 - col_gap) / 2;
+                let col1_x = left + 18;
+                let col2_x = col1_x + col_w + col_gap;
+                for (idx, (label, key)) in [
+                    ("显示浮动工具条", "preferences.toolbar.visible"),
+                    ("仅在输入法活动时显示", "preferences.toolbar.auto_hide"),
+                    ("记住工具条位置", "preferences.toolbar.remember_position"),
+                    ("收起工具条", "preferences.toolbar.collapsed"),
+                    ("显示中/英状态图标", "preferences.toolbar.mode_icon"),
+                    ("显示 简/繁 状态文字", "preferences.toolbar.mode_text"),
+                    ("显示标点按钮", "preferences.toolbar.punctuation"),
+                    ("显示输入测速面板", "preferences.toolbar.speedometer"),
+                    ("显示快捷设置按钮", "preferences.toolbar.settings_button"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let x = if idx % 2 == 0 { col1_x } else { col2_x };
+                    let y = 232 + (idx as i32 / 2) * 36;
+                    self.toggle_row(label, key, x, y, col_w);
+                }
+                self.label_toned(
+                    "隐藏快捷设置按钮后，可在工具条上右键打开菜单。",
+                    rect(col2_x, 376, right_edge - 18, 408),
+                    12,
+                    false,
+                    LabelTone::Muted,
+                );
+
+                self.card(rect(left, 436, right_edge, 600), 10, CardTone::Surface);
+                self.label("今日输入测速与窗口位置", rect(left + 18, 448, right_edge - 240, 472), 14, true);
+                self.label_toned(
+                    "仅计上屏字数与时长，不记录正文且自动跳过密码框",
+                    rect(right_edge - 310, 450, right_edge - 18, 470),
+                    12,
+                    false,
+                    LabelTone::Muted,
+                );
+                let stats_box = rect(left + 18, 480, right_edge - 18, 526);
+                self.card(stats_box, 8, CardTone::Recessed);
+                let summary_copy = self.typing_summary.clone();
+                self.label(&summary_copy, rect(stats_box.left + 14, stats_box.top, stats_box.right - 14, stats_box.bottom), 14, false);
+
+                self.action("恢复默认位置", left + 18, 544, 152, 34, 2);
+                self.action("清空测速记录", left + 182, 544, 152, 34, 17);
+                self.label_toned(
+                    "拖动超出屏幕边缘时会自动移回可见区域。",
+                    rect(left + 348, 544, right_edge - 18, 578),
+                    12,
+                    false,
+                    LabelTone::Secondary,
+                );
+                if self.service.actions.is_none() {
+                    for c in self
+                        .controls
+                        .iter()
+                        .filter(|c| matches!(c.kind, BindingKind::Action(17)))
+                    {
+                        unsafe {
+                            let _ = EnableWindow(c.hwnd, false);
+                        }
+                    }
+                }
+            }
+            3 => {
+                self.card(rect(left, 80, right_edge, 180), 10, CardTone::Surface);
+                self.label("新增或编辑自定义短语", rect(left + 18, 92, right_edge - 18, 114), 14, true);
+                self.label_toned(
+                    "输入码（拼音或英文缩写）",
+                    rect(left + 18, 116, left + 172, 134),
+                    11,
+                    false,
+                    LabelTone::Secondary,
+                );
+                self.label_toned(
+                    "展开短语文字",
+                    rect(left + 184, 116, right_edge - 240, 134),
+                    11,
+                    false,
+                    LabelTone::Secondary,
+                );
+                self.child(
+                    "输入码",
+                    w!("EDIT"),
+                    ES_AUTOHSCROLL as u32,
+                    rect(left + 26, 139, left + 166, 163),
+                    BindingKind::Text,
+                );
+                self.child(
+                    "短语文字",
+                    w!("EDIT"),
+                    ES_AUTOHSCROLL as u32,
+                    rect(left + 192, 139, right_edge - 252, 163),
+                    BindingKind::Text,
+                );
+                self.action("添加 / 保存", right_edge - 234, 134, 116, 34, 3);
+                self.action("删除所选", right_edge - 110, 134, 92, 34, 4);
+
+                let table_rect = rect(left, 194, right_edge, 608);
+                self.card(table_rect, 10, CardTone::Surface);
+                self.label_toned("输入码", rect(left + 20, 195, left + 132, 229), 12, true, LabelTone::Secondary);
+                self.label_toned("展开短语内容", rect(left + 144, 195, right_edge - 108, 229), 12, true, LabelTone::Secondary);
+                self.label_toned("状态", rect(right_edge - 92, 195, right_edge - 18, 229), 12, true, LabelTone::Secondary);
+
+                let list = self.child(
+                    "",
+                    w!("LISTBOX"),
+                    (LBS_NOTIFY as u32)
+                        | (LBS_OWNERDRAWFIXED as u32)
+                        | (LBS_HASSTRINGS as u32)
+                        | WS_VSCROLL.0,
+                    rect(left + 2, 232, right_edge - 2, 574),
+                    BindingKind::List,
+                );
+                unsafe {
+                    SendMessageW(list, LB_RESETCONTENT, None, None);
+                }
+                for phrase in &self.config.preferences.phrases {
+                    let text = wide(&format!("{}    →    {}", phrase.code, phrase.text));
+                    unsafe {
+                        SendMessageW(
+                            list,
+                            LB_ADDSTRING,
+                            None,
+                            Some(LPARAM(text.as_ptr() as isize)),
+                        );
+                    }
+                }
+                if let Some(index) = self.selected_phrase {
+                    unsafe {
+                        SendMessageW(list, LB_SETCURSEL, Some(WPARAM(index)), None);
+                    }
+                }
+                self.label_toned(
+                    &format!(
+                        "共 {} 条自定义短语 · 点击列表行可载入上方修改",
+                        self.config.preferences.phrases.len()
+                    ),
+                    rect(left + 18, 575, right_edge - 18, 607),
+                    12,
+                    false,
+                    LabelTone::Secondary,
+                );
+            }
+            4 => {
+                self.card(rect(left, 82, right_edge, 228), 10, CardTone::Surface);
+                self.label("个性化词频学习", rect(left + 18, 96, right_edge - 140, 120), 15, true);
+                self.button(
+                    "个性化词频学习",
+                    rect(right_edge - 122, 94, right_edge - 18, 126),
+                    BindingKind::Toggle("preferences.privacy.learning"),
+                );
+                self.label_toned(
+                    "记住你常用的词组与语境排序；清空学习记录不会删除手动添加的自定义短语。",
+                    rect(left + 18, 126, right_edge - 18, 154),
+                    13,
+                    false,
+                    LabelTone::Secondary,
+                );
+                self.action("撤销上次学习", left + 18, 174, 148, 34, 16);
+                self.action("清空学习记录", left + 178, 174, 148, 34, 7);
+
+                self.card(rect(left, 242, right_edge, 480), 10, CardTone::Surface);
+                self.label("本地使用观察记录", rect(left + 18, 256, right_edge - 140, 280), 15, true);
+                self.button(
+                    "本地使用观察记录",
+                    rect(right_edge - 122, 254, right_edge - 18, 286),
+                    BindingKind::Toggle("preferences.privacy.observations"),
+                );
+                self.label_toned(
+                    "仅用于本地复现卡顿或候选误判问题；达到容量上限后自动停止追加。",
+                    rect(left + 18, 286, right_edge - 18, 314),
+                    13,
+                    false,
+                    LabelTone::Secondary,
+                );
+                let meter_box = rect(left + 18, 326, right_edge - 18, 396);
+                self.card(meter_box, 8, CardTone::Recessed);
+                self.next_surface = ControlSurface::Recessed;
+                self.inline_choice(
+                    "容量上限",
+                    "preferences.privacy.observation_limit_mb",
+                    meter_box.right - 196,
+                    meter_box.top + 20,
+                    62,
+                    112,
+                    Self::choices(&[
+                        ("25 MB", 25),
+                        ("50 MB", 50),
+                        ("100 MB", 100),
+                        ("200 MB", 200),
+                    ]),
+                );
+                self.next_surface = ControlSurface::Card;
+                self.action("导出加密观察记录", left + 18, 422, 174, 34, 9);
+                self.action("清空观察记录", left + 204, 422, 148, 34, 8);
+
+                self.card(rect(left, 496, right_edge, 544), 8, CardTone::OkBanner);
+                self.label_toned(
+                    "所有词频学习数据与诊断观察日志均只保存在本地磁盘，绝不上传至任何服务器。",
+                    rect(left + 18, 496, right_edge - 18, 544),
+                    13,
+                    false,
+                    LabelTone::Ok,
+                );
+
+                if self.service.actions.is_none() {
+                    for c in self
+                        .controls
+                        .iter()
+                        .filter(|c| matches!(c.kind, BindingKind::Action(7..=9 | 16)))
+                    {
+                        unsafe {
+                            let _ = EnableWindow(c.hwnd, false);
+                        }
+                    }
+                }
+            }
+            5 => {
+                self.card(rect(left, 84, right_edge, 266), 10, CardTone::Surface);
+                self.label("设置与自定义短语备份", rect(left + 22, 104, right_edge - 22, 130), 16, true);
+                self.label_toned(
+                    "导出文件包含外观皮肤、按键偏好、应用状态记忆和自定义短语，不包含观察记录与学习历史。",
+                    rect(left + 22, 138, right_edge - 22, 174),
+                    13,
+                    false,
+                    LabelTone::Secondary,
+                );
+                self.action("导出配置文件…", left + 22, 198, 168, 36, 10);
+                self.action("导入配置文件…", left + 202, 198, 168, 36, 11);
+
+                self.card(rect(left, 286, right_edge, 468), 10, CardTone::DangerSurface);
+                self.label("恢复全部默认设置", rect(left + 22, 306, right_edge - 22, 332), 16, true);
+                self.label_toned(
+                    "重置偏好设置和应用模式记忆，仍会保留你的自定义短语与个人学习数据。",
+                    rect(left + 22, 340, right_edge - 22, 376),
+                    13,
+                    false,
+                    LabelTone::Secondary,
+                );
+                self.action("恢复全部默认设置", left + 22, 400, 184, 36, 12);
+            }
+            _ => {
+                self.card(rect(left, 82, right_edge, 272), 10, CardTone::Surface);
+                self.label("当码农想要个输入法", rect(left + 84, 102, right_edge - 246, 130), 19, true);
+                self.label_toned(
+                    "本地中文拼音输入法 · 原生 Windows 设置 · 零云端上传",
+                    rect(left + 84, 133, right_edge - 246, 158),
+                    13,
+                    false,
+                    LabelTone::Secondary,
+                );
+                let pill_rect = rect(right_edge - 220, 102, right_edge - 18, 128);
+                self.card(pill_rect, 13, CardTone::OkBanner);
+                self.label_toned(
+                    if self.service.actions.is_some() {
+                        "● 输入服务正在运行"
+                    } else {
+                        "● 独立设置预览（隔离配置）"
+                    },
+                    rect(pill_rect.left + 12, pill_rect.top, pill_rect.right - 12, pill_rect.bottom),
+                    12,
+                    true,
+                    LabelTone::Ok,
+                );
+                self.label_toned(
+                    &format!("版本：{}", self.service.generation),
+                    rect(right_edge - 240, 134, right_edge - 18, 158),
+                    12,
+                    false,
+                    LabelTone::Muted,
+                );
+                self.action("打开配置目录", left + 20, 192, 152, 34, 13);
+                self.action("导出诊断摘要", left + 184, 192, 152, 34, 14);
+                self.label_toned(
+                    "诊断摘要仅包含版本与设置状态，不包含短语文字或实际输入内容。",
+                    rect(left + 20, 234, right_edge - 20, 258),
+                    12,
+                    false,
+                    LabelTone::Muted,
+                );
+
+                self.card(rect(left, 288, right_edge, 548), 10, CardTone::Surface);
+                self.label("手机协同与跨端剪贴板", rect(left + 20, 304, right_edge - 340, 328), 15, true);
+                let phone_copy = self.phone_link_status.clone();
+                self.label_toned(
+                    &phone_copy,
+                    rect(left + 20, 330, right_edge - 20, 352),
+                    12,
+                    false,
+                    LabelTone::Secondary,
+                );
+                self.toggle_row("启用局域网手机协同", PHONE_LINK_KEY, left + 20, 366, inner_w - 40);
+                self.toggle_row(
+                    "跨端加密剪贴板同步（自动跳过密码管理器）",
+                    PHONE_CLIPBOARD_KEY,
+                    left + 20,
+                    408,
+                    inner_w - 40,
+                );
+                self.action("配对新手机", left + 20, 476, 148, 34, 21);
+                self.action("已配对手机", left + 180, 476, 148, 34, 22);
+                self.action("多端协同中心", left + 340, 476, 156, 34, 20);
+            }
+        }
+        for control in self.reusable_controls.drain(..) {
+            if !control.hwnd.is_invalid() {
+                let _ = unsafe { DestroyWindow(control.hwnd) };
+            }
+        }
+        if !old_font.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(old_font.0)) };
+        }
+        self.publish_scene();
+        redraw.finish(self.controls.iter().map(|b| b.hwnd));
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+    fn refresh_values(&mut self) {
+        // Caption changes can synchronously ask BUTTON to owner-draw, too.
+        // Keep them in the same redraw transaction as page changes.
+        let redraw = rendering::RedrawBatch::begin(self.hwnd, self.controls.iter().map(|b| b.hwnd));
+        for binding in &self.controls {
+            let caption = match &binding.kind {
+                BindingKind::Toggle(key) => format!(
+                    "{}：{}",
+                    binding.label,
+                    if self.value(key).as_bool().unwrap_or(false) {
+                        "启用"
+                    } else {
+                        "关闭"
+                    }
+                ),
+                BindingKind::Radio(value) => format!(
+                    "{}：{}",
+                    binding.label,
+                    if self.config.traditional == *value {
+                        "已选"
+                    } else {
+                        "未选"
+                    }
+                ),
+                BindingKind::Skin(skin_id) => format!(
+                    "{}{}",
+                    SKIN_NAMES.get(usize::from(*skin_id)).copied().unwrap_or("奶油宇宙"),
+                    if self.config.preferences.appearance.skin == *skin_id {
+                        "（当前）"
+                    } else {
+                        ""
+                    }
+                ),
+                BindingKind::Choice(key, values) => {
+                    format_choice_caption(&binding.label, values, &self.value(key))
+                }
+                BindingKind::Color(dark, slot) => format!(
+                    "{}：{}",
+                    binding.label,
+                    format_color(speed_color(&self.config, *dark, *slot))
+                ),
+                _ => continue,
+            };
+            if control_text(binding.hwnd) != caption {
+                let caption = wide(&caption);
+                let _ = unsafe { SetWindowTextW(binding.hwnd, PCWSTR(caption.as_ptr())) };
+            }
+        }
+        self.publish_scene();
+        redraw.finish(self.controls.iter().map(|b| b.hwnd));
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+    fn scroll(&mut self, x: i32, y: i32) {
+        let x = x.clamp(0, self.width - self.visible_width);
+        let y = y.clamp(0, self.height - self.visible_height);
+        if self.scroll_x == x && self.scroll_y == y {
+            return;
+        }
+        let redraw = rendering::RedrawBatch::begin(self.hwnd, self.controls.iter().map(|b| b.hwnd));
+        self.scroll_x = x;
+        self.scroll_y = y;
+        let sb_scroll_y = sidebar_scroll_y(self.scroll_y, self.visible_height);
+        for b in &self.controls {
+            let r = b.area;
+            let sy = if b.pinned_y { sb_scroll_y } else { self.scroll_y };
+            let _ = unsafe {
+                SetWindowPos(
+                    b.hwnd,
+                    None,
+                    scale(r.left - self.scroll_x, self.dpi),
+                    scale(r.top - sy, self.dpi),
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+        }
+        for (bar, pos) in [(SB_HORZ, self.scroll_x), (SB_VERT, self.scroll_y)] {
+            let info = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                nPos: pos,
+                ..Default::default()
+            };
+            unsafe {
+                SetScrollInfo(self.hwnd, bar, &info, true);
+            }
+        }
+        self.publish_scene();
+        redraw.finish(self.controls.iter().map(|b| b.hwnd));
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+}
+
+fn same_binding(old: &Binding, label: &str, kind: &BindingKind) -> bool {
+    match (&old.kind, kind) {
+        (BindingKind::Tab(a), BindingKind::Tab(b)) => a == b,
+        (BindingKind::Action(a), BindingKind::Action(b)) => a == b,
+        (BindingKind::Toggle(a), BindingKind::Toggle(b)) => a == b,
+        (BindingKind::Choice(a, _), BindingKind::Choice(b, _)) => a == b,
+        (BindingKind::Radio(a), BindingKind::Radio(b)) => a == b,
+        (BindingKind::Skin(a), BindingKind::Skin(b)) => a == b,
+        (BindingKind::Color(a, x), BindingKind::Color(b, y)) => a == b && x == y,
+        (BindingKind::Text, BindingKind::Text) | (BindingKind::List, BindingKind::List) => {
+            old.label == label
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn open(service: Arc<SettingsService>) -> isize {
+    open_impl(service, false, true).map_or(0, |hwnd| hwnd.0 as isize)
+}
+pub(crate) fn close_owned() {
+    let hwnd = HWND(WINDOW.load(Ordering::Acquire) as *mut _);
+    if !hwnd.is_invalid() {
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+}
+pub(crate) fn translate_message(message: &MSG) -> bool {
+    let hwnd = HWND(WINDOW.load(Ordering::Acquire) as *mut _);
+    if !hwnd.is_invalid()
+        && message.message == WM_KEYDOWN
+        && (message.hwnd == hwnd || unsafe { IsChild(hwnd, message.hwnd) }.as_bool())
+    {
+        rendering::focus_cues(hwnd, true);
+    }
+    let handled = !hwnd.is_invalid()
+        && (message.hwnd == hwnd || unsafe { IsChild(hwnd, message.hwnd) }.as_bool())
+        && unsafe { IsDialogMessageW(hwnd, message) }.as_bool();
+    if handled
+        && let Some(owner) = unsafe { model(hwnd) }
+        && let Ok(mut state) = owner.try_borrow_mut()
+    {
+        let focus = unsafe { GetFocus() };
+        if let Some(binding) = state.controls.iter().find(|b| b.hwnd == focus)
+            && !binding.pinned_y
+        {
+            let r = binding.area;
+            let x = if r.left < state.scroll_x {
+                r.left
+            } else if r.right > state.scroll_x + state.visible_width {
+                r.right - state.visible_width
+            } else {
+                state.scroll_x
+            };
+            let y = if r.top < state.scroll_y {
+                r.top
+            } else if r.bottom > state.scroll_y + state.visible_height {
+                r.bottom - state.visible_height
+            } else {
+                state.scroll_y
+            };
+            state.scroll(x, y);
+        }
+    }
+    handled
+}
+fn open_impl(service: Arc<SettingsService>, quit: bool, show: bool) -> windows::core::Result<HWND> {
+    let existing = HWND(WINDOW.load(Ordering::Acquire) as *mut _);
+    if unsafe { IsWindow(Some(existing)) }.as_bool() {
+        unsafe {
+            let _ = ShowWindow(existing, SW_RESTORE);
+            let _ = SetForegroundWindow(existing);
+        }
+        return Ok(existing);
+    }
+    let instance = unsafe { GetModuleHandleW(None) }?;
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(wnd_proc),
+        hInstance: HINSTANCE(instance.0),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
+        hIcon: unsafe { LoadIconW(Some(HINSTANCE(instance.0)), PCWSTR(101 as *const u16)) }
+            .unwrap_or_default(),
+        lpszClassName: CLASS,
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&class);
+    }
+    crate::system_fonts::refresh_system_fonts();
+    let config = service.snapshot();
+    let scene = Rc::new(RefCell::new(None));
+    let initial = Model {
+        hwnd: HWND::default(),
+        service,
+        config,
+        page: 0,
+        controls: Vec::new(),
+        reusable_controls: Vec::new(),
+        phrase_draft: Default::default(),
+        cards: Vec::new(),
+        labels: Vec::new(),
+        font: HFONT::default(),
+        font_dpi: 0,
+        layout_revision: 0,
+        brush: Rc::new(FieldBrush(unsafe { CreateSolidBrush(rgb(44, 44, 41)) })),
+        list_brush: Rc::new(FieldBrush(unsafe { CreateSolidBrush(rgb(35, 35, 33)) })),
+        scene: Rc::clone(&scene),
+        dark: true,
+        advanced: false,
+        dpi: 96,
+        width: 1004,
+        height: 700,
+        footer: "更改后自动保存".into(),
+        quit,
+        selected_phrase: None,
+        attached: false,
+        visible_width: 1004,
+        visible_height: 700,
+        scroll_x: 0,
+        scroll_y: 0,
+        next_surface: ControlSurface::Card,
+        observation_bytes: 0,
+        typing_summary: String::new(),
+        phone_link_status: String::new(),
+    };
+    initial.publish_scene();
+    let state = Rc::new(ModelCell {
+        state: RefCell::new(initial),
+        scene,
+    });
+    let pointer = Rc::into_raw(Rc::clone(&state));
+    let result = unsafe {
+        CreateWindowExW(
+            WS_EX_APPWINDOW | WS_EX_COMPOSITED,
+            CLASS,
+            w!("当码农想要个输入法 · 设置"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1020,
+            740,
+            None,
+            None,
+            Some(HINSTANCE(instance.0)),
+            Some(pointer.cast()),
+        )
+    };
+    match result {
+        Ok(hwnd) => {
+            WINDOW.store(hwnd.0 as isize, Ordering::Release);
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let width = scale(1020, dpi).min(info.rcWork.right - info.rcWork.left - 24);
+                let height = scale(740, dpi).min(info.rcWork.bottom - info.rcWork.top - 24);
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        info.rcWork.left + (info.rcWork.right - info.rcWork.left - width) / 2,
+                        info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - height) / 2,
+                        width,
+                        height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
+            rendering::focus_cues(hwnd, false);
+            if show {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            Ok(hwnd)
+        }
+        Err(error) => {
+            if !state.borrow().attached {
+                unsafe {
+                    drop(Rc::from_raw(pointer));
+                }
+            }
+            Err(error)
+        }
+    }
+}
+unsafe fn model(hwnd: HWND) -> Option<Rc<ModelCell>> {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const ModelCell;
+    if ptr.is_null() {
+        None
+    } else {
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+}
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        dispatch(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or_else(|_| {
+        UI_FAULTS.fetch_add(1, Ordering::Relaxed);
+        rendering::request_frame(hwnd);
+        LRESULT(0)
+    })
+}
+unsafe fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if message == WM_NCCREATE {
+        let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+            (&*(create.lpCreateParams as *const ModelCell))
+                .borrow_mut()
+                .attached = true;
+        }
+        return LRESULT(1);
+    }
+    if message == WM_NCDESTROY {
+        let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const ModelCell;
+        if !ptr.is_null() {
+            let state = unsafe { Rc::from_raw(ptr) };
+            let quit = state.try_borrow().is_ok_and(|s| s.quit);
+            WINDOW.store(0, Ordering::Release);
+            if quit {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+            }
+        }
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    if message == WM_CLOSE {
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return LRESULT(0);
+    }
+    let Some(owner) = (unsafe { model(hwnd) }) else {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    };
+    if matches!(
+        message,
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN
+    ) {
+        if let Some(state) = owner.snapshot() {
+            let dc = HDC(wparam.0 as *mut _);
+            let is_list = message == WM_CTLCOLORLISTBOX;
+            unsafe {
+                SetTextColor(dc, state.text());
+                SetBkColor(dc, if is_list { state.card_bg() } else { state.field() });
+            }
+            let hbr = if is_list { state.list_brush.0.0 } else { state.brush.0.0 };
+            return LRESULT(hbr as isize);
+        }
+    }
+    if message == WM_MEASUREITEM {
+        if let Some(state) = owner.snapshot() {
+            let mis = unsafe { &mut *(lparam.0 as *mut MEASUREITEMSTRUCT) };
+            mis.itemHeight = scale(38, state.dpi).max(20) as u32;
+            return LRESULT(1);
+        }
+    }
+    if message == rendering::PRESENT {
+        unsafe {
+            let _ = RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME | RDW_NOERASE,
+            );
+        }
+        return LRESULT(0);
+    }
+    if message == WM_DRAWITEM {
+        if let Some(state) = owner.snapshot() {
+            draw_control(&state, unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) });
+        } else {
+            rendering::request_frame(hwnd);
+        }
+        return LRESULT(1);
+    }
+    if message == WM_PAINT {
+        let mut ps = PAINTSTRUCT::default();
+        let dc = unsafe { BeginPaint(hwnd, &raw mut ps) };
+        if let Some(state) = owner.snapshot() {
+            let mut area = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &raw mut area) };
+            rendering::buffered(dc, area, |back| paint(back, &state));
+        } else {
+            rendering::request_frame(hwnd);
+        }
+        unsafe {
+            let _ = EndPaint(hwnd, &ps);
+        }
+        return LRESULT(0);
+    }
+    if message == WM_PRINTCLIENT {
+        if let Some(scene) = owner.snapshot() {
+            let mut area = RECT::default();
+            let _ = unsafe { GetClientRect(hwnd, &raw mut area) };
+            rendering::buffered(HDC(wparam.0 as *mut _), area, |back| paint(back, &scene));
+        }
+        return LRESULT(0);
+    }
+    if message == WM_ERASEBKGND {
+        return LRESULT(1);
+    }
+    if message == WM_COMMAND {
+        let id = (wparam.0 & 0xffff) as u16;
+        let notification = (wparam.0 >> 16) as u16;
+        // EDIT sends EN_CHANGE/EN_UPDATE while text is being populated or printed.
+        // They are not settings commands and must not borrow the controller again.
+        if notification != BN_CLICKED as u16 && notification != LBN_SELCHANGE as u16 {
+            return LRESULT(0);
+        }
+        let binding = match owner.try_borrow() {
+            Ok(state) => state.controls.iter().find(|b| b.id == id).cloned(),
+            Err(_) => {
+                let _ = unsafe { PostMessageW(Some(hwnd), WM_COMMAND, wparam, lparam) };
+                return LRESULT(0);
+            }
+        };
+        if let Some(binding) = binding {
+            if let Err(error) = execute_command(&owner, binding, notification) {
+                show_error(hwnd, &error.to_string());
+                if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                    let mut state = owner.borrow_mut();
+                    state.config = state.service.snapshot();
+                    if state.page != 3 {
+                        state.layout();
+                    }
+                }
+            }
+        }
+        return LRESULT(0);
+    }
+    // DefWindowProc itself can run nested paint/print/focus processing. Delegate
+    // unhandled messages without ever borrowing the mutable controller.
+    if !matches!(
+        message,
+        WM_CREATE
+            | WM_SIZE
+            | WM_GETMINMAXINFO
+            | WM_MOUSEWHEEL
+            | WM_VSCROLL
+            | WM_HSCROLL
+            | WM_DPICHANGED
+            | WM_TIMER
+            | WM_SETTINGCHANGE
+            | WM_THEMECHANGED
+            | WM_FONTCHANGE
+    ) {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    }
+    let Ok(mut state) = owner.try_borrow_mut() else {
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    };
+    match message {
+        WM_CREATE => {
+            state.hwnd = hwnd;
+            state.layout();
+            unsafe {
+                SetTimer(Some(hwnd), 71, 300, None);
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            state.layout();
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            info.ptMinTrackSize = POINT {
+                x: scale(580, state.dpi),
+                y: scale(400, state.dpi),
+            };
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+            let x = state.scroll_x;
+            let y = state.scroll_y - delta / 120 * 48;
+            state.scroll(x, y);
+            LRESULT(0)
+        }
+        WM_VSCROLL | WM_HSCROLL => {
+            let horizontal = message == WM_HSCROLL;
+            let code = (wparam.0 & 0xffff) as u32;
+            let mut info = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_TRACKPOS,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = GetScrollInfo(
+                    hwnd,
+                    if horizontal { SB_HORZ } else { SB_VERT },
+                    &raw mut info,
+                );
+            }
+            let current = if horizontal {
+                state.scroll_x
+            } else {
+                state.scroll_y
+            };
+            let page = if horizontal {
+                state.visible_width
+            } else {
+                state.visible_height
+            };
+            let next = match code {
+                0 => current - 24,
+                1 => current + 24,
+                2 => current - page,
+                3 => current + page,
+                4 | 5 => info.nTrackPos,
+                6 => 0,
+                7 => i32::MAX,
+                _ => current,
+            };
+            let (x, y) = if horizontal {
+                (next, state.scroll_y)
+            } else {
+                (state.scroll_x, next)
+            };
+            state.scroll(x, y);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let r = unsafe { &*(lparam.0 as *const RECT) };
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            state.layout();
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let latest = state.service.snapshot();
+            if latest.revision != state.config.revision {
+                let speed_custom_changed = (latest.preferences.appearance.speed_light.style
+                    == SPEED_STYLE_CUSTOM)
+                    != (state.config.preferences.appearance.speed_light.style == SPEED_STYLE_CUSTOM)
+                    || (latest.preferences.appearance.speed_dark.style == SPEED_STYLE_CUSTOM)
+                        != (state.config.preferences.appearance.speed_dark.style
+                            == SPEED_STYLE_CUSTOM);
+                let phrases_changed = state.page == 3
+                    && latest.preferences.phrases != state.config.preferences.phrases;
+                state.config = latest;
+                if theme_dark(&state.config) != state.dark
+                    || speed_custom_changed
+                    || phrases_changed
+                {
+                    state.layout();
+                } else {
+                    state.refresh_values();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_FONTCHANGE => {
+            crate::system_fonts::refresh_system_fonts();
+            state.layout();
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            state.layout();
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+    }
+}
+
+fn fill(dc: HDC, r: RECT, color: COLORREF) {
+    let b = unsafe { CreateSolidBrush(color) };
+    unsafe {
+        FillRect(dc, &r, b);
+        let _ = DeleteObject(HGDIOBJ(b.0));
+    }
+}
+fn rounded(dc: HDC, r: RECT, radius: i32, color: COLORREF, border: COLORREF) {
+    if rendering::shape(dc, r, radius, Some(color), Some((border, 1.0))) {
+        return;
+    }
+    unsafe {
+        let b = CreateSolidBrush(color);
+        let p = CreatePen(PS_SOLID, 1, border);
+        let ob = SelectObject(dc, HGDIOBJ(b.0));
+        let op = SelectObject(dc, HGDIOBJ(p.0));
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        let _ = DeleteObject(HGDIOBJ(p.0));
+        let _ = DeleteObject(HGDIOBJ(b.0));
+    }
+}
+fn text(dc: HDC, s: &str, r: RECT, color: COLORREF, size: i32, bold: bool, dpi: u32) {
+    text_aligned(dc, s, r, color, size, bold, dpi, DT_LEFT);
+}
+fn text_aligned(
+    dc: HDC,
+    s: &str,
+    mut r: RECT,
+    color: COLORREF,
+    size: i32,
+    bold: bool,
+    dpi: u32,
+    alignment: DRAW_TEXT_FORMAT,
+) {
+    if s.is_empty() || r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let f = unsafe {
+        CreateFontW(
+            -scale(size, dpi),
+            0,
+            0,
+            0,
+            if bold { 600 } else { 400 },
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    };
+    let mut s: Vec<u16> = s.encode_utf16().collect();
+    unsafe {
+        let old = SelectObject(dc, HGDIOBJ(f.0));
+        SetTextColor(dc, color);
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(
+            dc,
+            &mut s,
+            &mut r,
+            alignment | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(f.0));
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn preview_text_aligned(
+    dc: HDC,
+    family: &str,
+    s: &str,
+    mut r: RECT,
+    color: COLORREF,
+    size: i32,
+    bold: bool,
+    dpi: u32,
+    alignment: DRAW_TEXT_FORMAT,
+) {
+    if s.is_empty() || r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let mut wide_family: Vec<u16> = family.encode_utf16().take(31).collect();
+    wide_family.push(0);
+    let height = -scale(size, dpi);
+    let weight = if bold { 600 } else { 400 };
+    let make_font = |face: PCWSTR| unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            face,
+        )
+    };
+    let mut f = make_font(PCWSTR(wide_family.as_ptr()));
+    if f.is_invalid() {
+        return;
+    }
+    let mut wide_text: Vec<u16> = s.encode_utf16().collect();
+    unsafe {
+        let mut old = SelectObject(dc, HGDIOBJ(f.0));
+        if !family.eq_ignore_ascii_case(ime_preferences_windows::LEGACY_DEFAULT_FONT_FAMILY) {
+            let mut face_buf = [0_u16; 64];
+            let face_len = GetTextFaceW(dc, Some(&mut face_buf));
+            if face_len > 0 {
+                let end = face_buf[..usize::try_from(face_len).unwrap_or(0)]
+                    .iter()
+                    .position(|ch| *ch == 0)
+                    .unwrap_or(face_len as usize);
+                let actual = String::from_utf16_lossy(&face_buf[..end]);
+                if !actual.is_empty() && !ime_preferences_windows::font_face_matches(family, &actual) {
+                    let fallback = make_font(w!("Microsoft YaHei UI"));
+                    if !fallback.is_invalid() {
+                        SelectObject(dc, old);
+                        let _ = DeleteObject(HGDIOBJ(f.0));
+                        f = fallback;
+                        old = SelectObject(dc, HGDIOBJ(f.0));
+                    }
+                }
+            }
+        }
+        SetTextColor(dc, color);
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(
+            dc,
+            &mut wide_text,
+            &mut r,
+            alignment | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(f.0));
+    }
+}
+fn physical(r: RECT, dpi: u32) -> RECT {
+    rect(
+        scale(r.left, dpi),
+        scale(r.top, dpi),
+        scale(r.right, dpi),
+        scale(r.bottom, dpi),
+    )
+}
+fn draw_product_icon(dc: HDC, x: i32, y: i32, size: i32) {
+    let drawn = unsafe {
+        GetModuleHandleW(None).ok().and_then(|instance| {
+            LoadImageW(
+                Some(HINSTANCE(instance.0)),
+                PCWSTR(101 as *const u16),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+            .map(|icon| {
+                let _ = DrawIconEx(
+                    dc,
+                    x,
+                    y,
+                    HICON(icon.0),
+                    size,
+                    size,
+                    0,
+                    None,
+                    DI_NORMAL,
+                );
+                let _ = DestroyIcon(HICON(icon.0));
+            })
+        })
+    };
+    if drawn.is_none() {
+        let r = rect(x, y, x + size, y + size);
+        let pad = (size / 4).max(4);
+        rounded(dc, r, (size / 4).max(4), rgb(223, 89, 46), rgb(223, 89, 46));
+        rounded(
+            dc,
+            rect(x + pad / 2, y + pad, x + size - pad / 2, y + size - pad / 2),
+            size / 3,
+            rgb(247, 239, 225),
+            rgb(247, 239, 225),
+        );
+    }
+}
+
+fn preview_palette(app: &ime_preferences_windows::Appearance, preview_dark: bool) -> (COLORREF, COLORREF, COLORREF, COLORREF, COLORREF, COLORREF, COLORREF, COLORREF) {
+    let tone = ime_preferences_windows::skins::skin(app.skin).tone(preview_dark);
+    let to_ref = |c: ime_preferences_windows::skins::Color| rgb(c[0], c[1], c[2]);
+    if let Some(c) = tone.candidate {
+        (
+            to_ref(c.surface),
+            to_ref(c.header_top),
+            to_ref(c.border),
+            to_ref(c.text),
+            to_ref(c.preedit),
+            to_ref(c.selected),
+            to_ref(c.selected_text),
+            to_ref(c.muted),
+        )
+    } else if preview_dark {
+        (
+            rgb(0x1B, 0x1F, 0x2C),
+            rgb(0x26, 0x2D, 0x45),
+            rgb(0x36, 0x3D, 0x55),
+            rgb(0xF2, 0xE9, 0xDA),
+            rgb(0xCB, 0xBE, 0xAA),
+            rgb(0xF7, 0xE0, 0xA6),
+            rgb(0x2A, 0x20, 0x18),
+            rgb(0x8A, 0x92, 0xA8),
+        )
+    } else {
+        (
+            rgb(0xFF, 0xF9, 0xEF),
+            rgb(0xFF, 0xF0, 0xCA),
+            rgb(0xE9, 0xD6, 0xAF),
+            rgb(0x2B, 0x21, 0x1A),
+            rgb(0x7B, 0x5F, 0x44),
+            rgb(0x3B, 0x70, 0xB2),
+            rgb(0xFF, 0xFF, 0xFF),
+            rgb(0x9C, 0x7B, 0x52),
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_mini_toolbar(
+    dc: HDC,
+    dpi: u32,
+    skin_id: u8,
+    dark: bool,
+    cx: i32,
+    cy: i32,
+    toolbar: &ime_preferences_windows::Toolbar,
+    app: &ime_preferences_windows::Appearance,
+) {
+    let tone = ime_preferences_windows::skins::skin(skin_id).tone(dark).toolbar;
+    let shape = ime_preferences_windows::skins::skin(skin_id).shape;
+    let to_ref = |c: ime_preferences_windows::skins::Color| rgb(c[0], c[1], c[2]);
+    let surface = to_ref(tone.surface);
+    let border = to_ref(tone.border);
+    let text_col = to_ref(tone.text);
+    let sep_col = to_ref(tone.separator);
+    let tool_col = to_ref(tone.tools);
+    let radius = match shape.window {
+        ime_preferences_windows::skins::WindowCorner::Round => 9,
+        ime_preferences_windows::skins::WindowCorner::RoundSmall => 4,
+        ime_preferences_windows::skins::WindowCorner::Square => 0,
+    };
+
+    let mut total_w = 14;
+    if toolbar.mode_icon {
+        total_w += 28;
+    }
+    if toolbar.mode_text {
+        total_w += 24;
+    }
+    if toolbar.punctuation {
+        total_w += 24;
+    }
+    if toolbar.speedometer {
+        total_w += 72;
+    }
+    if toolbar.settings_button {
+        total_w += 24;
+    }
+    total_w = total_w.max(88);
+    let h = 34;
+    let bar = rect(cx - total_w / 2, cy - h / 2, cx + total_w / 2, cy + h / 2);
+    rounded(dc, physical(bar, dpi), scale(radius, dpi), surface, border);
+
+    let mut x = bar.left + 8;
+    if toolbar.mode_icon {
+        let badge = rect(x, bar.top + 6, x + 22, bar.bottom - 6);
+        let (b_fill, b_text) = match tone.badge {
+            Some((bf, bt)) => (to_ref(bf), to_ref(bt)),
+            None => (rgb(0xDF, 0x59, 0x2E), rgb(0xFF, 0xFF, 0xFF)),
+        };
+        rounded(
+            dc,
+            physical(badge, dpi),
+            scale(i32::from(shape.badge_radius), dpi),
+            b_fill,
+            b_fill,
+        );
+        text_aligned(dc, "中", physical(badge, dpi), b_text, 11, true, dpi, DT_CENTER);
+        x += 28;
+    }
+    if toolbar.mode_text {
+        text_aligned(
+            dc,
+            "简",
+            physical(rect(x, bar.top, x + 18, bar.bottom), dpi),
+            text_col,
+            13,
+            false,
+            dpi,
+            DT_CENTER,
+        );
+        x += 22;
+    }
+    if toolbar.punctuation {
+        fill(dc, physical(rect(x, bar.top + 10, x + 1, bar.bottom - 10), dpi), sep_col);
+        text_aligned(
+            dc,
+            "。",
+            physical(rect(x + 3, bar.top, x + 23, bar.bottom), dpi),
+            text_col,
+            14,
+            true,
+            dpi,
+            DT_CENTER,
+        );
+        x += 26;
+    }
+    if toolbar.speedometer {
+        let panel = if dark { &app.speed_dark } else { &app.speed_light };
+        let (sp_bg, sp_bd, sp_fg) = match crate::speed_readout::look_for(panel, dark, skin_id) {
+            crate::speed_readout::PanelLook::Matrix => (
+                rgb(0x07, 0x0E, 0x22),
+                rgb(0x1E, 0x3A, 0x8A),
+                rgb(0xEC, 0xFE, 0xFF),
+            ),
+            crate::speed_readout::PanelLook::Readout(st) => {
+                (to_ref(st.panel), to_ref(st.border), to_ref(st.tiers[2]))
+            }
+        };
+        let sp = rect(x, bar.top + 6, (x + 68).min(bar.right - 6), bar.bottom - 6);
+        rounded(
+            dc,
+            physical(sp, dpi),
+            scale(i32::from(shape.panel_radius), dpi),
+            sp_bg,
+            sp_bd,
+        );
+        text_aligned(dc, "128 字/分", physical(sp, dpi), sp_fg, 10, true, dpi, DT_CENTER);
+        x += 72;
+    }
+    if toolbar.settings_button && x + 18 <= bar.right {
+        text_aligned(
+            dc,
+            "⚙",
+            physical(rect(x, bar.top, bar.right - 6, bar.bottom), dpi),
+            tool_col,
+            12,
+            false,
+            dpi,
+            DT_CENTER,
+        );
+    }
+}
+
+fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
+    let app = &state.config.preferences.appearance;
+    let preview_dark = match app.theme {
+        1 => false,
+        2 => true,
+        _ => state.dark,
+    };
+    let left = SIDEBAR_W + 26;
+    let right_edge = state.width - 26;
+    let box_rect = rect(left, 76, right_edge, 198);
+    let stage_muted = if preview_dark {
+        rgb(156, 163, 184)
+    } else {
+        rgb(111, 100, 85)
+    };
+    let ui_pct = i32::from(app.ui_scale.clamp(75, 140));
+    let horizontal = app.orientation == 1 && !app.diagnostics;
+    let skin_name = SKIN_NAMES.get(usize::from(app.skin)).copied().unwrap_or("奶油宇宙");
+    let mode_tag = format!(
+        "实时预览 · {} · {} · {}%",
+        if horizontal { "横排" } else { "竖排" },
+        skin_name,
+        ui_pct
+    );
+    text(
+        dc,
+        &mode_tag,
+        physical(rect(box_rect.left + 16, box_rect.top + 8, box_rect.left + 360, box_rect.top + 26), state.dpi),
+        stage_muted,
+        12,
+        true,
+        state.dpi,
+    );
+    text_aligned(
+        dc,
+        "候选栏与工具条联动预览",
+        physical(rect(box_rect.right - 220, box_rect.top + 8, box_rect.right - 16, box_rect.top + 26), state.dpi),
+        stage_muted,
+        11,
+        false,
+        state.dpi,
+        DT_RIGHT,
+    );
+
+    let (bg, header_bg, border, text_col, preedit_col, sel_bg, sel_text, muted_col) =
+        preview_palette(app, preview_dark);
+    let shape = ime_preferences_windows::skins::skin(app.skin).shape;
+    let card_radius = match shape.window {
+        ime_preferences_windows::skins::WindowCorner::Round => 10,
+        ime_preferences_windows::skins::WindowCorner::RoundSmall => 4,
+        ime_preferences_windows::skins::WindowCorner::Square => 0,
+    };
+    let sel_radius = i32::from(shape.selection_radius.min(8));
+
+    let win_w = if horizontal { 274 } else { 226 };
+    let header_h = if horizontal { 28 } else { 30 };
+    let row_h = if horizontal { 26 } else { 24 };
+    let body_pad = 4;
+    let card_h = if horizontal {
+        header_h + body_pad * 2 + row_h
+    } else {
+        header_h + body_pad * 2 + row_h * 2
+    };
+    let card_top = box_rect.top + 30 + ((box_rect.bottom - box_rect.top - 36 - card_h).max(0) / 2);
+    let card_rect = rect(box_rect.left + 16, card_top, box_rect.left + 16 + win_w, card_top + card_h);
+
+    rounded(
+        dc,
+        physical(card_rect, state.dpi),
+        scale(card_radius, state.dpi),
+        bg,
+        border,
+    );
+    let hdr_rect = rect(
+        card_rect.left + 1,
+        card_rect.top + 1,
+        card_rect.right - 1,
+        card_rect.top + header_h,
+    );
+    if !rendering::top_rounded_fill(
+        dc,
+        physical(hdr_rect, state.dpi),
+        scale((card_radius - 1).max(0), state.dpi),
+        header_bg,
+    ) {
+        fill(dc, physical(hdr_rect, state.dpi), header_bg);
+    }
+    if app.skin == ime_preferences_windows::SKIN_COSMIC {
+        rendering::draw_saturn_emblem(
+            dc,
+            scale(card_rect.right - 20, state.dpi) as f32,
+            scale(card_rect.top + header_h / 2, state.dpi) as f32,
+            scale(100, state.dpi) as f32 / 100.0,
+            preview_dark,
+        );
+    }
+    fill(
+        dc,
+        physical(rect(card_rect.left + 10, hdr_rect.bottom, card_rect.right - 10, hdr_rect.bottom + 1), state.dpi),
+        border,
+    );
+
+    let header_font = (i32::from(app.preedit_size.clamp(11, 32)) * ui_pct * 65 / 10_000).clamp(11, 16);
+    let cand_font = (i32::from(app.candidate_size.clamp(11, 32)) * ui_pct * 68 / 10_000).clamp(11, 15);
+    let preedit_x = if horizontal { hdr_rect.left + 14 } else { hdr_rect.left + 26 };
+    preview_text_aligned(
+        dc,
+        &app.font,
+        "ni'hao",
+        physical(rect(preedit_x, hdr_rect.top + 1, hdr_rect.right - 36, hdr_rect.bottom), state.dpi),
+        preedit_col,
+        header_font,
+        false,
+        state.dpi,
+        DT_LEFT,
+    );
+
+    let row_top = hdr_rect.bottom + body_pad;
+    if horizontal {
+        let slot_w = ((card_rect.right - card_rect.left - 16) / 3).max(48);
+        for (idx, word) in ["1  你好", "2  拟好", "3  你号"].iter().enumerate() {
+            let x = card_rect.left + 8 + idx as i32 * slot_w;
+            let r = rect(x, row_top, (x + slot_w - 4).min(card_rect.right - 8), row_top + row_h);
+            if idx == 0 {
+                rounded(dc, physical(r, state.dpi), scale(sel_radius, state.dpi), sel_bg, sel_bg);
+            }
+            preview_text_aligned(
+                dc,
+                &app.font,
+                word,
+                physical(r, state.dpi),
+                if idx == 0 { sel_text } else { text_col },
+                cand_font,
+                false,
+                state.dpi,
+                DT_CENTER,
+            );
+        }
+    } else {
+        for (idx, word) in ["1   你好", "2   拟好"].iter().enumerate() {
+            let y = row_top + idx as i32 * row_h;
+            let r = rect(card_rect.left + 6, y, card_rect.right - 6, y + row_h - 1);
+            if idx == 0 {
+                rounded(dc, physical(r, state.dpi), scale(sel_radius, state.dpi), sel_bg, sel_bg);
+            }
+            preview_text_aligned(
+                dc,
+                &app.font,
+                word,
+                physical(rect(r.left + 8, r.top, r.right - 8, r.bottom), state.dpi),
+                if idx == 0 { sel_text } else { text_col },
+                cand_font,
+                false,
+                state.dpi,
+                DT_LEFT,
+            );
+        }
+    }
+    let _ = muted_col;
+
+    let tb_cx = (card_rect.right + box_rect.right) / 2;
+    let tb_cy = (card_rect.top + card_rect.bottom) / 2;
+    paint_mini_toolbar(
+        dc,
+        state.dpi,
+        app.skin,
+        preview_dark,
+        tb_cx,
+        tb_cy,
+        &state.config.preferences.toolbar,
+        app,
+    );
+}
+
+fn paint_toolbar_preview(dc: HDC, state: &PaintSnapshot) {
+    let app = &state.config.preferences.appearance;
+    let preview_dark = match app.theme {
+        1 => false,
+        2 => true,
+        _ => state.dark,
+    };
+    let left = SIDEBAR_W + 26;
+    let right_edge = state.width - 26;
+    let box_rect = rect(left, 80, right_edge, 174);
+    let stage_muted = if preview_dark {
+        rgb(156, 163, 184)
+    } else {
+        rgb(111, 100, 85)
+    };
+    let skin_name = SKIN_NAMES.get(usize::from(app.skin)).copied().unwrap_or("奶油宇宙");
+    text(
+        dc,
+        &format!("当前浮动工具条预览 · {skin_name}"),
+        physical(rect(box_rect.left + 16, box_rect.top + 10, box_rect.left + 320, box_rect.top + 28), state.dpi),
+        stage_muted,
+        12,
+        true,
+        state.dpi,
+    );
+    text_aligned(
+        dc,
+        "左键拖动自由停靠 · 右键可快速开关图标",
+        physical(rect(box_rect.right - 280, box_rect.top + 10, box_rect.right - 16, box_rect.top + 28), state.dpi),
+        stage_muted,
+        11,
+        false,
+        state.dpi,
+        DT_RIGHT,
+    );
+    paint_mini_toolbar(
+        dc,
+        state.dpi,
+        app.skin,
+        preview_dark,
+        (box_rect.left + box_rect.right) / 2,
+        box_rect.top + 58,
+        &state.config.preferences.toolbar,
+        app,
+    );
+}
+
+fn paint_storage_meter(dc: HDC, state: &PaintSnapshot) {
+    let left = SIDEBAR_W + 26;
+    let right_edge = state.width - 26;
+    let meter = rect(left + 18, 326, right_edge - 18, 396);
+    let used_mb = state.observation_bytes as f64 / 1048576.0;
+    let limit_mb = f64::from(state.config.preferences.privacy.observation_limit_mb.max(1));
+    let ratio = (used_mb / limit_mb).clamp(0.0, 1.0);
+    let track_r = meter.right - 220;
+    text(
+        dc,
+        &format!("已占用空间：{used_mb:.1} MB / {limit_mb:.0} MB"),
+        physical(rect(meter.left + 14, meter.top + 12, track_r - 64, meter.top + 32), state.dpi),
+        state.text(),
+        13,
+        true,
+        state.dpi,
+    );
+    text_aligned(
+        dc,
+        &format!("{:.1}%", ratio * 100.0),
+        physical(rect(track_r - 60, meter.top + 12, track_r, meter.top + 32), state.dpi),
+        state.muted(),
+        12,
+        false,
+        state.dpi,
+        DT_RIGHT,
+    );
+    let track = rect(meter.left + 14, meter.top + 42, track_r, meter.top + 50);
+    let track_bg = if state.dark { rgb(54, 54, 50) } else { rgb(225, 222, 215) };
+    rounded(dc, physical(track, state.dpi), scale(4, state.dpi), track_bg, track_bg);
+    let fill_w = ((track.right - track.left) as f64 * ratio).round() as i32;
+    let fill_r = rect(track.left, track.top, (track.left + fill_w.max(8)).min(track.right), track.bottom);
+    rounded(dc, physical(fill_r, state.dpi), scale(4, state.dpi), state.accent(), state.accent());
+}
+
+fn paint(dc: HDC, state: &PaintSnapshot) {
+    let saved = unsafe { SaveDC(dc) };
+    unsafe {
+        let _ = SetViewportOrgEx(
+            dc,
+            -scale(state.scroll_x, state.dpi),
+            -scale(state.scroll_y, state.dpi),
+            None,
+        );
+    }
+    fill(
+        dc,
+        physical(rect(0, 0, state.width, state.height), state.dpi),
+        state.bg(),
+    );
+    fill(
+        dc,
+        physical(rect(SIDEBAR_W, HEADER_H - 1, state.width, HEADER_H), state.dpi),
+        state.border(),
+    );
+    for card in &state.cards {
+        let radius = scale(card.radius, state.dpi);
+        let r = physical(card.area, state.dpi);
+        match card.tone {
+            CardTone::Surface => rounded(dc, r, radius, state.card_bg(), state.border()),
+            CardTone::Recessed => rounded(dc, r, radius, state.recessed_bg(), state.border()),
+            CardTone::PreviewStage(stage_dark) => {
+                let stage_bg = if stage_dark {
+                    rgb(19, 21, 27)
+                } else {
+                    rgb(236, 232, 223)
+                };
+                rounded(dc, r, radius, stage_bg, state.border());
+            }
+            CardTone::OkBanner => rounded(dc, r, radius, state.ok_bg(), state.ok_bg()),
+            CardTone::DangerSurface => rounded(dc, r, radius, state.card_bg(), state.danger()),
+        }
+    }
+    if state.page == 3 {
+        let left = SIDEBAR_W + 26;
+        let right_edge = state.width - 26;
+        let hdr = rect(left + 1, 195, right_edge - 1, 229);
+        if !rendering::top_rounded_fill(
+            dc,
+            physical(hdr, state.dpi),
+            scale(9, state.dpi),
+            state.recessed_bg(),
+        ) {
+            fill(dc, physical(hdr, state.dpi), state.recessed_bg());
+        }
+        fill(
+            dc,
+            physical(rect(left + 1, 229, right_edge - 1, 230), state.dpi),
+            state.border(),
+        );
+        fill(
+            dc,
+            physical(rect(left + 1, 574, right_edge - 1, 575), state.dpi),
+            state.border(),
+        );
+    }
+    for edit in state
+        .controls
+        .iter()
+        .filter(|c| matches!(c.kind, BindingKind::Text))
+    {
+        let r = edit.area;
+        rounded(
+            dc,
+            physical(
+                rect(r.left - 8, r.top - 5, r.right + 8, r.bottom + 5),
+                state.dpi,
+            ),
+            scale(7, state.dpi),
+            state.recessed_bg(),
+            state.border(),
+        );
+    }
+    if state.page == 6 {
+        draw_product_icon(
+            dc,
+            scale(SIDEBAR_W + 26 + 20, state.dpi),
+            scale(102, state.dpi),
+            scale(48, state.dpi),
+        );
+    }
+    for label in &state.labels {
+        let color = match label.tone {
+            LabelTone::Primary => state.text(),
+            LabelTone::Secondary => state.secondary(),
+            LabelTone::Muted => state.muted(),
+            LabelTone::Ok => state.ok_text(),
+        };
+        text(
+            dc,
+            &label.text,
+            physical(label.area, state.dpi),
+            color,
+            label.size,
+            label.bold,
+            state.dpi,
+        );
+    }
+    if state.page == 0 {
+        let right_edge = state.width - 26;
+        let sample_text = if state.config.traditional {
+            "示例：繁體 · 輸入更從容"
+        } else {
+            "示例：简体 · 输入更从容"
+        };
+        text(
+            dc,
+            sample_text,
+            physical(rect(right_edge - 206, 204, right_edge - 28, 232), state.dpi),
+            state.secondary(),
+            12,
+            false,
+            state.dpi,
+        );
+        let divider_x = SIDEBAR_W + 26 + (right_edge - (SIDEBAR_W + 26)) / 2;
+        fill(
+            dc,
+            physical(rect(divider_x, 118, divider_x + 1, 188), state.dpi),
+            state.border(),
+        );
+        fill(
+            dc,
+            physical(rect(SIDEBAR_W + 44, 194, state.width - 44, 195), state.dpi),
+            state.border(),
+        );
+    } else if state.page == 1 {
+        paint_candidate_preview(dc, state);
+    } else if state.page == 2 {
+        paint_toolbar_preview(dc, state);
+    } else if state.page == 4 {
+        paint_storage_meter(dc, state);
+    }
+
+    let sb_scroll_y = sidebar_scroll_y(state.scroll_y, state.visible_height);
+    unsafe {
+        let _ = SetViewportOrgEx(
+            dc,
+            -scale(state.scroll_x, state.dpi),
+            -scale(sb_scroll_y, state.dpi),
+            None,
+        );
+    }
+    let sb_h = state.visible_height.max(SIDEBAR_MIN_H);
+    fill(
+        dc,
+        physical(rect(0, 0, SIDEBAR_W, sb_h), state.dpi),
+        state.sidebar_bg(),
+    );
+    fill(
+        dc,
+        physical(rect(SIDEBAR_W - 1, 0, SIDEBAR_W, sb_h), state.dpi),
+        state.border(),
+    );
+    draw_product_icon(dc, scale(18, state.dpi), scale(22, state.dpi), scale(34, state.dpi));
+    text(
+        dc,
+        "当码农想要个输入法",
+        physical(rect(60, 20, SIDEBAR_W - 10, 39), state.dpi),
+        state.text(),
+        13,
+        true,
+        state.dpi,
+    );
+    let sidebar_sub = state.sidebar_subtitle();
+    text(
+        dc,
+        &sidebar_sub,
+        physical(rect(60, 39, SIDEBAR_W - 10, 56), state.dpi),
+        state.muted(),
+        11,
+        false,
+        state.dpi,
+    );
+    let foot_pill = rect(12, sb_h - 50, SIDEBAR_W - 12, sb_h - 14);
+    rounded(
+        dc,
+        physical(foot_pill, state.dpi),
+        scale(8, state.dpi),
+        state.recessed_bg(),
+        state.border(),
+    );
+    rounded(
+        dc,
+        physical(rect(foot_pill.left + 12, foot_pill.top + 14, foot_pill.left + 20, foot_pill.top + 22), state.dpi),
+        scale(4, state.dpi),
+        state.ok_text(),
+        state.ok_text(),
+    );
+    text(
+        dc,
+        &state.footer,
+        physical(rect(foot_pill.left + 26, foot_pill.top, foot_pill.right - 10, foot_pill.bottom), state.dpi),
+        state.secondary(),
+        12,
+        false,
+        state.dpi,
+    );
+
+    unsafe {
+        let _ = RestoreDC(dc, saved);
+    }
+}
+fn draw_control(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
+    rendering::buffered(item.hDC, item.rcItem, |back| {
+        let mut buffered = *item;
+        buffered.hDC = back;
+        buffered.rcItem = rect(
+            0,
+            0,
+            item.rcItem.right - item.rcItem.left,
+            item.rcItem.bottom - item.rcItem.top,
+        );
+        draw_control_content(state, &buffered);
+    });
+}
+fn draw_nav_glyph(dc: HDC, area: RECT, page: usize, color: COLORREF, dpi: u32) {
+    let glyph_code = match page {
+        0 => 0xe713_u16,
+        1 => 0xe790_u16,
+        2 => 0xe737_u16,
+        3 => 0xe82d_u16,
+        4 => 0xe945_u16,
+        5 => 0xe896_u16,
+        _ => 0xe946_u16,
+    };
+    let font = unsafe {
+        CreateFontW(
+            -scale(14, dpi),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe Fluent Icons"),
+        )
+    };
+    let mut r = area;
+    let mut glyph = [glyph_code];
+    unsafe {
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        SetTextColor(dc, color);
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(
+            dc,
+            &mut glyph,
+            &mut r,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+}
+fn draw_control_content(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
+    let Some(binding) = state.controls.iter().find(|b| b.hwnd == item.hwndItem) else {
+        fill(item.hDC, item.rcItem, state.bg());
+        return;
+    };
+    let dc = item.hDC;
+    let r = item.rcItem;
+    let dpi = state.dpi;
+    let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
+    let pressed = !disabled && item.itemState.0 & ODS_SELECTED.0 != 0;
+    let hot = !disabled && rendering::hot(item.hwndItem);
+    let focus = !disabled
+        && item.itemState.0 & ODS_FOCUS.0 != 0
+        && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
+    let backdrop = state.backdrop_color(binding.surface);
+    let accent = state.accent();
+    let ink = if disabled {
+        state.muted()
+    } else {
+        state.text()
+    };
+    let stroke = if focus {
+        accent
+    } else if hot {
+        state.border_strong()
+    } else {
+        state.border()
+    };
+    let surface = if pressed {
+        if state.dark {
+            rgb(62, 62, 58)
+        } else {
+            rgb(230, 227, 220)
+        }
+    } else if hot {
+        if state.dark {
+            rgb(52, 52, 48)
+        } else {
+            rgb(244, 242, 237)
+        }
+    } else {
+        state.recessed_bg()
+    };
+    fill(dc, r, backdrop);
+    match &binding.kind {
+        BindingKind::Tab(index) => {
+            let active = *index == state.page;
+            if active {
+                rounded(
+                    dc,
+                    rect(r.left, r.top, r.right, r.bottom),
+                    scale(8, dpi),
+                    state.accent_soft(),
+                    state.accent_soft(),
+                );
+                let pill_bar = rect(
+                    r.left + scale(4, dpi),
+                    r.top + scale(9, dpi),
+                    r.left + scale(7, dpi),
+                    r.bottom - scale(9, dpi),
+                );
+                rounded(dc, pill_bar, scale(2, dpi), accent, accent);
+            } else if hot || pressed {
+                rounded(
+                    dc,
+                    rect(r.left, r.top, r.right, r.bottom),
+                    scale(8, dpi),
+                    surface,
+                    surface,
+                );
+            }
+            let icon_color = if active { accent } else { state.muted() };
+            draw_nav_glyph(
+                dc,
+                rect(r.left + scale(12, dpi), r.top, r.left + scale(32, dpi), r.bottom),
+                *index,
+                icon_color,
+                dpi,
+            );
+            text(
+                dc,
+                &binding.label,
+                rect(r.left + scale(38, dpi), r.top, r.right - scale(8, dpi), r.bottom),
+                if active {
+                    state.accent_text()
+                } else if hot {
+                    state.text()
+                } else {
+                    state.secondary()
+                },
+                14,
+                active,
+                dpi,
+            );
+            if focus {
+                rendering::shape(
+                    dc,
+                    rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1),
+                    scale(8, dpi),
+                    None,
+                    Some((accent, 1.0)),
+                );
+            }
+        }
+        BindingKind::Toggle(key) => {
+            let on = state.value(key).as_bool().unwrap_or(false);
+            let track_h = scale(22, dpi);
+            let top = r.top + (r.bottom - r.top - track_h) / 2;
+            let track = rect(r.left + scale(2, dpi), top, r.left + scale(44, dpi), top + track_h);
+            let track_color = if disabled {
+                state.border()
+            } else if on {
+                accent
+            } else if hot {
+                state.border_strong()
+            } else if state.dark {
+                rgb(64, 64, 60)
+            } else {
+                rgb(218, 214, 206)
+            };
+            rounded(dc, track, scale(11, dpi), track_color, track_color);
+            let half = track_h / 2;
+            let center = if on { track.right - half } else { track.left + half };
+            let radius = scale(if pressed { 7 } else { 8 }, dpi);
+            let cy = top + half;
+            let thumb = rect(center - radius, cy - radius, center + radius, cy + radius);
+            let white = if disabled { state.muted() } else { rgb(255, 255, 255) };
+            rounded(dc, thumb, radius, white, white);
+            text(
+                dc,
+                if on { "启用" } else { "关闭" },
+                rect(track.right + scale(10, dpi), r.top, r.right - scale(2, dpi), r.bottom),
+                ink,
+                13,
+                false,
+                dpi,
+            );
+            if focus {
+                let pad = scale(3, dpi);
+                rendering::shape(
+                    dc,
+                    rect(track.left - pad, track.top - pad, track.right + pad, track.bottom + pad),
+                    scale(14, dpi),
+                    None,
+                    Some((accent, 1.0)),
+                );
+            }
+        }
+        BindingKind::Radio(value) => {
+            let on = state.config.traditional == *value;
+            let box_r = rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1);
+            let bg = if on { state.accent_soft() } else { surface };
+            let bd = if on { accent } else { stroke };
+            let fg = if on { state.accent_text() } else { state.secondary() };
+            rounded(dc, box_r, scale(7, dpi), bg, bd);
+            let label = if on {
+                format!("✓ {}", binding.label)
+            } else {
+                binding.label.clone()
+            };
+            text_aligned(dc, &label, box_r, fg, 13, on, dpi, DT_CENTER);
+        }
+        BindingKind::Skin(skin_id) => {
+            let on = state.config.preferences.appearance.skin == *skin_id;
+            let box_r = rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1);
+            let bg = if on { state.accent_soft() } else { surface };
+            let bd = if on { accent } else { stroke };
+            let fg = if on { state.accent_text() } else { state.text() };
+            rounded(dc, box_r, scale(8, dpi), bg, bd);
+            let tone = ime_preferences_windows::skins::skin(*skin_id).tone(state.dark);
+            let (sw_bg, sw_dot) = if let Some(c) = tone.candidate {
+                (
+                    rgb(c.surface[0], c.surface[1], c.surface[2]),
+                    rgb(c.selected[0], c.selected[1], c.selected[2]),
+                )
+            } else if state.dark {
+                (rgb(0x26, 0x2D, 0x45), rgb(0xF7, 0xE0, 0xA6))
+            } else {
+                (rgb(0xFF, 0xF0, 0xCA), rgb(0x3B, 0x70, 0xB2))
+            };
+            let chip = scale(20, dpi);
+            let top = r.top + (r.bottom - r.top - chip) / 2;
+            let left = r.left + scale(10, dpi);
+            rounded(
+                dc,
+                rect(left, top, left + chip, top + chip),
+                scale(5, dpi),
+                sw_bg,
+                state.border(),
+            );
+            let dot = scale(8, dpi);
+            let dx = left + (chip - dot) / 2;
+            let dy = top + (chip - dot) / 2;
+            rounded(
+                dc,
+                rect(dx, dy, dx + dot, dy + dot),
+                scale(4, dpi),
+                sw_dot,
+                sw_dot,
+            );
+            let name = SKIN_NAMES.get(usize::from(*skin_id)).copied().unwrap_or("奶油宇宙");
+            text(
+                dc,
+                name,
+                rect(left + chip + scale(8, dpi), r.top, r.right - scale(6, dpi), r.bottom),
+                fg,
+                13,
+                on,
+                dpi,
+            );
+        }
+        BindingKind::List => {
+            if item.itemID == u32::MAX {
+                fill(dc, r, state.card_bg());
+                return;
+            }
+            let index = item.itemID as usize;
+            let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+            fill(dc, r, if selected { state.accent_soft() } else { state.card_bg() });
+            fill(
+                dc,
+                rect(r.left + scale(14, dpi), r.bottom - 1, r.right - scale(14, dpi), r.bottom),
+                state.border(),
+            );
+            if let Some(phrase) = state.config.preferences.phrases.get(index) {
+                let tag = rect(
+                    r.left + scale(16, dpi),
+                    r.top + scale(6, dpi),
+                    r.left + scale(116, dpi),
+                    r.bottom - scale(6, dpi),
+                );
+                rounded(dc, tag, scale(5, dpi), state.recessed_bg(), state.border());
+                text_aligned(dc, &phrase.code, tag, state.text(), 12, true, dpi, DT_CENTER);
+                text(
+                    dc,
+                    &phrase.text,
+                    rect(r.left + scale(134, dpi), r.top, r.right - scale(96, dpi), r.bottom),
+                    state.text(),
+                    13,
+                    false,
+                    dpi,
+                );
+                text_aligned(
+                    dc,
+                    if selected { "已选中" } else { "第 1 位" },
+                    rect(r.right - scale(88, dpi), r.top, r.right - scale(16, dpi), r.bottom),
+                    if selected { state.accent_text() } else { state.muted() },
+                    12,
+                    selected,
+                    dpi,
+                    DT_RIGHT,
+                );
+            }
+        }
+        BindingKind::Color(dark, slot) => {
+            rounded(
+                dc,
+                rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1),
+                scale(6, dpi),
+                surface,
+                stroke,
+            );
+            let [red, green, blue] = speed_color(&state.config, *dark, *slot);
+            let chip = scale(14, dpi);
+            let top = r.top + (r.bottom - r.top - chip) / 2;
+            let left = r.left + scale(8, dpi);
+            rounded(
+                dc,
+                rect(left, top, left + chip, top + chip),
+                scale(3, dpi),
+                rgb(red, green, blue),
+                state.border(),
+            );
+            text(
+                dc,
+                &binding.label,
+                rect(
+                    left + chip + scale(5, dpi),
+                    r.top,
+                    r.right - scale(4, dpi),
+                    r.bottom,
+                ),
+                ink,
+                12,
+                false,
+                dpi,
+            );
+        }
+        BindingKind::Choice(key, values) => {
+            rounded(
+                dc,
+                rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1),
+                scale(7, dpi),
+                surface,
+                stroke,
+            );
+            let value = state.value(key);
+            let label = values
+                .iter()
+                .find(|(_, v)| *v == value)
+                .map(|(s, _)| s.clone())
+                .unwrap_or_else(|| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| value.to_string())
+                });
+            text(
+                dc,
+                &label,
+                rect(
+                    r.left + scale(10, dpi),
+                    r.top,
+                    r.right - scale(24, dpi),
+                    r.bottom,
+                ),
+                ink,
+                13,
+                false,
+                dpi,
+            );
+            draw_chevron(
+                dc,
+                rect(
+                    r.right - scale(22, dpi),
+                    r.top,
+                    r.right - scale(6, dpi),
+                    r.bottom,
+                ),
+                if disabled { state.muted() } else { state.secondary() },
+                dpi,
+            );
+        }
+        BindingKind::Action(action_id) => {
+            let active_preset = state.page == 1
+                && active_screen_preset(&state.config.preferences.appearance) == Some(*action_id);
+            let is_primary = !disabled && (*action_id == 3 || *action_id == 10);
+            let is_danger = !disabled && (*action_id == 4 || *action_id == 12);
+            let is_soft = !disabled && (*action_id == 21 || active_preset);
+            let (bg, bd, fg, label) = if is_primary {
+                (accent, accent, rgb(255, 255, 255), binding.label.clone())
+            } else if is_danger {
+                (state.danger_bg(), state.danger(), state.danger_text(), binding.label.clone())
+            } else if is_soft {
+                let text = if active_preset {
+                    format!("✓ {}", binding.label)
+                } else {
+                    binding.label.clone()
+                };
+                (state.accent_soft(), accent, state.accent_text(), text)
+            } else {
+                (surface, stroke, ink, binding.label.clone())
+            };
+            rounded(
+                dc,
+                rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1),
+                scale(7, dpi),
+                bg,
+                bd,
+            );
+            text_aligned(
+                dc,
+                &label,
+                rect(
+                    r.left + scale(8, dpi),
+                    r.top + if pressed { 1 } else { 0 },
+                    r.right - scale(8, dpi),
+                    r.bottom,
+                ),
+                fg,
+                13,
+                is_primary || is_soft,
+                dpi,
+                DT_CENTER,
+            );
+        }
+        _ => {
+            rounded(
+                dc,
+                rect(r.left + 1, r.top + 1, r.right - 1, r.bottom - 1),
+                scale(7, dpi),
+                surface,
+                stroke,
+            );
+            text_aligned(
+                dc,
+                &binding.label,
+                rect(
+                    r.left + scale(10, dpi),
+                    r.top + if pressed { 1 } else { 0 },
+                    r.right - scale(10, dpi),
+                    r.bottom,
+                ),
+                ink,
+                13,
+                false,
+                dpi,
+                DT_CENTER,
+            );
+        }
+    }
+}
+fn show_error(hwnd: HWND, s: &str) {
+    let message = wide(s);
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(message.as_ptr()),
+            w!("设置未保存"),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
+}
+fn draw_chevron(dc: HDC, mut area: RECT, color: COLORREF, dpi: u32) {
+    let font = unsafe {
+        CreateFontW(
+            -scale(12, dpi),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe Fluent Icons"),
+        )
+    };
+    let mut glyph = [0xe70d_u16];
+    unsafe {
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        SetTextColor(dc, color);
+        SetBkMode(dc, TRANSPARENT);
+        DrawTextW(
+            dc,
+            &mut glyph,
+            &mut area,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+        SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+}
+fn choose_value(
+    state: &mut Model,
+    key: &str,
+    values: &[(String, Value)],
+    index: usize,
+) -> io::Result<()> {
+    let value = values
+        .get(index)
+        .ok_or_else(|| io::Error::other("无效选项"))?;
+    if let Some(dark) = speed_style_key(key) {
+        let style = value
+            .1
+            .as_u64()
+            .and_then(|style| u8::try_from(style).ok())
+            .ok_or_else(|| io::Error::other("无效选项"))?;
+        return choose_speed_style(state, dark, style);
+    }
+    if key == SKIN_KEY {
+        let skin = value
+            .1
+            .as_u64()
+            .and_then(|skin| u8::try_from(skin).ok())
+            .ok_or_else(|| io::Error::other("无效选项"))?;
+        // The skin brings its own speed panel unless the user picked one (docs/154).
+        let mut config = state.service.snapshot();
+        config.preferences.appearance.set_skin(skin);
+        return state.service.save(config);
+    }
+    state.service.change(key, value.1.clone())
+}
+
+const SKIN_KEY: &str = "preferences.appearance.skin";
+const PHONE_CLIPBOARD_KEY: &str = "preferences.collaboration.clipboard_sync";
+
+/// Swatch labels: the five tiers by their lower bound in units per minute, then panel and border.
+const SPEED_SWATCHES: [&str; SPEED_COLORS] = ["0+", "40+", "80+", "120+", "180+", "底板", "边框"];
+
+/// Whether `key` picks the speed-panel style of the dark toolbar (`Some(true)`) or the light one.
+fn speed_style_key(key: &str) -> Option<bool> {
+    match key {
+        "preferences.appearance.speed_light.style" => Some(false),
+        "preferences.appearance.speed_dark.style" => Some(true),
+        _ => None,
+    }
+}
+
+fn speed_panel(config: &mut Configuration, dark: bool) -> &mut SpeedPanel {
+    let appearance = &mut config.preferences.appearance;
+    if dark {
+        &mut appearance.speed_dark
+    } else {
+        &mut appearance.speed_light
+    }
+}
+
+/// What a swatch shows: the colour the toolbar uses for that slot.
+fn speed_color(config: &Configuration, dark: bool, slot: usize) -> [u8; 3] {
+    let appearance = &config.preferences.appearance;
+    let panel = if dark {
+        &appearance.speed_dark
+    } else {
+        &appearance.speed_light
+    };
+    crate::speed_readout::style_for(panel, dark).editable_colors()[slot]
+}
+
+fn preset_colors(preset: u8, dark: bool) -> Vec<String> {
+    crate::speed_readout::style_for(&SpeedPanel::preset(preset), dark)
+        .editable_colors()
+        .iter()
+        .map(|color| format_color(*color))
+        .collect()
+}
+
+/// Picking 自定义 builds on the preset in use and starts from its colours; the user's colours are
+/// kept when switching back to a preset, so 自定义 later brings them back.
+fn choose_speed_style(state: &mut Model, dark: bool, style: u8) -> io::Result<()> {
+    let mut config = state.service.snapshot();
+    let panel = speed_panel(&mut config, dark);
+    if style == SPEED_STYLE_CUSTOM {
+        // Coming from the skin or matrix style, the last preset stays the base.
+        if panel.style < SPEED_PRESETS {
+            panel.base = panel.style;
+        }
+        if panel.colors.len() != SPEED_COLORS {
+            panel.colors = preset_colors(panel.base, dark);
+        }
+    } else if style < SPEED_PRESETS {
+        panel.base = style;
+    }
+    panel.style = style;
+    state.service.save(config)
+}
+
+fn edit_speed_panel(
+    state: &mut Model,
+    dark: bool,
+    change: impl FnOnce(&mut SpeedPanel),
+) -> io::Result<()> {
+    let mut config = state.service.snapshot();
+    let panel = speed_panel(&mut config, dark);
+    if panel.style != SPEED_STYLE_CUSTOM {
+        return Ok(());
+    }
+    if panel.colors.len() != SPEED_COLORS {
+        panel.colors = preset_colors(panel.base, dark);
+    }
+    change(panel);
+    state.service.save(config)
+}
+
+/// The system colour dialog; its custom-colour row offers every preset colour for that toolbar
+/// theme, so a preset colour is one click away and any other colour can still be mixed.
+fn choose_color(hwnd: HWND, current: [u8; 3], dark: bool) -> Option<[u8; 3]> {
+    let presets = if dark {
+        &crate::speed_readout::DARK_PRESETS
+    } else {
+        &crate::speed_readout::LIGHT_PRESETS
+    };
+    let mut offered: Vec<[u8; 3]> = Vec::new();
+    for color in presets.iter().flat_map(|style| style.editable_colors()) {
+        if !offered.contains(&color) {
+            offered.push(color);
+        }
+    }
+    let mut palette = [rgb(255, 255, 255); 16];
+    for (slot, [red, green, blue]) in palette.iter_mut().zip(offered) {
+        *slot = rgb(red, green, blue);
+    }
+    let [red, green, blue] = current;
+    let mut dialog = CHOOSECOLORW {
+        lStructSize: size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: hwnd,
+        rgbResult: rgb(red, green, blue),
+        lpCustColors: palette.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        ..Default::default()
+    };
+    unsafe { ChooseColorW(&raw mut dialog) }.as_bool().then(|| {
+        let value = dialog.rgbResult.0;
+        [value as u8, (value >> 8) as u8, (value >> 16) as u8]
+    })
+}
+fn confirm(hwnd: HWND, s: &str) -> bool {
+    let message = wide(s);
+    (unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(message.as_ptr()),
+            w!("确认操作"),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    }) == IDYES
+}
+fn control_text(hwnd: HWND) -> String {
+    let mut buffer = vec![0_u16; 4096];
+    let size = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..size.max(0) as usize])
+}
+fn file_dialog(hwnd: HWND, save: bool, extension: &str) -> Option<PathBuf> {
+    let filter = wide("所有文件\0*.*\0\0");
+    let ext = wide(extension);
+    let mut buffer = vec![0_u16; 4096];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: PCWSTR(ext.as_ptr()),
+        Flags: OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            },
+        ..Default::default()
+    };
+    let accepted = unsafe {
+        if save {
+            GetSaveFileNameW(&raw mut dialog)
+        } else {
+            GetOpenFileNameW(&raw mut dialog)
+        }
+    };
+    accepted.as_bool().then(|| {
+        PathBuf::from(String::from_utf16_lossy(
+            &buffer[..buffer.iter().position(|v| *v == 0).unwrap_or(buffer.len())],
+        ))
+    })
+}
+#[derive(Default)]
+struct CommandInput {
+    path: Option<PathBuf>,
+    confirmed: bool,
+    choice: Option<usize>,
+    color: Option<[u8; 3]>,
+}
+fn format_choice_caption(label: &str, values: &[(String, Value)], current: &Value) -> String {
+    let selected = values
+        .iter()
+        .find(|(_, v)| v == current)
+        .map(|(text, _)| text.as_str())
+        .or_else(|| current.as_str())
+        .unwrap_or("");
+    format!("{label}：{selected}")
+}
+fn popup_choice(
+    hwnd: HWND,
+    binding: &Binding,
+    values: &[(String, Value)],
+    current: Value,
+) -> io::Result<Option<usize>> {
+    let menu = unsafe { CreatePopupMenu() }.map_err(io::Error::other)?;
+    for (index, (label, value)) in values.iter().enumerate() {
+        let label = wide(label);
+        unsafe {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING
+                    | if *value == current {
+                        MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                10000 + index,
+                PCWSTR(label.as_ptr()),
+            );
+        }
+    }
+    let mut area = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(binding.hwnd, &raw mut area);
+    }
+    let choice = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+            area.left,
+            area.bottom,
+            hwnd,
+            None,
+        )
+    }
+    .0 as usize;
+    let _ = unsafe { DestroyMenu(menu) };
+    Ok((choice >= 10000).then(|| choice - 10000))
+}
+fn execute_command(owner: &Rc<ModelCell>, binding: Binding, notification: u16) -> io::Result<()> {
+    let (hwnd, page, service, selected) = {
+        let state = owner.borrow();
+        (
+            state.hwnd,
+            state.page,
+            Arc::clone(&state.service),
+            state.selected_phrase,
+        )
+    };
+    let mut input = CommandInput::default();
+    if notification == BN_CLICKED as u16 {
+        match &binding.kind {
+            BindingKind::Choice(key, values) => {
+                let current = { owner.borrow().value(key) };
+                input.choice = popup_choice(hwnd, &binding, values, current)?;
+            }
+            BindingKind::Color(dark, slot) => {
+                let current = speed_color(&owner.borrow().config, *dark, *slot);
+                input.color = choose_color(hwnd, current, *dark);
+            }
+            BindingKind::Action(action) => match action {
+                4 if selected.is_some() => {
+                    input.confirmed = confirm(hwnd, "删除所选短语？此操作不会清空其他词语。")
+                }
+                5 => input.path = file_dialog(hwnd, false, "json"),
+                6 | 10 => input.path = file_dialog(hwnd, true, "json"),
+                7 => input.confirmed = confirm(hwnd, "清空学习记录？自定义短语会保留。"),
+                8 => input.confirmed = confirm(hwnd, "清空本机观察记录？此操作不可撤销。"),
+                17 => input.confirmed = confirm(hwnd, "清空测速记录？今日里程和最高纪录都会清零。"),
+                18 | 19 => {
+                    input.confirmed = confirm(hwnd, "恢复预设颜色？这个主题自定义的颜色会被替换。")
+                }
+                9 => input.path = file_dialog(hwnd, true, "dpapi"),
+                11 => {
+                    input.path = file_dialog(hwnd, false, "json");
+                    if let Some(path) = &input.path {
+                        ime_preferences_windows::read(path)?;
+                        input.confirmed =
+                            confirm(hwnd, "导入配置会替换当前设置和自定义短语，继续吗？");
+                    }
+                }
+                12 => {
+                    input.confirmed =
+                        confirm(hwnd, "恢复全部默认设置？自定义短语与学习数据会保留。")
+                }
+                13 => {
+                    let path = wide(&service.directory.to_string_lossy());
+                    unsafe {
+                        ShellExecuteW(
+                            Some(hwnd),
+                            w!("open"),
+                            PCWSTR(path.as_ptr()),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                    return Ok(());
+                }
+                20 => {
+                    if service.actions.is_none() {
+                        let url = wide("https://imehub.socie.link");
+                        unsafe {
+                            ShellExecuteW(
+                                Some(hwnd),
+                                w!("open"),
+                                PCWSTR(url.as_ptr()),
+                                None,
+                                None,
+                                SW_SHOWNORMAL,
+                            );
+                        }
+                        return Ok(());
+                    }
+                    let mut cfg = service.snapshot();
+                    if !cfg.preferences.collaboration.listen {
+                        if !confirm(hwnd, "当前未开启「手机协同」，是否立即开启以使用跨网协同中心？") {
+                            return Ok(());
+                        }
+                        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                            return Ok(());
+                        }
+                        cfg.preferences.collaboration.listen = true;
+                        service.save(cfg)?;
+                    }
+                    let dark = theme_dark(&service.snapshot());
+                    show_hub_account_dialog(hwnd, Arc::clone(&service), dark)?;
+                    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                        return Ok(());
+                    }
+                    let mut state = owner.borrow_mut();
+                    state.config = service.snapshot();
+                    state.layout();
+                    return Ok(());
+                }
+                21 => {
+                    if service.actions.is_none() {
+                        confirm(hwnd, "设置预览模式不启动手机协同网络监听。请在正式运行输入法时打开「配对新手机」。");
+                        return Ok(());
+                    }
+                    let mut cfg = service.snapshot();
+                    if !cfg.preferences.collaboration.listen {
+                        if !confirm(hwnd, "当前未开启「手机协同」，是否立即开启监听并生成配对二维码？") {
+                            return Ok(());
+                        }
+                        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                            return Ok(());
+                        }
+                        cfg.preferences.collaboration.listen = true;
+                        service.save(cfg)?;
+                    }
+                    let dark = theme_dark(&service.snapshot());
+                    show_qr_pairing_dialog(hwnd, Arc::clone(&service), dark)?;
+                    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                        return Ok(());
+                    }
+                    let mut state = owner.borrow_mut();
+                    state.config = service.snapshot();
+                    state.layout();
+                    return Ok(());
+                }
+                22 => {
+                    if service.actions.is_none() {
+                        confirm(hwnd, "设置预览模式不支持读取本机 DPAPI 配对记录。");
+                        return Ok(());
+                    }
+                    let dark = theme_dark(&service.snapshot());
+                    show_paired_phones_dialog(hwnd, Arc::clone(&service), dark)?;
+                    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                        return Ok(());
+                    }
+                    let mut state = owner.borrow_mut();
+                    state.config = service.snapshot();
+                    state.layout();
+                    return Ok(());
+                }
+                14 => input.path = file_dialog(hwnd, true, "txt"),
+                15 => {
+                    input.confirmed = confirm(hwnd, "恢复本页默认设置？词库和学习数据不会被删除。")
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    // Native menus/dialogs run their own message loop. The owner may have closed
+    // while one was open; never apply a result to a destroyed or different page.
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return Ok(());
+    }
+    let mut state = owner.borrow_mut();
+    if state.page != page || !state.controls.iter().any(|c| c.hwnd == binding.hwnd) {
+        return Ok(());
+    }
+    command_with_input(&mut state, binding, notification, &input)
+}
+#[allow(dead_code)]
+fn command(state: &mut Model, binding: Binding, notification: u16) -> io::Result<()> {
+    command_with_input(state, binding, notification, &CommandInput::default())
+}
+fn command_with_input(
+    state: &mut Model,
+    binding: Binding,
+    notification: u16,
+    input: &CommandInput,
+) -> io::Result<()> {
+    let reflow = matches!(
+        binding.kind,
+        BindingKind::Action(1 | 3 | 4 | 5 | 7 | 8 | 17 | 18 | 19 | 23 | 24 | 25)
+            | BindingKind::Skin(_)
+    ) || matches!(&binding.kind, BindingKind::Choice(key, _) if speed_style_key(key).is_some())
+        // The 关于 page's status line under the switch shows the listener's new state.
+        || matches!(
+            &binding.kind,
+            BindingKind::Toggle(key) if *key == PHONE_LINK_KEY || *key == PHONE_CLIPBOARD_KEY
+        );
+    match binding.kind {
+        BindingKind::Tab(page) if notification == BN_CLICKED as u16 => {
+            if state.page == page {
+                return Ok(());
+            }
+            state.page = page;
+            state.selected_phrase = None;
+            state.scroll_x = 0;
+            state.scroll_y = 0;
+            state.layout();
+            return Ok(());
+        }
+        BindingKind::Toggle(key) if notification == BN_CLICKED as u16 => state
+            .service
+            .change(key, json!(!state.value(key).as_bool().unwrap_or(false)))?,
+        BindingKind::Radio(value) if notification == BN_CLICKED as u16 => {
+            state.service.change("traditional", json!(value))?
+        }
+        BindingKind::Skin(skin_id) if notification == BN_CLICKED as u16 => {
+            let mut config = state.service.snapshot();
+            config.preferences.appearance.set_skin(skin_id);
+            state.service.save(config)?;
+        }
+        BindingKind::Choice(key, values) if notification == BN_CLICKED as u16 => {
+            if let Some(index) = input.choice {
+                choose_value(state, key, &values, index)?;
+            }
+        }
+        BindingKind::Action(action) if notification == BN_CLICKED as u16 => {
+            action_command(state, action, input)?;
+        }
+        BindingKind::Color(dark, slot) if notification == BN_CLICKED as u16 => {
+            if let Some(color) = input.color {
+                edit_speed_panel(state, dark, |panel| {
+                    panel.colors[slot] = format_color(color);
+                })?;
+            }
+        }
+        BindingKind::List if notification == LBN_SELCHANGE as u16 => {
+            let raw_sel = unsafe { SendMessageW(binding.hwnd, LB_GETCURSEL, None, None) }.0;
+            let selected = usize::try_from(raw_sel)
+                .ok()
+                .and_then(|index| state.config.preferences.phrases.get(index).map(|p| (index, p)));
+            if let Some((index, p)) = selected {
+                let edits: Vec<_> = state
+                    .controls
+                    .iter()
+                    .filter(|c| matches!(c.kind, BindingKind::Text))
+                    .collect();
+                if edits.len() == 2 {
+                    let code = wide(&p.code);
+                    let value = wide(&p.text);
+                    unsafe {
+                        let _ = SetWindowTextW(edits[0].hwnd, PCWSTR(code.as_ptr()));
+                        let _ = SetWindowTextW(edits[1].hwnd, PCWSTR(value.as_ptr()));
+                    }
+                    state.selected_phrase = Some(index);
+                }
+            } else {
+                state.selected_phrase = None;
+            }
+            state.publish_scene();
+            return Ok(());
+        }
+        _ => return Ok(()),
+    }
+    let latest = state.service.snapshot();
+    if latest.revision != state.config.revision {
+        state.footer = "已保存 · 更改后自动保存".into();
+    }
+    state.config = latest;
+    if reflow || theme_dark(&state.config) != state.dark {
+        state.layout();
+    } else {
+        state.refresh_values();
+    }
+    Ok(())
+}
+fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::Result<()> {
+    match action {
+        1 => {
+            state.advanced = !state.advanced;
+        }
+        2 => {
+            state
+                .service
+                .change("preferences.toolbar.position", Value::Null)?;
+            // Reset is an immediate command even when remembering position is off,
+            // or the stored position was already empty before this click.
+            if state.service.actions.is_some() {
+                if let Ok(toolbar) =
+                    unsafe { FindWindowW(w!("MaNongIme.HostedStatusBar.v1"), None) }
+                {
+                    let message =
+                        unsafe { RegisterWindowMessageW(w!("MaNongIme.ResetPosition.v1")) };
+                    unsafe { PostMessageW(Some(toolbar), message, WPARAM(0), LPARAM(0)) }
+                        .map_err(io::Error::other)?;
+                }
+            }
+        }
+        3 => {
+            let edits: Vec<_> = state
+                .controls
+                .iter()
+                .filter(|c| matches!(c.kind, BindingKind::Text))
+                .collect();
+            if edits.len() == 2 {
+                let phrase = Phrase {
+                    code: control_text(edits[0].hwnd).trim().to_lowercase(),
+                    text: control_text(edits[1].hwnd).trim().into(),
+                };
+                let mut config = state.service.snapshot();
+                if let Some(index) = state
+                    .selected_phrase
+                    .filter(|&i| i < config.preferences.phrases.len())
+                {
+                    config.preferences.phrases[index] = phrase;
+                } else {
+                    config.preferences.phrases.push(phrase);
+                }
+                state.service.save(config)?;
+                for edit in edits {
+                    unsafe {
+                        let _ = SetWindowTextW(edit.hwnd, w!(""));
+                    }
+                }
+                state.phrase_draft = Default::default();
+                state.selected_phrase = None;
+            }
+        }
+        4 => {
+            if let Some(index) = state.selected_phrase {
+                if input.confirmed {
+                    let mut config = state.service.snapshot();
+                    if index < config.preferences.phrases.len() {
+                        config.preferences.phrases.remove(index);
+                        state.service.save(config)?;
+                    }
+                    state.selected_phrase = None;
+                }
+            }
+        }
+        5 => {
+            if let Some(path) = input.path.clone() {
+                let bytes = std::fs::read(path)?;
+                if bytes.len() > ime_preferences_windows::MAX_CONFIG_BYTES as usize {
+                    return Err(io::Error::other("短语文件过大"));
+                }
+                let phrases: Vec<Phrase> =
+                    serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                let mut config = state.service.snapshot();
+                for p in phrases {
+                    if !config.preferences.phrases.contains(&p) {
+                        config.preferences.phrases.push(p);
+                    }
+                }
+                state.service.save(config)?;
+            }
+        }
+        6 => {
+            if let Some(path) = input.path.clone() {
+                std::fs::write(
+                    path,
+                    serde_json::to_vec_pretty(&state.config.preferences.phrases)
+                        .map_err(io::Error::other)?,
+                )?;
+            }
+        }
+        16 => {
+            if let Some(handler) = &state.service.actions {
+                state.footer = handler(DataAction::UndoLearning)?;
+            }
+        }
+        7 | 8 => {
+            if input.confirmed {
+                if let Some(handler) = &state.service.actions {
+                    state.footer = handler(if action == 7 {
+                        DataAction::ClearLearning
+                    } else {
+                        DataAction::ClearObservations
+                    })?;
+                }
+            }
+        }
+        9 => {
+            if let Some(path) = input.path.clone() {
+                if let Some(handler) = &state.service.actions {
+                    state.footer = handler(DataAction::ExportObservations(path))?;
+                }
+            }
+        }
+        17 => {
+            if input.confirmed {
+                if let Some(handler) = &state.service.actions {
+                    state.footer = handler(DataAction::ClearTypingStats)?;
+                }
+            }
+        }
+        10 => {
+            if let Some(path) = input.path.clone() {
+                std::fs::write(
+                    path,
+                    serde_json::to_vec_pretty(&state.config).map_err(io::Error::other)?,
+                )?;
+            }
+        }
+        11 => {
+            if let Some(path) = input.path.clone() {
+                let config = ime_preferences_windows::read(&path)?;
+                if input.confirmed {
+                    state.service.import(config)?;
+                }
+            }
+        }
+        12 => {
+            if input.confirmed {
+                let previous = state.service.snapshot();
+                let mut config = Configuration::default();
+                config.revision = previous.revision;
+                config.preferences.phrases = previous.preferences.phrases;
+                state.service.save(config)?;
+            }
+        }
+        13 | 20 | 21 | 22 => {} // Opened outside the controller borrow by execute_command.
+        14 => {
+            if let Some(path) = input.path.clone() {
+                let summary = if let Some(handler) = &state.service.actions {
+                    handler(DataAction::Diagnostics)?
+                } else {
+                    "独立设置预览".into()
+                };
+                std::fs::write(
+                    path,
+                    format!(
+                        "当码农想要个输入法\n版本：{}\n{}\n主题：{}\n每页候选：{}\n",
+                        state.service.generation,
+                        summary,
+                        state.config.preferences.appearance.theme,
+                        state.config.preferences.appearance.page_size
+                    ),
+                )?;
+            }
+        }
+        18 | 19 => {
+            if input.confirmed {
+                let dark = action == 19;
+                let mut config = state.service.snapshot();
+                let panel = speed_panel(&mut config, dark);
+                panel.colors = preset_colors(panel.base, dark);
+                state.service.save(config)?;
+            }
+        }
+        15 => {
+            if input.confirmed {
+                let mut config = state.service.snapshot();
+                let defaults = Preferences::default();
+                match state.page {
+                    0 => {
+                        config.chinese_mode = true;
+                        config.full_width_punctuation = true;
+                        config.shift_toggle = true;
+                        config.traditional = false;
+                        config.preferences.general = defaults.general;
+                    }
+                    1 => config.preferences.appearance = defaults.appearance,
+                    2 => config.preferences.toolbar = defaults.toolbar,
+                    4 => config.preferences.privacy = defaults.privacy,
+                    _ => {}
+                }
+                state.service.save(config)?;
+            }
+        }
+        23 | 24 | 25 => {
+            let mut config = state.service.snapshot();
+            let app = &mut config.preferences.appearance;
+            match action {
+                23 => {
+                    app.ui_scale = 85;
+                    app.header_height = 30;
+                    app.preedit_size = 14;
+                    app.candidate_size = 14;
+                    app.row_height = 28;
+                    app.page_size = 5;
+                    state.footer = "已应用「13寸笔记本」紧凑预设 · 自动保存".into();
+                }
+                24 => {
+                    app.ui_scale = 100;
+                    app.header_height = 48;
+                    app.preedit_size = 20;
+                    app.candidate_size = 18;
+                    app.row_height = 38;
+                    app.page_size = 5;
+                    state.footer = "已应用「标准桌面」默认预设 · 自动保存".into();
+                }
+                _ => {
+                    app.ui_scale = 110;
+                    app.header_height = 52;
+                    app.preedit_size = 22;
+                    app.candidate_size = 20;
+                    app.row_height = 44;
+                    app.page_size = 7;
+                    state.footer = "已应用「24寸+大屏」舒展预设 · 自动保存".into();
+                }
+            }
+            state.service.save(config)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn run_preview(service: Arc<SettingsService>) -> Result<(), Box<dyn std::error::Error>> {
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let _ = open_impl(service, true, true)?;
+    let mut message = MSG::default();
+    while unsafe { GetMessageW(&raw mut message, None, 0, 0) }.as_bool() {
+        if unsafe { IsDialogMessageW(HWND(WINDOW.load(Ordering::Acquire) as *mut _), &message) }
+            .as_bool()
+        {
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    Ok(())
+}

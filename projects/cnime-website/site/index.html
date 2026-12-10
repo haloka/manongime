@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>当码农想要个输入法 (MaNongIme) — 纯本地离线开源 Windows 中文拼音输入法</title>
+  <meta name="description" content="不联网，照样打得准。当码农想要个输入法（MaNongIme）是一款 Rust 编写的开源 Windows 11 中文拼音输入法：默认 100% 本地离线运行、零广告零遥测、DPAPI 加密个人词库、免配置开箱即用，GPL-3.0 协议开源免费下载。">
+  <meta name="keywords" content="离线输入法,纯本地输入法,无广告输入法,中文拼音输入法,开源输入法,Windows 11输入法,Rust输入法,隐私输入法,MaNongIme,当码农想要个输入法">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#F2F2EE" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)">
+  <meta name="color-scheme" content="light dark">
+  <meta name="application-name" content="当码农想要个输入法">
+  <link rel="canonical" href="https://ime.socie.link/">
+  <link rel="icon" type="image/png" href="/assets/panda.png">
+  <link rel="apple-touch-icon" href="/assets/panda-large.png">
+
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:site_name" content="当码农想要个输入法 (MaNongIme)">
+  <meta property="og:title" content="当码农想要个输入法 — 不联网，照样打得准">
+  <meta property="og:description" content="Rust 编写的纯本地开源 Windows 11 中文拼音输入法。默认零联网、零广告、开箱即用，本地 DPAPI 加密词库，可选后量子多端协同。">
+  <meta property="og:url" content="https://ime.socie.link/">
+  <meta property="og:image" content="https://ime.socie.link/assets/og-cover.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="当码农想要个输入法 — 不联网，照样打得准（纯本地开源 Windows 11 中文拼音输入法）">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="当码农想要个输入法 — 不联网，照样打得准">
+  <meta name="twitter:description" content="Rust 编写的纯本地开源 Windows 11 中文拼音输入法。默认零联网、零广告、开箱即用，GPL-3.0 开源。">
+  <meta name="twitter:image" content="https://ime.socie.link/assets/og-cover.png">
+
+  <link rel="stylesheet" href="/styles.css">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "当码农想要个输入法",
+        "alternateName": "MaNongIme",
+        "description": "一款使用 Rust 编写的纯本地开源 Windows 11 中文拼音输入法，默认 100% 离线运行、零广告零遥测，支持本地神经重排、DPAPI 加密个人词库与可选后量子 P2P 多端协同。",
+        "url": "https://ime.socie.link/",
+        "downloadUrl": "https://github.com/haloka/manongime/releases",
+        "operatingSystem": "Windows 11 x64",
+        "softwareRequirements": "Windows 11 (64-bit)",
+        "applicationCategory": "UtilitiesApplication",
+        "inLanguage": "zh-CN",
+        "isAccessibleForFree": true,
+        "license": "https://github.com/haloka/manongime/blob/main/LICENSE",
+        "image": "https://ime.socie.link/assets/og-cover.png",
+        "sameAs": [
+          "https://github.com/haloka/manongime"
+        ],
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "CNY"
+        }
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "真的完全不联网吗？为什么页面上有「多端协同」入口？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "默认单机模式下 100% 零网络请求、不监听端口、不生成设备凭据，连自动检查更新都不会做。「多端协同」是默认关闭的可选功能，仅当你主动配对设备时才启用：设备间通过 ML-DSA-87 认证与 ML-KEM-1024 + AES-256-GCM QUIC 端到端直连，协同中心 imehub.socie.link 只负责设备关联与握手信令，零转发、零留存任何输入内容。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "和 Rime（小狼毫）或微软拼音有什么区别？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "相比 Rime，当码农想要个输入法开箱即用，自带编译好的词库、本地神经重排模型和 4 套现成皮肤，不需要编写 YAML 配置或手动拼装方案；相比微软拼音，它在整句准确度、简繁词级转换、中英混输、按键容错以及面向开发者的防误触 Shift、im-select 兼容和数字后自动半角标点上做了专门打磨。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "首次运行安装包提示「Windows 已保护你的电脑」安全吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "这是因为作为个人开源项目，目前尚未购买商业 EV 代码签名证书，触发了 Windows SmartScreen 对未知发布者的常规提醒。所有发布包均由 GitHub Actions 从公开源码自动构建并附带 SHA256SUMS.txt，你可以在校验哈希后点击「更多信息 → 仍要运行」，或直接按仓库说明从源码本地编译。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "支持 Windows 10、macOS 或 Android 吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "当前官方发布安装包面向 Windows 11 x64（原生 TSF 架构）。仓库内同时包含共用同一套 Rust 核心引擎的 Android 软键盘源码（支持 26 键、九宫格 T9 与扫码配对电脑），目前支持按 Android 目录说明自行构建 APK；macOS 暂未支持。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "个人词库存在哪里？密码框会被学习记录吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Windows 端用户配置与学习数据全部保存在本机 %LOCALAPPDATA%\\MaNongIme 目录，个人词频和自造词通过当前 Windows 账户的 DPAPI 加密存储。遇到密码、PIN 等敏感输入框时会自动停用观察与学习，你也可以随时在设置窗口关闭学习、撤回或一键清空全部数据。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <div class="page">
+    <div class="fold">
+      <header class="topbar">
+        <a class="brand" href="/">
+          <img class="brand-icon" src="/assets/panda-large.png" alt="当码农想要个输入法图标" width="44" height="44">
+          <span class="brand-text">
+            <span class="brand-en">MaNongIme</span>
+            <span class="slash" aria-hidden="true">/</span>
+            <span class="brand-zh">当码农想要个输入法</span>
+          </span>
+        </a>
+        <nav class="meta-nav" aria-label="页面导航与项目链接">
+          <a href="#features">特性</a>
+          <span class="dot" aria-hidden="true">&middot;</span>
+          <a href="#faq">常见问题</a>
+          <span class="dot" aria-hidden="true">&middot;</span>
+          <a href="https://github.com/haloka/manongime/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GPL-3.0</a>
+          <span class="dot" aria-hidden="true">&middot;</span>
+          <a href="https://github.com/haloka/manongime" target="_blank" rel="noopener noreferrer">GITHUB</a>
+        </nav>
+      </header>
+
+      <main>
+        <div class="split">
+          <section class="hero" aria-labelledby="hero-title">
+            <div class="hero-copy">
+              <h1 id="hero-title" class="headline">不联网，<br>照样打得准</h1>
+              <p class="lede">默认纯本地运行的开源中文拼音输入法。单机模式下拼音转换、神经重排与个人词库学习全部在本机完成，零广告、无遥测，免配置开箱即用；亦可选开启端到端后量子多端算力协同。</p>
+            </div>
+
+            <div class="cta">
+              <div class="actions">
+                <a class="btn-download" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">下载安装包（Windows 11 x64）</a>
+                <div class="sub-links">
+                  <a href="https://imehub.socie.link" target="_blank" rel="noopener noreferrer">多端协同</a>
+                  <span class="slash" aria-hidden="true">/</span>
+                  <a href="https://github.com/haloka/manongime" target="_blank" rel="noopener noreferrer">源码</a>
+                  <span class="slash" aria-hidden="true">/</span>
+                  <a href="https://github.com/haloka/manongime/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私说明</a>
+                </div>
+              </div>
+              <p class="update-note">单机默认一点网都不联，也不会自动检查更新——连催你升级的本事都没有，记得隔段时间来这儿看看，手动更一下～</p>
+            </div>
+          </section>
+
+          <section class="showcase" aria-label="输入法候选框示例与技术规格">
+            <div class="ime-card" aria-label="输入法候选栏演示">
+              <div class="ime-preedit">
+                <span class="pinyin">dangmanongxiangyaogeshurufa</span><span class="caret" aria-hidden="true"></span>
+              </div>
+              <ol class="ime-candidates">
+                <li class="is-active">
+                  <span class="idx">1.</span>
+                  <span class="cand">当码农想要个输入法</span>
+                </li>
+                <li>
+                  <span class="idx">2.</span>
+                  <span class="cand">当忙农想要个...</span>
+                </li>
+                <li>
+                  <span class="idx">3.</span>
+                  <span class="cand">忙农想...</span>
+                </li>
+                <li>
+                  <span class="idx">4.</span>
+                  <span class="cand mono">dangmanong...</span>
+                </li>
+              </ol>
+            </div>
+
+            <dl class="specs">
+              <div class="spec-item">
+                <dt>运行方式：</dt>
+                <dd>默认本机离线（可选 <span class="mono">PQC</span> 协同）</dd>
+              </div>
+              <div class="spec-item">
+                <dt>引擎核心：</dt>
+                <dd class="mono">Rust + Win11 TSF</dd>
+              </div>
+              <div class="spec-item">
+                <dt>个人词库：</dt>
+                <dd>本地 <span class="mono">DPAPI</span> 加密</dd>
+              </div>
+              <div class="spec-item">
+                <dt>开源协议：</dt>
+                <dd class="mono">GPL-3.0</dd>
+              </div>
+            </dl>
+          </section>
+        </div>
+
+        <section id="features" class="section" aria-labelledby="features-title">
+          <div class="section-head">
+            <p class="section-kicker mono">01 / FEATURES</p>
+            <h2 id="features-title" class="section-title">为什么值得换一个纯本地输入法</h2>
+          </div>
+
+          <div class="feature-grid">
+            <article class="feature-item">
+              <p class="feature-idx mono">01</p>
+              <h3>默认零联网，零广告零遥测</h3>
+              <p>不弹热词与皮肤广告，不发后台统计，默认状态下不监听网络端口、不产生任何外部请求，彻底告别商业输入法的隐私焦虑与全家桶。</p>
+            </article>
+
+            <article class="feature-item">
+              <p class="feature-idx mono">02</p>
+              <h3>免配置开箱即用，自带 4 套皮肤</h3>
+              <p>无需手写 YAML 或四处拼装词库，单文件安装包内置系统词库、本地神经重排模型，以及奶油宇宙、素色、霜蓝、墨白 4 套深浅双色皮肤。</p>
+            </article>
+
+            <article class="feature-item">
+              <p class="feature-idx mono">03</p>
+              <h3>原生 TSF 进程外架构，不卡编辑器</h3>
+              <p>静态链接的极简 TSF 桥接层与独立引擎宿主分离：升级词库或切换皮肤无需关闭 VS Code、Chrome 与记事本，引擎异常自动降级不拖垮前台软件。</p>
+            </article>
+
+            <article class="feature-item">
+              <p class="feature-idx mono">04</p>
+              <h3>为开发者打磨的顺手细节</h3>
+              <p>300ms 短按 <span class="mono">Shift</span> 防误触、兼容 <span class="mono">im-select</span>、数字后 <span class="mono">.</span> 与 <span class="mono">:</span> 自动保持半角、不抢空格的数字直选下一词联想，并支持全拼、简拼、中英混输、OpenCC 简繁转换与容错纠错。</p>
+            </article>
+
+            <article class="feature-item">
+              <p class="feature-idx mono">05</p>
+              <h3>DPAPI 加密学习，密码框自动停学</h3>
+              <p>个人词频与自造词仅使用当前 Windows 账户的 <span class="mono">DPAPI</span> 加密保存在本地目录；进入密码、PIN 等敏感输入框自动停用观察与学习，随时可撤回或一键清空。</p>
+            </article>
+
+            <article class="feature-item">
+              <p class="feature-idx mono">06</p>
+              <h3>可选后量子多端协同（默认关闭）</h3>
+              <p>需跨设备同步词频或手机借用电脑重排算力时，可手动开启基于 <span class="mono">ML-DSA-87</span> 与 <span class="mono">ML-KEM-1024 + AES-256-GCM</span> 的 P2P QUIC 直连；信令服务器零转发、零留存输入内容。</p>
+            </article>
+          </div>
+        </section>
+
+        <section id="faq" class="section" aria-labelledby="faq-title">
+          <div class="section-head">
+            <p class="section-kicker mono">02 / FAQ</p>
+            <h2 id="faq-title" class="section-title">常见问题</h2>
+          </div>
+
+          <div class="faq-list">
+            <details class="faq-item" open>
+              <summary>真的完全不联网吗？为什么页面上有「多端协同」入口？</summary>
+              <p>默认单机模式下 <strong>100% 零网络请求</strong>、不监听端口、不生成设备凭据，连自动检查更新都不会做。「多端协同」是默认关闭的可选功能，仅当你主动配对设备时才启用：设备间通过 <span class="mono">ML-DSA-87</span> 认证与 <span class="mono">ML-KEM-1024 + AES-256-GCM</span> QUIC 端到端直连，协同中心 <a href="https://imehub.socie.link" target="_blank" rel="noopener noreferrer">imehub.socie.link</a> 只负责设备关联与握手信令，零转发、零留存任何输入内容。</p>
+            </details>
+
+            <details class="faq-item">
+              <summary>和 Rime（小狼毫）或微软拼音有什么区别？</summary>
+              <p>相比 Rime，当码农想要个输入法开箱即用，自带编译好的词库、本地神经重排模型和 4 套现成皮肤，不需要编写 YAML 配置或手动拼装方案；相比微软拼音，它在整句准确度、简繁词级转换、中英混输、按键容错以及面向开发者的防误触 <span class="mono">Shift</span>、<span class="mono">im-select</span> 兼容和数字后自动半角标点上做了专门打磨。</p>
+            </details>
+
+            <details class="faq-item">
+              <summary>首次运行安装包提示「Windows 已保护你的电脑」安全吗？</summary>
+              <p>这是因为作为个人开源项目，目前尚未购买商业 EV 代码签名证书，触发了 Windows SmartScreen 对未知发布者的常规提醒。所有发布包均由 <a href="https://github.com/haloka/manongime/actions/workflows/release.yml" target="_blank" rel="noopener noreferrer">GitHub Actions</a> 从公开源码自动构建并附带 <span class="mono">SHA256SUMS.txt</span>，你可以在校验哈希后点击「更多信息 → 仍要运行」，或直接按仓库说明从源码本地编译。</p>
+            </details>
+
+            <details class="faq-item">
+              <summary>支持 Windows 10、macOS 或 Android 吗？</summary>
+              <p>当前官方发布安装包面向 <strong>Windows 11 x64</strong>（原生 TSF 架构）。仓库内同时包含共用同一套 Rust 核心引擎的 <a href="https://github.com/haloka/manongime/tree/main/projects/cnime/platforms/android" target="_blank" rel="noopener noreferrer">Android 软键盘源码</a>（支持 26 键、九宫格 T9 与扫码配对电脑），目前支持按 Android 目录说明自行构建 APK；macOS 暂未支持。</p>
+            </details>
+
+            <details class="faq-item">
+              <summary>个人词库存在哪里？密码框会被学习记录吗？</summary>
+              <p>Windows 端用户配置与学习数据全部保存在本机 <span class="mono">%LOCALAPPDATA%\MaNongIme</span> 目录，个人词频和自造词通过当前 Windows 账户的 <span class="mono">DPAPI</span> 加密存储。遇到密码、PIN 等敏感输入框时会自动停用观察与学习，你也可以随时在设置窗口关闭学习、撤回或一键清空全部数据。</p>
+            </details>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <footer class="site-footer">
+      <div class="footer-brand">
+        <strong>当码农想要个输入法</strong>
+        <span class="mono muted">MaNongIme · GPL-3.0</span>
+      </div>
+      <nav class="footer-links" aria-label="页脚链接">
+        <a href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">下载安装包</a>
+        <a href="https://imehub.socie.link" target="_blank" rel="noopener noreferrer">多端协同</a>
+        <a href="https://github.com/haloka/manongime/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私声明</a>
+        <a href="https://github.com/haloka/manongime/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">第三方许可</a>
+        <a href="https://github.com/haloka/manongime" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
+      </nav>
+    </footer>
+  </div>
+</body>
+</html>

@@ -1,0 +1,12 @@
+[package]
+name = "ime-model-api"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ime-types = { path = "../ime-types" }
+
+[lib]
+path = "src/lib.rs"

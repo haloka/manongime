@@ -660,6 +660,16 @@ impl ToolbarItems {
         punctuation: true,
         settings: true,
     };
+
+    fn from_preferences(p: &ime_preferences_windows::Toolbar) -> Self {
+        Self {
+            mode_icon: p.mode_icon,
+            mode_text: p.mode_text,
+            speed: p.speedometer,
+            punctuation: p.punctuation,
+            settings: p.settings_button,
+        }
+    }
 }
 
 const NO_RECT: RECT = rect(0, 0, 0, 0);
@@ -1217,8 +1227,13 @@ impl WindowState {
         } else {
             SpeedView::OFF
         };
-        // Every item shows until the preferences say otherwise.
-        let shown = ToolbarItems::ALL;
+        // Previews keep every item visible; live windows start from the default toolbar
+        // preferences so hidden-by-default items do not flash before preferences load.
+        let shown = if matches!(&source, UiSource::Preview) {
+            ToolbarItems::ALL
+        } else {
+            ToolbarItems::from_preferences(&ime_preferences_windows::Toolbar::default())
+        };
         Self {
             supports_script_switch: matches!(&source, UiSource::Preview),
             speedometer: shown.speed,
@@ -2924,13 +2939,7 @@ fn apply_runtime_preferences(hwnd: HWND, state: &mut WindowState) {
         speed_readout::look_for(&appearance.speed_light, false, appearance.skin),
         speed_readout::look_for(&appearance.speed_dark, true, appearance.skin),
     ];
-    let items = ToolbarItems {
-        mode_icon: p.mode_icon,
-        mode_text: p.mode_text,
-        speed: p.speedometer,
-        punctuation: p.punctuation,
-        settings: p.settings_button,
-    };
+    let items = ToolbarItems::from_preferences(p);
     let items_changed = state.expanded == p.collapsed || state.chosen_items() != items;
     if items_changed {
         state.expanded = !p.collapsed;

@@ -431,8 +431,8 @@ impl Default for Toolbar {
             speedometer: true,
             punctuation: true,
             mode_icon: true,
-            mode_text: true,
-            settings_button: true,
+            mode_text: false,
+            settings_button: false,
         }
     }
 }
@@ -699,10 +699,18 @@ mod tests {
         assert_eq!(config.preferences.appearance.page_size, 5);
         assert!(config.preferences.general.shift_raw);
         assert!(config.preferences.general.enhanced_model);
-        assert!(config.preferences.toolbar.speedometer);
-        assert!(config.preferences.toolbar.punctuation);
         let toolbar = &config.preferences.toolbar;
-        assert!(toolbar.mode_icon && toolbar.mode_text && toolbar.settings_button);
+        assert!(
+            toolbar.visible
+                && toolbar.auto_hide
+                && toolbar.remember_position
+                && !toolbar.collapsed
+                && toolbar.speedometer
+                && toolbar.punctuation
+                && toolbar.mode_icon
+                && !toolbar.mode_text
+                && !toolbar.settings_button
+        );
         assert_eq!(
             config.preferences.appearance.speed_light,
             SpeedPanel::preset(0)

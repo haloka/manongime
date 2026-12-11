@@ -67,7 +67,7 @@ jobs:
           & .\projects\cnime\scripts\check-product-identity.ps1 -ArtifactsRoot (Join-Path $env:RUNNER_TEMP 'product-identity')
 
   test-macos:
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5

@@ -48,7 +48,7 @@ public struct GeneralTabView: View {
                         Spacer()
                         Picker("", selection: $store.config.preferences.general.page_keys) {
                             Text("- = 与 PageUp/Down").tag(UInt8(0))
-                            Text("[ ] 与 PageUp/Down").tag(UInt8(1))
+                            Text("仅 PageUp/Down").tag(UInt8(1))
                             Text("仅 - =").tag(UInt8(2))
                         }
                         .frame(width: 260)

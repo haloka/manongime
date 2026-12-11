@@ -18,6 +18,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clipboardTimer: Timer?
     private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
     private var lastWrittenRemoteText: String?
+    private var clipboardSyncWasActive = false
 
     private static let concealedPasteboardTypes: [NSPasteboard.PasteboardType] = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
@@ -30,6 +31,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        Log.engine.notice("MaNongIme \(version, privacy: .public) launching")
         bootEngine()
         setupPanels()
         setupMenuBarStatusItem()
@@ -59,6 +62,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let ortPath: String? = nil
         #endif
 
+        let started = DispatchTime.now().uptimeNanoseconds
         do {
             engine = try MacImeEngine.openBundle(
                 dataDir: dataDir.path,
@@ -66,8 +70,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 ortDylibPath: ortPath,
                 startUdsServer: true
             )
+            Log.engine.notice(
+                "engine ready in \(Log.elapsedMs(since: started), format: .fixed(precision: 0), privacy: .public) ms, neural model \(ortPath != nil ? "on" : "off (MKN only)", privacy: .public)"
+            )
         } catch {
-            NSLog("MaNongIme openBundle failed (%@), falling back to in-memory test mode", "\(error)")
+            // Typing still works, but without the real dictionaries: make this loud.
+            Log.engine.fault("openBundle failed, falling back to in-memory test mode: \(String(describing: error), privacy: .public)")
             engine = try! MacImeEngine.newInMemoryForTests(dataDir: dataDir.path)
         }
     }
@@ -125,13 +133,27 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startClipboardSyncTimer() {
-        clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             self?.pollPasteboardSync()
         }
+        // Let the system coalesce wakeups; clipboard sync does not need exact 0.4 s ticks.
+        timer.tolerance = 0.2
+        clipboardTimer = timer
     }
 
     private func pollPasteboardSync() {
         guard let eng = engine else { return }
+        // Read the pasteboard only while phone clipboard sync is actually on: otherwise there is
+        // no reason to look at what the user copies (and newer macOS may ask the user about it).
+        let active = eng.clipboardSyncActive()
+        if active != clipboardSyncWasActive {
+            clipboardSyncWasActive = active
+            Log.clipboard.notice("phone clipboard sync \(active ? "active" : "inactive", privacy: .public)")
+            if active {
+                // Only what is copied from now on is shared, not what was copied while sync was off.
+                lastPasteboardChangeCount = NSPasteboard.general.changeCount
+            }
+        }
         if let remoteText = eng.takePendingRemoteClipboard() {
             let pb = NSPasteboard.general
             pb.clearContents()
@@ -141,6 +163,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
+        guard active else { return }
         let pb = NSPasteboard.general
         if pb.changeCount != lastPasteboardChangeCount {
             lastPasteboardChangeCount = pb.changeCount
@@ -183,6 +206,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         activeController?.reloadEnginePreferences()
+        // "玻璃效果" may have been switched in the settings app (shared defaults suite).
+        GlassChrome.defaults.synchronize()
+        statusBarPanel.reloadChrome()
         refreshStatusBar()
     }
 

@@ -7,25 +7,34 @@ public enum CaretLocator {
     /// 2) IMK `firstRect(forCharacterRange:actualRange:)`
     /// 3) Active mouse / key window bottom-left fallback when Electron/legacy apps omit caret info.
     public static func caretRect(for client: Any?) -> NSRect {
-        if let textInput = client as? IMKTextInput {
-            var lineRect = NSRect.zero
-            _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
-            if isUsableScreenRect(lineRect) {
-                return normalizedCaretRect(lineRect)
-            }
-            let sel = textInput.selectedRange()
-            let queryRange = (sel.location != NSNotFound)
-                ? NSRange(location: sel.location, length: 0)
-                : NSRange(location: 0, length: 0)
-            var actualRange = NSRange(location: NSNotFound, length: 0)
-            let firstRect = textInput.firstRect(
-                forCharacterRange: queryRange,
-                actualRange: &actualRange
-            )
-            if isUsableScreenRect(firstRect) {
-                return normalizedCaretRect(firstRect)
-            }
+        caretRectIfAvailable(for: client) ?? mouseFallbackRect()
+    }
+
+    /// Tiers 1 and 2 only: `nil` when the client reports no usable caret rectangle.
+    public static func caretRectIfAvailable(for client: Any?) -> NSRect? {
+        guard let textInput = client as? IMKTextInput else { return nil }
+        var lineRect = NSRect.zero
+        _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &lineRect)
+        if isUsableScreenRect(lineRect) {
+            return normalizedCaretRect(lineRect)
         }
+        let sel = textInput.selectedRange()
+        let queryRange = (sel.location != NSNotFound)
+            ? NSRange(location: sel.location, length: 0)
+            : NSRange(location: 0, length: 0)
+        var actualRange = NSRange(location: NSNotFound, length: 0)
+        let firstRect = textInput.firstRect(
+            forCharacterRange: queryRange,
+            actualRange: &actualRange
+        )
+        if isUsableScreenRect(firstRect) {
+            return normalizedCaretRect(firstRect)
+        }
+        return nil
+    }
+
+    /// Last resort: just below the mouse pointer.
+    public static func mouseFallbackRect() -> NSRect {
         let mouse = NSEvent.mouseLocation
         return NSRect(x: mouse.x, y: mouse.y - 20, width: 1, height: 18)
     }

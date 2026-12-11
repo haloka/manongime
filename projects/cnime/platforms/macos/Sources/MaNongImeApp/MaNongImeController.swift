@@ -9,6 +9,12 @@ import MaNongImeUI
 public final class MaNongImeController: IMKInputController {
     private var session: MacImeSession?
     private var lastShiftDown = false
+    /// Last caret rectangle this client reported. Used when a later query returns nothing
+    /// (some Electron/web views do so mid-composition) instead of jumping to the mouse pointer.
+    private var lastCaretRect: NSRect?
+
+    /// Key handling slower than this is logged at notice level (always at debug level).
+    private static let slowKeyThresholdMs: Double = 30
 
     private func ensureSession() -> MacImeSession? {
         if let existing = session {
@@ -32,6 +38,7 @@ public final class MaNongImeController: IMKInputController {
 
     public override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        lastCaretRect = nil
         let client = activeClient(sender: sender)
         AppDelegate.shared?.activeController = self
 
@@ -78,6 +85,7 @@ public final class MaNongImeController: IMKInputController {
 
         // Pass keys untouched while macOS SecureEventInput (password/terminal secure prompt) is active.
         if IsSecureEventInputEnabled() {
+            Log.input.debug("secure event input on: passing keys through")
             session?.cancelComposition()
             AppDelegate.shared?.candidatePanel?.hide()
             return false
@@ -109,8 +117,21 @@ public final class MaNongImeController: IMKInputController {
         guard let keyEvent = mapKeyEvent(event, flags: flags) else {
             return false
         }
+        let started = DispatchTime.now().uptimeNanoseconds
         let outcome = s.handleKeyEvent(event: keyEvent)
+        let engineMs = Log.elapsedMs(since: started)
         applyOutcome(outcome, client: client, session: s)
+        let totalMs = Log.elapsedMs(since: started)
+        // Timings and the key's kind only: never the character or any text.
+        if totalMs >= Self.slowKeyThresholdMs {
+            Log.input.notice(
+                "slow key: engine \(engineMs, format: .fixed(precision: 1), privacy: .public) ms, total \(totalMs, format: .fixed(precision: 1), privacy: .public) ms, kind \(String(describing: keyEvent.kind), privacy: .public), app \(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?", privacy: .public)"
+            )
+        } else {
+            Log.input.debug(
+                "key: engine \(engineMs, format: .fixed(precision: 1), privacy: .public) ms, total \(totalMs, format: .fixed(precision: 1), privacy: .public) ms"
+            )
+        }
         if outcome.chineseModeToggled {
             AppDelegate.shared?.refreshStatusBar()
         }
@@ -205,8 +226,21 @@ public final class MaNongImeController: IMKInputController {
         guard let app = AppDelegate.shared, let eng = app.engine else { return }
         let vm = session.candidateViewModel()
         let tokens = eng.skinTokens(systemDark: isSystemDarkAppearance())
-        let caret = CaretLocator.caretRect(for: client)
-        app.candidatePanel.update(viewModel: vm, tokens: tokens, caretRect: caret)
+        app.candidatePanel.update(viewModel: vm, tokens: tokens, caretRect: resolveCaretRect(client: client))
+    }
+
+    private func resolveCaretRect(client: (any IMKTextInput)?) -> NSRect {
+        if let rect = CaretLocator.caretRectIfAvailable(for: client) {
+            lastCaretRect = rect
+            return rect
+        }
+        let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
+        if let last = lastCaretRect {
+            Log.ui.debug("no caret rect from \(app, privacy: .public): reusing the last one")
+            return last
+        }
+        Log.ui.info("no caret rect from \(app, privacy: .public): placing candidates at the mouse pointer")
+        return CaretLocator.mouseFallbackRect()
     }
 
     private func refreshLeftContext(client: (any IMKTextInput)?, session: MacImeSession) {

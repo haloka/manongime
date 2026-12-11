@@ -60,6 +60,16 @@ coverage.xml
 *.user
 /projects/cnime/.claude
 
+# macOS build outputs & generated UniFFI bindings
+/projects/cnime/platforms/macos/build/
+/projects/cnime/platforms/macos/Sources/CnimeMacosFfi/
+/projects/cnime/platforms/macos/Sources/CnimeMacosFfiC/
+*.xcframework/
+*.pkg
+*.dmg
+*.p12
+*.p8
+
 # Runtime lexicon tables (fetched via scripts/fetch-build-assets.ps1)
 /projects/cnime/assets/lexicon/cnime-world-names.bin
 /projects/cnime/assets/lexicon/cnime-english-tokens.tsv

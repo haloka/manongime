@@ -1,0 +1,24 @@
+[package]
+name = "ime-p2p-host"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+ime-desktop-engine = { path = "../ime-desktop-engine", features = ["neural-ort"] }
+ime-ipc-protocol = { path = "../../../platforms/windows/crates/ime-ipc-protocol" }
+ime-lua = { path = "../ime-lua" }
+ime-model-ort = { path = "../ime-model-ort" }
+ime-p2p-quic = { path = "../ime-p2p-quic" }
+ime-user-data = { path = "../ime-user-data" }
+mdns-sd.workspace = true
+qrcode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lib]
+path = "src/lib.rs"

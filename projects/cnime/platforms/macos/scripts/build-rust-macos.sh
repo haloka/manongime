@@ -1,0 +1,71 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+CNIME_DIR="$(cd "$MACOS_DIR/../.." && pwd)"
+
+PROFILE="${1:-release}"
+if [ "$PROFILE" = "debug" ]; then
+    CARGO_ARGS=()
+    TARGET_SUB="debug"
+else
+    CARGO_ARGS=(--release)
+    TARGET_SUB="release"
+fi
+
+BUILD_DIR="$MACOS_DIR/build"
+GENERATED_DIR="$MACOS_DIR/Sources/CnimeMacosFfi"
+C_GEN_DIR="$MACOS_DIR/Sources/CnimeMacosFfiC"
+mkdir -p "$BUILD_DIR" "$GENERATED_DIR" "$C_GEN_DIR/include"
+
+export MACOSX_DEPLOYMENT_TARGET="14.0"
+# Keep UniFFI metadata symbols readable in release dylib while preserving Windows strip="symbols" in Cargo.toml
+export CARGO_PROFILE_RELEASE_STRIP="debuginfo"
+
+if [ "${CNIME_MACOS_UNIVERSAL:-1}" = "1" ]; then
+    TARGETS=("aarch64-apple-darwin" "x86_64-apple-darwin")
+else
+    HOST_ARCH="$(uname -m)"
+    if [ "$HOST_ARCH" = "x86_64" ]; then
+        TARGETS=("x86_64-apple-darwin")
+    else
+        TARGETS=("aarch64-apple-darwin")
+    fi
+fi
+
+for target in "${TARGETS[@]}"; do
+    echo "Building ime-macos-ffi for $target ($TARGET_SUB)..."
+    rustup target add "$target" >/dev/null 2>&1 || true
+    cargo build --manifest-path "$CNIME_DIR/Cargo.toml" -p ime-macos-ffi "${CARGO_ARGS[@]}" --target "$target"
+done
+
+if [ "${#TARGETS[@]}" -eq 2 ]; then
+    lipo -create \
+        "$CNIME_DIR/target/aarch64-apple-darwin/$TARGET_SUB/libcnime_macos_ffi.a" \
+        "$CNIME_DIR/target/x86_64-apple-darwin/$TARGET_SUB/libcnime_macos_ffi.a" \
+        -output "$BUILD_DIR/libcnime_macos_ffi.a"
+    PRIMARY_DYLIB="$CNIME_DIR/target/aarch64-apple-darwin/$TARGET_SUB/libcnime_macos_ffi.dylib"
+else
+    cp -f "$CNIME_DIR/target/${TARGETS[0]}/$TARGET_SUB/libcnime_macos_ffi.a" "$BUILD_DIR/libcnime_macos_ffi.a"
+    PRIMARY_DYLIB="$CNIME_DIR/target/${TARGETS[0]}/$TARGET_SUB/libcnime_macos_ffi.dylib"
+fi
+
+BINDGEN_OUT="$BUILD_DIR/uniffi-generated"
+rm -rf "$BINDGEN_OUT"
+mkdir -p "$BINDGEN_OUT"
+
+echo "Generating Swift bindings via uniffi-bindgen..."
+(
+    cd "$CNIME_DIR"
+    cargo run -p ime-macos-ffi --features bindgen --bin uniffi-bindgen -- \
+        --library "$PRIMARY_DYLIB" \
+        --out-dir "$BINDGEN_OUT"
+)
+
+cp -f "$BINDGEN_OUT/CnimeMacosFfi.swift" "$GENERATED_DIR/CnimeMacosFfi.swift"
+cp -f "$BINDGEN_OUT/CnimeMacosFfiFFI.h" "$C_GEN_DIR/include/CnimeMacosFfiFFI.h"
+cp -f "$BINDGEN_OUT/CnimeMacosFfiFFI.modulemap" "$C_GEN_DIR/include/module.modulemap"
+printf '/* SwiftPM anchor so CnimeMacosFfiC compiles cleanly as a C header target */\n' > "$C_GEN_DIR/shim.c"
+
+echo "Static archive ready: $BUILD_DIR/libcnime_macos_ffi.a"

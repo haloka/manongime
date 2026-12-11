@@ -181,8 +181,79 @@ jobs:
           path: ${{ runner.temp }}\release-out\*
           if-no-files-found: error
 
+  build-macos:
+    needs: build-binaries
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/cnime
+
+      - name: Install macOS build tools
+        run: brew install sevenzip
+
+      - name: Import Apple Developer ID certificates & Notary API key (optional)
+        id: certs
+        env:
+          P12_B64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          P12_PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY_B64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+        run: |
+          if [ -n "${P12_B64:-}" ] && [ -n "${P12_PASS:-}" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/cnime-signing.keychain-db"
+            KEYCHAIN_PASS="$(uuidgen)"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            echo "$P12_B64" | base64 --decode > "$RUNNER_TEMP/certs.p12"
+            security import "$RUNNER_TEMP/certs.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH" login.keychain-db
+            security default-keychain -s "$KEYCHAIN_PATH"
+            rm -f "$RUNNER_TEMP/certs.p12"
+          fi
+          if [ -n "${NOTARY_KEY_B64:-}" ]; then
+            echo "$NOTARY_KEY_B64" | base64 --decode > "$RUNNER_TEMP/AuthKey.p8"
+            echo "notary_key_path=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Universal2 macOS app, .pkg installer & checksums
+        env:
+          CNIME_VERSION: ${{ needs.build-binaries.outputs.release_tag }}
+          CNIME_MACOS_UNIVERSAL: '1'
+          MACOS_APP_SIGN_IDENTITY: ${{ secrets.MACOS_APP_SIGN_IDENTITY || '-' }}
+          MACOS_INSTALLER_SIGN_IDENTITY: ${{ secrets.MACOS_INSTALLER_SIGN_IDENTITY }}
+          NOTARY_KEY_PATH: ${{ steps.certs.outputs.notary_key_path }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        run: |
+          chmod +x projects/cnime/platforms/macos/scripts/*.sh
+          ./projects/cnime/platforms/macos/scripts/package-and-notarize.sh
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-release
+          path: projects/cnime/platforms/macos/build/release/*
+          if-no-files-found: error
+
+      - name: Clean up temporary Apple signing credentials
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/cnime-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/certs.p12" "$RUNNER_TEMP/AuthKey.p8"
+
   publish-release:
-    needs: [build-binaries, pack-installer]
+    needs: [build-binaries, pack-installer, build-macos]
     if: github.ref_type == 'tag'
     runs-on: windows-latest
     defaults:
@@ -195,6 +266,12 @@ jobs:
           name: windows-installer
           path: ${{ runner.temp }}\release-out
 
+      - name: Download macOS release artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: macos-release
+          path: ${{ runner.temp }}\release-out-macos
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -204,10 +281,15 @@ jobs:
           body: |
             - **官网首页**：https://ime.socie.link
             - **隐私说明**：[PRIVACY.md](https://github.com/haloka/manongime/blob/main/PRIVACY.md)（默认 100% 本机离线、零遥测，可选开启后量子多端协同）
-            - **安装提示**：下载下方 `Setup.exe` 双击安装即可，单文件已包含所需运行库与离线词库。由于尚未购买商业代码签名证书，首次运行如遇 Windows SmartScreen 拦截，可先对照 `SHA256SUMS.txt` 校验文件哈希，再点击「更多信息 → 仍要运行」。
+            - **Windows 安装提示**：下载下方 `Setup.exe` 双击安装即可，单文件已包含所需运行库与离线词库。由于尚未购买商业代码签名证书，首次运行如遇 Windows SmartScreen 拦截，可先对照 `SHA256SUMS.txt` 校验文件哈希，再点击「更多信息 → 仍要运行」。
+            - **macOS 安装提示**：下载下方 `MaNongIme-*-macOS.pkg` 双击安装，或在「系统设置 → 键盘 → 输入法」中添加「码农输入法」。如未经过 Apple 公证，请先核对 `SHA256SUMS-macos.txt`，并在系统设置隐私与安全性中放行。
             - **关于更新**：单机默认不联网、不会自动检查更新，欢迎收藏本页不定期回来看看～
           files: |
             ${{ runner.temp }}\release-out\*.exe
             ${{ runner.temp }}\release-out\SHA256SUMS.txt
+            ${{ runner.temp }}\release-out-macos\*.pkg
+            ${{ runner.temp }}\release-out-macos\*.tar.gz
+            ${{ runner.temp }}\release-out-macos\*.command
+            ${{ runner.temp }}\release-out-macos\SHA256SUMS-macos.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

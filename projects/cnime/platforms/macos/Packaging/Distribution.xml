@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+	<title>码农输入法 (MaNongIme)</title>
+	<options customize="never" require-scripts="false" rootVolumeOnly="true"/>
+	<domains enable_localSystem="true"/>
+	<volume-check>
+		<allowed-os-versions>
+			<os-version min="14.0"/>
+		</allowed-os-versions>
+	</volume-check>
+	<choices-outline>
+		<line choice="default">
+			<line choice="com.manongime.inputmethod.MaNongIme.pkg"/>
+		</line>
+	</choices-outline>
+	<choice id="default"/>
+	<choice id="com.manongime.inputmethod.MaNongIme.pkg" visible="false">
+		<pkg-ref id="com.manongime.inputmethod.MaNongIme.pkg"/>
+	</choice>
+	<pkg-ref id="com.manongime.inputmethod.MaNongIme.pkg" version="__VERSION__" onConclusion="none">MaNongIme-component.pkg</pkg-ref>
+</installer-gui-script>

@@ -1,0 +1,91 @@
+//! Platform-agnostic P2P host runtime: post-quantum QUIC server (`ML-DSA-87 + ML-KEM-1024`),
+//! Hub link/heartbeat, E2E clipboard sync state, pairing QR renderer, and trait-injected OS probes.
+#![forbid(unsafe_code)]
+
+pub mod bridge;
+pub mod clipboard;
+pub mod credentials;
+pub mod probe;
+pub mod qr;
+
+pub use bridge::*;
+pub use clipboard::*;
+pub use credentials::*;
+pub use probe::*;
+pub use qr::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ime_p2p_quic::{ClipboardSyncItemV1, PlatformKind};
+
+    #[test]
+    fn clipboard_sync_state_suppresses_remote_echo_and_clears_when_disabled() {
+        let state = ClipboardSyncState::new(true);
+        let item = ClipboardSyncItemV1::new(
+            "msg-1".to_owned(),
+            "dev-1".to_owned(),
+            "MacBook".to_owned(),
+            1234,
+            "hello macos".to_owned(),
+        )
+        .unwrap();
+        let sha = item.sha384_hex.clone();
+        state.record_local_item(item);
+        assert!(state.is_recent_duplicate(&sha));
+        assert!(state.latest_within_ttl("other").is_some());
+        assert!(state.latest_within_ttl(&sha).is_none());
+
+        state.record_remote_written(sha.clone(), 42);
+        assert!(state.is_remote_echo(42, None));
+        assert!(state.is_remote_echo(0, Some(&sha)));
+
+        state.set_enabled(false);
+        assert!(state.latest_within_ttl("other").is_none());
+    }
+
+    #[test]
+    fn pairing_qr_renders_valid_rgba_square() {
+        let qr = render_pairing_qr_rgba("cnime://pair?v=2&id=test", 4, 2).unwrap();
+        assert_eq!(qr.width, qr.height);
+        assert!(qr.width > 16);
+        assert_eq!(qr.rgba.len(), (qr.width * qr.height * 4) as usize);
+        // Quiet-zone corner pixel must remain opaque white.
+        assert_eq!(&qr.rgba[0..4], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn default_system_probe_and_memory_credentials_work() {
+        let probe = DefaultSystemProbe {
+            platform: PlatformKind::MacOS,
+            on_ac_power: false,
+            utc_offset_minutes: 480,
+        };
+        assert_eq!(probe.platform_kind(), PlatformKind::MacOS);
+        assert!(!probe.is_on_ac_power());
+        assert_eq!(probe.local_utc_offset_minutes(), 480);
+
+        let store = InMemoryCredentialsStore::default();
+        let p = std::path::Path::new("mem-creds");
+        let created = store.load_or_init(p).unwrap();
+        let reloaded = store.load(p).unwrap().unwrap();
+        assert_eq!(created.device_id, reloaded.device_id);
+        assert_eq!(created.mldsa87_seed, reloaded.mldsa87_seed);
+    }
+
+    #[test]
+    fn cloned_switch_shares_clipboard_sync_flag() {
+        let dir = std::env::temp_dir().join(format!("cnime-p2p-switch-{}", std::process::id()));
+        let switch = P2pSwitch::new(
+            dir.clone(),
+            "127.0.0.1:0".parse().unwrap(),
+            P2pPlatformEnv::headless(PlatformKind::MacOS),
+        );
+        let cloned = switch.clone_control_handle();
+        switch.apply_collaboration_config(false, true);
+        assert!(cloned.clipboard_sync_enabled());
+        cloned.apply_collaboration_config(false, false);
+        assert!(!switch.clipboard_sync_enabled());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

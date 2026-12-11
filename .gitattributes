@@ -18,5 +18,13 @@ LICENSE text eol=lf
 *.yml text eol=lf
 *.ps1 text eol=lf
 *.sh text eol=lf
+*.swift text eol=lf
+*.plist text eol=lf
+*.entitlements text eol=lf
+*.xml text eol=lf
+*.command text eol=lf
+postinstall text eol=lf
+preinstall text eol=lf
+*.icns binary
 *.md whitespace=-trailing-space
 *.tsv whitespace=-trailing-space

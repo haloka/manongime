@@ -11,7 +11,8 @@ path = "src/lib.rs"
 
 [dependencies]
 ime-preferences-windows = { path = "../ime-preferences-windows" }
-ferrous-opencc = { version = "=0.4.0" }
+ime-script-convert = { path = "../../../../core/crates/ime-script-convert" }
+ime-desktop-engine = { path = "../../../../core/crates/ime-desktop-engine", default-features = false }
 ime-core = { path = "../../../../core/crates/ime-core" }
 ime-model-api = { path = "../../../../core/crates/ime-model-api" }
 ime-ipc-protocol = { path = "../ime-ipc-protocol" }

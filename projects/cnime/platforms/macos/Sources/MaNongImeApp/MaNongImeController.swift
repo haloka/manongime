@@ -1,0 +1,266 @@
+import AppKit
+import Carbon
+import CnimeMacosFfi
+import InputMethodKit
+import MaNongImeShared
+import MaNongImeUI
+
+@objc(MaNongImeController)
+public final class MaNongImeController: IMKInputController {
+    private var session: MacImeSession?
+    private var lastShiftDown = false
+
+    private func ensureSession() -> MacImeSession? {
+        if let existing = session {
+            return existing
+        }
+        guard let eng = AppDelegate.shared?.engine else {
+            return nil
+        }
+        let s = eng.newSession()
+        session = s
+        return s
+    }
+
+    private func activeClient(sender: Any? = nil) -> (any IMKTextInput)? {
+        (sender as? any IMKTextInput) ?? (self.client() as? any IMKTextInput)
+    }
+
+    public override func recognizedEvents(_ sender: Any!) -> Int {
+        Int(NSEvent.EventTypeMask([.keyDown, .flagsChanged]).rawValue)
+    }
+
+    public override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        let client = activeClient(sender: sender)
+        AppDelegate.shared?.activeController = self
+
+        if let s = ensureSession() {
+            s.reloadConfig()
+            if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
+                _ = s.activateApp(bundleId: frontID, systemDark: isSystemDarkAppearance())
+            }
+            refreshLeftContext(client: client, session: s)
+        }
+        AppDelegate.shared?.refreshStatusBar()
+    }
+
+    public override func deactivateServer(_ sender: Any!) {
+        commitComposition(sender)
+        AppDelegate.shared?.candidatePanel?.hide()
+        AppDelegate.shared?.statusBarPanel?.hide()
+        if AppDelegate.shared?.activeController === self {
+            AppDelegate.shared?.activeController = nil
+        }
+        super.deactivateServer(sender)
+    }
+
+    public override func commitComposition(_ sender: Any!) {
+        guard let s = ensureSession() else { return }
+        let client = activeClient(sender: sender)
+        let vm = s.candidateViewModel()
+        if !vm.preeditDisplay.isEmpty {
+            client?.insertText(vm.preeditDisplay, replacementRange: NSRange(location: NSNotFound, length: 0))
+        } else if vm.visible && !vm.nextWordActive {
+            client?.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+        }
+        s.cancelComposition()
+        AppDelegate.shared?.candidatePanel?.hide()
+    }
+
+    public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        guard let event = event else { return false }
+        let client = activeClient(sender: sender)
+
+        // Pass keys untouched while macOS SecureEventInput (password/terminal secure prompt) is active.
+        if IsSecureEventInputEnabled() {
+            session?.cancelComposition()
+            AppDelegate.shared?.candidatePanel?.hide()
+            return false
+        }
+
+        guard let s = ensureSession() else { return false }
+
+        if event.type == .flagsChanged {
+            let flags = event.modifierFlags
+            let shiftNow = flags.contains(.shift)
+            let others = !flags.intersection([.control, .option, .command]).isEmpty
+            if shiftNow == lastShiftDown && !others {
+                return false
+            }
+            lastShiftDown = shiftNow
+            // Left Shift keyCode = 56, Right Shift keyCode = 60 on macOS
+            let isRight = event.keyCode == 60
+            let outcome = s.onShiftFlags(shiftDown: shiftNow, otherModifiers: others, isRight: isRight)
+            applyOutcome(outcome, client: client, session: s)
+            if outcome.chineseModeToggled {
+                AppDelegate.shared?.refreshStatusBar()
+            }
+            return outcome.handled
+        }
+
+        guard event.type == .keyDown else { return false }
+
+        let flags = event.modifierFlags
+        guard let keyEvent = mapKeyEvent(event, flags: flags) else {
+            return false
+        }
+        let outcome = s.handleKeyEvent(event: keyEvent)
+        applyOutcome(outcome, client: client, session: s)
+        if outcome.chineseModeToggled {
+            AppDelegate.shared?.refreshStatusBar()
+        }
+        return outcome.handled
+    }
+
+    public override func menu() -> NSMenu! {
+        let menu = NSMenu()
+        let settingsItem = NSMenuItem(title: "打开码农输入法设置...", action: #selector(openSettingsMenuAction), keyEquivalent: "")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+        return menu
+    }
+
+    @objc private func openSettingsMenuAction() {
+        AppDelegate.shared?.openSettingsApp()
+    }
+
+    public func commitCandidateFromMouse(indexInPage: UInt32) {
+        guard let s = ensureSession() else { return }
+        let outcome = s.selectCandidate(indexInPage: indexInPage)
+        applyOutcome(outcome, client: activeClient(), session: s)
+    }
+
+    public func turnPageFromMouse(delta: Int32) {
+        guard let s = ensureSession() else { return }
+        if s.turnPage(delta: delta) {
+            updateCandidateOverlay(client: activeClient(), session: s)
+        }
+    }
+
+    public func notifyFrontAppChanged(bundleId: String) {
+        guard let s = ensureSession() else { return }
+        _ = s.activateApp(bundleId: bundleId, systemDark: isSystemDarkAppearance())
+        AppDelegate.shared?.candidatePanel?.hide()
+        AppDelegate.shared?.refreshStatusBar()
+    }
+
+    public func reloadEnginePreferences() {
+        session?.reloadConfig()
+    }
+
+    public func syncStatusField(field: String, value: Bool) {
+        guard let s = session else { return }
+        switch field {
+        case "chinese_mode": s.setChineseMode(enabled: value)
+        case "full_width": s.setFullWidthMode(enabled: value)
+        case "chinese_punctuation": s.setChinesePunctuation(enabled: value)
+        case "traditional": s.setTraditional(enabled: value)
+        default: break
+        }
+    }
+
+    public func currentStatusSnapshot(systemDark: Bool) -> MacStatusBarSnapshot? {
+        session?.statusBarSnapshot(systemDark: systemDark)
+    }
+
+    private func applyOutcome(_ outcome: MacKeyOutcome, client: (any IMKTextInput)?, session: MacImeSession) {
+        if let commit = outcome.commitText {
+            client?.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: 0))
+            refreshLeftContext(client: client, session: session)
+            AppDelegate.shared?.refreshStatusBar()
+        }
+        if let preedit = outcome.preeditText {
+            let nsPre = preedit as NSString
+            client?.setMarkedText(
+                preedit,
+                selectionRange: NSRange(location: nsPre.length, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+        } else if outcome.handled && outcome.commitText == nil {
+            client?.setMarkedText(
+                "",
+                selectionRange: NSRange(location: 0, length: 0),
+                replacementRange: NSRange(location: NSNotFound, length: 0)
+            )
+        }
+
+        if outcome.showCandidates {
+            updateCandidateOverlay(client: client, session: session)
+        } else {
+            let vm = session.candidateViewModel()
+            if vm.visible && vm.nextWordActive {
+                updateCandidateOverlay(client: client, session: session)
+            } else {
+                AppDelegate.shared?.candidatePanel?.hide()
+            }
+        }
+    }
+
+    private func updateCandidateOverlay(client: (any IMKTextInput)?, session: MacImeSession) {
+        guard let app = AppDelegate.shared, let eng = app.engine else { return }
+        let vm = session.candidateViewModel()
+        let tokens = eng.skinTokens(systemDark: isSystemDarkAppearance())
+        let caret = CaretLocator.caretRect(for: client)
+        app.candidatePanel.update(viewModel: vm, tokens: tokens, caretRect: caret)
+    }
+
+    private func refreshLeftContext(client: (any IMKTextInput)?, session: MacImeSession) {
+        guard let client = client else { return }
+        let sel = client.selectedRange()
+        guard sel.location != NSNotFound, sel.location > 0 else { return }
+        let take = min(sel.location, 64)
+        let range = NSRange(location: sel.location - take, length: take)
+        if let attrStr = client.attributedSubstring(from: range) {
+            session.updateContext(leftContext: attrStr.string, rightContext: "")
+        }
+    }
+
+    private func mapKeyEvent(_ event: NSEvent, flags: NSEvent.ModifierFlags) -> MacKeyEvent? {
+        let shift = flags.contains(.shift)
+        let control = flags.contains(.control)
+        let option = flags.contains(.option)
+        let command = flags.contains(.command)
+        let chars = event.charactersIgnoringModifiers ?? ""
+
+        let kind: MacKeyKind
+        switch Int(event.keyCode) {
+        case kVK_Space: kind = .space
+        case kVK_Return, kVK_ANSI_KeypadEnter: kind = .`return`
+        case kVK_Delete: kind = .backspace
+        case kVK_Escape: kind = .escape
+        case kVK_Tab: kind = .tab
+        case kVK_UpArrow: kind = .up
+        case kVK_DownArrow: kind = .down
+        case kVK_LeftArrow: kind = .left
+        case kVK_RightArrow: kind = .right
+        case kVK_PageUp: kind = .pageUp
+        case kVK_PageDown: kind = .pageDown
+        default: kind = .char
+        }
+
+        if kind == .char {
+            // Ignore macOS function / navigation PUA scalars (F1-F12, Home, End, ForwardDelete) so they never commit text.
+            if let scalar = chars.unicodeScalars.first, (0xF700...0xF8FF).contains(scalar.value) {
+                return nil
+            }
+            if flags.contains(.numericPad) {
+                return nil
+            }
+        }
+
+        let charValue = (kind == .char) ? (event.characters ?? chars) : chars
+        return MacKeyEvent(
+            kind: kind,
+            character: charValue,
+            shift: shift,
+            control: control,
+            option: option,
+            command: command
+        )
+    }
+}

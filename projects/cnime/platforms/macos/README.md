@@ -1,0 +1,84 @@
+# 码农输入法 macOS 客户端 (MaNongIme for macOS)
+
+> macOS 14+ (Sonoma 及以上，Apple Silicon 与 Intel 通用构建) 原生 `InputMethodKit` 输入法宿主与独立 SwiftUI 设置中心，核心拼音解码、混输词库、神经语言模型（Apple Silicon 附带官方 `libonnxruntime.1.24.4.dylib`，Intel 自动优雅降级至 MKN `lattice-lm.bin`）、CRDT 个人学习、Keychain AES-256-GCM 加密存储（`~/Library/Application Support/MaNongIme/input-config.json` / `user-data.cnimemc2`）与 P2P 手机协同均复用工作区纯 Rust Core。
+
+---
+
+## 一、目录结构
+
+```text
+platforms/macos/
+├── Package.swift                        # SwiftPM 多目标定义 (Shared / UI / App / Settings / Tests)
+├── crates/ime-macos-ffi/                # UniFFI 0.33 Swift 绑定层、Keychain 存储、IOKit/localtime、UDS 控制服务
+├── Sources/
+│   ├── MaNongImeShared/                 # 主题色板、CoreText CJK 字体目录、UDS control.sock 客户端
+│   ├── MaNongImeUI/                     # 3 级光标定位 CaretLocator、候选框 Canvas、悬浮状态条 Capsule
+│   ├── MaNongImeApp/                    # IMKServer + IMKInputController 输入法主宿主
+│   └── MaNongImeSettings/               # 独立 SwiftUI 设置中心 (MaNongImeSettings.app)
+├── Tests/MaNongImeUITests/              # 4 套皮肤 × 明暗 × 横竖排核心 UI 渲染与定位测试
+│   ├── Resources/                           # Info.plist (IMK)、Settings-Info.plist 与 MaNongIme.icns
+├── Packaging/                           # Hardened Runtime 权限文件、Distribution.xml、postinstall 与卸载脚本
+└── scripts/                             # 锁校验资产拉取、Universal2 Rust 构建、本机开发安装与签名打包脚本
+```
+
+---
+
+## 二、构建依赖
+
+- **macOS 14+** 与 **Xcode 15.2+**（含 `swift`、`codesign`、`pkgbuild`、`productbuild`、`xcrun notarytool`）
+- **Rust Stable Toolchain (`1.88+`)**，以及目标架构：
+  ```bash
+  rustup target add aarch64-apple-darwin x86_64-apple-darwin
+  ```
+- **7-Zip (`7zz`)**（用于解压并校验 `build-assets.lock.json` 词库与模型压缩包）：
+  ```bash
+  brew install sevenzip
+  ```
+
+---
+
+## 三、本机开发构建与安装
+
+（以下命令在 `projects/cnime` 目录下执行；开发调试如需跳过 Keychain 重复授权弹窗可设置 `CNIME_MACOS_EPHEMERAL_KEY=1`。）
+
+1. 拉取并校验锁定字典、模型与 ONNX Runtime `1.24.4` 动态库：
+   ```bash
+   ./platforms/macos/scripts/fetch-macos-assets.sh
+   ```
+2. 编译 Universal2 Rust 静态库、生成 UniFFI Swift 绑定并构建 `MaNongIme.app` 安装至 `~/Library/Input Methods/MaNongIme.app`：
+   ```bash
+   ./platforms/macos/scripts/dev-install.sh
+   ```
+3. 打开 **系统设置 → 键盘 → 输入法**，添加 **「码农输入法」** 即可切换使用（首次更新安装后如未刷新列表，可先在活动监视器结束 `MaNongIme` 进程并重新切换输入源）。
+
+---
+
+## 四、测试与发布打包
+
+（以下 Cargo 命令在 `projects/cnime` 目录下执行。）
+
+- 运行纯 Rust 共享引擎、Keychain 封装与 UDS 调度测试：
+  ```bash
+  cargo test -p ime-preferences -p ime-script-convert -p ime-ui-shared -p ime-p2p-host -p ime-macos-ffi
+  cargo test -p ime-desktop-engine --features "neural-ort test-fixtures"
+  ```
+- 运行 macOS Swift UI / 候选渲染与光标定位测试（macOS 环境，需先生成 Rust FFI 静态库与 Swift 绑定）：
+  ```bash
+  ./platforms/macos/scripts/build-rust-macos.sh debug
+  cd platforms/macos
+  CNIME_MACOS_EPHEMERAL_KEY=1 swift test
+  ```
+- 构建发布 `.pkg` 与 `.app` 压缩包（默认未配置证书时生成 Ad-Hoc 签名产物；配置 `MACOS_APP_SIGN_IDENTITY`、`MACOS_INSTALLER_SIGN_IDENTITY`、`NOTARY_KEY_PATH`、`NOTARY_KEY_ID`、`NOTARY_ISSUER_ID` 后自动执行 Developer ID 签名与 Apple Notarization 公证）：
+  ```bash
+  ./platforms/macos/scripts/package-and-notarize.sh
+  ```
+
+---
+
+## 五、相关设计文档
+
+- macOS 支持路线图：`cnime-research/docs/166-macos-support-roadmap-20261211.md`
+- macOS 架构与 UI 设计：`cnime-research/docs/167-macos-architecture-and-ui-design-20261211.md`
+- macOS 实施手册：`cnime-research/docs/168-macos-implementation-playbook-20261211.md`
+- [macOS 锁定运行时清单](../../config/macos-runtime.lock.tsv)
+- [Windows / 共享资产清单](../../config/build-assets.lock.json)

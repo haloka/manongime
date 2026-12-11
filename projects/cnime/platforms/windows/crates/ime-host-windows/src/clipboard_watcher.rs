@@ -12,14 +12,13 @@
 
 use std::io;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
+use std::sync::{Arc, Once};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ime_p2p_quic::{
-    CLIPBOARD_RECENT_TTL, ClipboardSyncItemV1, MAX_CLIPBOARD_TEXT_BYTES, encode_hex, sha384_bytes,
-};
+pub(crate) use ime_p2p_host::{ClipboardSyncState, LocalClipboardCallback};
+use ime_p2p_quic::{ClipboardSyncItemV1, MAX_CLIPBOARD_TEXT_BYTES, encode_hex, sha384_bytes};
 use windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
@@ -34,231 +33,105 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetMessageW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetWindowLongPtrW, TranslateMessage, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_NCCREATE,
-    WM_NCDESTROY, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE, GetWindowLongPtrW,
+    GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetWindowLongPtrW, TranslateMessage, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY,
+    WM_NCCREATE, WM_NCDESTROY, WNDCLASSW, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::{PCWSTR, w};
 
 const CF_UNICODETEXT_ID: u32 = 13;
-const CLIPBOARD_ANTI_LOOP_WINDOW: Duration = Duration::from_secs(2);
 const WATCHER_CLASS: PCWSTR = w!("MaNongIme.ClipboardWatcher.v1");
 
 static WATCHER_CLASS_ONCE: Once = Once::new();
 static NEXT_CLIP_ITEM_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) type LocalClipboardCallback = Arc<dyn Fn(ClipboardSyncItemV1) + Send + Sync>;
+pub(crate) struct Win32ClipboardAdapter;
 
-struct LastRemoteWrite {
-    sha384_hex: String,
-    win32_seq: u32,
-    written_at: Instant,
-}
-
-/// Shared clipboard sync runtime state owned by `HostBridgeContext` (RAM-only, zero disk I/O).
-pub(crate) struct ClipboardSyncState {
-    enabled: AtomicBool,
-    recent: Mutex<Option<(Instant, ClipboardSyncItemV1)>>,
-    last_remote: Mutex<Option<LastRemoteWrite>>,
-}
-
-impl Default for ClipboardSyncState {
-    fn default() -> Self {
-        Self::new(false)
-    }
-}
-
-impl ClipboardSyncState {
-    pub(crate) fn new(enabled: bool) -> Self {
-        Self {
-            enabled: AtomicBool::new(enabled),
-            recent: Mutex::new(None),
-            last_remote: Mutex::new(None),
-        }
-    }
-
-    pub(crate) fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
-        if !enabled {
-            self.clear_recent_zeroized();
-        }
-    }
-
-    pub(crate) fn clear_recent_zeroized(&self) {
-        let mut slot = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, ref mut item)) = *slot {
-            item.zeroize_text();
-        }
-        *slot = None;
-    }
-
-    pub(crate) fn record_local_item(&self, item: ClipboardSyncItemV1) {
-        if !self.is_enabled() {
-            return;
-        }
-        let mut slot = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, ref mut prev)) = *slot {
-            prev.zeroize_text();
-        }
-        *slot = Some((Instant::now(), item));
-    }
-
-    /// Returns true if `sha384_hex` matches the non-expired local item already cached.
-    pub(crate) fn matches_recent_hash(&self, sha384_hex: &str) -> bool {
-        let mut slot = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((recorded_at, ref mut item)) = *slot {
-            if recorded_at.elapsed() >= CLIPBOARD_RECENT_TTL {
-                item.zeroize_text();
-                *slot = None;
-                return false;
-            }
-            return item.sha384_hex.eq_ignore_ascii_case(sha384_hex);
-        }
-        false
-    }
-
-    /// Returns the cached item for `sync.clipboard.latest.v1` cold-wake pull if enabled, within
-    /// the 5-minute TTL, and different from `last_seen_sha384_hex`.
-    pub(crate) fn latest_within_ttl(
+impl ime_p2p_host::ClipboardPlatformAdapter for Win32ClipboardAdapter {
+    fn write_remote_text(
         &self,
-        last_seen_sha384_hex: &str,
-    ) -> Option<ClipboardSyncItemV1> {
-        if !self.is_enabled() {
-            return None;
-        }
-        let mut slot = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        let expired = slot
-            .as_ref()
-            .is_some_and(|(ts, _)| ts.elapsed() >= CLIPBOARD_RECENT_TTL);
-        if expired {
-            if let Some((_, ref mut item)) = *slot {
-                item.zeroize_text();
-            }
-            *slot = None;
-            return None;
-        }
-        let (_, item) = slot.as_ref()?;
-        if !last_seen_sha384_hex.trim().is_empty()
-            && item
-                .sha384_hex
-                .eq_ignore_ascii_case(last_seen_sha384_hex.trim())
-        {
-            return None;
-        }
-        Some(item.clone())
-    }
-
-    pub(crate) fn record_remote_written(&self, sha384_hex: String, win32_seq: u32) {
-        let mut slot = self
-            .last_remote
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(LastRemoteWrite {
-            sha384_hex,
-            win32_seq,
-            written_at: Instant::now(),
-        });
-    }
-
-    /// Anti-loop check: ignores `WM_CLIPBOARDUPDATE` caused by our own inbound remote write.
-    pub(crate) fn is_remote_echo(&self, seq: u32, sha384_hex: Option<&str>) -> bool {
-        let slot = self
-            .last_remote
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(last) = slot.as_ref() else {
-            return false;
-        };
-        if last.win32_seq != 0 && last.win32_seq == seq {
-            return true;
-        }
-        if last.written_at.elapsed() < CLIPBOARD_ANTI_LOOP_WINDOW {
-            if let Some(hash) = sha384_hex {
-                if last.sha384_hex.eq_ignore_ascii_case(hash) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// Writes remote UTF-8 text into the Windows clipboard and records `(sha384, seq)` before
-    /// closing the clipboard lock so our own `WM_CLIPBOARDUPDATE` is guaranteed to be ignored.
-    pub(crate) fn write_remote_text_to_windows_clipboard(
-        &self,
+        state: &ClipboardSyncState,
         text: &str,
         sha384_hex: &str,
     ) -> io::Result<()> {
-        if !self.is_enabled() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "clipboard sync disabled",
-            ));
-        }
-        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "clipboard text out of bounds",
-            ));
-        }
-        let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        let utf16_bytes: &[u8] =
-            unsafe { std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * 2) };
+        write_remote_text_to_windows_clipboard(state, text, sha384_hex)
+    }
 
-        let mut opened = false;
-        for attempt in 0..5 {
-            if unsafe { OpenClipboard(None) }.is_ok() {
-                opened = true;
-                break;
-            }
-            if attempt < 4 {
-                thread::sleep(Duration::from_millis(12));
-            }
-        }
-        if !opened {
-            return Err(io::Error::other("OpenClipboard busy"));
-        }
-
-        let write_res = (|| -> io::Result<()> {
-            unsafe { EmptyClipboard() }.map_err(io::Error::other)?;
-            let mem = unsafe { GlobalAlloc(GMEM_MOVEABLE, utf16_bytes.len()) }
-                .map_err(io::Error::other)?;
-            let dst = unsafe { GlobalLock(mem) } as *mut u8;
-            if dst.is_null() {
-                let _ = unsafe { GlobalFree(Some(mem)) };
-                return Err(io::Error::other("GlobalLock failed"));
-            }
-            unsafe {
-                ptr::copy_nonoverlapping(utf16_bytes.as_ptr(), dst, utf16_bytes.len());
-                let _ = GlobalUnlock(mem);
-            }
-            let handle = HANDLE(mem.0);
-            if unsafe { SetClipboardData(CF_UNICODETEXT_ID, Some(handle)) }.is_err() {
-                let _ = unsafe { GlobalFree(Some(HGLOBAL(handle.0))) };
-                return Err(io::Error::other("SetClipboardData CF_UNICODETEXT failed"));
-            }
-            let seq = unsafe { GetClipboardSequenceNumber() };
-            self.record_remote_written(sha384_hex.to_owned(), seq);
-            Ok(())
-        })();
-        let _ = unsafe { CloseClipboard() };
-        // Also refresh seq immediately after CloseClipboard in case the OS increments on close.
-        if write_res.is_ok() {
-            let post_seq = unsafe { GetClipboardSequenceNumber() };
-            self.record_remote_written(sha384_hex.to_owned(), post_seq);
-        }
-        write_res
+    fn start_watcher(
+        &self,
+        state: Arc<ClipboardSyncState>,
+        device_id_hex: String,
+        device_name: String,
+        on_local_item: LocalClipboardCallback,
+    ) -> io::Result<Option<Box<dyn Send>>> {
+        let handle = ClipboardWatcherHandle::start(state, device_id_hex, device_name, on_local_item)?;
+        Ok(Some(Box::new(handle)))
     }
 }
 
-impl Drop for ClipboardSyncState {
-    fn drop(&mut self) {
-        self.clear_recent_zeroized();
+pub(crate) fn write_remote_text_to_windows_clipboard(
+    state: &ClipboardSyncState,
+    text: &str,
+    sha384_hex: &str,
+) -> io::Result<()> {
+    if !state.is_enabled() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "clipboard sync disabled",
+        ));
     }
+    if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "clipboard text out of bounds",
+        ));
+    }
+    let utf16: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let utf16_bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts(utf16.as_ptr().cast::<u8>(), utf16.len() * 2) };
+
+    let mut opened = false;
+    for attempt in 0..5 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(12));
+        }
+    }
+    if !opened {
+        return Err(io::Error::other("OpenClipboard busy"));
+    }
+
+    let write_res = (|| -> io::Result<()> {
+        unsafe { EmptyClipboard() }.map_err(io::Error::other)?;
+        let mem = unsafe { GlobalAlloc(GMEM_MOVEABLE, utf16_bytes.len()) }
+            .map_err(io::Error::other)?;
+        let dst = unsafe { GlobalLock(mem) } as *mut u8;
+        if dst.is_null() {
+            let _ = unsafe { GlobalFree(Some(mem)) };
+            return Err(io::Error::other("GlobalLock failed"));
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(utf16_bytes.as_ptr(), dst, utf16_bytes.len());
+            let _ = GlobalUnlock(mem);
+        }
+        let handle = HANDLE(mem.0);
+        if unsafe { SetClipboardData(CF_UNICODETEXT_ID, Some(handle)) }.is_err() {
+            let _ = unsafe { GlobalFree(Some(HGLOBAL(handle.0))) };
+            return Err(io::Error::other("SetClipboardData CF_UNICODETEXT failed"));
+        }
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        state.record_remote_written(sha384_hex.to_owned(), seq);
+        Ok(())
+    })();
+    let _ = unsafe { CloseClipboard() };
+    if write_res.is_ok() {
+        let post_seq = unsafe { GetClipboardSequenceNumber() };
+        state.record_remote_written(sha384_hex.to_owned(), post_seq);
+    }
+    write_res
 }
 
 /// Pure exclusion decision over the 4 standard Windows sensitive clipboard formats:

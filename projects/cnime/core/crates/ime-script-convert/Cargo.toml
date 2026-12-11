@@ -1,0 +1,10 @@
+[package]
+name = "ime-script-convert"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ferrous-opencc.workspace = true
+ime-types = { path = "../ime-types" }

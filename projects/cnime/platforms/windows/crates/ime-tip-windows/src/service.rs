@@ -67,7 +67,10 @@ use crate::emergency_candidate_strip::requires_inproc_topmost_fallback;
 use crate::input_settings::InputSettings;
 use crate::ipc_bridge::{IpcBridge, NotificationCallback};
 use crate::ipc_worker::EngineDecodeRequest;
-use crate::key::{ShiftStroke, ShiftTapTracker, decode_key_event, digit_separator, is_shift_key};
+use crate::key::{
+    ShiftStroke, ShiftTapTracker, WinHeldKeysExt, WinShiftStrokeExt, decode_key_event,
+    digit_separator, is_shift_key,
+};
 use crate::keyboard_switch::{
     KeyboardSwitches, ShiftTapEffect, WatchedCompartment, reopens_at_first_focus,
 };

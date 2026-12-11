@@ -1,0 +1,38 @@
+[package]
+name = "ime-macos-ffi"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "cnime_macos_ffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+bindgen = ["uniffi/bindgen", "dep:camino"]
+
+[dependencies]
+aws-lc-rs.workspace = true
+camino = { version = "1.1", optional = true }
+ime-desktop-engine = { path = "../../../../core/crates/ime-desktop-engine", features = ["neural-ort"] }
+ime-ipc-protocol = { path = "../../../windows/crates/ime-ipc-protocol" }
+ime-p2p-host = { path = "../../../../core/crates/ime-p2p-host" }
+ime-p2p-quic = { path = "../../../../core/crates/ime-p2p-quic" }
+ime-preferences = { path = "../../../../core/crates/ime-preferences" }
+ime-ui-shared = { path = "../../../../core/crates/ime-ui-shared" }
+ime-user-data = { path = "../../../../core/crates/ime-user-data" }
+serde.workspace = true
+serde_json.workspace = true
+uniffi.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

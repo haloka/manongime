@@ -25,18 +25,18 @@ path = "src/settings_launcher.rs"
 [dependencies]
 base64.workspace = true
 ime-preferences-windows = { path = "../ime-preferences-windows" }
+ime-desktop-engine = { path = "../../../../core/crates/ime-desktop-engine", features = ["neural-ort"] }
+ime-p2p-host = { path = "../../../../core/crates/ime-p2p-host" }
+ime-ui-shared = { path = "../../../../core/crates/ime-ui-shared" }
 ime-context = { path = "../../../../core/crates/ime-context" }
-ime-engine = { path = "../../../../core/crates/ime-engine" }
 ime-lexicon = { path = "../../../../core/crates/ime-lexicon" }
 ime-lua = { path = "../../../../core/crates/ime-lua" }
-ime-model-api = { path = "../../../../core/crates/ime-model-api" }
 ime-model-ort = { path = "../../../../core/crates/ime-model-ort" }
 ime-p2p-quic = { path = "../../../../core/crates/ime-p2p-quic" }
 ime-user-data = { path = "../../../../core/crates/ime-user-data" }
 ime-ipc-protocol = { path = "../ime-ipc-protocol" }
 ime-ipc-windows = { path = "../ime-ipc-windows" }
 ime-types = { path = "../../../../core/crates/ime-types" }
-mdns-sd.workspace = true
 memmap2.workspace = true
 qrcode.workspace = true
 serde.workspace = true
@@ -71,3 +71,6 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+ime-desktop-engine = { path = "../../../../core/crates/ime-desktop-engine", features = ["neural-ort", "test-fixtures"] }

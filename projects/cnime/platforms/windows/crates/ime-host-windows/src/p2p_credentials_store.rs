@@ -150,6 +150,27 @@ pub fn load_or_init_credentials(path: &Path) -> io::Result<DeviceCredentialsBlob
     Ok(blob)
 }
 
+/// Windows DPAPI-backed `CredentialsStore` implementation (`p2p-credentials.dpapi`).
+pub struct DpapiCredentialsStore;
+
+impl ime_p2p_host::CredentialsStore for DpapiCredentialsStore {
+    fn credentials_filename(&self) -> &str {
+        "p2p-credentials.dpapi"
+    }
+
+    fn load(&self, path: &Path) -> io::Result<Option<DeviceCredentialsBlob>> {
+        load_credentials(path)
+    }
+
+    fn save(&self, path: &Path, blob: &DeviceCredentialsBlob) -> io::Result<()> {
+        save_credentials(path, blob)
+    }
+
+    fn load_or_init(&self, path: &Path) -> io::Result<DeviceCredentialsBlob> {
+        load_or_init_credentials(path)
+    }
+}
+
 fn protect(plain: &[u8]) -> io::Result<Vec<u8>> {
     let input = make_blob(plain)?;
     let entropy = make_blob(PQC_DPAPI_ENTROPY)?;

@@ -1,0 +1,364 @@
+import AppKit
+import CnimeMacosFfi
+import Combine
+import Foundation
+import MaNongImeShared
+import SwiftUI
+
+public struct SpeedPanelModel: Codable, Equatable {
+    public var style: UInt8 = 0
+    public var base: UInt8 = 0
+    public var colors: [String] = []
+    public init(style: UInt8 = 0, base: UInt8 = 0, colors: [String] = []) {
+        self.style = style
+        self.base = base
+        self.colors = colors
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.style = try c.decodeIfPresent(UInt8.self, forKey: .style) ?? 0
+        self.base = try c.decodeIfPresent(UInt8.self, forKey: .base) ?? 0
+        self.colors = try c.decodeIfPresent([String].self, forKey: .colors) ?? []
+    }
+}
+
+public struct GeneralModel: Codable, Equatable {
+    public var remember_app_mode: Bool = false
+    public var shift_keys: UInt8 = 0
+    public var page_keys: UInt8 = 0
+    public var shift_raw: Bool = true
+    public var correction: Bool = true
+    public var fuzzy_initials: Bool = false
+    public var fuzzy_finals: Bool = false
+    public var enhanced_model: Bool = true
+    public var next_word_prediction: Bool = true
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.remember_app_mode = try c.decodeIfPresent(Bool.self, forKey: .remember_app_mode) ?? false
+        self.shift_keys = try c.decodeIfPresent(UInt8.self, forKey: .shift_keys) ?? 0
+        self.page_keys = try c.decodeIfPresent(UInt8.self, forKey: .page_keys) ?? 0
+        self.shift_raw = try c.decodeIfPresent(Bool.self, forKey: .shift_raw) ?? true
+        self.correction = try c.decodeIfPresent(Bool.self, forKey: .correction) ?? true
+        self.fuzzy_initials = try c.decodeIfPresent(Bool.self, forKey: .fuzzy_initials) ?? false
+        self.fuzzy_finals = try c.decodeIfPresent(Bool.self, forKey: .fuzzy_finals) ?? false
+        self.enhanced_model = try c.decodeIfPresent(Bool.self, forKey: .enhanced_model) ?? true
+        self.next_word_prediction = try c.decodeIfPresent(Bool.self, forKey: .next_word_prediction) ?? true
+    }
+}
+
+public struct AppearanceModel: Codable, Equatable {
+    public var theme: UInt8 = 0
+    public var skin: UInt8 = 0
+    public var orientation: UInt8 = 0
+    public var ui_scale: UInt8 = 100
+    public var font: String = FontCatalog.defaultFamily
+    public var font_generation: UInt8 = 1
+    public var candidate_size: UInt8 = 18
+    public var preedit_size: UInt8 = 20
+    public var header_height: UInt8 = 48
+    public var row_height: UInt8 = 38
+    public var page_size: UInt8 = 5
+    public var diagnostics: Bool = false
+    public var annotations: Bool = true
+    public var speed_light: SpeedPanelModel = SpeedPanelModel(style: 0, base: 0)
+    public var speed_dark: SpeedPanelModel = SpeedPanelModel(style: 3, base: 3)
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.theme = try c.decodeIfPresent(UInt8.self, forKey: .theme) ?? 0
+        self.skin = try c.decodeIfPresent(UInt8.self, forKey: .skin) ?? 0
+        self.orientation = try c.decodeIfPresent(UInt8.self, forKey: .orientation) ?? 0
+        self.ui_scale = try c.decodeIfPresent(UInt8.self, forKey: .ui_scale) ?? 100
+        self.font = try c.decodeIfPresent(String.self, forKey: .font) ?? FontCatalog.defaultFamily
+        self.font_generation = try c.decodeIfPresent(UInt8.self, forKey: .font_generation) ?? 1
+        self.candidate_size = try c.decodeIfPresent(UInt8.self, forKey: .candidate_size) ?? 18
+        self.preedit_size = try c.decodeIfPresent(UInt8.self, forKey: .preedit_size) ?? 20
+        self.header_height = try c.decodeIfPresent(UInt8.self, forKey: .header_height) ?? 48
+        self.row_height = try c.decodeIfPresent(UInt8.self, forKey: .row_height) ?? 38
+        self.page_size = try c.decodeIfPresent(UInt8.self, forKey: .page_size) ?? 5
+        self.diagnostics = try c.decodeIfPresent(Bool.self, forKey: .diagnostics) ?? false
+        self.annotations = try c.decodeIfPresent(Bool.self, forKey: .annotations) ?? true
+        self.speed_light = try c.decodeIfPresent(SpeedPanelModel.self, forKey: .speed_light) ?? SpeedPanelModel(style: 0, base: 0)
+        self.speed_dark = try c.decodeIfPresent(SpeedPanelModel.self, forKey: .speed_dark) ?? SpeedPanelModel(style: 3, base: 3)
+    }
+
+    public mutating func setSkin(_ nextSkin: UInt8) {
+        let old = self.skin
+        if speed_light.style == Self.defaultSpeedStyle(skin: old, dark: false) {
+            let ns = Self.defaultSpeedStyle(skin: nextSkin, dark: false)
+            speed_light.style = ns
+            if ns < 4 { speed_light.base = ns }
+        }
+        if speed_dark.style == Self.defaultSpeedStyle(skin: old, dark: true) {
+            let ns = Self.defaultSpeedStyle(skin: nextSkin, dark: true)
+            speed_dark.style = ns
+            if ns < 4 { speed_dark.base = ns }
+        }
+        self.skin = nextSkin
+    }
+
+    private static func defaultSpeedStyle(skin: UInt8, dark: Bool) -> UInt8 {
+        if skin == 2 || skin == 3 { return 5 } // SPEED_STYLE_SKIN
+        return dark ? 3 : 0
+    }
+}
+
+public struct ToolbarModel: Codable, Equatable {
+    public var visible: Bool = true
+    public var auto_hide: Bool = true
+    public var remember_position: Bool = true
+    public var collapsed: Bool = false
+    public var position: [Int32]? = nil
+    public var speedometer: Bool = true
+    public var punctuation: Bool = true
+    public var mode_icon: Bool = true
+    public var mode_text: Bool = false
+    public var settings_button: Bool = false
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.visible = try c.decodeIfPresent(Bool.self, forKey: .visible) ?? true
+        self.auto_hide = try c.decodeIfPresent(Bool.self, forKey: .auto_hide) ?? true
+        self.remember_position = try c.decodeIfPresent(Bool.self, forKey: .remember_position) ?? true
+        self.collapsed = try c.decodeIfPresent(Bool.self, forKey: .collapsed) ?? false
+        self.position = try c.decodeIfPresent([Int32].self, forKey: .position)
+        self.speedometer = try c.decodeIfPresent(Bool.self, forKey: .speedometer) ?? true
+        self.punctuation = try c.decodeIfPresent(Bool.self, forKey: .punctuation) ?? true
+        self.mode_icon = try c.decodeIfPresent(Bool.self, forKey: .mode_icon) ?? true
+        self.mode_text = try c.decodeIfPresent(Bool.self, forKey: .mode_text) ?? false
+        self.settings_button = try c.decodeIfPresent(Bool.self, forKey: .settings_button) ?? false
+    }
+}
+
+public struct PrivacyModel: Codable, Equatable {
+    public var learning: Bool = true
+    public var observations: Bool = true
+    public var observation_limit_mb: UInt16 = 100
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.learning = try c.decodeIfPresent(Bool.self, forKey: .learning) ?? true
+        self.observations = try c.decodeIfPresent(Bool.self, forKey: .observations) ?? true
+        self.observation_limit_mb = try c.decodeIfPresent(UInt16.self, forKey: .observation_limit_mb) ?? 100
+    }
+}
+
+public struct CollaborationModel: Codable, Equatable {
+    public var listen: Bool = false
+    public var clipboard_sync: Bool = false
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.listen = try c.decodeIfPresent(Bool.self, forKey: .listen) ?? false
+        self.clipboard_sync = try c.decodeIfPresent(Bool.self, forKey: .clipboard_sync) ?? false
+    }
+}
+
+public struct PhraseModel: Codable, Equatable, Identifiable {
+    public var id: String { "\(code)\u{0}\(text)" }
+    public var code: String
+    public var text: String
+    public init(code: String, text: String) {
+        self.code = code
+        self.text = text
+    }
+}
+
+public struct PreferencesModel: Codable, Equatable {
+    public var general: GeneralModel = GeneralModel()
+    public var appearance: AppearanceModel = AppearanceModel()
+    public var toolbar: ToolbarModel = ToolbarModel()
+    public var privacy: PrivacyModel = PrivacyModel()
+    public var collaboration: CollaborationModel = CollaborationModel()
+    public var phrases: [PhraseModel] = []
+    public var app_modes: [String: Bool] = [:]
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.general = try c.decodeIfPresent(GeneralModel.self, forKey: .general) ?? GeneralModel()
+        self.appearance = try c.decodeIfPresent(AppearanceModel.self, forKey: .appearance) ?? AppearanceModel()
+        self.toolbar = try c.decodeIfPresent(ToolbarModel.self, forKey: .toolbar) ?? ToolbarModel()
+        self.privacy = try c.decodeIfPresent(PrivacyModel.self, forKey: .privacy) ?? PrivacyModel()
+        self.collaboration = try c.decodeIfPresent(CollaborationModel.self, forKey: .collaboration) ?? CollaborationModel()
+        self.phrases = try c.decodeIfPresent([PhraseModel].self, forKey: .phrases) ?? []
+        self.app_modes = try c.decodeIfPresent([String: Bool].self, forKey: .app_modes) ?? [:]
+    }
+}
+
+public struct ConfigurationModel: Codable, Equatable {
+    public var schema_version: UInt16 = 1
+    public var revision: UInt64 = 1
+    public var chinese_mode: Bool = true
+    public var full_width_punctuation: Bool = true
+    public var shift_toggle: Bool = true
+    public var traditional: Bool = false
+    public var preferences: PreferencesModel = PreferencesModel()
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schema_version = try c.decodeIfPresent(UInt16.self, forKey: .schema_version) ?? 1
+        self.revision = try c.decodeIfPresent(UInt64.self, forKey: .revision) ?? 1
+        self.chinese_mode = try c.decodeIfPresent(Bool.self, forKey: .chinese_mode) ?? true
+        self.full_width_punctuation = try c.decodeIfPresent(Bool.self, forKey: .full_width_punctuation) ?? true
+        self.shift_toggle = try c.decodeIfPresent(Bool.self, forKey: .shift_toggle) ?? true
+        self.traditional = try c.decodeIfPresent(Bool.self, forKey: .traditional) ?? false
+        self.preferences = try c.decodeIfPresent(PreferencesModel.self, forKey: .preferences) ?? PreferencesModel()
+    }
+}
+
+public struct PairedDeviceItem: Identifiable, Hashable {
+    public let id: String
+    public let deviceName: String
+    public let platform: String
+    public let fingerprintShort: String
+}
+
+@MainActor
+public final class SettingsStore: ObservableObject {
+    @Published public var config = ConfigurationModel()
+    @Published public var statusMessage: String = ""
+    @Published public var speedLine: String = ""
+    @Published public var serverOnline: Bool = false
+    @Published public var p2pStatusLine: String = "未启用"
+    @Published public var pairedDevices: [PairedDeviceItem] = []
+    @Published public var hubLinked: Bool = false
+    @Published public var hubDeviceName: String = ""
+    @Published public var pendingLuaScript: String? = nil
+    @Published public var pendingLuaSha: String? = nil
+
+    public let client = ControlClient()
+    public let previewEngine: MacImeEngine?
+    private let previewDir: URL
+    private var isHydrating = false
+
+    public init() {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cnime-settings-preview-\(UUID().uuidString)", isDirectory: true)
+        self.previewDir = dir
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.previewEngine = try? MacImeEngine.newInMemoryForTests(dataDir: dir.path)
+        refreshAll()
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: previewDir)
+    }
+
+    public func refreshAll() {
+        do {
+            let json = try client.getSnapshot()
+            guard let data = json.data(using: .utf8),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return
+            }
+            if let cfgObj = obj["config"],
+               let cfgData = try? JSONSerialization.data(withJSONObject: cfgObj),
+               let parsed = try? JSONDecoder().decode(ConfigurationModel.self, from: cfgData) {
+                isHydrating = true
+                self.config = parsed
+                isHydrating = false
+            }
+            if let speed = obj["speed"] as? [String: Any] {
+                self.speedLine = (speed["settings_line"] as? String) ?? ""
+            }
+            if let status = obj["status"] as? [String: Any] {
+                self.serverOnline = (status["offline"] as? Bool) != true
+            }
+            if let p2p = obj["p2p"] as? [String: Any] {
+                applyP2pObject(p2p)
+            }
+            statusMessage = ""
+        } catch {
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    public func saveConfig() {
+        guard !isHydrating else { return }
+        do {
+            config.revision &+= 1
+            let data = try JSONEncoder().encode(config)
+            guard let json = String(data: data, encoding: .utf8) else { return }
+            _ = try client.saveConfigJson(json)
+            statusMessage = "已保存"
+        } catch {
+            statusMessage = "保存失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func applyDataAction(_ action: [String: Any]) {
+        do {
+            _ = try client.applyDataAction(action)
+            refreshAll()
+            statusMessage = "操作已完成"
+        } catch {
+            statusMessage = "操作失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func refreshP2pState() {
+        do {
+            let json = try client.getP2pState()
+            if let data = json.data(using: .utf8),
+               let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                applyP2pObject(obj)
+            }
+        } catch {
+            p2pStatusLine = error.localizedDescription
+        }
+    }
+
+    private func applyP2pObject(_ p2p: [String: Any]) {
+        p2pStatusLine = (p2p["status_line"] as? String) ?? ""
+        if let devs = p2p["devices"] as? [[String: Any]] {
+            pairedDevices = devs.compactMap { d in
+                let id = (d["device_id_hex"] as? String) ?? ""
+                guard !id.isEmpty else { return nil }
+                return PairedDeviceItem(
+                    id: id,
+                    deviceName: (d["device_name"] as? String) ?? "",
+                    platform: (d["platform"] as? String) ?? "",
+                    fingerprintShort: (d["fingerprint_short"] as? String) ?? ""
+                )
+            }
+        }
+        if let hub = p2p["hub"] as? [String: Any] {
+            hubLinked = (hub["linked"] as? Bool) ?? false
+            hubDeviceName = (hub["self_device_name"] as? String) ?? ""
+            if let pending = hub["pending_lua"] as? [String: Any] {
+                pendingLuaScript = pending["script"] as? String
+                pendingLuaSha = pending["sha384_hex"] as? String
+            } else {
+                pendingLuaScript = nil
+                pendingLuaSha = nil
+            }
+        }
+    }
+}
+
+@MainActor
+@main
+public struct MaNongImeSettingsMain: App {
+    @StateObject private var store = SettingsStore()
+
+    public init() {
+        NSApplication.shared.setActivationPolicy(.regular)
+    }
+
+    public var body: some Scene {
+        Window("码农输入法设置", id: "main") {
+            SettingsShellView(store: store)
+                .frame(minWidth: 760, minHeight: 560)
+        }
+        .defaultSize(width: 820, height: 620)
+    }
+}

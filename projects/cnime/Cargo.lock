@@ -903,6 +903,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ime-desktop-engine"
+version = "0.1.0"
+dependencies = [
+ "ime-context",
+ "ime-engine",
+ "ime-ipc-protocol",
+ "ime-lexicon",
+ "ime-lua",
+ "ime-model-api",
+ "ime-model-ort",
+ "ime-pinyin",
+ "ime-preferences",
+ "ime-script-convert",
+ "ime-types",
+ "ime-user-data",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ime-engine"
 version = "0.1.0"
 dependencies = [
@@ -945,18 +965,18 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "ime-context",
- "ime-engine",
+ "ime-desktop-engine",
  "ime-ipc-protocol",
  "ime-ipc-windows",
  "ime-lexicon",
  "ime-lua",
- "ime-model-api",
  "ime-model-ort",
+ "ime-p2p-host",
  "ime-p2p-quic",
  "ime-preferences-windows",
  "ime-types",
+ "ime-ui-shared",
  "ime-user-data",
- "mdns-sd",
  "memmap2",
  "qrcode",
  "serde",
@@ -997,6 +1017,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ime-macos-ffi"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "camino",
+ "ime-desktop-engine",
+ "ime-ipc-protocol",
+ "ime-p2p-host",
+ "ime-p2p-quic",
+ "ime-preferences",
+ "ime-ui-shared",
+ "ime-user-data",
+ "libc",
+ "serde",
+ "serde_json",
+ "uniffi",
+ "zeroize",
+]
+
+[[package]]
 name = "ime-model-api"
 version = "0.1.0"
 dependencies = [
@@ -1010,6 +1050,25 @@ dependencies = [
  "ort",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ime-p2p-host"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "ime-desktop-engine",
+ "ime-ipc-protocol",
+ "ime-lua",
+ "ime-model-ort",
+ "ime-p2p-quic",
+ "ime-user-data",
+ "mdns-sd",
+ "qrcode",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1038,7 +1097,7 @@ name = "ime-pinyin"
 version = "0.1.0"
 
 [[package]]
-name = "ime-preferences-windows"
+name = "ime-preferences"
 version = "0.1.0"
 dependencies = [
  "serde",
@@ -1046,15 +1105,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "ime-tip-windows"
+name = "ime-preferences-windows"
+version = "0.1.0"
+dependencies = [
+ "ime-preferences",
+]
+
+[[package]]
+name = "ime-script-convert"
 version = "0.1.0"
 dependencies = [
  "ferrous-opencc",
+ "ime-types",
+]
+
+[[package]]
+name = "ime-tip-windows"
+version = "0.1.0"
+dependencies = [
  "ime-core",
+ "ime-desktop-engine",
  "ime-ipc-protocol",
  "ime-ipc-windows",
  "ime-model-api",
  "ime-preferences-windows",
+ "ime-script-convert",
  "ime-types",
  "windows",
  "windows-core",
@@ -1063,6 +1138,17 @@ dependencies = [
 [[package]]
 name = "ime-types"
 version = "0.1.0"
+
+[[package]]
+name = "ime-ui-shared"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "ime-ipc-protocol",
+ "ime-preferences",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ime-user-data"

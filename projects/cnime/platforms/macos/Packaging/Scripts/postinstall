@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+
+APP_PATH="/Library/Input Methods/MaNongIme.app"
+TARGET_USER="$(stat -f '%Su' /dev/console 2>/dev/null || true)"
+case "$TARGET_USER" in
+    ""|root|loginwindow|_mbsetupuser)
+        exit 0
+        ;;
+esac
+
+TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || true)"
+if [ -d "$APP_PATH" ] && [ -n "$TARGET_UID" ]; then
+    /usr/bin/pkill -u "$TARGET_UID" -x MaNongIme || true
+    /usr/bin/pkill -u "$TARGET_UID" -x MaNongImeSettings || true
+    launchctl asuser "$TARGET_UID" /usr/bin/sudo -u "$TARGET_USER" \
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_PATH" || true
+    launchctl asuser "$TARGET_UID" /usr/bin/sudo -u "$TARGET_USER" \
+        "$APP_PATH/Contents/MacOS/MaNongIme" --register-tis || true
+fi
+
+exit 0

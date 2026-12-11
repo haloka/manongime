@@ -2,16 +2,22 @@
 members = [
     "core/crates/ime-context",
     "core/crates/ime-core",
+    "core/crates/ime-desktop-engine",
     "core/crates/ime-engine",
     "core/crates/ime-ffi",
     "core/crates/ime-lexicon",
     "core/crates/ime-lua",
     "core/crates/ime-model-api",
     "core/crates/ime-model-ort",
+    "core/crates/ime-p2p-host",
     "core/crates/ime-p2p-quic",
     "core/crates/ime-pinyin",
+    "core/crates/ime-preferences",
+    "core/crates/ime-script-convert",
     "core/crates/ime-types",
+    "core/crates/ime-ui-shared",
     "core/crates/ime-user-data",
+    "platforms/macos/crates/ime-macos-ffi",
     "platforms/windows/crates/ime-host-windows",
     "platforms/windows/crates/ime-preferences-windows",
     "platforms/windows/crates/ime-ipc-protocol",
@@ -43,6 +49,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 base64 = { version = "0.22" }
+ferrous-opencc = { version = "=0.4.0" }
 memmap2 = { version = "=0.9.10" }
 mlua = { version = "0.12.3", default-features = false, features = ["lua54", "vendored", "send"] }
 libloading = { version = "=0.9.0" }

@@ -1,0 +1,245 @@
+import AppKit
+import CnimeMacosFfi
+import MaNongImeShared
+
+private final class NonActivatingStatusPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Floating draggable non-activating status bar capsule controller + speed matrix popover.
+public final class StatusBarPanelController: NSObject {
+    private let panel: NonActivatingStatusPanel
+    private let statusView: StatusBarView
+    private weak var engine: MacImeEngine?
+    private var popover: NSPopover?
+    private var isDragging = false
+
+    public var onToggleField: ((String, Bool, UInt8?) -> Void)?
+    public var onOpenSettings: (() -> Void)?
+
+    public init(engine: MacImeEngine) {
+        self.engine = engine
+        let initialRect = NSRect(x: 0, y: 0, width: 260, height: 34)
+        self.panel = NonActivatingStatusPanel(
+            contentRect: initialRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        self.panel.level = .statusBar
+        self.panel.isFloatingPanel = true
+        self.panel.hidesOnDeactivate = false
+        self.panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        self.panel.isOpaque = false
+        self.panel.backgroundColor = .clear
+        self.panel.hasShadow = true
+
+        self.statusView = StatusBarView(frame: initialRect)
+        self.statusView.autoresizingMask = [.width, .height]
+        self.panel.contentView = self.statusView
+        super.init()
+
+        self.statusView.onAction = { [weak self] action in
+            self?.handleAction(action)
+        }
+        self.statusView.onContextMenu = { [weak self] event in
+            self?.showContextMenu(event: event)
+        }
+        self.statusView.onDragMoved = { [weak self] delta in
+            self?.isDragging = true
+            self?.moveBy(delta: delta)
+        }
+        self.statusView.onDragEnded = { [weak self] in
+            self?.isDragging = false
+            self?.persistCurrentOrigin()
+        }
+    }
+
+    public func refresh(snapshot: MacStatusBarSnapshot, tokens: MacSkinTokens) {
+        statusView.snapshot = snapshot
+        statusView.tokens = tokens
+        if snapshot.speedometer, let eng = engine {
+            let scale = Float(panel.backingScaleFactor > 0 ? panel.backingScaleFactor : 2.0)
+            let frame = eng.renderSpeedPanelRgba(
+                systemDark: tokens.dark,
+                compact: false,
+                scaleFactor: scale
+            )
+            statusView.speedPanelImage = RgbaImageHelper.cgImage(
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.rgba
+            )
+        } else {
+            statusView.speedPanelImage = nil
+        }
+
+        if !snapshot.visible {
+            panel.orderOut(nil)
+            return
+        }
+
+        let size = statusView.preferredSize()
+        let origin = isDragging ? panel.frame.origin : resolvedOrigin(snapshot: snapshot, size: size)
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        panel.invalidateShadow()
+        if !panel.isVisible {
+            panel.orderFrontRegardless()
+        }
+    }
+
+    public func hide() {
+        panel.orderOut(nil)
+    }
+
+    private func handleAction(_ action: StatusBarView.Action) {
+        guard let snap = statusView.snapshot else { return }
+        switch action {
+        case .toggleChinese:
+            onToggleField?("chinese_mode", !snap.chineseMode, nil)
+        case .toggleFullWidth:
+            onToggleField?("full_width", !snap.fullWidth, nil)
+        case .togglePunctuation:
+            onToggleField?("chinese_punctuation", !snap.chinesePunctuation, nil)
+        case .toggleTraditional:
+            onToggleField?("traditional", !snap.traditional, nil)
+        case .showSpeedPopover(let rect):
+            toggleSpeedPopover(anchorRect: rect)
+        case .toggleCollapse:
+            onToggleField?("toolbar_collapsed", !snap.collapsed, nil)
+        case .openMenu:
+            let fakePoint = NSPoint(x: statusView.bounds.maxX - 16, y: statusView.bounds.maxY)
+            let menu = buildContextMenu()
+            menu.popUp(positioning: nil, at: fakePoint, in: statusView)
+        }
+    }
+
+    private func toggleSpeedPopover(anchorRect: NSRect) {
+        if let pop = popover, pop.isShown {
+            pop.performClose(nil)
+            return
+        }
+        guard let eng = engine else { return }
+        let matrix = eng.renderSpeedMatrixRgba(compact: false, scaleFactor: 2.0)
+        let matrixImg = RgbaImageHelper.cgImage(width: matrix.width, height: matrix.height, rgba: matrix.rgba)
+
+        let vc = NSViewController()
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 220, height: 110))
+        let title = NSTextField(labelWithString: "今日打字速度统计")
+        title.font = .boldSystemFont(ofSize: 12)
+        title.frame = NSRect(x: 12, y: 80, width: 196, height: 18)
+        root.addSubview(title)
+
+        let snap = eng.statusBarSnapshot(systemDark: isSystemDarkAppearance())
+        let statsLabel = NSTextField(labelWithString: "当前 \(snap.cpm) 字/分 · 今日 \(snap.todayUnits) 字 (最高 \(snap.todayBestCpm))")
+        statsLabel.font = .systemFont(ofSize: 11)
+        statsLabel.textColor = .secondaryLabelColor
+        statsLabel.frame = NSRect(x: 12, y: 58, width: 196, height: 16)
+        root.addSubview(statsLabel)
+
+        if let cgImg = matrixImg {
+            let imgView = NSImageView(frame: NSRect(x: 12, y: 12, width: 196, height: 38))
+            imgView.image = NSImage(
+                cgImage: cgImg,
+                size: NSSize(width: CGFloat(matrix.width) / 2.0, height: CGFloat(matrix.height) / 2.0)
+            )
+            imgView.imageScaling = .scaleProportionallyUpOrDown
+            root.addSubview(imgView)
+        }
+        vc.view = root
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = vc
+        pop.show(relativeTo: anchorRect, of: statusView, preferredEdge: .minY)
+        popover = pop
+    }
+
+    private func showContextMenu(event: NSEvent) {
+        let menu = buildContextMenu()
+        NSMenu.popUpContextMenu(menu, with: event, for: statusView)
+    }
+
+    private func buildContextMenu() -> NSMenu {
+        let menu = NSMenu()
+        let snap = statusView.snapshot
+
+        let collapseTitle = (snap?.collapsed == true) ? "展开状态栏" : "折叠状态栏"
+        let collapseItem = NSMenuItem(title: collapseTitle, action: #selector(menuToggleCollapse), keyEquivalent: "")
+        collapseItem.target = self
+        menu.addItem(collapseItem)
+
+        let hideItem = NSMenuItem(title: "隐藏悬浮状态栏（可从菜单栏找回）", action: #selector(menuHideToolbar), keyEquivalent: "")
+        hideItem.target = self
+        menu.addItem(hideItem)
+
+        menu.addItem(.separator())
+
+        let skinSub = NSMenu()
+        for skin in SkinMetadata.all {
+            let item = NSMenuItem(title: skin.name, action: #selector(menuSelectSkin(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = Int(skin.id)
+            if snap?.skinId == skin.id {
+                item.state = .on
+            }
+            skinSub.addItem(item)
+        }
+        let skinParent = NSMenuItem(title: "切换皮肤", action: nil, keyEquivalent: "")
+        skinParent.submenu = skinSub
+        menu.addItem(skinParent)
+
+        menu.addItem(.separator())
+        let settingsItem = NSMenuItem(title: "打开设置...", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+        return menu
+    }
+
+    @objc private func menuToggleCollapse() {
+        let current = statusView.snapshot?.collapsed ?? false
+        onToggleField?("toolbar_collapsed", !current, nil)
+    }
+
+    @objc private func menuHideToolbar() {
+        onToggleField?("toolbar_visible", false, nil)
+    }
+
+    @objc private func menuSelectSkin(_ sender: NSMenuItem) {
+        onToggleField?("skin", true, UInt8(sender.tag))
+    }
+
+    @objc private func menuOpenSettings() {
+        onOpenSettings?()
+    }
+
+    private func moveBy(delta: NSPoint) {
+        var origin = NSPoint(x: panel.frame.origin.x + delta.x, y: panel.frame.origin.y + delta.y)
+        origin = clampOrigin(origin, size: panel.frame.size)
+        panel.setFrameOrigin(origin)
+    }
+
+    private func persistCurrentOrigin() {
+        guard statusView.snapshot?.rememberPosition == true else { return }
+        let o = panel.frame.origin
+        try? engine?.saveToolbarPosition(x: Int32(round(o.x)), y: Int32(round(o.y)))
+    }
+
+    private func resolvedOrigin(snapshot: MacStatusBarSnapshot, size: NSSize) -> NSPoint {
+        if snapshot.rememberPosition && snapshot.hasSavedPosition {
+            return clampOrigin(NSPoint(x: CGFloat(snapshot.positionX), y: CGFloat(snapshot.positionY)), size: size)
+        }
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        return NSPoint(x: visible.maxX - size.width - 28, y: visible.minY + 42)
+    }
+
+    private func clampOrigin(_ pt: NSPoint, size: NSSize) -> NSPoint {
+        let center = NSPoint(x: pt.x + size.width / 2, y: pt.y + size.height / 2)
+        let screen = NSScreen.screens.first(where: { NSPointInRect(center, $0.frame) }) ?? NSScreen.main ?? NSScreen.screens.first
+        guard let vis = screen?.visibleFrame else { return pt }
+        let x = min(max(pt.x, vis.minX + 4), max(vis.minX + 4, vis.maxX - size.width - 4))
+        let y = min(max(pt.y, vis.minY + 4), max(vis.minY + 4, vis.maxY - size.height - 4))
+        return NSPoint(x: round(x), y: round(y))
+    }
+}

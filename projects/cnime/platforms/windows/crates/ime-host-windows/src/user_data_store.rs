@@ -327,6 +327,105 @@ impl UserDataStore {
     }
 }
 
+impl ime_desktop_engine::UserDataBackend for UserDataStore {
+    fn data(&self) -> &UserData {
+        Self::data(self)
+    }
+
+    fn has_unwritten_learning(&self) -> bool {
+        Self::has_unwritten_learning(self)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Self::flush(self)
+    }
+
+    fn clear_learned(&mut self) -> io::Result<()> {
+        Self::clear_learned(self)
+    }
+
+    fn restore_learning_from(&mut self, checkpoint: &UserData) -> io::Result<()> {
+        Self::restore_learning_from(self, checkpoint)
+    }
+
+    fn set_node_id(&mut self, node_id: [u8; 8]) {
+        Self::set_node_id(self, node_id)
+    }
+
+    fn record_next_word_pair(
+        &mut self,
+        prev_word: &str,
+        next_word: &str,
+        time_bucket: u32,
+    ) -> LearningOutcome {
+        Self::record_next_word_pair(self, prev_word, next_word, time_bucket)
+    }
+
+    fn sync_crdt_chunks(
+        &mut self,
+        incoming_chunks: &[Vec<u8>],
+        since_bucket: u32,
+    ) -> io::Result<(bool, Vec<Vec<u8>>)> {
+        Self::sync_crdt_chunks(self, incoming_chunks, since_bucket)
+    }
+
+    fn set_learning_enabled(&mut self, enabled: bool) -> io::Result<()> {
+        Self::set_learning_enabled(self, enabled)
+    }
+
+    fn record_candidate_selection_with_context(
+        &mut self,
+        stable_id: u64,
+        time_bucket: u32,
+        context: &str,
+        semantic_tokens: &[String],
+        raw_pinyin: &str,
+        selected_text: &str,
+        selected_pinyin: &str,
+        selected_is_composed_path: bool,
+        rejected_top_text: Option<&str>,
+    ) -> io::Result<LearningOutcome> {
+        Self::record_candidate_selection_with_context(
+            self,
+            stable_id,
+            time_bucket,
+            context,
+            semantic_tokens,
+            raw_pinyin,
+            selected_text,
+            selected_pinyin,
+            selected_is_composed_path,
+            rejected_top_text,
+        )
+    }
+
+    fn record_candidate_selection(
+        &mut self,
+        stable_id: u64,
+        time_bucket: u32,
+    ) -> io::Result<LearningOutcome> {
+        Self::record_candidate_selection(self, stable_id, time_bucket)
+    }
+
+    fn record_composed_term(
+        &mut self,
+        time_bucket: u32,
+        text: &str,
+        pinyin: &str,
+    ) -> io::Result<LearningOutcome> {
+        Self::record_composed_term(self, time_bucket, text, pinyin)
+    }
+
+    fn record_candidate_choice(
+        &mut self,
+        stable_id: u64,
+        with_context: bool,
+        time_bucket: u32,
+    ) -> io::Result<LearningOutcome> {
+        Self::record_candidate_choice(self, stable_id, with_context, time_bucket)
+    }
+}
+
 impl Drop for UserDataStore {
     fn drop(&mut self) {
         if let Err(error) = self.flush() {

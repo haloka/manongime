@@ -6,5 +6,4 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-serde.workspace = true
-serde_json.workspace = true
+ime-preferences = { path = "../../../../core/crates/ime-preferences" }

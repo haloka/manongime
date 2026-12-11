@@ -1,5 +1,11 @@
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(test)]
+use std::time::Duration;
 
+#[allow(unused_imports)]
+pub(crate) use ime_desktop_engine::shift_tap::{
+    HeldKeys, SHIFT_TAP_MAX_HOLD, ShiftRelease, ShiftStroke,
+};
 use ime_types::{Key, KeyEvent, KeyIdentity, Modifiers};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -10,34 +16,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
 };
 
-/// The longest Shift may be held and still count as a tap that switches the mode (docs/157).
-/// Rime allows 500 ms (librime `ascii_composer`), fcitx5 250 ms by default; 300 ms was chosen
-/// (2026-11-25): a quick Shift+click or Shift+scroll switching the mode by mistake costs more than
-/// a slow tap that has to be repeated. Longer is Shift held for something else: running in a
-/// game, Shift+click, Shift+drag. How long lone presses really last goes to the log
-/// (`ShiftTapTally`), so the limit can be checked against use.
-pub(crate) const SHIFT_TAP_MAX_HOLD: Duration = Duration::from_millis(300);
-
-/// What else is held at the moment Shift goes down or comes up.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct HeldKeys {
-    /// Some key other than Shift and the mouse buttons.
-    pub(crate) other_key: bool,
-    pub(crate) mouse_button: bool,
+pub(crate) trait WinHeldKeysExt {
+    fn now() -> HeldKeys;
+    fn from_state(state: &[u8; 256]) -> HeldKeys;
 }
 
-impl HeldKeys {
-    /// The thread's key state, as of the key message being handled.
-    pub(crate) fn now() -> Self {
+impl WinHeldKeysExt for HeldKeys {
+    fn now() -> HeldKeys {
         let mut state = [0_u8; 256];
         // SAFETY: the buffer is the 256 bytes the function writes.
         if unsafe { GetKeyboardState(&mut state) }.is_err() {
-            return Self::default();
+            return HeldKeys::default();
         }
         Self::from_state(&state)
     }
 
-    fn from_state(state: &[u8; 256]) -> Self {
+    fn from_state(state: &[u8; 256]) -> HeldKeys {
         let down = |virtual_key: usize| state[virtual_key] & 0x80 != 0;
         let mouse_buttons = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2];
         let mouse_button = mouse_buttons
@@ -50,165 +44,33 @@ impl HeldKeys {
                 && code != VK_PROCESSKEY.0
                 && code != VK_PACKET.0
         });
-        Self {
+        HeldKeys {
             other_key,
             mouse_button,
         }
     }
 }
 
-/// One Shift key message, as the tap tracker reads it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct ShiftStroke {
-    /// A held key repeating (bit 30 of the message's lParam): still the same press.
-    pub(crate) repeat: bool,
-    /// The scan code (bits 16 to 23): 0x2A for the left Shift, 0x36 for the right one, which a
-    /// text service otherwise sees alike as VK_SHIFT. 0 when the host gave none.
-    pub(crate) scan: u16,
-    /// When this IME saw the message. The message's own time stamp is not used: what
-    /// `GetMessageTime` holds during a TSF key callback differs between hosts.
-    pub(crate) at: Instant,
-    pub(crate) held: HeldKeys,
+pub(crate) trait WinShiftStrokeExt {
+    fn read(lparam: LPARAM) -> ShiftStroke;
 }
 
-impl ShiftStroke {
-    pub(crate) fn read(lparam: LPARAM) -> Self {
-        Self {
+impl WinShiftStrokeExt for ShiftStroke {
+    fn read(lparam: LPARAM) -> ShiftStroke {
+        ShiftStroke {
             repeat: (lparam.0 >> 30) & 1 == 1,
             scan: ((lparam.0 >> 16) & 0xff) as u16,
             at: Instant::now(),
             held: HeldKeys::now(),
         }
     }
-
-    /// Whether this message comes from the other Shift key than `scan`. Without scan codes the
-    /// two cannot be told apart.
-    fn is_other_shift_than(self, scan: u16) -> bool {
-        self.scan != 0 && scan != 0 && self.scan != scan
-    }
 }
 
-/// How a Shift release ended the press watched for a tap (docs/157).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ShiftRelease {
-    /// No press was watched: Shift switching is off, the press was already a combination when
-    /// it began, or this is the other Shift key coming up while the watched one is still down.
-    Unwatched,
-    /// A tap: the mode switches.
-    Tap(Duration),
-    /// Held longer than `SHIFT_TAP_MAX_HOLD`.
-    TooLong(Duration),
-    /// Another key, a mouse button or a click in the text came with it.
-    Combined,
-}
-
-impl ShiftRelease {
-    pub(crate) fn switches(self) -> bool {
-        matches!(self, Self::Tap(_))
-    }
-}
-
-/// The upper bounds of the bands the tally counts lone presses in, in milliseconds.
-const SHIFT_TALLY_BANDS_MS: [u64; 7] = [100, 200, 300, 400, 500, 750, 1_000];
-/// The tally goes to the log once per this many watched presses, and when the IME is switched
-/// off.
-const SHIFT_TALLY_EVERY: u32 = 100;
-
-/// How the watched Shift presses ended, counted for the log (docs/157): counts only, never what
-/// was typed, so that `SHIFT_TAP_MAX_HOLD` can be checked against real use.
+/// Win32 virtual-key wrapper around the shared `ime_desktop_engine::shift_tap::ShiftTapTracker`.
 #[derive(Debug, Default)]
-pub(crate) struct ShiftTapTally {
-    /// Taps and too-long holds by how long Shift was down, in `SHIFT_TALLY_BANDS_MS` bands; the
-    /// last band is everything longer.
-    held: [u32; SHIFT_TALLY_BANDS_MS.len() + 1],
-    taps: u32,
-    too_long: u32,
-    combined: u32,
-    /// How many presses had ended when the tally was last written.
-    written_at: u32,
-}
-
-impl ShiftTapTally {
-    fn record(&mut self, release: ShiftRelease) {
-        let held = match release {
-            ShiftRelease::Unwatched => return,
-            ShiftRelease::Combined => {
-                self.combined = self.combined.saturating_add(1);
-                return;
-            }
-            ShiftRelease::Tap(held) => {
-                self.taps = self.taps.saturating_add(1);
-                held
-            }
-            ShiftRelease::TooLong(held) => {
-                self.too_long = self.too_long.saturating_add(1);
-                held
-            }
-        };
-        let millis = u64::try_from(held.as_millis()).unwrap_or(u64::MAX);
-        let band = SHIFT_TALLY_BANDS_MS
-            .iter()
-            .take_while(|bound| millis >= **bound)
-            .count();
-        self.held[band] = self.held[band].saturating_add(1);
-    }
-
-    fn ended(&self) -> u32 {
-        self.taps
-            .saturating_add(self.too_long)
-            .saturating_add(self.combined)
-    }
-
-    /// The log line, if any press ended since the last one; `due_only` waits for a full batch.
-    fn take_line(&mut self, due_only: bool) -> Option<String> {
-        let ended = self.ended();
-        let unwritten = ended.saturating_sub(self.written_at);
-        if unwritten == 0 || (due_only && unwritten < SHIFT_TALLY_EVERY) {
-            return None;
-        }
-        self.written_at = ended;
-        let mut line = format!(
-            "max_hold_ms={} taps={} too_long={} combined={}",
-            SHIFT_TAP_MAX_HOLD.as_millis(),
-            self.taps,
-            self.too_long,
-            self.combined
-        );
-        for (band, count) in self.held.iter().enumerate() {
-            let name = SHIFT_TALLY_BANDS_MS.get(band).map_or_else(
-                || format!("ge{}", SHIFT_TALLY_BANDS_MS[SHIFT_TALLY_BANDS_MS.len() - 1]),
-                |bound| format!("lt{bound}"),
-            );
-            line.push_str(&format!(" held_{name}={count}"));
-        }
-        Some(line)
-    }
-}
-
-/// The press being watched.
-#[derive(Clone, Copy, Debug)]
-struct WatchedPress {
-    at: Instant,
-    scan: u16,
-}
-
-/// Tells a Shift tapped on its own, which switches between Chinese and English, from Shift held
-/// for anything else (docs/157). The release is decided once, when a host first reports it, and
-/// the press is over then: a host that reports it again, or delivers it after asking about it,
-/// cannot switch twice.
-#[derive(Debug, Default)]
-pub(crate) struct ShiftTapTracker {
-    /// None while no press is watched.
-    pressed: Option<WatchedPress>,
-    /// Something happened during the press that makes it a combination.
-    used_with_other_key: bool,
-    /// This IME edited the document during the press, so a selection change then may be its own.
-    edited_during_press: bool,
-    tally: ShiftTapTally,
-}
+pub(crate) struct ShiftTapTracker(ime_desktop_engine::shift_tap::ShiftTapTracker);
 
 impl ShiftTapTracker {
-    /// Every key-down. `stroke` is read only for a Shift key.
     pub(crate) fn observe_key_down(
         &mut self,
         virtual_key: u16,
@@ -216,104 +78,34 @@ impl ShiftTapTracker {
         enabled: bool,
         stroke: impl FnOnce() -> ShiftStroke,
     ) {
-        if !is_shift_key(virtual_key) {
-            if self.pressed.is_some() {
-                self.used_with_other_key = true;
-            }
-            return;
-        }
-        let stroke = stroke();
-        if let Some(pressed) = self.pressed
-            && stroke.is_other_shift_than(pressed.scan)
-        {
-            // Both Shift keys down together.
-            self.used_with_other_key = true;
-            return;
-        }
-        if stroke.repeat {
-            // A held Shift repeats every 30 ms or so; the press began at the first message. A
-            // press whose beginning was never seen is not watched either.
-            return;
-        }
-        if enabled
-            && !modifiers.has_system_modifier()
-            && !stroke.held.other_key
-            && !stroke.held.mouse_button
-        {
-            self.pressed = Some(WatchedPress {
-                at: stroke.at,
-                scan: stroke.scan,
-            });
-            self.used_with_other_key = false;
-            self.edited_during_press = false;
-        } else {
-            // Shift added to a key already held (W, then Shift) or to a mouse drag.
-            self.cancel();
-        }
+        self.0
+            .observe_key_down(is_shift_key(virtual_key), modifiers, enabled, stroke);
     }
 
-    /// The selection moved under a mouse button: a Shift+click in the document.
     pub(crate) fn selection_changed(&mut self) {
-        if self.pressed.is_some() && !self.edited_during_press {
-            self.used_with_other_key = true;
-        }
+        self.0.selection_changed();
     }
 
-    /// This IME is editing the document.
     pub(crate) fn editing(&mut self) {
-        if self.pressed.is_some() {
-            self.edited_during_press = true;
-        }
+        self.0.editing();
     }
 
-    /// A Shift release, the first time a host reports it: whether it switches the mode, and if
-    /// not, why. The press is over either way, so reporting the same release again switches
-    /// nothing.
     pub(crate) fn complete_key_up(
         &mut self,
         virtual_key: u16,
         enabled: bool,
         release: impl FnOnce() -> ShiftStroke,
     ) -> ShiftRelease {
-        if !is_shift_key(virtual_key) {
-            return ShiftRelease::Unwatched;
-        }
-        let Some(pressed) = self.pressed else {
-            return ShiftRelease::Unwatched;
-        };
-        if !enabled {
-            self.cancel();
-            return ShiftRelease::Unwatched;
-        }
-        let release = release();
-        if release.is_other_shift_than(pressed.scan) {
-            // The other Shift came up; the watched one is still down, and no longer alone.
-            self.used_with_other_key = true;
-            return ShiftRelease::Unwatched;
-        }
-        let held = release.at.saturating_duration_since(pressed.at);
-        let ended =
-            if self.used_with_other_key || release.held.other_key || release.held.mouse_button {
-                ShiftRelease::Combined
-            } else if held <= SHIFT_TAP_MAX_HOLD {
-                ShiftRelease::Tap(held)
-            } else {
-                ShiftRelease::TooLong(held)
-            };
-        self.cancel();
-        self.tally.record(ended);
-        ended
+        self.0
+            .complete_key_up(is_shift_key(virtual_key), enabled, release)
     }
 
-    /// The tally's log line (docs/157); `due_only` waits for a full batch.
     pub(crate) fn take_tally_line(&mut self, due_only: bool) -> Option<String> {
-        self.tally.take_line(due_only)
+        self.0.take_tally_line(due_only)
     }
 
     pub(crate) fn cancel(&mut self) {
-        self.pressed = None;
-        self.used_with_other_key = false;
-        self.edited_during_press = false;
+        self.0.cancel();
     }
 }
 

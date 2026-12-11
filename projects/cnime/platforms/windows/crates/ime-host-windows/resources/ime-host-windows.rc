@@ -5,3 +5,5 @@
 IDI_PRODUCT ICON "..\\ime-tip-windows\\resources\\icons\\app.ico"
 IDI_MODE_CHINESE ICON "..\\ime-tip-windows\\resources\\icons\\mode-chinese.ico"
 IDI_MODE_DIRECT ICON "..\\ime-tip-windows\\resources\\icons\\mode-direct.ico"
+
+1 24 "per-monitor-v2.manifest"

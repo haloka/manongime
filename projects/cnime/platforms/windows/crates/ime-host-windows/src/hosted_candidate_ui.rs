@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -23,9 +23,9 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateRoundRectRgn, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS, EndPaint,
-    EnumDisplaySettingsW, GetMonitorInfoW, HDC, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
-    PAINTSTRUCT, SetWindowRgn,
+    EnumDisplaySettingsW, GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromRect,
+    MonitorFromWindow, PAINTSTRUCT, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -34,7 +34,7 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
-    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
+    AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
@@ -1094,6 +1094,7 @@ struct WindowState {
     pressed: Option<PressedCandidate>,
     host_location_pending: Arc<AtomicBool>,
     host_refresh_rate_hz: u32,
+    active_dpi: u32,
 }
 
 impl WindowState {
@@ -1168,6 +1169,7 @@ struct HostedCandidateWindow {
     anchor_rect: Option<RECT>,
     anchor_root: Option<HWND>,
     anchor_root_rect: Option<RECT>,
+    anchor_root_dpi: Option<u32>,
     shown: bool,
     positioned: bool,
     placed_above: bool,
@@ -1202,6 +1204,7 @@ impl HostedCandidateWindow {
             pressed: None,
             host_location_pending: Arc::new(AtomicBool::new(false)),
             host_refresh_rate_hz: DEFAULT_REFRESH_RATE_HZ,
+            active_dpi: 96,
         }));
         let state_ptr = (&raw const *state).cast::<c_void>();
         let ex_style: WINDOW_EX_STYLE = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
@@ -1230,6 +1233,7 @@ impl HostedCandidateWindow {
             anchor_rect: None,
             anchor_root: None,
             anchor_root_rect: None,
+            anchor_root_dpi: None,
             shown: false,
             positioned: false,
             placed_above: false,
@@ -1314,6 +1318,9 @@ impl HostedCandidateWindow {
             None
         };
         self.anchor_rect = Some(anchor);
+        self.anchor_root_dpi = Some(crate::dpi_util::monitor_dpi(unsafe {
+            MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST)
+        }));
         self.track_host_window(host_window);
         self.position(anchor);
     }
@@ -1328,6 +1335,11 @@ impl HostedCandidateWindow {
         });
         self.anchor_root = root;
         self.anchor_root_rect = root.and_then(window_rect);
+        if let Some(root) = root {
+            self.anchor_root_dpi = Some(crate::dpi_util::monitor_dpi(unsafe {
+                MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST)
+            }));
+        }
         if self
             .host_location_hook
             .as_ref()
@@ -1362,52 +1374,31 @@ impl HostedCandidateWindow {
         let Some(now_root) = window_rect(root) else {
             return;
         };
-        let dx = now_root.left.saturating_sub(base_root.left);
-        let dy = now_root.top.saturating_sub(base_root.top);
-        let shifted = RECT {
-            left: base_anchor.left.saturating_add(dx),
-            top: base_anchor.top.saturating_add(dy),
-            right: base_anchor.right.saturating_add(dx),
-            bottom: base_anchor.bottom.saturating_add(dy),
-        };
+        let base_dpi = self
+            .anchor_root_dpi
+            .unwrap_or_else(|| crate::dpi_util::monitor_dpi(unsafe {
+                MonitorFromRect(&base_anchor, MONITOR_DEFAULTTONEAREST)
+            }));
+        let now_dpi = crate::dpi_util::monitor_dpi(unsafe {
+            MonitorFromWindow(root, MONITOR_DEFAULTTONEAREST)
+        });
+        let shifted = scale_host_drag_anchor(base_anchor, base_root, base_dpi, now_root, now_dpi);
         self.position(shifted);
     }
 
-    fn dpi_for_target_monitor(
-        &mut self,
-        target: windows::Win32::Graphics::Gdi::HMONITOR,
-        anchor: RECT,
-        work: RECT,
-    ) -> Option<u32> {
+    fn dpi_for_target_monitor(&mut self, target: HMONITOR) -> u32 {
         let current = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) };
         if current != target {
             self.placed_above = false;
-            self.hide_only_window();
-            let max_x = work.right.saturating_sub(1).max(work.left);
-            let max_y = work.bottom.saturating_sub(1).max(work.top);
-            let probe_x = anchor.left.clamp(work.left, max_x);
-            let probe_y = anchor.bottom.clamp(work.top, max_y);
-            if unsafe {
-                SetWindowPos(
-                    self.hwnd,
-                    None,
-                    probe_x,
-                    probe_y,
-                    1,
-                    1,
-                    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
-                )
-            }
-            .is_err()
-            {
-                return None;
-            }
         }
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
-        (dpi != 0).then_some(dpi)
+        crate::dpi_util::monitor_dpi(target)
     }
 
     fn position(&mut self, anchor: RECT) {
+        self.position_with_dpi(anchor, None);
+    }
+
+    fn position_with_dpi(&mut self, anchor: RECT, forced_dpi: Option<u32>) {
         if anchor.left == anchor.right && anchor.top == anchor.bottom {
             self.hide();
             return;
@@ -1432,9 +1423,15 @@ impl HostedCandidateWindow {
             hook.set_refresh_rate(refresh_rate_hz);
         }
         let work = info.monitorInfo.rcWork;
-        let Some(dpi) = self.dpi_for_target_monitor(monitor, anchor, work) else {
-            self.hide();
-            return;
+        let dpi = forced_dpi.unwrap_or_else(|| self.dpi_for_target_monitor(monitor));
+        let dpi_changed = {
+            let mut state = self.state.borrow_mut();
+            let changed = state.active_dpi != dpi;
+            state.active_dpi = dpi;
+            if changed {
+                state.fonts = None;
+            }
+            changed
         };
         let max_client_width = (work.right - work.left - scale_metric(8, dpi)).max(1);
         let (
@@ -1559,6 +1556,7 @@ impl HostedCandidateWindow {
             && unsafe { GetWindowRect(self.hwnd, &mut current_rect) }.is_ok()
             && current_rect == rect;
         if !geometry_unchanged {
+            let _guard = PositionReentrancyGuard::enter();
             if unsafe {
                 SetWindowPos(
                     self.hwnd,
@@ -1586,7 +1584,25 @@ impl HostedCandidateWindow {
                 return;
             }
         }
+        if dpi_changed || !geometry_unchanged {
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
         self.show_at_current_position();
+    }
+
+    fn on_external_dpi_changed(&mut self, new_dpi: u32, lparam: LPARAM) {
+        {
+            let mut state = self.state.borrow_mut();
+            state.active_dpi = new_dpi;
+            state.fonts = None;
+        }
+        if self.anchor_root.is_some() && self.anchor_root_rect.is_some() {
+            self.reposition_from_host_drag();
+        } else if let Some(anchor) = self.anchor_rect {
+            self.position_with_dpi(anchor, Some(new_dpi));
+        } else {
+            apply_dpi_suggested_rect(self.hwnd, lparam);
+        }
     }
 
     fn show_at_current_position(&mut self) {
@@ -1645,6 +1661,7 @@ impl HostedCandidateWindow {
         self.anchor_rect = None;
         self.anchor_root = None;
         self.anchor_root_rect = None;
+        self.anchor_root_dpi = None;
         self.host_location_hook = None;
         if self.watch_timer_armed {
             let _ = unsafe { KillTimer(Some(self.hwnd), FOREGROUND_WATCH_TIMER_ID) };
@@ -1841,6 +1858,61 @@ fn apply_window_shape(
 
 thread_local! {
     static ACTIVE_UI_WINDOW: RefCell<*mut HostedCandidateWindow> = const { RefCell::new(std::ptr::null_mut()) };
+    static IN_CANDIDATE_POSITION: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PositionReentrancyGuard {
+    previous: bool,
+}
+impl PositionReentrancyGuard {
+    fn enter() -> Self {
+        let previous = IN_CANDIDATE_POSITION.with(|flag| flag.replace(true));
+        Self { previous }
+    }
+}
+impl Drop for PositionReentrancyGuard {
+    fn drop(&mut self) {
+        IN_CANDIDATE_POSITION.with(|flag| flag.set(self.previous));
+    }
+}
+
+fn scale_host_drag_anchor(
+    base_anchor: RECT,
+    base_root: RECT,
+    base_dpi: u32,
+    now_root: RECT,
+    now_dpi: u32,
+) -> RECT {
+    let base_dpi = base_dpi.max(1);
+    let now_dpi = now_dpi.max(1);
+    let scale_rel = |rel: i32| -> i32 {
+        if now_dpi == base_dpi {
+            rel
+        } else {
+            let num = i64::from(rel) * i64::from(now_dpi);
+            let half = i64::from(base_dpi / 2);
+            let scaled = if num >= 0 {
+                (num + half) / i64::from(base_dpi)
+            } else {
+                (num - half) / i64::from(base_dpi)
+            };
+            i32::try_from(scaled).unwrap_or(rel)
+        }
+    };
+    RECT {
+        left: now_root
+            .left
+            .saturating_add(scale_rel(base_anchor.left.saturating_sub(base_root.left))),
+        top: now_root
+            .top
+            .saturating_add(scale_rel(base_anchor.top.saturating_sub(base_root.top))),
+        right: now_root
+            .left
+            .saturating_add(scale_rel(base_anchor.right.saturating_sub(base_root.left))),
+        bottom: now_root
+            .top
+            .saturating_add(scale_rel(base_anchor.bottom.saturating_sub(base_root.top))),
+    }
 }
 struct WindowPtrReset;
 impl WindowPtrReset {
@@ -1905,7 +1977,10 @@ unsafe extern "system" fn candidate_wnd_proc(
             return LRESULT(0);
         }
         if message == WM_DPICHANGED {
-            apply_dpi_suggested_rect(hwnd, lparam);
+            if !IN_CANDIDATE_POSITION.with(Cell::get) {
+                let new_dpi = crate::dpi_util::wparam_dpi(wparam, hwnd);
+                with_active_window(|win| win.on_external_dpi_changed(new_dpi, lparam));
+            }
             return LRESULT(0);
         }
         if message == WM_HOSTED_CANDIDATE_SYNC {
@@ -1985,7 +2060,11 @@ fn mouse_down(hwnd: HWND, lparam: LPARAM) {
     let (x, y) = mouse_point(lparam);
     let action = unsafe {
         let mut state = (&*state_ptr).borrow_mut();
-        let dpi = GetDpiForWindow(hwnd);
+        let dpi = if state.active_dpi >= 96 {
+            state.active_dpi
+        } else {
+            crate::dpi_util::window_dpi(hwnd)
+        };
         let hit = state.candidate_at_point(x, y, dpi, client);
         let Some((row_idx, candidate_id)) = hit else {
             return;
@@ -2033,7 +2112,11 @@ fn mouse_up(hwnd: HWND, lparam: LPARAM) {
     let (x, y) = mouse_point(lparam);
     let action = unsafe {
         let mut state = (&*state_ptr).borrow_mut();
-        let dpi = GetDpiForWindow(hwnd);
+        let dpi = if state.active_dpi >= 96 {
+            state.active_dpi
+        } else {
+            crate::dpi_util::window_dpi(hwnd)
+        };
         let hit = state.candidate_at_point(x, y, dpi, client);
         let pressed = state.pressed.take();
         pressed.and_then(|pressed| {
@@ -2196,12 +2279,17 @@ fn paint_window(hwnd: HWND) {
     let Some(client) = client_rect(hwnd) else {
         return;
     };
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(1);
+    let fallback_dpi = crate::dpi_util::window_dpi(hwnd);
     let state_ptr = window_state_ptr(hwnd);
     let prepared = if state_ptr.is_null() {
         None
     } else {
         unsafe { (&*state_ptr).try_borrow_mut().ok() }.and_then(|mut state| {
+            let dpi = if state.active_dpi >= 96 {
+                state.active_dpi
+            } else {
+                fallback_dpi
+            };
             let fonts = match state.fonts.as_ref() {
                 Some(fonts) if fonts.matches(&state.skin, dpi) => Rc::clone(fonts),
                 _ => {
@@ -2211,6 +2299,7 @@ fn paint_window(hwnd: HWND) {
                 }
             };
             Some((
+                dpi,
                 state.rows.clone(),
                 state.highlight_selection.then_some(state.selected_row),
                 state.preedit.clone(),
@@ -2226,6 +2315,7 @@ fn paint_window(hwnd: HWND) {
     };
     match prepared {
         Some((
+            dpi,
             rows,
             selected_row,
             preedit,
@@ -2374,5 +2464,37 @@ mod tests {
         };
         assert!(session_matches_foreground(200, 0, 999, &uwp_frame_fg));
         assert!(!session_matches_foreground(300, 0, 999, &uwp_frame_fg));
+    }
+
+    #[test]
+    fn host_drag_anchor_scales_relative_offset_across_mixed_dpi_monitors() {
+        let base_root = RECT {
+            left: 100,
+            top: 100,
+            right: 1700,
+            bottom: 1100,
+        };
+        let base_anchor = RECT {
+            left: 500,
+            top: 400,
+            right: 504,
+            bottom: 440,
+        };
+        let now_root = RECT {
+            left: 2560,
+            top: 0,
+            right: 3360,
+            bottom: 500,
+        };
+        let scaled = scale_host_drag_anchor(base_anchor, base_root, 192, now_root, 96);
+        assert_eq!(
+            scaled,
+            RECT {
+                left: 2760,
+                top: 150,
+                right: 2762,
+                bottom: 170,
+            }
+        );
     }
 }

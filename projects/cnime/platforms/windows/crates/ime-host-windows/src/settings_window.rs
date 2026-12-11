@@ -466,6 +466,7 @@ struct Model {
     labels: Vec<LabelSpec>,
     font: HFONT,
     font_dpi: u32,
+    pending_dpi: Option<u32>,
     layout_revision: u64,
     brush: Rc<FieldBrush>,
     list_brush: Rc<FieldBrush>,
@@ -541,14 +542,15 @@ fn sidebar_scroll_y(scroll_y: i32, visible_height: i32) -> i32 {
 fn active_screen_preset(app: &ime_preferences_windows::Appearance) -> Option<u16> {
     match (
         app.ui_scale,
+        app.high_dpi_ui_scale,
         app.header_height,
         app.preedit_size,
         app.candidate_size,
         app.row_height,
     ) {
-        (85, 30, 14, 14, 28) => Some(23),
-        (100, 48, 20, 18, 38) => Some(24),
-        (110, 52, 22, 20, 44) => Some(25),
+        (90, 0, 38, 18, 16, 32) => Some(23),
+        (100, 0, 48, 20, 18, 38) => Some(24),
+        (100, 125, 48, 20, 18, 38) => Some(25),
         _ => None,
     }
 }
@@ -810,7 +812,7 @@ impl Model {
             .filter(|panel| panel.style == SPEED_STYLE_CUSTOM)
             .count() as i32;
         match self.page {
-            1 => 658 + 44 * custom,
+            1 => 696 + 44 * custom,
             _ => 640,
         }
     }
@@ -835,7 +837,10 @@ impl Model {
         self.next_surface = ControlSurface::Card;
         let mut client = RECT::default();
         let _ = unsafe { GetClientRect(self.hwnd, &raw mut client) };
-        self.dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+        self.dpi = self
+            .pending_dpi
+            .take()
+            .unwrap_or_else(|| crate::dpi_util::window_dpi(self.hwnd));
         for _ in 0..3 {
             let _ = unsafe { GetClientRect(self.hwnd, &raw mut client) };
             self.visible_width = client.right * 96 / self.dpi as i32;
@@ -1090,54 +1095,88 @@ impl Model {
                 };
                 self.card(rect(left, 76, right_edge, 198), 10, CardTone::PreviewStage(stage_dark));
 
-                self.card(rect(left, 208, right_edge, 304), 10, CardTone::Surface);
+                self.card(rect(left, 208, right_edge, 342), 10, CardTone::Surface);
                 self.inline_choice(
                     "候选排列",
                     "preferences.appearance.orientation",
                     left + 18,
-                    220,
-                    70,
-                    118,
+                    218,
+                    78,
+                    124,
                     Self::choices(&[("竖排", 0), ("横排", 1)]),
                 );
                 self.inline_choice(
                     "整体缩放",
                     "preferences.appearance.ui_scale",
                     left + 18,
-                    260,
-                    70,
-                    118,
+                    256,
+                    78,
+                    124,
                     Self::choices(&[
                         ("75%", 75),
-                        ("85% (13寸推荐)", 85),
+                        ("85%", 85),
                         ("90%", 90),
                         ("100% (标准)", 100),
-                        ("110% (24寸推荐)", 110),
+                        ("110%", 110),
                         ("125%", 125),
                         ("140%", 140),
+                        ("150%", 150),
+                        ("175%", 175),
+                        ("200%", 200),
                     ]),
                 );
-                let preset_x = left + 236;
+                self.inline_choice(
+                    "高分屏缩放",
+                    "preferences.appearance.high_dpi_ui_scale",
+                    left + 18,
+                    294,
+                    78,
+                    124,
+                    Self::choices(&[
+                        ("跟随整体", 0),
+                        ("100%", 100),
+                        ("110%", 110),
+                        ("115%", 115),
+                        ("125% (推荐)", 125),
+                        ("140%", 140),
+                        ("150%", 150),
+                        ("175%", 175),
+                        ("200%", 200),
+                    ]),
+                );
+                let preset_x = left + 244;
                 let preset_w = (right_edge - 18 - preset_x - 16) / 3;
-                self.label("屏幕尺寸预设（高亮当前生效项）", rect(preset_x, 222, right_edge - 18, 246), 13, true);
-                self.action("13寸紧凑 85%", preset_x, 256, preset_w, 34, 23);
-                self.action("标准桌面 100%", preset_x + preset_w + 8, 256, preset_w, 34, 24);
+                self.label(
+                    "场景与双屏预设（高亮当前生效项）",
+                    rect(preset_x, 220, right_edge - 18, 242),
+                    13,
+                    true,
+                );
+                self.action("紧凑 90%", preset_x, 250, preset_w, 34, 23);
+                self.action("标准 100%", preset_x + preset_w + 8, 250, preset_w, 34, 24);
                 self.action(
-                    "24寸舒展 110%",
+                    "双屏高分 125%",
                     preset_x + (preset_w + 8) * 2,
-                    256,
+                    250,
                     right_edge - 18 - (preset_x + (preset_w + 8) * 2),
                     34,
                     25,
                 );
+                self.label_toned(
+                    "高分屏缩放对系统 ≥150% 屏幕单独生效，外接 1080p 屏自动保持整体缩放",
+                    rect(preset_x, 294, right_edge - 18, 324),
+                    12,
+                    false,
+                    LabelTone::Secondary,
+                );
 
-                self.card(rect(left, 314, right_edge, 410), 10, CardTone::Surface);
-                self.label("皮肤与明暗主题", rect(left + 18, 326, right_edge - 210, 350), 14, true);
+                self.card(rect(left, 352, right_edge, 448), 10, CardTone::Surface);
+                self.label("皮肤与明暗主题", rect(left + 18, 364, right_edge - 210, 388), 14, true);
                 self.inline_choice(
                     "明暗主题",
                     "preferences.appearance.theme",
                     right_edge - 210,
-                    322,
+                    360,
                     64,
                     128,
                     Self::choices(&[("跟随系统", 0), ("浅色", 1), ("深色", 2)]),
@@ -1148,7 +1187,7 @@ impl Model {
                     let sx = left + 18 + i32::from(skin_id) * (skin_w + skin_gap);
                     self.button(
                         SKIN_NAMES.get(usize::from(skin_id)).copied().unwrap_or("奶油宇宙"),
-                        rect(sx, 360, sx + skin_w, 400),
+                        rect(sx, 398, sx + skin_w, 438),
                         BindingKind::Skin(skin_id),
                     );
                 }
@@ -1159,10 +1198,10 @@ impl Model {
                     .filter(|p| p.style == SPEED_STYLE_CUSTOM)
                     .count() as i32;
                 let font_choices = crate::system_fonts::installed_chinese_font_choices(&app_cfg.font);
-                let card3_bottom = 640 + 44 * custom_count;
-                self.card(rect(left, 420, right_edge, card3_bottom), 10, CardTone::Surface);
-                self.label("字体排版与测速读数板", rect(left + 18, 430, right_edge - 200, 454), 14, true);
-                self.toggle_row("候选注解", "preferences.appearance.annotations", right_edge - 190, 426, 172);
+                let card3_bottom = 678 + 44 * custom_count;
+                self.card(rect(left, 458, right_edge, card3_bottom), 10, CardTone::Surface);
+                self.label("字体排版与测速读数板", rect(left + 18, 468, right_edge - 200, 492), 14, true);
+                self.toggle_row("候选注解", "preferences.appearance.annotations", right_edge - 190, 464, 172);
 
                 let g_gap = 12;
                 let cell_w = (inner_w - 36 - g_gap * 2) / 3;
@@ -1173,7 +1212,7 @@ impl Model {
                     "字体",
                     "preferences.appearance.font",
                     cx1,
-                    462,
+                    500,
                     cell_w,
                     font_choices,
                 );
@@ -1181,7 +1220,7 @@ impl Model {
                     "拼音字号",
                     "preferences.appearance.preedit_size",
                     cx2,
-                    462,
+                    500,
                     cell_w,
                     Self::choices(&[
                         ("11", 11),
@@ -1201,7 +1240,7 @@ impl Model {
                     "候选字号",
                     "preferences.appearance.candidate_size",
                     cx3,
-                    462,
+                    500,
                     cell_w,
                     Self::choices(&[
                         ("11", 11),
@@ -1221,7 +1260,7 @@ impl Model {
                     "输入框高度",
                     "preferences.appearance.header_height",
                     cx1,
-                    518,
+                    556,
                     cell_w,
                     Self::choices(&[
                         ("极紧凑 (26)", 26),
@@ -1236,7 +1275,7 @@ impl Model {
                     "候选行高",
                     "preferences.appearance.row_height",
                     cx2,
-                    518,
+                    556,
                     cell_w,
                     Self::choices(&[
                         ("极紧凑 (24)", 24),
@@ -1252,7 +1291,7 @@ impl Model {
                     "每页候选数",
                     "preferences.appearance.page_size",
                     cx3,
-                    518,
+                    556,
                     cell_w,
                     Self::choices(&[("3 个", 3), ("5 个", 5), ("7 个", 7), ("9 个", 9)]),
                 );
@@ -1270,7 +1309,7 @@ impl Model {
                     "显示模式",
                     "preferences.appearance.diagnostics",
                     cx1,
-                    574,
+                    612,
                     cell_w,
                     vec![("日常", json!(false)), ("调试对照", json!(true))],
                 );
@@ -1278,7 +1317,7 @@ impl Model {
                     "浅色测速读数板",
                     "preferences.appearance.speed_light.style",
                     cx2,
-                    574,
+                    612,
                     cell_w,
                     styles.clone(),
                 );
@@ -1286,12 +1325,12 @@ impl Model {
                     "深色测速读数板",
                     "preferences.appearance.speed_dark.style",
                     cx3,
-                    574,
+                    612,
                     cell_w,
                     styles,
                 );
 
-                let mut cy = 636;
+                let mut cy = 674;
                 for (dark_mode, name, reset_id) in [(false, "浅色配色", 18), (true, "深色配色", 19)] {
                     let appearance = &self.config.preferences.appearance;
                     let panel = if dark_mode {
@@ -1805,9 +1844,12 @@ pub(crate) fn translate_message(message: &MSG) -> bool {
 fn open_impl(service: Arc<SettingsService>, quit: bool, show: bool) -> windows::core::Result<HWND> {
     let existing = HWND(WINDOW.load(Ordering::Acquire) as *mut _);
     if unsafe { IsWindow(Some(existing)) }.as_bool() {
-        unsafe {
-            let _ = ShowWindow(existing, SW_RESTORE);
-            let _ = SetForegroundWindow(existing);
+        ensure_window_visible_on_monitor(existing, show);
+        if show {
+            unsafe {
+                let _ = ShowWindow(existing, SW_RESTORE);
+                let _ = SetForegroundWindow(existing);
+            }
         }
         return Ok(existing);
     }
@@ -1839,6 +1881,7 @@ fn open_impl(service: Arc<SettingsService>, quit: bool, show: bool) -> windows::
         labels: Vec::new(),
         font: HFONT::default(),
         font_dpi: 0,
+        pending_dpi: None,
         layout_revision: 0,
         brush: Rc::new(FieldBrush(unsafe { CreateSolidBrush(rgb(44, 44, 41)) })),
         list_brush: Rc::new(FieldBrush(unsafe { CreateSolidBrush(rgb(35, 35, 33)) })),
@@ -1886,15 +1929,29 @@ fn open_impl(service: Arc<SettingsService>, quit: bool, show: bool) -> windows::
     match result {
         Ok(hwnd) => {
             WINDOW.store(hwnd.0 as isize, Ordering::Release);
-            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let monitor = if show {
+                let mut cursor = POINT::default();
+                if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
+                    unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) }
+                } else {
+                    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+                }
+            } else {
+                unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+            };
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
             if unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
-                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-                let width = scale(1020, dpi).min(info.rcWork.right - info.rcWork.left - 24);
-                let height = scale(740, dpi).min(info.rcWork.bottom - info.rcWork.top - 24);
+                let dpi = crate::dpi_util::monitor_dpi(monitor);
+                if let Ok(mut st) = state.try_borrow_mut() {
+                    st.dpi = dpi;
+                    st.pending_dpi = Some(dpi);
+                }
+                let margin = scale(24, dpi);
+                let width = scale(1020, dpi).min((info.rcWork.right - info.rcWork.left - margin).max(scale(580, dpi)));
+                let height = scale(720, dpi).min((info.rcWork.bottom - info.rcWork.top - margin).max(scale(400, dpi)));
                 let _ = unsafe {
                     SetWindowPos(
                         hwnd,
@@ -1903,7 +1960,7 @@ fn open_impl(service: Arc<SettingsService>, quit: bool, show: bool) -> windows::
                         info.rcWork.top + (info.rcWork.bottom - info.rcWork.top - height) / 2,
                         width,
                         height,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                     )
                 };
             }
@@ -2080,17 +2137,78 @@ unsafe fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
         }
         return LRESULT(0);
     }
+    if message == WM_GETMINMAXINFO {
+        let dpi = owner
+            .try_borrow()
+            .map_or_else(|_| crate::dpi_util::window_dpi(hwnd), |state| state.dpi.max(96));
+        let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+        info.ptMinTrackSize = POINT {
+            x: scale(580, dpi),
+            y: scale(400, dpi),
+        };
+        return LRESULT(0);
+    }
+    if message == WM_DPICHANGED {
+        let new_dpi = crate::dpi_util::wparam_dpi(wparam, hwnd);
+        if let Ok(mut state) = owner.try_borrow_mut() {
+            state.dpi = new_dpi;
+            state.pending_dpi = Some(new_dpi);
+        }
+        let suggested = lparam.0 as *const RECT;
+        if !suggested.is_null() {
+            let r = unsafe { *suggested };
+            let mut w = r.right.saturating_sub(r.left);
+            let mut h = r.bottom.saturating_sub(r.top);
+            let mon = unsafe { MonitorFromRect(&raw const r, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if crate::dpi_util::monitor_dpi(mon) == new_dpi
+                && unsafe { GetMonitorInfoW(mon, &raw mut info) }.as_bool()
+            {
+                let work_w = (info.rcWork.right - info.rcWork.left).max(scale(580, new_dpi));
+                let work_h = (info.rcWork.bottom - info.rcWork.top).max(scale(400, new_dpi));
+                w = w.min(work_w);
+                h = h.min(work_h);
+            }
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+        let needs_layout = owner
+            .try_borrow()
+            .is_ok_and(|state| state.pending_dpi.is_some());
+        if needs_layout && let Ok(mut state) = owner.try_borrow_mut() {
+            state.layout();
+        }
+        unsafe {
+            let _ = RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+        return LRESULT(0);
+    }
     // DefWindowProc itself can run nested paint/print/focus processing. Delegate
     // unhandled messages without ever borrowing the mutable controller.
     if !matches!(
         message,
         WM_CREATE
             | WM_SIZE
-            | WM_GETMINMAXINFO
             | WM_MOUSEWHEEL
             | WM_VSCROLL
             | WM_HSCROLL
-            | WM_DPICHANGED
             | WM_TIMER
             | WM_SETTINGCHANGE
             | WM_THEMECHANGED
@@ -2112,14 +2230,6 @@ unsafe fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
         }
         WM_SIZE => {
             state.layout();
-            LRESULT(0)
-        }
-        WM_GETMINMAXINFO => {
-            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-            info.ptMinTrackSize = POINT {
-                x: scale(580, state.dpi),
-                y: scale(400, state.dpi),
-            };
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -2172,22 +2282,6 @@ unsafe fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
             state.scroll(x, y);
             LRESULT(0)
         }
-        WM_DPICHANGED => {
-            let r = unsafe { &*(lparam.0 as *const RECT) };
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-            state.layout();
-            LRESULT(0)
-        }
         WM_TIMER => {
             let latest = state.service.snapshot();
             if latest.revision != state.config.revision {
@@ -2222,6 +2316,68 @@ unsafe fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
+}
+
+fn ensure_window_visible_on_monitor(hwnd: HWND, show: bool) {
+    let mut win_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &raw mut win_rect) }.is_err() {
+        return;
+    }
+    let monitor = unsafe { MonitorFromRect(&raw const win_rect, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        return;
+    }
+    let work = info.rcWork;
+    let intersects = win_rect.right > work.left + 40
+        && win_rect.left < work.right - 40
+        && win_rect.bottom > work.top + 40
+        && win_rect.top < work.bottom - 40;
+    if intersects {
+        return;
+    }
+    let target_monitor = if show {
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
+            unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) }
+        } else {
+            monitor
+        }
+    } else {
+        monitor
+    };
+    let mut target_info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(target_monitor, &raw mut target_info) }.as_bool() {
+        return;
+    }
+    let twork = target_info.rcWork;
+    let dpi = crate::dpi_util::monitor_dpi(target_monitor);
+    let margin = scale(24, dpi);
+    let width = scale(1020, dpi).min((twork.right - twork.left - margin).max(scale(580, dpi)));
+    let height = scale(720, dpi).min((twork.bottom - twork.top - margin).max(scale(400, dpi)));
+    if let Ok(owner) = unsafe { model(hwnd) }.ok_or(())
+        && let Ok(mut state) = owner.try_borrow_mut()
+    {
+        state.dpi = dpi;
+        state.pending_dpi = Some(dpi);
+    }
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            twork.left + (twork.right - twork.left - width) / 2,
+            twork.top + (twork.bottom - twork.top - height) / 2,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    };
 }
 
 fn fill(dc: HDC, r: RECT, color: COLORREF) {
@@ -2604,19 +2760,21 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
     } else {
         rgb(111, 100, 85)
     };
-    let ui_pct = i32::from(app.ui_scale.clamp(75, 140));
+    let monitor_pct = ((i64::from(state.dpi.max(96)) * 100 + 48) / 96) as i32;
+    let ui_pct = i32::from(app.effective_ui_scale_for_dpi(state.dpi));
     let horizontal = app.orientation == 1 && !app.diagnostics;
     let skin_name = SKIN_NAMES.get(usize::from(app.skin)).copied().unwrap_or("奶油宇宙");
     let mode_tag = format!(
-        "实时预览 · {} · {} · {}%",
+        "实时预览 · {} · {} · 当前屏 {}% · 生效 {}%",
         if horizontal { "横排" } else { "竖排" },
         skin_name,
+        monitor_pct,
         ui_pct
     );
     text(
         dc,
         &mode_tag,
-        physical(rect(box_rect.left + 16, box_rect.top + 8, box_rect.left + 360, box_rect.top + 26), state.dpi),
+        physical(rect(box_rect.left + 16, box_rect.top + 8, box_rect.right - 224, box_rect.top + 26), state.dpi),
         stage_muted,
         12,
         true,
@@ -3774,7 +3932,7 @@ fn popup_choice(
     current: Value,
 ) -> io::Result<Option<usize>> {
     let menu = unsafe { CreatePopupMenu() }.map_err(io::Error::other)?;
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let dpi = crate::dpi_util::window_dpi(hwnd);
     let menu_info = MENUINFO {
         cbSize: size_of::<MENUINFO>() as u32,
         fMask: MIM_MAXHEIGHT,
@@ -4294,31 +4452,34 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
             let app = &mut config.preferences.appearance;
             match action {
                 23 => {
-                    app.ui_scale = 85;
-                    app.header_height = 30;
-                    app.preedit_size = 14;
-                    app.candidate_size = 14;
-                    app.row_height = 28;
+                    app.ui_scale = 90;
+                    app.high_dpi_ui_scale = 0;
+                    app.header_height = 38;
+                    app.preedit_size = 18;
+                    app.candidate_size = 16;
+                    app.row_height = 32;
                     app.page_size = 5;
-                    state.footer = "已应用「13寸笔记本」紧凑预设 · 自动保存".into();
+                    state.footer = "已应用「紧凑 90%」预设 · 自动保存".into();
                 }
                 24 => {
                     app.ui_scale = 100;
+                    app.high_dpi_ui_scale = 0;
                     app.header_height = 48;
                     app.preedit_size = 20;
                     app.candidate_size = 18;
                     app.row_height = 38;
                     app.page_size = 5;
-                    state.footer = "已应用「标准桌面」默认预设 · 自动保存".into();
+                    state.footer = "已应用「标准 100%」默认预设 · 自动保存".into();
                 }
                 _ => {
-                    app.ui_scale = 110;
-                    app.header_height = 52;
-                    app.preedit_size = 22;
-                    app.candidate_size = 20;
-                    app.row_height = 44;
-                    app.page_size = 7;
-                    state.footer = "已应用「24寸+大屏」舒展预设 · 自动保存".into();
+                    app.ui_scale = 100;
+                    app.high_dpi_ui_scale = 125;
+                    app.header_height = 48;
+                    app.preedit_size = 20;
+                    app.candidate_size = 18;
+                    app.row_height = 38;
+                    app.page_size = 5;
+                    state.footer = "已应用「双屏高分 125%」预设 · 自动保存".into();
                 }
             }
             state.service.save(config)?;
@@ -4347,4 +4508,147 @@ pub(crate) fn run_preview(service: Arc<SettingsService>) -> Result<(), Box<dyn s
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    static SETTINGS_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    #[test]
+    fn settings_window_wm_dpichanged_updates_minmax_and_controls_cleanly() {
+        crate::dpi_util::enable_per_monitor_v2();
+        let root = std::env::temp_dir().join(format!(
+            "cnime-settings-dpi-test-{}-{}",
+            std::process::id(),
+            SETTINGS_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = InputConfigStore::open(root.join("input-config.json")).unwrap();
+        let service = Arc::new(SettingsService {
+            config: Arc::new(Mutex::new(store)),
+            actions: None,
+            generation: "dpi-test".into(),
+            directory: root.clone(),
+            on_change: None,
+        });
+        let faults_before = UI_FAULTS.load(Ordering::Relaxed);
+        let hwnd = open_impl(Arc::clone(&service), false, false).expect("open hidden settings window");
+        let owner = unsafe { model(hwnd) }.expect("model");
+
+        // Switch to page 1 (外观与候选) so we exercise the new high_dpi_ui_scale control too.
+        unsafe {
+            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(101)), None);
+        }
+
+        // Simulate moving from a 200% (192 DPI) display to a 100% (96 DPI) display.
+        let suggested_192 = RECT {
+            left: 0,
+            top: 0,
+            right: scale(1020, 192),
+            bottom: scale(720, 192),
+        };
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM((192 << 16) | 192)),
+                Some(LPARAM((&raw const suggested_192) as isize)),
+            );
+        }
+        assert_eq!(owner.borrow().dpi, 192);
+        let mut mmi_192 = MINMAXINFO::default();
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_GETMINMAXINFO,
+                None,
+                Some(LPARAM((&raw mut mmi_192) as isize)),
+            );
+        }
+        assert_eq!(mmi_192.ptMinTrackSize.x, scale(580, 192));
+        assert_eq!(mmi_192.ptMinTrackSize.y, scale(400, 192));
+        let tab_w_192 = {
+            let st = owner.borrow();
+            let tab = st.controls.iter().find(|b| matches!(b.kind, BindingKind::Tab(0))).unwrap();
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(tab.hwnd, &raw mut r) }.unwrap();
+            r.right - r.left
+        };
+
+        let suggested_96 = RECT {
+            left: 0,
+            top: 0,
+            right: scale(1020, 96),
+            bottom: scale(720, 96),
+        };
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM((96 << 16) | 96)),
+                Some(LPARAM((&raw const suggested_96) as isize)),
+            );
+        }
+        assert_eq!(owner.borrow().dpi, 96);
+        let mut mmi_96 = MINMAXINFO::default();
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_GETMINMAXINFO,
+                None,
+                Some(LPARAM((&raw mut mmi_96) as isize)),
+            );
+        }
+        assert_eq!(mmi_96.ptMinTrackSize.x, scale(580, 96));
+        assert_eq!(mmi_96.ptMinTrackSize.y, scale(400, 96));
+
+        let mut actual_96 = RECT::default();
+        unsafe { GetWindowRect(hwnd, &raw mut actual_96) }.unwrap();
+        assert_eq!(actual_96.right - actual_96.left, 1020);
+        assert_eq!(actual_96.bottom - actual_96.top, 720);
+
+        let tab_w_96 = {
+            let st = owner.borrow();
+            let tab = st.controls.iter().find(|b| matches!(b.kind, BindingKind::Tab(0))).unwrap();
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(tab.hwnd, &raw mut r) }.unwrap();
+            r.right - r.left
+        };
+        assert_eq!(tab_w_192, tab_w_96 * 2);
+
+        // Apply the dual-monitor 125% preset and verify persistence.
+        {
+            let mut st = owner.borrow_mut();
+            command(
+                &mut st,
+                Binding {
+                    hwnd: HWND::default(),
+                    id: 999,
+                    label: "双屏高分 125%".into(),
+                    kind: BindingKind::Action(25),
+                    area: RECT::default(),
+                    pinned_y: false,
+                    surface: ControlSurface::Card,
+                },
+                BN_CLICKED as u16,
+            )
+            .unwrap();
+        }
+        let saved = service.snapshot();
+        assert_eq!(saved.preferences.appearance.ui_scale, 100);
+        assert_eq!(saved.preferences.appearance.high_dpi_ui_scale, 125);
+        assert_eq!(
+            active_screen_preset(&saved.preferences.appearance),
+            Some(25)
+        );
+        assert_eq!(UI_FAULTS.load(Ordering::Relaxed), faults_before);
+
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

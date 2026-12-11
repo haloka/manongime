@@ -28,7 +28,8 @@ use windows::Win32::Graphics::Gdi::{
     DT_CENTER, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
     FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetTextFaceW,
     HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromRect, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect,
+    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    PS_SOLID, RoundRect,
     SRCCOPY, SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -38,7 +39,7 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -1166,6 +1167,8 @@ struct WindowState {
     menu_input: Option<InputTarget>,
     pressed_at: Option<POINT>,
     window_at_press: POINT,
+    grab_ratio: (i32, i32),
+    press_eff_dpi: u32,
     dragged: bool,
     instance: HINSTANCE,
     icons: IconSet,
@@ -1175,8 +1178,10 @@ struct WindowState {
     skin: u8,
     /// User-selected font family for Chinese/English labels on the toolbar.
     font: String,
-    /// User scale percentage for toolbar and candidate windows (75..=140).
+    /// User scale percentage for toolbar and candidate windows (75..=200).
     ui_scale: u8,
+    /// Optional high-DPI monitor scale percentage (0 follows `ui_scale`).
+    high_dpi_ui_scale: u8,
     /// Whether the candidate window displays horizontally (orientation == 1).
     horizontal_candidates: bool,
     hovered: Option<HoverTarget>,
@@ -1184,6 +1189,8 @@ struct WindowState {
     preferences_visible: bool,
     preferences_auto_hide: bool,
     saved_position: Option<[i32; 2]>,
+    saved_work_area: Option<[i32; 4]>,
+    saved_dpi: Option<u16>,
     remember_position: bool,
     /// When the live toolbar last checked that no ordinary window sits above it.
     z_order_checked_at: Option<Instant>,
@@ -1249,6 +1256,7 @@ impl WindowState {
             skin: ime_preferences_windows::SKIN_COSMIC,
             font: ime_preferences_windows::DEFAULT_FONT_FAMILY.to_owned(),
             ui_scale: 100,
+            high_dpi_ui_scale: 0,
             horizontal_candidates: false,
             source,
             expanded: true,
@@ -1260,6 +1268,8 @@ impl WindowState {
             menu_input: None,
             pressed_at: None,
             window_at_press: POINT::default(),
+            grab_ratio: (5000, 5000),
+            press_eff_dpi: 96,
             dragged: false,
             instance,
             icons: IconSet::load(instance, 96),
@@ -1270,6 +1280,8 @@ impl WindowState {
             preferences_visible: true,
             preferences_auto_hide: true,
             saved_position: None,
+            saved_work_area: None,
+            saved_dpi: None,
             remember_position: true,
             z_order_checked_at: None,
         }
@@ -1454,9 +1466,11 @@ pub(crate) fn run_preview() -> std::result::Result<(), Box<dyn std::error::Error
         }
     };
 
-    let ui_scale = window.state.borrow().ui_scale;
-    let layout = window.state.borrow().layout();
-    apply_size(hwnd, &layout, ui_scale);
+    let (ui_scale, high_dpi_ui_scale, layout) = {
+        let st = window.state.borrow();
+        (st.ui_scale, st.high_dpi_ui_scale, st.layout())
+    };
+    apply_size(hwnd, &layout, ui_scale, high_dpi_ui_scale);
     place_initial(hwnd);
     apply_frame(hwnd, &window.state.borrow());
     // From here the state is the window's alone and goes with it.
@@ -1525,9 +1539,11 @@ fn run_live_window(
         }
     };
     hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
-    let ui_scale = window.state.borrow().ui_scale;
-    let layout = window.state.borrow().layout();
-    apply_size(hwnd, &layout, ui_scale);
+    let (ui_scale, high_dpi_ui_scale, layout) = {
+        let st = window.state.borrow();
+        (st.ui_scale, st.high_dpi_ui_scale, st.layout())
+    };
+    apply_size(hwnd, &layout, ui_scale, high_dpi_ui_scale);
     place_initial(hwnd);
     apply_frame(hwnd, &window.state.borrow());
     // From here the state is the window's alone and goes with it.
@@ -1681,18 +1697,25 @@ unsafe fn handle_message(
             state.pressed_at = Some(cursor);
             state.dragged = false;
             let mut bounds = RECT::default();
-            let _ = unsafe { GetWindowRect(hwnd, &mut bounds) };
+            let _ = unsafe { GetWindowRect(hwnd, &raw mut bounds) };
             state.window_at_press = POINT {
                 x: bounds.left,
                 y: bounds.top,
             };
+            let w = (bounds.right - bounds.left).max(1);
+            let h = (bounds.bottom - bounds.top).max(1);
+            state.grab_ratio = (
+                (((cursor.x - bounds.left) as i64 * 10_000) / w as i64).clamp(0, 10_000) as i32,
+                (((cursor.y - bounds.top) as i64 * 10_000) / h as i64).clamp(0, 10_000) as i32,
+            );
+            state.press_eff_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
             let _ = unsafe { SetCapture(hwnd) };
             repaint(hwnd);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let point = client_point(lparam);
-            let window_dpi = effective_dpi(hwnd, state.ui_scale);
+            let window_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
             let hovered = hover_target(
                 &state.layout(),
                 state.expanded,
@@ -1721,26 +1744,77 @@ unsafe fn handle_message(
                 let dy = cursor.y.saturating_sub(start.y);
                 if state.dragged || dx.unsigned_abs() > 3 || dy.unsigned_abs() > 3 {
                     state.dragged = true;
-                    let origin = clamped_drag_origin(
-                        hwnd,
-                        POINT {
+                    let target_monitor =
+                        unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
+                    let mut info = MONITORINFO {
+                        cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+                        ..Default::default()
+                    };
+                    let has_work =
+                        unsafe { GetMonitorInfoW(target_monitor, &raw mut info) }.as_bool();
+                    let target_base_dpi = crate::dpi_util::monitor_dpi(target_monitor);
+                    let target_eff_dpi = crate::dpi_util::effective_dpi(
+                        target_base_dpi,
+                        state.ui_scale,
+                        state.high_dpi_ui_scale,
+                    );
+                    let layout = state.layout();
+                    let target_w = scale(layout.width, target_eff_dpi);
+                    let target_h = scale(layout.height, target_eff_dpi);
+                    let mut current_bounds = RECT::default();
+                    let size_differs = unsafe { GetWindowRect(hwnd, &raw mut current_bounds) }
+                        .is_err()
+                        || current_bounds.right.saturating_sub(current_bounds.left) != target_w
+                        || current_bounds.bottom.saturating_sub(current_bounds.top) != target_h;
+                    let origin = if target_eff_dpi != state.press_eff_dpi && has_work {
+                        let next = cross_dpi_drag_origin(
+                            cursor,
+                            state.grab_ratio,
+                            target_w,
+                            target_h,
+                            info.rcWork,
+                        );
+                        state.pressed_at = Some(cursor);
+                        state.window_at_press = next;
+                        state.press_eff_dpi = target_eff_dpi;
+                        next
+                    } else {
+                        let proposed = POINT {
                             x: state.window_at_press.x.saturating_add(dx),
                             y: state.window_at_press.y.saturating_add(dy),
-                        },
-                    );
+                        };
+                        if has_work {
+                            clamp_window_origin_to_work_area(
+                                proposed,
+                                target_w,
+                                target_h,
+                                info.rcWork,
+                            )
+                        } else {
+                            clamped_drag_origin(hwnd, proposed)
+                        }
+                    };
+                    let resize = size_differs || target_eff_dpi != window_dpi;
+                    drop(state);
+                    let flags = SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER
+                        | if resize {
+                            windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+                        } else {
+                            windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                        };
                     let _ = unsafe {
                         SetWindowPos(
                             hwnd,
                             Some(HWND_TOPMOST),
                             origin.x,
                             origin.y,
-                            0,
-                            0,
-                            SWP_NOACTIVATE
-                                | SWP_NOOWNERZORDER
-                                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+                            target_w,
+                            target_h,
+                            flags,
                         )
                     };
+                    return LRESULT(0);
                 }
             }
             LRESULT(0)
@@ -1777,9 +1851,16 @@ unsafe fn handle_message(
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            // SAFETY: for this message `lparam` points at the suggested window rectangle.
-            unsafe { apply_suggested_rect(hwnd, lparam) };
-            relayout(hwnd, &state);
+            if state.pressed_at.is_some() && state.dragged {
+                // `WM_MOUSEMOVE` already placed and sized the toolbar for the cursor's target
+                // monitor before releasing `state`; applying Windows's suggested rect here would
+                // double-scale or shift the toolbar away from the grab anchor.
+                repaint(hwnd);
+            } else {
+                // SAFETY: for this message `lparam` points at the suggested window rectangle.
+                unsafe { apply_suggested_rect(hwnd, lparam) };
+                relayout(hwnd, &state);
+            }
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -1889,7 +1970,7 @@ fn release_press(hwnd: HWND, state: &mut WindowState) {
 
 /// Sizes the window to its layout at the DPI it now has.
 fn relayout(hwnd: HWND, state: &WindowState) {
-    apply_size(hwnd, &state.layout(), state.ui_scale);
+    apply_size(hwnd, &state.layout(), state.ui_scale, state.high_dpi_ui_scale);
     repaint(hwnd);
 }
 
@@ -1925,8 +2006,11 @@ unsafe fn apply_suggested_rect(hwnd: HWND, lparam: LPARAM) {
 }
 
 fn handle_click(hwnd: HWND, window: &ToolbarWindow, point: POINT) {
-    let ui_scale = window.state.borrow().ui_scale;
-    let dpi = effective_dpi(hwnd, ui_scale);
+    let (ui_scale, high_dpi_ui_scale) = {
+        let state = window.state.borrow();
+        (state.ui_scale, state.high_dpi_ui_scale)
+    };
+    let dpi = effective_dpi(hwnd, ui_scale, high_dpi_ui_scale);
     let logical = POINT {
         x: unscale(point.x, dpi),
         y: unscale(point.y, dpi),
@@ -1994,7 +2078,7 @@ fn menu_placement(hwnd: HWND, state: &WindowState, anchor: MenuAnchor) -> MenuPl
                 };
             }
             let logical = state.layout().settings;
-            let dpi = effective_dpi(hwnd, state.ui_scale);
+            let dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
             let button = RECT {
                 left: window.left.saturating_add(scale(logical.left, dpi)),
                 top: window.top.saturating_add(scale(logical.top, dpi)),
@@ -2496,7 +2580,7 @@ fn set_theme(hwnd: HWND, state: &mut WindowState, theme: Theme) {
     state.theme = theme;
     apply_frame(hwnd, state);
     if state.layout().width != width {
-        apply_size(hwnd, &state.layout(), state.ui_scale);
+        apply_size(hwnd, &state.layout(), state.ui_scale, state.high_dpi_ui_scale);
     }
 }
 
@@ -2511,7 +2595,7 @@ fn set_toolbar_items(hwnd: HWND, window: &ToolbarWindow, items: ToolbarItems) {
         let state = &mut *state;
         let UiSource::Live(registry) = &state.source else {
             state.set_chosen_items(items);
-            apply_size(hwnd, &state.layout(), state.ui_scale);
+            apply_size(hwnd, &state.layout(), state.ui_scale, state.high_dpi_ui_scale);
             return;
         };
         let Some(store) = &registry.settings else {
@@ -2591,7 +2675,7 @@ fn clear_speed_records(hwnd: HWND, window: &ToolbarWindow) {
 /// Collapsing or expanding re-anchors the toolbar; a saved position follows it so the next start
 /// puts it back where it now is.
 fn resize_and_save(hwnd: HWND, state: &WindowState) {
-    let moved = apply_size(hwnd, &state.layout(), state.ui_scale);
+    let moved = apply_size(hwnd, &state.layout(), state.ui_scale, state.high_dpi_ui_scale);
     save_toolbar_state(hwnd, state, moved && state.saved_position.is_some());
 }
 
@@ -2823,23 +2907,57 @@ fn return_home(hwnd: HWND, state: &WindowState) {
     if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() {
         return;
     }
-    let target = match (state.remember_position, state.saved_position) {
-        (true, Some([x, y])) => clamped_drag_origin(hwnd, POINT { x, y }),
+    let (saved_x, saved_y) = match (state.remember_position, state.saved_position) {
+        (true, Some([x, y])) => (x, y),
         _ => {
             clamp_to_visible_work_area(hwnd);
             return;
         }
     };
-    if target.x != window.left || target.y != window.top {
+    let monitor = unsafe { MonitorFromPoint(POINT { x: saved_x, y: saved_y }, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        return;
+    }
+    let target_base_dpi = crate::dpi_util::monitor_dpi(monitor);
+    let target_eff_dpi =
+        crate::dpi_util::effective_dpi(target_base_dpi, state.ui_scale, state.high_dpi_ui_scale);
+    let layout = state.layout();
+    let target_w = scale(layout.width, target_eff_dpi);
+    let target_h = scale(layout.height, target_eff_dpi);
+    let target = resolve_saved_toolbar_rect(
+        [saved_x, saved_y],
+        state.saved_work_area,
+        state.saved_dpi,
+        info.rcWork,
+        target_base_dpi,
+        layout.width,
+        layout.height,
+        state.ui_scale,
+        state.high_dpi_ui_scale,
+    );
+    let size_differs = window.right.saturating_sub(window.left) != target_w
+        || window.bottom.saturating_sub(window.top) != target_h;
+    if target.x != window.left || target.y != window.top || size_differs {
         let _ = unsafe {
             SetWindowPos(
                 hwnd,
                 None,
                 target.x,
                 target.y,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOSIZE,
+                target_w,
+                target_h,
+                SWP_NOACTIVATE
+                    | SWP_NOOWNERZORDER
+                    | SWP_NOZORDER
+                    | if size_differs {
+                        windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(0)
+                    } else {
+                        SWP_NOSIZE
+                    },
             )
         };
     }
@@ -2902,6 +3020,21 @@ fn save_toolbar_state(hwnd: HWND, state: &WindowState, position: bool) {
         let mut r = RECT::default();
         if unsafe { GetWindowRect(hwnd, &raw mut r) }.is_ok() {
             doc.preferences.toolbar.position = Some([r.left, r.top]);
+            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO {
+                cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+                doc.preferences.toolbar.position_work_area = Some([
+                    info.rcWork.left,
+                    info.rcWork.top,
+                    info.rcWork.right,
+                    info.rcWork.bottom,
+                ]);
+            }
+            doc.preferences.toolbar.position_dpi =
+                u16::try_from(crate::dpi_util::monitor_dpi(monitor)).ok();
         }
     }
     if let Err(error) = store.replace_document(doc) {
@@ -2920,6 +3053,7 @@ fn apply_runtime_preferences(hwnd: HWND, state: &mut WindowState) {
     state.preferences_revision = doc.revision;
     let width_before = state.layout().width;
     let scale_before = state.ui_scale;
+    let high_scale_before = state.high_dpi_ui_scale;
     let p = &doc.preferences.toolbar;
     state.preferences_visible = p.visible;
     state.preferences_auto_hide = p.auto_hide;
@@ -2932,7 +3066,18 @@ fn apply_runtime_preferences(hwnd: HWND, state: &mut WindowState) {
     let appearance = &doc.preferences.appearance;
     state.skin = appearance.skin;
     state.font = appearance.font.clone();
-    state.ui_scale = appearance.ui_scale.clamp(75, 140);
+    state.ui_scale = appearance.ui_scale.clamp(
+        ime_preferences_windows::UI_SCALE_MIN,
+        ime_preferences_windows::UI_SCALE_MAX,
+    );
+    state.high_dpi_ui_scale = if appearance.high_dpi_ui_scale == 0 {
+        0
+    } else {
+        appearance.high_dpi_ui_scale.clamp(
+            ime_preferences_windows::UI_SCALE_MIN,
+            ime_preferences_windows::UI_SCALE_MAX,
+        )
+    };
     state.horizontal_candidates = appearance.orientation == 1;
     apply_frame(hwnd, state);
     state.speed_looks = [
@@ -2949,35 +3094,81 @@ fn apply_runtime_preferences(hwnd: HWND, state: &mut WindowState) {
             state.speed = SpeedView::OFF;
         }
     }
-    // A speed panel of another width (the dot matrix, docs/154) or UI scale resizes the toolbar.
-    if items_changed || state.layout().width != width_before || state.ui_scale != scale_before {
-        let moved = apply_size(hwnd, &state.layout(), state.ui_scale);
-        // The width change re-anchored the toolbar; keep a saved position in step with it.
-        if moved && !first && p.remember_position && p.position.is_some() {
-            save_toolbar_state(hwnd, state, true);
-        }
-    }
-    if p.remember_position && (first || state.saved_position != p.position) {
+    let restoring_saved_pos = p.remember_position && (first || state.saved_position != p.position);
+    if restoring_saved_pos {
         if let Some([x, y]) = p.position {
-            let origin = clamped_drag_origin(hwnd, POINT { x, y });
+            let monitor =
+                unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+            let mut info = MONITORINFO {
+                cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
+                ..Default::default()
+            };
+            let target_base_dpi = crate::dpi_util::monitor_dpi(monitor);
+            let target_eff_dpi = crate::dpi_util::effective_dpi(
+                target_base_dpi,
+                state.ui_scale,
+                state.high_dpi_ui_scale,
+            );
+            let layout = state.layout();
+            let target_w = scale(layout.width, target_eff_dpi);
+            let target_h = scale(layout.height, target_eff_dpi);
+            let origin = if unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+                resolve_saved_toolbar_rect(
+                    [x, y],
+                    p.position_work_area,
+                    p.position_dpi,
+                    info.rcWork,
+                    target_base_dpi,
+                    layout.width,
+                    layout.height,
+                    state.ui_scale,
+                    state.high_dpi_ui_scale,
+                )
+            } else {
+                clamped_drag_origin(hwnd, POINT { x, y })
+            };
             let _ = unsafe {
                 SetWindowPos(
                     hwnd,
                     None,
                     origin.x,
                     origin.y,
-                    0,
-                    0,
-                    SWP_NOACTIVATE
-                        | SWP_NOZORDER
-                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+                    target_w,
+                    target_h,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
                 )
             };
-        } else if !first {
-            place_initial(hwnd);
+        } else {
+            apply_size(
+                hwnd,
+                &state.layout(),
+                state.ui_scale,
+                state.high_dpi_ui_scale,
+            );
+            if !first {
+                place_initial(hwnd);
+            }
+        }
+    } else if items_changed
+        || state.layout().width != width_before
+        || state.ui_scale != scale_before
+        || state.high_dpi_ui_scale != high_scale_before
+    {
+        // A speed panel of another width (the dot matrix, docs/154) or UI scale resizes the toolbar.
+        let moved = apply_size(
+            hwnd,
+            &state.layout(),
+            state.ui_scale,
+            state.high_dpi_ui_scale,
+        );
+        // The width change re-anchored the toolbar; keep a saved position in step with it.
+        if moved && !first && p.remember_position && p.position.is_some() {
+            save_toolbar_state(hwnd, state, true);
         }
     }
     state.saved_position = p.position;
+    state.saved_work_area = p.position_work_area;
+    state.saved_dpi = p.position_dpi;
     state.remember_position = p.remember_position;
     repaint(hwnd);
 }
@@ -2992,7 +3183,7 @@ fn paint(hwnd: HWND, state: &mut WindowState) {
     let _ = unsafe { GetClientRect(hwnd, &mut client) };
     let width = client.right.saturating_sub(client.left).max(1);
     let height = client.bottom.saturating_sub(client.top).max(1);
-    let window_dpi = effective_dpi(hwnd, state.ui_scale);
+    let window_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
     state.prepare_dpi(window_dpi);
     if let Some(buffer) = CompatibleBuffer::create(dc, width, height) {
         paint_surface(buffer.memory, &client, window_dpi, state);
@@ -3618,14 +3809,12 @@ fn create_label_font(dpi: u32, logical_size: i32, weight: i32, family: PCWSTR) -
 }
 
 /// Resizes to the layout and reports whether the window's origin moved.
-fn effective_dpi(hwnd: HWND, ui_scale: u8) -> u32 {
-    let base = dpi(hwnd);
-    let pct = u32::from(ui_scale.clamp(75, 140));
-    base.saturating_mul(pct).saturating_add(50).saturating_div(100).max(48)
+fn effective_dpi(hwnd: HWND, ui_scale: u8, high_dpi_ui_scale: u8) -> u32 {
+    crate::dpi_util::effective_dpi(dpi(hwnd), ui_scale, high_dpi_ui_scale)
 }
 
-fn apply_size(hwnd: HWND, layout: &LogicalLayout, ui_scale: u8) -> bool {
-    let dpi = effective_dpi(hwnd, ui_scale);
+fn apply_size(hwnd: HWND, layout: &LogicalLayout, ui_scale: u8, high_dpi_ui_scale: u8) -> bool {
+    let dpi = effective_dpi(hwnd, ui_scale, high_dpi_ui_scale);
     let mut window = RECT::default();
     let _ = unsafe { GetWindowRect(hwnd, &mut window) };
     let width = scale(layout.width, dpi);
@@ -3731,6 +3920,95 @@ fn clamped_drag_origin(hwnd: HWND, origin: POINT) -> POINT {
     clamp_window_origin_to_work_area(origin, width, height, info.rcWork)
 }
 
+fn cross_dpi_drag_origin(
+    cursor: POINT,
+    grab_ratio: (i32, i32),
+    target_w: i32,
+    target_h: i32,
+    work_area: RECT,
+) -> POINT {
+    let offset_x = ((i64::from(target_w) * i64::from(grab_ratio.0.clamp(0, 10_000))) + 5_000) / 10_000;
+    let offset_y = ((i64::from(target_h) * i64::from(grab_ratio.1.clamp(0, 10_000))) + 5_000) / 10_000;
+    let proposed = POINT {
+        x: cursor.x.saturating_sub(offset_x as i32),
+        y: cursor.y.saturating_sub(offset_y as i32),
+    };
+    clamp_window_origin_to_work_area(proposed, target_w, target_h, work_area)
+}
+
+fn resolve_saved_toolbar_rect(
+    saved_pos: [i32; 2],
+    saved_work: Option<[i32; 4]>,
+    saved_dpi: Option<u16>,
+    target_work: RECT,
+    target_base_dpi: u32,
+    logical_w: i32,
+    logical_h: i32,
+    ui_scale: u8,
+    high_dpi_ui_scale: u8,
+) -> POINT {
+    let target_eff_dpi =
+        crate::dpi_util::effective_dpi(target_base_dpi, ui_scale, high_dpi_ui_scale);
+    let target_w = scale(logical_w, target_eff_dpi);
+    let target_h = scale(logical_h, target_eff_dpi);
+    let target_arr = [
+        target_work.left,
+        target_work.top,
+        target_work.right,
+        target_work.bottom,
+    ];
+    let proposed = if saved_work == Some(target_arr)
+        && saved_dpi.map(u32::from) == Some(target_base_dpi.max(96))
+    {
+        POINT {
+            x: saved_pos[0],
+            y: saved_pos[1],
+        }
+    } else if let (Some([sl, st, sr, sb]), Some(sdpi)) = (saved_work, saved_dpi)
+        && sr > sl
+        && sb > st
+        && sdpi >= 48
+    {
+        let sdpi = u32::from(sdpi);
+        let tdpi = target_base_dpi.max(96);
+        let saved_eff_dpi =
+            crate::dpi_util::effective_dpi(sdpi, ui_scale, high_dpi_ui_scale);
+        let saved_w = scale(logical_w, saved_eff_dpi);
+        let saved_h = scale(logical_h, saved_eff_dpi);
+        let left_margin = saved_pos[0].saturating_sub(sl);
+        let right_margin = sr.saturating_sub(saved_pos[0].saturating_add(saved_w));
+        let x = if left_margin <= right_margin {
+            target_work
+                .left
+                .saturating_add(scale(unscale(left_margin, sdpi), tdpi))
+        } else {
+            target_work
+                .right
+                .saturating_sub(target_w)
+                .saturating_sub(scale(unscale(right_margin, sdpi), tdpi))
+        };
+        let top_margin = saved_pos[1].saturating_sub(st);
+        let bottom_margin = sb.saturating_sub(saved_pos[1].saturating_add(saved_h));
+        let y = if top_margin <= bottom_margin {
+            target_work
+                .top
+                .saturating_add(scale(unscale(top_margin, sdpi), tdpi))
+        } else {
+            target_work
+                .bottom
+                .saturating_sub(target_h)
+                .saturating_sub(scale(unscale(bottom_margin, sdpi), tdpi))
+        };
+        POINT { x, y }
+    } else {
+        POINT {
+            x: saved_pos[0],
+            y: saved_pos[1],
+        }
+    };
+    clamp_window_origin_to_work_area(proposed, target_w, target_h, target_work)
+}
+
 fn clamp_window_origin_to_work_area(
     origin: POINT,
     width: i32,
@@ -3818,7 +4096,7 @@ fn apply_frame(hwnd: HWND, state: &WindowState) {
 }
 
 fn dpi(hwnd: HWND) -> u32 {
-    unsafe { GetDpiForWindow(hwnd) }.max(96)
+    crate::dpi_util::window_dpi(hwnd)
 }
 
 fn scale(value: i32, dpi: u32) -> i32 {
@@ -5175,5 +5453,56 @@ mod tests {
         assert_eq!(Rc::strong_count(&toolbar.window), 1);
         assert!(toolbar_window(toolbar.hwnd).is_none());
         toolbar.window.state.borrow_mut().menu_open = false;
+    }
+
+    #[test]
+    fn saved_toolbar_position_adapts_edges_when_monitor_work_area_or_dpi_changes() {
+        // Saved near bottom-right of a 2560x1520 work area at 192 DPI (200%), 200x36 logical size.
+        // Outer margins from right/bottom = 48 px (24 DIP).
+        let saved_work = Some([0, 0, 2560, 1520]);
+        let saved_dpi = Some(192);
+        let saved_pos = [2560 - 400 - 48, 1520 - 72 - 48];
+        // Restored onto a 1920x1032 (96 DPI, 100%) monitor with 200x36 size:
+        // DIP right/bottom outer margin = 24 -> (1920 - 200 - 24, 1032 - 36 - 24) = (1696, 972).
+        let restored = resolve_saved_toolbar_rect(
+            saved_pos,
+            saved_work,
+            saved_dpi,
+            rect(0, 0, 1920, 1032),
+            96,
+            200,
+            36,
+            100,
+            0,
+        );
+        assert_eq!(restored, POINT { x: 1696, y: 972 });
+
+        // With high_dpi_ui_scale=125: toolbar size at 192 DPI is 500x90 (240 eff DPI),
+        // while outer margins remain 48 px (24 DIP).
+        let saved_pos_125 = [2560 - 500 - 48, 1520 - 90 - 48];
+        let restored_125 = resolve_saved_toolbar_rect(
+            saved_pos_125,
+            saved_work,
+            saved_dpi,
+            rect(0, 0, 1920, 1032),
+            96,
+            200,
+            36,
+            100,
+            125,
+        );
+        assert_eq!(restored_125, POINT { x: 1696, y: 972 });
+    }
+
+    #[test]
+    fn cross_dpi_drag_origin_preserves_cursor_grab_anchor_and_clamps_to_work_area() {
+        let origin = cross_dpi_drag_origin(
+            POINT { x: 2700, y: 500 },
+            (5000, 5000),
+            200,
+            40,
+            rect(2560, 0, 4480, 1032),
+        );
+        assert_eq!(origin, POINT { x: 2600, y: 480 });
     }
 }

@@ -15,6 +15,9 @@ pub use skins::{SKIN_COSMIC, SKIN_FROST, SKIN_INK, SKIN_NAMES, SKIN_PLAIN, SKINS
 
 pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 pub const MAX_PHRASES: usize = 1000;
+pub const UI_SCALE_MIN: u8 = 75;
+pub const UI_SCALE_MAX: u8 = 200;
+pub const HIGH_DPI_THRESHOLD: u32 = 144;
 pub const DEFAULT_FONT_FAMILY: &str = "LXGW WenKai";
 pub const SOURCE_HAN_SANS_FONT_FAMILY: &str = "Source Han Sans SC";
 pub const LEGACY_DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
@@ -102,8 +105,10 @@ pub struct Appearance {
     pub skin: u8,
     /// 0 = vertical list (default), 1 = horizontal single-row strip.
     pub orientation: u8,
-    /// Global UI scale percentage for candidate window, preedit box, and toolbar (75..=140).
+    /// Global UI scale percentage for candidate window, preedit box, and toolbar (75..=200).
     pub ui_scale: u8,
+    /// Optional separate scale percentage for high-DPI monitors (>= 150%, DPI >= 144); 0 follows `ui_scale`.
+    pub high_dpi_ui_scale: u8,
     pub font: String,
     pub font_generation: u8,
     pub candidate_size: u8,
@@ -129,6 +134,8 @@ struct StoredAppearance {
     skin: Option<u8>,
     orientation: u8,
     ui_scale: u8,
+    #[serde(default)]
+    high_dpi_ui_scale: u8,
     font: String,
     font_generation: u8,
     candidate_size: u8,
@@ -151,6 +158,7 @@ impl Default for StoredAppearance {
             skin: None,
             orientation: known.orientation,
             ui_scale: known.ui_scale,
+            high_dpi_ui_scale: known.high_dpi_ui_scale,
             font: known.font,
             font_generation: 0,
             candidate_size: known.candidate_size,
@@ -182,6 +190,7 @@ impl From<StoredAppearance> for Appearance {
             }),
             orientation: stored.orientation,
             ui_scale: stored.ui_scale,
+            high_dpi_ui_scale: stored.high_dpi_ui_scale,
             font,
             font_generation: CURRENT_FONT_GENERATION,
             candidate_size: stored.candidate_size,
@@ -198,6 +207,21 @@ impl From<StoredAppearance> for Appearance {
 }
 
 impl Appearance {
+    /// Effective UI scale percentage for a monitor's base DPI (`96` = 100%, `144` = 150%, `192` = 200%).
+    pub fn effective_ui_scale_for_dpi(&self, monitor_dpi: u32) -> u8 {
+        if monitor_dpi >= HIGH_DPI_THRESHOLD && self.high_dpi_ui_scale != 0 {
+            self.high_dpi_ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+        } else {
+            self.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX)
+        }
+    }
+
+    /// Effective DPI after applying either `ui_scale` or `high_dpi_ui_scale` for the given monitor DPI.
+    pub fn effective_dpi(&self, monitor_dpi: u32) -> u32 {
+        let pct = u32::from(self.effective_ui_scale_for_dpi(monitor_dpi));
+        ((monitor_dpi.max(1).saturating_mul(pct)).saturating_add(50) / 100).max(48)
+    }
+
     /// Whether the dark tone applies, given what the system currently uses.
     pub const fn dark(&self, system_dark: bool) -> bool {
         match self.theme {
@@ -316,6 +340,10 @@ pub struct Toolbar {
     pub remember_position: bool,
     pub collapsed: bool,
     pub position: Option<[i32; 2]>,
+    #[serde(default)]
+    pub position_work_area: Option<[i32; 4]>,
+    #[serde(default)]
+    pub position_dpi: Option<u16>,
     /// Typing-speed readout on the toolbar (docs/120). Off also stops counting and saving.
     pub speedometer: bool,
     /// Punctuation button on the toolbar (docs/121); hiding it keeps the punctuation mode.
@@ -403,6 +431,7 @@ impl Default for Appearance {
             skin: SKIN_COSMIC,
             orientation: 0,
             ui_scale: 100,
+            high_dpi_ui_scale: 0,
             font: DEFAULT_FONT_FAMILY.into(),
             font_generation: CURRENT_FONT_GENERATION,
             candidate_size: 18,
@@ -428,6 +457,8 @@ impl Default for Toolbar {
             remember_position: true,
             collapsed: false,
             position: None,
+            position_work_area: None,
+            position_dpi: None,
             speedometer: true,
             punctuation: true,
             mode_icon: true,
@@ -482,7 +513,15 @@ impl Configuration {
             || p.appearance.theme > 2
             || p.appearance.skin >= SKINS
             || p.appearance.orientation > 1
-            || !(75..=140).contains(&p.appearance.ui_scale)
+            || !(UI_SCALE_MIN..=UI_SCALE_MAX).contains(&p.appearance.ui_scale)
+            || !(p.appearance.high_dpi_ui_scale == 0
+                || (UI_SCALE_MIN..=UI_SCALE_MAX).contains(&p.appearance.high_dpi_ui_scale))
+            || p.toolbar
+                .position_work_area
+                .is_some_and(|[l, t, r, b]| r <= l || b <= t)
+            || p.toolbar
+                .position_dpi
+                .is_some_and(|d| !(48..=960).contains(&d))
             || p.appearance.font.is_empty()
             || p.appearance.font.encode_utf16().count() > 31
             || p.appearance.font.chars().any(char::is_control)
@@ -939,6 +978,36 @@ mod tests {
         assert!(
             config
                 .changed("preferences.appearance.ui_scale", 150.into())
+                .is_ok()
+        );
+        assert!(
+            config
+                .changed("preferences.appearance.ui_scale", 205.into())
+                .is_err()
+        );
+        assert!(
+            config
+                .changed("preferences.appearance.high_dpi_ui_scale", 0.into())
+                .is_ok()
+        );
+        assert!(
+            config
+                .changed("preferences.appearance.high_dpi_ui_scale", 50.into())
+                .is_err()
+        );
+        assert!(
+            config
+                .changed("preferences.appearance.high_dpi_ui_scale", 205.into())
+                .is_err()
+        );
+        assert!(
+            config
+                .changed("preferences.toolbar.position_dpi", 40.into())
+                .is_err()
+        );
+        assert!(
+            config
+                .changed("preferences.toolbar.position_work_area", [100, 100, 50, 200].into())
                 .is_err()
         );
         assert!(
@@ -1053,5 +1122,51 @@ mod tests {
         assert!(font_face_matches("KaiTi", "楷体"));
         assert!(font_face_matches("SimHei", "黑体"));
         assert!(!font_face_matches("SimSun", "SimHei"));
+    }
+
+    #[test]
+    fn high_dpi_ui_scale_splits_standard_and_high_dpi_monitors() {
+        let mut app = Appearance::default();
+        assert_eq!(app.high_dpi_ui_scale, 0);
+        assert_eq!(app.effective_ui_scale_for_dpi(96), 100);
+        assert_eq!(app.effective_ui_scale_for_dpi(192), 100);
+        assert_eq!(app.effective_dpi(192), 192);
+
+        app.ui_scale = 100;
+        app.high_dpi_ui_scale = 125;
+        assert_eq!(app.effective_ui_scale_for_dpi(96), 100);
+        assert_eq!(app.effective_ui_scale_for_dpi(120), 100);
+        assert_eq!(app.effective_ui_scale_for_dpi(144), 125);
+        assert_eq!(app.effective_ui_scale_for_dpi(192), 125);
+        assert_eq!(app.effective_dpi(96), 96);
+        assert_eq!(app.effective_dpi(192), 240);
+
+        // `read_tolerant` must keep newly added optional fields such as high_dpi_ui_scale and toolbar anchor metadata.
+        let directory = std::env::temp_dir().join(format!(
+            "cnime-preferences-highdpi-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("input-config.json");
+        let json = r#"{
+            "schema_version": 1,
+            "revision": 9,
+            "chinese_mode": true,
+            "full_width_punctuation": true,
+            "shift_toggle": true,
+            "preferences": {
+                "appearance": { "ui_scale": 100, "high_dpi_ui_scale": 125 },
+                "toolbar": { "position": [120, 240], "position_work_area": [0, 0, 2560, 1520], "position_dpi": 192 }
+            }
+        }"#;
+        std::fs::write(&path, json).unwrap();
+        let loaded = read_tolerant(&path).unwrap();
+        assert_eq!(loaded.preferences.appearance.high_dpi_ui_scale, 125);
+        assert_eq!(
+            loaded.preferences.toolbar.position_work_area,
+            Some([0, 0, 2560, 1520])
+        );
+        assert_eq!(loaded.preferences.toolbar.position_dpi, Some(192));
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

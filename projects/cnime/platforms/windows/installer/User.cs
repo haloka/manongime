@@ -37,7 +37,7 @@ internal static partial class Hosts
         return owned;
     }
 
-    static int SameSessionCount()
+    internal static int SameSessionCount()
     {
         int count = 0;
         foreach (string name in Names) {
@@ -75,7 +75,7 @@ internal static partial class Hosts
         if (!server.Success) throw new InvalidOperationException("Model host acknowledged shutdown without reporting its server PID.");
         int serverPid = Int32.Parse(server.Groups[1].Value);
         do {
-            if (!IsRunning(serverPid) && Owned(hostPath).Count == 0)
+            if (!IsRunning(serverPid) && Owned(hostPath).Count == 0 && SameSessionCount() == 0)
                 return new JObject { { "stopped", true }, { "was_running", true }, { "reason", "shutdown-acknowledged" }, { "process_id", serverPid } };
             Thread.Sleep(50);
         } while (DateTime.UtcNow < deadline);
@@ -697,8 +697,9 @@ internal static class UserPreferences
             info.Exists = true;
             Dictionary<string, object> app = Json.Obj(prefs, "appearance");
             if (app == null) return info;
-            info.Orientation = FieldInt(app, "orientation", 0) == 1 ? 1 : 0;
-            info.UiScale = Clamp(FieldInt(app, "ui_scale", 100), 75, 140);
+            bool diagnostics = FieldBool(app, "diagnostics", false);
+            info.Orientation = (FieldInt(app, "orientation", 0) == 1 && !diagnostics) ? 1 : 0;
+            info.UiScale = Clamp(FieldInt(app, "ui_scale", 100), 75, 200);
             info.HeaderHeight = Clamp(FieldInt(app, "header_height", 48), 24, 64);
             info.PreeditSize = Clamp(FieldInt(app, "preedit_size", 20), 11, 32);
             info.CandidateSize = Clamp(FieldInt(app, "candidate_size", 18), 11, 32);
@@ -741,12 +742,21 @@ internal static class UserPreferences
 
         if (doc != null) {
             Dictionary<string, object> prefs = Json.Obj(doc, "preferences");
+            bool prefsAttachedFromSidecar = false;
+            long savedRev = 0L;
             if (prefs == null) {
                 string savedPath = Path.ChangeExtension(configPath, "saved-preferences.json");
                 if (File.Exists(savedPath)) {
                     try {
                         Dictionary<string, object> savedDoc = Json.ReadObject(savedPath);
-                        if (IsValidDocument(savedDoc)) prefs = Json.Obj(savedDoc, "preferences");
+                        if (IsValidDocument(savedDoc)) {
+                            prefs = Json.Obj(savedDoc, "preferences");
+                            if (prefs != null) {
+                                doc["preferences"] = prefs;
+                                savedRev = FieldLong(savedDoc, "revision", 0L);
+                                prefsAttachedFromSidecar = true;
+                            }
+                        }
                     }
                     catch (Exception) { }
                 }
@@ -762,6 +772,9 @@ internal static class UserPreferences
                 prefs["appearance"] = app;
             }
             int oldOrientation = FieldInt(app, "orientation", 0);
+            bool oldDiagnostics = FieldBool(app, "diagnostics", false);
+            int oldEffectiveOrientation = (oldOrientation == 1 && !oldDiagnostics) ? 1 : 0;
+            bool clearDiagnostics = orientation == 1 && oldDiagnostics;
             string oldFont = Json.Str(app, "font") ?? "";
             bool migrateFont = FieldInt(app, "font_generation", 0) == 0;
             bool keepFont = choice.FontChoice == InstallerFontChoice.KeepExisting;
@@ -769,7 +782,7 @@ internal static class UserPreferences
             bool fontNeedsWrite = keepFont
                 ? migrateFont
                 : !String.Equals(oldFont, explicitFont, StringComparison.Ordinal) || migrateFont;
-            if (!fontNeedsWrite && oldOrientation == orientation && choice.SizePreset == InstallerSizePreset.KeepExisting) {
+            if (!prefsAttachedFromSidecar && !fontNeedsWrite && !clearDiagnostics && oldEffectiveOrientation == orientation && choice.SizePreset == InstallerSizePreset.KeepExisting) {
                 return new JObject {
                     { "changed", false },
                     { "reason", "kept-existing" },
@@ -793,14 +806,16 @@ internal static class UserPreferences
                 fontMigrated = !String.Equals(oldFont, explicitFont, StringComparison.Ordinal);
             }
             app["orientation"] = orientation;
+            if (clearDiagnostics) app["diagnostics"] = false;
             if (choice.SizePreset != InstallerSizePreset.KeepExisting) ApplySizeMetrics(app, choice.SizePreset);
-            long rev = FieldLong(doc, "revision", 1L);
+            long rev = Math.Max(FieldLong(doc, "revision", 1L), savedRev);
             doc["revision"] = Math.Max(1L, rev) + 1L;
             Json.WriteAtomically(configPath, doc);
             return new JObject {
                 { "changed", true },
                 { "mode", "merged" },
                 { "orientation", orientation },
+                { "diagnostics_cleared", clearDiagnostics },
                 { "size_preset", choice.SizePreset.ToString() },
                 { "font", Json.Str(app, "font") },
                 { "font_migrated", fontMigrated }
@@ -845,6 +860,7 @@ internal static class UserPreferences
     {
         if (preset == InstallerSizePreset.Compact) {
             app["ui_scale"] = 85;
+            if (app.ContainsKey("high_dpi_ui_scale")) app["high_dpi_ui_scale"] = 0;
             app["header_height"] = 30;
             app["preedit_size"] = 14;
             app["candidate_size"] = 14;
@@ -853,6 +869,7 @@ internal static class UserPreferences
         }
         else if (preset == InstallerSizePreset.Large) {
             app["ui_scale"] = 110;
+            if (app.ContainsKey("high_dpi_ui_scale")) app["high_dpi_ui_scale"] = 0;
             app["header_height"] = 52;
             app["preedit_size"] = 22;
             app["candidate_size"] = 20;
@@ -861,6 +878,7 @@ internal static class UserPreferences
         }
         else if (preset == InstallerSizePreset.Standard) {
             app["ui_scale"] = 100;
+            if (app.ContainsKey("high_dpi_ui_scale")) app["high_dpi_ui_scale"] = 0;
             app["header_height"] = 48;
             app["preedit_size"] = 20;
             app["candidate_size"] = 18;
@@ -883,6 +901,15 @@ internal static class UserPreferences
         catch (Exception) {
             return 0;
         }
+    }
+
+    static bool FieldBool(IDictionary<string, object> map, string key, bool fallback)
+    {
+        object field = Json.Field(map, key);
+        if (field == null) return fallback;
+        if (field is bool) return (bool)field;
+        try { return Convert.ToBoolean(field, CultureInfo.InvariantCulture); }
+        catch (Exception) { return fallback; }
     }
 
     static int FieldInt(IDictionary<string, object> map, string key, int fallback)

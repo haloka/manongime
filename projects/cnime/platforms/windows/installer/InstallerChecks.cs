@@ -257,12 +257,128 @@ internal static class InstallerChecks
             Require(!manualChanged &&
                 Json.Str(keptApp, "font") == UserPreferences.LegacyDefaultFontFamily,
                 "Explicitly chosen Microsoft YaHei UI at font_generation=1 was overwritten.");
+            Require(!seededApp.ContainsKey("high_dpi_ui_scale"),
+                "Freshly seeded preferences should not emit high_dpi_ui_scale.");
+
+            string sidecarPath = Path.Combine(output, "prefs-check", "sidecar-input-config.json");
+            Json.WriteAtomically(sidecarPath, new JObject {
+                { "schema_version", 1 },
+                { "revision", 10 },
+                { "chinese_mode", true },
+                { "full_width_punctuation", true },
+                { "shift_toggle", true },
+                { "traditional", false }
+            });
+            Json.WriteAtomically(Path.ChangeExtension(sidecarPath, "saved-preferences.json"), new JObject {
+                { "schema_version", 1 },
+                { "revision", 12 },
+                { "chinese_mode", true },
+                { "full_width_punctuation", true },
+                { "shift_toggle", true },
+                { "traditional", false },
+                { "preferences", new JObject {
+                    { "appearance", new JObject {
+                        { "orientation", 0 },
+                        { "font", UserPreferences.DefaultFontFamily },
+                        { "font_generation", UserPreferences.CurrentFontGeneration }
+                    } },
+                    { "phrases", new object[] {
+                        new JObject { { "code", "cs" }, { "text", "测试" } }
+                    } }
+                } }
+            });
+            JObject sidecarMerged = UserPreferences.Apply(sidecarPath, new InstallerUserChoice {
+                Orientation = 1,
+                SizePreset = InstallerSizePreset.KeepExisting,
+                FontChoice = InstallerFontChoice.KeepExisting
+            });
+            bool sidecarChanged = false;
+            foreach (KeyValuePair<string, object> field in sidecarMerged.Fields) {
+                if (field.Key == "changed" && field.Value is bool) sidecarChanged = (bool)field.Value;
+            }
+            Dictionary<string, object> sidecarDoc = Json.ReadObject(sidecarPath);
+            Dictionary<string, object> sidecarPrefs = Json.Obj(sidecarDoc, "preferences");
+            Dictionary<string, object> sidecarApp = Json.Obj(sidecarPrefs, "appearance");
+            var sidecarPhrases = Json.Field(sidecarPrefs, "phrases") as System.Collections.ICollection;
+            Require(sidecarChanged && sidecarPrefs != null &&
+                Json.Long(sidecarApp, "orientation") == 1 &&
+                Json.Long(sidecarDoc, "revision") == 13 &&
+                sidecarPhrases != null && sidecarPhrases.Count == 1,
+                "Saved-preferences sidecar was not attached and updated with new orientation.");
+
+            string diagPath = Path.Combine(output, "prefs-check", "diag-input-config.json");
+            Json.WriteAtomically(diagPath, new JObject {
+                { "schema_version", 1 },
+                { "revision", 4 },
+                { "chinese_mode", true },
+                { "full_width_punctuation", true },
+                { "shift_toggle", true },
+                { "traditional", false },
+                { "preferences", new JObject {
+                    { "appearance", new JObject {
+                        { "orientation", 1 },
+                        { "diagnostics", true },
+                        { "font", UserPreferences.DefaultFontFamily },
+                        { "font_generation", UserPreferences.CurrentFontGeneration }
+                    } }
+                } }
+            });
+            Require(UserPreferences.Inspect(diagPath).Orientation == 0,
+                "Inspect should report effective vertical orientation when diagnostics is enabled.");
+            JObject diagKept = UserPreferences.Apply(diagPath, new InstallerUserChoice {
+                Orientation = 0,
+                SizePreset = InstallerSizePreset.KeepExisting,
+                FontChoice = InstallerFontChoice.KeepExisting
+            });
+            bool diagKeptChanged = false;
+            foreach (KeyValuePair<string, object> field in diagKept.Fields) {
+                if (field.Key == "changed" && field.Value is bool) diagKeptChanged = (bool)field.Value;
+            }
+            Dictionary<string, object> diagKeptApp = Json.Obj(Json.Obj(Json.ReadObject(diagPath), "preferences"), "appearance");
+            Require(!diagKeptChanged &&
+                Json.Long(diagKeptApp, "orientation") == 1 &&
+                Json.True(diagKeptApp, "diagnostics"),
+                "Keeping effective vertical orientation should not rewrite or clear diagnostics.");
+            JObject diagHoriz = UserPreferences.Apply(diagPath, new InstallerUserChoice {
+                Orientation = 1,
+                SizePreset = InstallerSizePreset.KeepExisting,
+                FontChoice = InstallerFontChoice.KeepExisting
+            });
+            bool diagHorizChanged = false;
+            foreach (KeyValuePair<string, object> field in diagHoriz.Fields) {
+                if (field.Key == "changed" && field.Value is bool) diagHorizChanged = (bool)field.Value;
+            }
+            Dictionary<string, object> diagHorizDoc = Json.ReadObject(diagPath);
+            Dictionary<string, object> diagHorizApp = Json.Obj(Json.Obj(diagHorizDoc, "preferences"), "appearance");
+            Require(diagHorizChanged &&
+                Json.Long(diagHorizApp, "orientation") == 1 &&
+                !Json.True(diagHorizApp, "diagnostics") &&
+                UserPreferences.Inspect(diagPath).Orientation == 1,
+                "Explicitly choosing horizontal orientation should clear diagnostics so horizontal layout takes effect.");
+
+            diagHorizApp["ui_scale"] = 175;
+            diagHorizApp["high_dpi_ui_scale"] = 150;
+            Json.WriteAtomically(diagPath, diagHorizDoc);
+            Require(UserPreferences.Inspect(diagPath).UiScale == 175,
+                "Inspect should preserve ui_scale up to 200.");
+            UserPreferences.Apply(diagPath, new InstallerUserChoice {
+                Orientation = 1,
+                SizePreset = InstallerSizePreset.Standard,
+                FontChoice = InstallerFontChoice.KeepExisting
+            });
+            Dictionary<string, object> scaledApp = Json.Obj(Json.Obj(Json.ReadObject(diagPath), "preferences"), "appearance");
+            Require(Json.Long(scaledApp, "ui_scale") == 100 &&
+                Json.Long(scaledApp, "high_dpi_ui_scale") == 0,
+                "Explicit size preset should reset existing high_dpi_ui_scale to 0.");
+
             return new JObject {
                 { "seeded", seeded },
                 { "merged_keep", mergedKeep },
                 { "merged_large", mergedLarge },
                 { "legacy_migrated", legacyMerged },
-                { "manual_kept", manualKept }
+                { "manual_kept", manualKept },
+                { "sidecar_merged", sidecarMerged },
+                { "diag_horizontal", diagHoriz }
             };
         });
         Check("downloadable_fonts_and_license_tombstones", delegate {

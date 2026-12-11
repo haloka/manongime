@@ -50,6 +50,7 @@ platforms/macos/
    ./platforms/macos/scripts/dev-install.sh
    ```
 3. 打开 **系统设置 → 键盘 → 输入法**，添加 **「码农输入法」** 即可切换使用（首次更新安装后如未刷新列表，可先在活动监视器结束 `MaNongIme` 进程并重新切换输入源）。
+   - 修改输入法图标（`Resources/MaNongImeMenu.pdf`，由 `swift scripts/generate-menu-icon.swift Resources/MaNongImeMenu.pdf` 生成）后，系统设置与菜单栏会继续显示缓存的旧图标：完全退出系统设置（`⌘Q`）后重开，并执行 `killall TextInputMenuAgent`（系统会自动重启它）刷新菜单栏输入法菜单。
 
 ---
 

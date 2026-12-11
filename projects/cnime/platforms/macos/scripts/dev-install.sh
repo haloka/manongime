@@ -16,8 +16,8 @@ if [ "${CNIME_MACOS_UNIVERSAL:-1}" = "1" ]; then
 fi
 
 CONFIGURATION="${1:-release}"
-swift build --package-path "$MACOS_DIR" -c "$CONFIGURATION" "${ARCH_ARGS[@]}"
-BIN_DIR="$(swift build --package-path "$MACOS_DIR" -c "$CONFIGURATION" "${ARCH_ARGS[@]}" --show-bin-path)"
+swift build --package-path "$MACOS_DIR" -c "$CONFIGURATION" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
+BIN_DIR="$(swift build --package-path "$MACOS_DIR" -c "$CONFIGURATION" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
 
 rm -rf "$APP_BUNDLE"
 mkdir -p \
@@ -32,6 +32,7 @@ mkdir -p \
 cp -f "$BIN_DIR/MaNongImeApp" "$APP_BUNDLE/Contents/MacOS/MaNongIme"
 cp -f "$MACOS_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp -f "$MACOS_DIR/Resources/MaNongIme.icns" "$APP_BUNDLE/Contents/Resources/MaNongIme.icns"
+cp -f "$MACOS_DIR/Resources/MaNongImeMenu.pdf" "$APP_BUNDLE/Contents/Resources/MaNongImeMenu.pdf"
 cp -R "$MACOS_DIR/build/assets/Engine/." "$APP_BUNDLE/Contents/Resources/Engine/"
 cp -R "$MACOS_DIR/build/assets/Licenses/." "$APP_BUNDLE/Contents/Resources/Licenses/"
 cp -R "$MACOS_DIR/build/assets/Frameworks/." "$APP_BUNDLE/Contents/Frameworks/"

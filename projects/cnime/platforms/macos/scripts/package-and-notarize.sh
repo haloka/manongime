@@ -21,8 +21,8 @@ if [ "$CNIME_MACOS_UNIVERSAL" = "1" ]; then
     ARCH_ARGS=(--arch arm64 --arch x86_64)
 fi
 
-swift build --package-path "$MACOS_DIR" -c release "${ARCH_ARGS[@]}"
-BIN_DIR="$(swift build --package-path "$MACOS_DIR" -c release "${ARCH_ARGS[@]}" --show-bin-path)"
+swift build --package-path "$MACOS_DIR" -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
+BIN_DIR="$(swift build --package-path "$MACOS_DIR" -c release ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
 
 STAGE_ROOT="$MACOS_DIR/build/pkg-root"
 STAGE_SCRIPTS="$MACOS_DIR/build/pkg-scripts"
@@ -47,6 +47,7 @@ cp -f "$MACOS_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $BUNDLE_VERSION" "$APP_BUNDLE/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_BUNDLE/Contents/Info.plist"
 cp -f "$MACOS_DIR/Resources/MaNongIme.icns" "$APP_BUNDLE/Contents/Resources/MaNongIme.icns"
+cp -f "$MACOS_DIR/Resources/MaNongImeMenu.pdf" "$APP_BUNDLE/Contents/Resources/MaNongImeMenu.pdf"
 cp -R "$MACOS_DIR/build/assets/Engine/." "$APP_BUNDLE/Contents/Resources/Engine/"
 cp -R "$MACOS_DIR/build/assets/Licenses/." "$APP_BUNDLE/Contents/Resources/Licenses/"
 cp -R "$MACOS_DIR/build/assets/Frameworks/." "$APP_BUNDLE/Contents/Frameworks/"

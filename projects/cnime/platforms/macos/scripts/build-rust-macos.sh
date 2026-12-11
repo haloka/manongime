@@ -41,7 +41,7 @@ fi
 for target in "${TARGETS[@]}"; do
     echo "Building ime-macos-ffi for $target ($TARGET_SUB)..."
     rustup target add "$target" >/dev/null 2>&1 || true
-    cargo build --manifest-path "$CNIME_DIR/Cargo.toml" -p ime-macos-ffi "${CARGO_ARGS[@]}" --target "$target"
+    cargo build --manifest-path "$CNIME_DIR/Cargo.toml" -p ime-macos-ffi ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"} --target "$target"
 done
 
 if [ "${#TARGETS[@]}" -eq 2 ]; then

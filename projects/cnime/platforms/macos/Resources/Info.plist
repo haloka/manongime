@@ -41,7 +41,9 @@
 	<key>TISIntendedLanguage</key>
 	<string>zh-Hans</string>
 	<key>tsInputMethodIconFileKey</key>
-	<string>MaNongIme.icns</string>
+	<string>MaNongImeMenu.pdf</string>
+	<key>TISIconIsTemplate</key>
+	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>码农输入法需要访问本地网络，以通过局域网 mDNS 和端到端加密 QUIC 与您的手机安全协同。</string>
 	<key>NSBonjourServices</key>

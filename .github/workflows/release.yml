@@ -183,7 +183,7 @@ jobs:
 
   build-macos:
     needs: build-binaries
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5

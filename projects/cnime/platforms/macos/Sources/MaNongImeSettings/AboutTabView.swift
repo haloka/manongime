@@ -9,6 +9,11 @@ public struct AboutTabView: View {
         self.store = store
     }
 
+    /// Read from the settings bundle's Info.plist, which the packaging script stamps.
+    private static var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("关于")
@@ -16,7 +21,7 @@ public struct AboutTabView: View {
 
             GroupBox("码农输入法 (MaNongIme for macOS)") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("版本 0.5.0")
+                    Text("版本 \(Self.appVersion)")
                         .font(.headline)
                     Text("与 Windows 版共用同一套 Rust 输入引擎。")
                         .font(.callout)

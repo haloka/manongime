@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-RELEASE_TAG="${CNIME_VERSION:-0.5.0}"
+RELEASE_TAG="${CNIME_VERSION:-0.5.1}"
 RAW_VER="${RELEASE_TAG#v}"
 if [[ "$RAW_VER" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
     BUNDLE_VERSION="$RAW_VER"

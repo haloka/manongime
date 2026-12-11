@@ -1,24 +1,24 @@
 {
   "schema": "manongime-build-assets-lock-v1",
-  "bundle_id": "data-2026.12.03",
+  "bundle_id": "data-2026.12.11",
   "license": "GPL-3.0-only",
-  "created_utc": "2026-12-03T03:13:41.9669976Z",
-  "archive_name": "manongime-data-data-2026.12.03.7z",
-  "archive_bytes": 38097571,
-  "archive_sha256": "D52BF73EE020F7A9DFAA2D8BC0A8454AA5AA15A2FFD582E6CAFAD9F127CB12FE",
+  "created_utc": "2026-12-11T01:12:26.6238053Z",
+  "archive_name": "manongime-data-data-2026.12.11.7z",
+  "archive_bytes": 49671283,
+  "archive_sha256": "CAB5849CF118FE70FB39EC019B4DA3770441A0DDCF4CB8DDA717FD3AF01134BA",
   "urls": [
-    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.03/manongime-data-data-2026.12.03.7z"
+    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.11/manongime-data-data-2026.12.11.7z"
   ],
   "files": [
     {
       "path": "abbreviation.lexicon",
-      "bytes": 4756129,
-      "sha256": "2E07504F9FA641128A1E6E6F7D63DBCB01A9F93F47942B8E8E346DB4A9572A87"
+      "bytes": 11275643,
+      "sha256": "D3D29776913C691EFC64490C8519D5C0CE5328FDC5B6560FB33ED1289592A20F"
     },
     {
       "path": "lexicon-source-manifest.json",
-      "bytes": 470,
-      "sha256": "F9F118CAED252CB4D9C28E4B440C723958E2EE7FBF9D4F75ABA7E91D8D2D1731"
+      "bytes": 462,
+      "sha256": "71AE0C261049C09A0A743641FB0430043A3B78E6B89825E125D643452A2BB45C"
     },
     {
       "path": "licenses/opencc/LICENSE.txt",
@@ -52,8 +52,8 @@
     },
     {
       "path": "model-runtime/lattice-lm.bin",
-      "bytes": 25822181,
-      "sha256": "76245D4CC9F2F9B970EBB7991938F9042C0BD0A0A7C4E6C25702A7FB6DE487C2"
+      "bytes": 42676453,
+      "sha256": "7FA562576327A0E11A53D981892187A2EDBAA4ABD13E5DE1933C02E1C978E9DC"
     },
     {
       "path": "model-runtime/primary-neural-vocab.json",
@@ -67,8 +67,8 @@
     },
     {
       "path": "system.lexicon",
-      "bytes": 28909876,
-      "sha256": "17452933E83683EF2E7B925AB6297A928B442957095B7F17AA03C5D943335E9C"
+      "bytes": 38765987,
+      "sha256": "FBD6C006E423B6F166694915147EF69BD6B270C054BEE4FE6FE13533A5015F5A"
     }
   ]
 }

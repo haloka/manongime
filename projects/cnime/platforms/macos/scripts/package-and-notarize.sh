@@ -94,7 +94,11 @@ chmod 755 "$STAGE_SCRIPTS/postinstall"
 
 COMP_PLIST="$OUT_DIR/component.plist"
 pkgbuild --analyze --root "$STAGE_ROOT" "$COMP_PLIST"
-/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$COMP_PLIST"
+# Newer pkgbuild (Xcode 27) omits the key, so add it when Set fails. It must be false: a
+# relocatable bundle is installed over any copy with the same identifier found elsewhere
+# (for example a dev build in ~/Library/Input Methods) instead of /Library/Input Methods.
+/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$COMP_PLIST" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :0:BundleIsRelocatable bool false" "$COMP_PLIST"
 
 COMPONENT_PKG="$OUT_DIR/MaNongIme-component.pkg"
 FINAL_PKG="$OUT_DIR/MaNongIme-${RELEASE_TAG}-macOS.pkg"

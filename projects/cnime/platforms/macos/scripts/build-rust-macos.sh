@@ -22,6 +22,10 @@ mkdir -p "$BUILD_DIR" "$GENERATED_DIR" "$C_GEN_DIR/include"
 export MACOSX_DEPLOYMENT_TARGET="14.0"
 # Keep UniFFI metadata symbols readable in release dylib while preserving Windows strip="symbols" in Cargo.toml
 export CARGO_PROFILE_RELEASE_STRIP="debuginfo"
+# Never strip host-side proc-macro dylibs: on newer macOS/Xcode (seen on macOS 27.2 / Xcode 27.2)
+# dyld rejects stripped ones ("mis-aligned LINKEDIT string pool") and rustc then reports
+# E0463 "can't find crate for `serde_derive`". They are build-time only, never shipped.
+export CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP="none"
 
 if [ "${CNIME_MACOS_UNIVERSAL:-1}" = "1" ]; then
     TARGETS=("aarch64-apple-darwin" "x86_64-apple-darwin")

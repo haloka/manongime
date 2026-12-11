@@ -17,7 +17,7 @@ public struct PairingQrSheet: View {
     @State private var didComplete: Bool = false
 
     public init(store: SettingsStore, isPresented: Binding<Bool>) {
-        self._store = store
+        self._store = ObservedObject(wrappedValue: store)
         self._isPresented = isPresented
     }
 
@@ -120,7 +120,7 @@ public struct PairingQrSheet: View {
     private func pollOnce() {
         guard let reply = try? store.client.p2pAction(["action": "poll_pairing"]),
               let data = reply.data(using: .utf8),
-              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let state = obj["state"] as? String else {
             return
         }
@@ -169,7 +169,7 @@ public struct HubAccountSheet: View {
     @State private var pollTimer: Timer?
 
     public init(store: SettingsStore, isPresented: Binding<Bool>) {
-        self._store = store
+        self._store = ObservedObject(wrappedValue: store)
         self._isPresented = isPresented
     }
 
@@ -260,7 +260,7 @@ public struct HubAccountSheet: View {
     private func pollHubOnce() {
         guard let reply = try? store.client.p2pAction(["action": "poll_hub_link"]),
               let data = reply.data(using: .utf8),
-              let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let state = obj["state"] as? String else {
             return
         }
@@ -303,7 +303,7 @@ public struct LuaProposalReviewSheet: View {
     @Binding public var isPresented: Bool
 
     public init(store: SettingsStore, isPresented: Binding<Bool>) {
-        self._store = store
+        self._store = ObservedObject(wrappedValue: store)
         self._isPresented = isPresented
     }
 

@@ -19,6 +19,36 @@
 
 ---
 
+## 界面预览
+
+### 输入过程
+
+![整句拼音输入与悬浮状态栏](docs/screenshots/typing-sentence.png)
+
+*整句输入与悬浮状态栏（奶油宇宙 · 浅色 / 霞鹜文楷）*
+
+| 深色模式 · 横排候选与中英混输（霜蓝深色） | 不抢空格的下一词联想（素色浅色） |
+| :---: | :---: |
+| ![深色横排候选与中英混输](docs/screenshots/typing-dark-horizontal.png) | ![不抢空格的下一词联想](docs/screenshots/typing-next-word.png) |
+
+![4 套内置皮肤深浅双色一览](docs/screenshots/skins-showcase.png)
+
+*4 套内置皮肤（奶油宇宙、素色、霜蓝、墨白）的浅色与深色模式，候选窗与浮动工具条视觉统一*
+
+### 原生设置窗口
+
+| 常规设置 | 外观与候选 |
+| :---: | :---: |
+| ![常规设置](docs/screenshots/settings-general.png) | ![外观与候选](docs/screenshots/settings-appearance.png) |
+| 简繁切换、防误触 `Shift`、拼写纠错、模糊音与增强语言模型 | 实时预览、4 套内置皮肤、明暗主题与字体排版 |
+
+| 工具条与测速 | 学习与记录 |
+| :---: | :---: |
+| ![工具条与测速](docs/screenshots/settings-toolbar.png) | ![学习与记录](docs/screenshots/settings-privacy.png) |
+| 浮动状态栏显示项与今日打字速度统计 | 本地 DPAPI 词频学习撤回 / 清空，零云端上传 |
+
+---
+
 ## 为什么做这个输入法？
 
 - **受够商业输入法的广告和隐私焦虑**：默认模式下不监听任何网络端口、不发一条网络请求，彻底告别热词弹窗、皮肤商城和云端输入收集。

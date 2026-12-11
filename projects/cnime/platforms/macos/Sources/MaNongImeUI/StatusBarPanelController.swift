@@ -14,6 +14,8 @@ public final class StatusBarPanelController: NSObject {
     private weak var engine: MacImeEngine?
     private var popover: NSPopover?
     private var isDragging = false
+    private var motion = SpeedReadoutMotion()
+    private var motionTimer: Timer?
 
     public var onToggleField: ((String, Bool, UInt8?) -> Void)?
     public var onOpenSettings: (() -> Void)?
@@ -61,24 +63,17 @@ public final class StatusBarPanelController: NSObject {
         statusView.tokens = tokens
         statusView.showsSpeedUnit = GlassChrome.showsSpeedUnit
         GlassChrome.matchAppearance(of: panel, dark: tokens.dark)
-        if snapshot.speedometer, let eng = engine {
-            let scale = Float(panel.backingScaleFactor > 0 ? panel.backingScaleFactor : 2.0)
-            let frame = eng.renderSpeedPanelRgba(
-                systemDark: tokens.dark,
-                compact: false,
-                scaleFactor: scale,
-                glass: statusView.glassMode,
-                narrow: !statusView.showsSpeedUnit,
-                previewCpm: nil
+        if snapshot.speedometer, engine != nil {
+            let animating = motion.update(
+                cpm: snapshot.cpm,
+                todayBest: snapshot.todayBestCpm,
+                now: CACurrentMediaTime(),
+                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             )
-            statusView.speedPanelImage = RgbaImageHelper.cgImage(
-                width: frame.width,
-                height: frame.height,
-                rgba: frame.rgba
-            )
-            statusView.speedLabel = eng.speedPanelLabel(systemDark: tokens.dark, glass: statusView.glassMode, previewCpm: nil)
-                .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
+            renderSpeed(dark: tokens.dark)
+            if animating { startMotionTimer() }
         } else {
+            stopMotion()
             statusView.speedPanelImage = nil
             statusView.speedLabel = nil
         }
@@ -111,7 +106,72 @@ public final class StatusBarPanelController: NSObject {
     }
 
     public func hide() {
+        stopMotion()
         panel.orderOut(nil)
+    }
+
+    /// Draws the meter at the value it shows now (rolling toward the reading) with its effects.
+    private func renderSpeed(dark: Bool) {
+        guard let eng = engine else { return }
+        let shown = motion.shownCpm
+        let scale = Float(panel.backingScaleFactor > 0 ? panel.backingScaleFactor : 2.0)
+        let frame = eng.renderSpeedPanelRgba(
+            systemDark: dark,
+            compact: false,
+            scaleFactor: scale,
+            glass: statusView.glassMode,
+            narrow: !statusView.showsSpeedUnit,
+            previewCpm: nil,
+            shownCpm: shown
+        )
+        statusView.speedPanelImage = RgbaImageHelper.cgImage(
+            width: frame.width,
+            height: frame.height,
+            rgba: frame.rgba
+        )
+        statusView.speedLabel = eng.speedPanelLabel(systemDark: dark, glass: statusView.glassMode, previewCpm: nil, shownCpm: shown)
+            .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
+        applyEffectPhases(now: CACurrentMediaTime())
+    }
+
+    private func applyEffectPhases(now: CFTimeInterval) {
+        // The after-images and glow belong to the seven-segment readout, not the dot matrix.
+        let readout = statusView.speedLabel != nil
+        statusView.speedBoostPhase = readout ? motion.boostPhase(now: now) : nil
+        statusView.speedRecordPhase = readout ? motion.recordPhase(now: now) : nil
+    }
+
+    private func startMotionTimer() {
+        guard motionTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            self?.stepMotion()
+        }
+        // Common modes: keep animating while a menu is open or the bar is being dragged.
+        RunLoop.main.add(timer, forMode: .common)
+        motionTimer = timer
+    }
+
+    private func stepMotion() {
+        let now = CACurrentMediaTime()
+        let before = motion.shownCpm
+        let running = motion.step(now: now)
+        if motion.shownCpm != before, let dark = statusView.tokens?.dark {
+            renderSpeed(dark: dark)
+        } else {
+            applyEffectPhases(now: now)
+        }
+        if !running {
+            motionTimer?.invalidate()
+            motionTimer = nil
+        }
+    }
+
+    private func stopMotion() {
+        motionTimer?.invalidate()
+        motionTimer = nil
+        motion.reset()
+        statusView.speedBoostPhase = nil
+        statusView.speedRecordPhase = nil
     }
 
     /// Hosts the status view on system glass (macOS 26+, "玻璃效果" on) or directly, with the

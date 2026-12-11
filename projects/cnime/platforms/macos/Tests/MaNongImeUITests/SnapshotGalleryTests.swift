@@ -199,10 +199,9 @@ final class SnapshotGalleryTests: XCTestCase {
             view.snapshot = engine.statusBarSnapshot(systemDark: dark)
             view.tokens = tok
             let frame = engine.renderSpeedPanelRgba(
-                systemDark: dark, compact: false, scaleFactor: 2.0, glass: true, narrow: !unit, previewCpm: 86
-            )
+                systemDark: dark, compact: false, scaleFactor: 2.0, glass: true, narrow: !unit, previewCpm: 86, shownCpm: nil)
             view.speedPanelImage = RgbaImageHelper.cgImage(width: frame.width, height: frame.height, rgba: frame.rgba)
-            view.speedLabel = engine.speedPanelLabel(systemDark: dark, glass: true, previewCpm: 86)
+            view.speedLabel = engine.speedPanelLabel(systemDark: dark, glass: true, previewCpm: 86, shownCpm: nil)
                 .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
             let size = view.preferredSize()
             view.frame = NSRect(origin: .zero, size: size)
@@ -252,7 +251,7 @@ final class SnapshotGalleryTests: XCTestCase {
         XCTAssertEqual(size.height, 34)
         XCTAssertGreaterThan(size.width, 150)
 
-        let panel = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: false, narrow: false, previewCpm: nil)
+        let panel = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: false, narrow: false, previewCpm: nil, shownCpm: nil)
         XCTAssertNotNil(RgbaImageHelper.cgImage(width: panel.width, height: panel.height, rgba: panel.rgba))
 
         // The width is exactly the drawn items plus the same 8 pt padding on both sides:
@@ -282,16 +281,16 @@ final class SnapshotGalleryTests: XCTestCase {
         // Without 字/分 the meter keeps only its digits: 30 pt narrower, and so is its image.
         bar.showsSpeedUnit = false
         XCTAssertEqual(bar.preferredSize().width, size.width - (snap.speedometer ? 30 : 0))
-        let narrow = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: true, narrow: true, previewCpm: nil)
+        let narrow = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: true, narrow: true, previewCpm: nil, shownCpm: nil)
         XCTAssertEqual(narrow.width, 100, "50 pt at 2x")
         bar.showsSpeedUnit = true
 
         // The seven-segment meter carries its 字/分 label on both chromes, as on Windows.
-        let glassPanel = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: true, narrow: false, previewCpm: nil)
+        let glassPanel = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: true, narrow: false, previewCpm: nil, shownCpm: nil)
         XCTAssertEqual(glassPanel.width, 160, "80 pt at 2x")
         if snap.speedometer {
-            XCTAssertEqual(engine.speedPanelLabel(systemDark: false, glass: true, previewCpm: nil)?.text, "字/分")
-            XCTAssertEqual(engine.speedPanelLabel(systemDark: false, glass: false, previewCpm: nil)?.text, "字/分")
+            XCTAssertEqual(engine.speedPanelLabel(systemDark: false, glass: true, previewCpm: nil, shownCpm: nil)?.text, "字/分")
+            XCTAssertEqual(engine.speedPanelLabel(systemDark: false, glass: false, previewCpm: nil, shownCpm: nil)?.text, "字/分")
         }
     }
 }

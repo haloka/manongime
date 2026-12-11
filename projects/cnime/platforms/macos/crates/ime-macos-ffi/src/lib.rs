@@ -351,12 +351,14 @@ pub struct MacImeEngine {
 
 impl MacImeEngine {
     /// The meter's speed: the live reading, or for a settings preview a fixed sample.
-    fn speed_for_panel(&self, preview_cpm: Option<u32>) -> (u32, u32, SpeedPhase) {
+    /// `shown_cpm` (an animation frame rolling toward the live reading) replaces only the speed:
+    /// today's best and the phase stay live.
+    fn speed_for_panel(&self, preview_cpm: Option<u32>, shown_cpm: Option<u32>) -> (u32, u32, SpeedPhase) {
         match preview_cpm {
             Some(cpm) => (cpm, cpm.max(132), SpeedPhase::Running),
             None => {
                 let reading = self.typing_speed.reading();
-                (reading.cpm, reading.today_best, reading.phase)
+                (shown_cpm.unwrap_or(reading.cpm), reading.today_best, reading.phase)
             }
         }
     }
@@ -719,12 +721,13 @@ impl MacImeEngine {
     }
 
     /// The label drawn beside the digits of the full (not compact) seven-segment readout; none for
-    /// the dot matrix. `glass` and `preview_cpm` match `render_speed_panel_rgba`'s.
+    /// the dot matrix. `glass`, `preview_cpm` and `shown_cpm` match `render_speed_panel_rgba`'s.
     pub fn speed_panel_label(
         &self,
         system_dark: bool,
         glass: bool,
         preview_cpm: Option<u32>,
+        shown_cpm: Option<u32>,
     ) -> Option<MacSpeedLabel> {
         let cfg = self
             .config
@@ -737,7 +740,7 @@ impl MacImeEngine {
         } else {
             &cfg.preferences.appearance.speed_light
         };
-        let (cpm, _, phase) = self.speed_for_panel(preview_cpm);
+        let (cpm, _, phase) = self.speed_for_panel(preview_cpm, shown_cpm);
         let off = phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
         let PanelLook::Readout(style) = speed_readout::look_for(panel, dark, cfg.preferences.appearance.skin)
         else {
@@ -760,7 +763,8 @@ impl MacImeEngine {
     /// `glass`: for the status bar's glass chrome (macOS 26+): no panel background, the readout
     /// in the speed tier colour. `preview_cpm`: draw this speed instead of the live reading (the
     /// settings preview). `narrow`: the readout without room for the 字/分 label (the host hides
-    /// it); ignored for the dot matrix and when `compact`.
+    /// it); ignored for the dot matrix and when `compact`. `shown_cpm`: an animation frame of the
+    /// live meter, the digits rolling toward the reading (today's best and the phase stay live).
     pub fn render_speed_panel_rgba(
         &self,
         system_dark: bool,
@@ -769,6 +773,7 @@ impl MacImeEngine {
         glass: bool,
         narrow: bool,
         preview_cpm: Option<u32>,
+        shown_cpm: Option<u32>,
     ) -> MacRgbaFrame {
         let cfg = self
             .config
@@ -782,7 +787,7 @@ impl MacImeEngine {
             &cfg.preferences.appearance.speed_light
         };
         let reading = self.typing_speed.reading();
-        let (cpm, today_best, phase) = self.speed_for_panel(preview_cpm);
+        let (cpm, today_best, phase) = self.speed_for_panel(preview_cpm, shown_cpm);
         let off = phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
         let frame = match speed_readout::look_for(panel, dark, cfg.preferences.appearance.skin) {
             PanelLook::Readout(style) if glass => render_readout_panel_rgba_transparent(
@@ -1669,7 +1674,7 @@ mod tests {
         engine
             .set_status_field("skin".to_owned(), true, Some(2))
             .unwrap();
-        let panel = engine.render_speed_panel_rgba(false, false, 2.0, false, false, None);
+        let panel = engine.render_speed_panel_rgba(false, false, 2.0, false, false, None, None);
         assert_eq!(panel.rgba.len(), (panel.width * panel.height * 4) as usize);
         let matrix = engine.render_speed_matrix_rgba(false, 2.0);
         assert_eq!(matrix.rgba.len(), (matrix.width * matrix.height * 4) as usize);

@@ -106,7 +106,8 @@ private struct StatusBarPreviewRepresentable: NSViewRepresentable {
             scaleFactor: 2.0,
             glass: glass,
             narrow: !showsSpeedUnit,
-            previewCpm: Self.previewCpm
+            previewCpm: Self.previewCpm,
+            shownCpm: nil
         )
         nsView.glassMode = glass
         host.appearance = NSAppearance(named: tok.dark ? .darkAqua : .aqua)
@@ -114,7 +115,7 @@ private struct StatusBarPreviewRepresentable: NSViewRepresentable {
         nsView.snapshot = snap
         nsView.tokens = tok
         nsView.speedPanelImage = RgbaImageHelper.cgImage(width: frame.width, height: frame.height, rgba: frame.rgba)
-        nsView.speedLabel = eng.speedPanelLabel(systemDark: dark, glass: glass, previewCpm: Self.previewCpm)
+        nsView.speedLabel = eng.speedPanelLabel(systemDark: dark, glass: glass, previewCpm: Self.previewCpm, shownCpm: nil)
             .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
         let size = nsView.preferredSize()
         host.update(glass: glass, contentSize: size, cornerRadius: size.height / 2)

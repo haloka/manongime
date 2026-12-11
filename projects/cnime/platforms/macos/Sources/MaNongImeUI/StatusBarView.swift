@@ -36,6 +36,16 @@ public final class StatusBarView: NSView {
         didSet { needsDisplay = true }
     }
 
+    /// 0...1 through the "加速" after-images (`SpeedReadoutMotion`), nil when none.
+    public var speedBoostPhase: CGFloat? {
+        didSet { if oldValue != speedBoostPhase { needsDisplay = true } }
+    }
+
+    /// 0...1 through the glow for beating today's best, nil when none.
+    public var speedRecordPhase: CGFloat? {
+        didSet { if oldValue != speedRecordPhase { needsDisplay = true } }
+    }
+
     public var onAction: ((Action) -> Void)?
     public var onContextMenu: ((NSEvent) -> Void)?
     public var onDragMoved: ((NSPoint) -> Void)?
@@ -240,6 +250,16 @@ public final class StatusBarView: NSView {
             ctx.translateBy(x: sRect.minX, y: sRect.maxY)
             ctx.scaleBy(x: 1, y: -1)
             ctx.draw(img, in: drawRect)
+            if let p = speedBoostPhase, speedLabel != nil {
+                // "加速": fading after-images trail behind the digits, as if they shot forward,
+                // and catch up with them.
+                let catchUp = 1 - CGFloat(SpeedReadoutMotion.easeOut(Double(p)))
+                for (k, alpha) in [(1, 0.34), (2, 0.2), (3, 0.1)] {
+                    ctx.setAlpha(CGFloat(alpha) * catchUp)
+                    ctx.draw(img, in: drawRect.offsetBy(dx: -CGFloat(k) * 4 * catchUp, dy: 0))
+                }
+                ctx.setAlpha(1)
+            }
             ctx.restoreGState()
             if showsSpeedUnit, let label = speedLabel {
                 let font = FontCatalog.resolveFont(family: tok.fontFamily, size: 10.5, weight: .semibold)
@@ -255,6 +275,9 @@ public final class StatusBarView: NSView {
                     at: NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2),
                     withAttributes: attrs
                 )
+            }
+            if let label = speedLabel {
+                drawSpeedEffects(in: sRect, clip: sPath, color: label.color, ctx: ctx)
             }
         }
 
@@ -363,6 +386,42 @@ public final class StatusBarView: NSView {
 
     /// A lone 。 or . sits low and to one side of its advance; centre its ink horizontally and
     /// keep it on the line the other labels share, so it still reads as a full stop.
+    /// The record glow over the meter's bar; geometry follows the Rust readout
+    /// (`speed_readout.rs`: digits from x 4, or 7 when narrow, bar at y 21 / 20.5).
+    private func drawSpeedEffects(in sRect: NSRect, clip: CGPath, color: NSColor, ctx: CGContext) {
+        guard speedRecordPhase != nil else { return }
+        let narrow = sRect.width < Self.speedWidth - 1
+        ctx.saveGState()
+        ctx.addPath(clip)
+        ctx.clip()
+
+        if let p = speedRecordPhase {
+            let bar = narrow
+                ? NSRect(x: sRect.minX + 8, y: sRect.minY + 20.5, width: 34, height: 2)
+                : NSRect(x: sRect.minX + 4, y: sRect.minY + 21, width: 72, height: 2)
+            // A soft glow around the bar, swelling and fading twice...
+            let pulse = abs(sin(.pi * 2 * p)) * (1 - p * 0.5)
+            let glow = bar.insetBy(dx: -1.5, dy: -1.5)
+            ctx.setFillColor(color.withAlphaComponent(0.35 * pulse).cgColor)
+            ctx.addPath(CGPath(roundedRect: glow, cornerWidth: glow.height / 2, cornerHeight: glow.height / 2, transform: nil))
+            ctx.fillPath()
+            // ...and a bright glint running along it once.
+            let glintWidth: CGFloat = 16
+            let x = bar.minX - glintWidth + (bar.width + glintWidth) * CGFloat(SpeedReadoutMotion.easeOut(Double(min(p * 1.6, 1))))
+            ctx.saveGState()
+            ctx.addPath(CGPath(roundedRect: bar.insetBy(dx: 0, dy: -0.5), cornerWidth: 1.5, cornerHeight: 1.5, transform: nil))
+            ctx.clip()
+            let colors = [NSColor.white.withAlphaComponent(0).cgColor,
+                          NSColor.white.withAlphaComponent(0.95).cgColor,
+                          NSColor.white.withAlphaComponent(0).cgColor] as CFArray
+            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 0.5, 1]) {
+                ctx.drawLinearGradient(gradient, start: CGPoint(x: x, y: bar.midY), end: CGPoint(x: x + glintWidth, y: bar.midY), options: [])
+            }
+            ctx.restoreGState()
+        }
+        ctx.restoreGState()
+    }
+
     private func drawPunctuationMark(_ mark: String, in rect: NSRect, color: NSColor) {
         let font = NSFont.systemFont(ofSize: 16, weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]

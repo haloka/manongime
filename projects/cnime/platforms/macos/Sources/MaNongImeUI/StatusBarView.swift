@@ -26,10 +26,21 @@ public final class StatusBarView: NSView {
         didSet { needsDisplay = true }
     }
 
+    /// 字/分 (or 区间) beside the digits, in the meter's own colour; nil for the dot matrix.
+    public var speedLabel: (text: String, color: NSColor)? {
+        didSet { needsDisplay = true }
+    }
+
     public var onAction: ((Action) -> Void)?
     public var onContextMenu: ((NSEvent) -> Void)?
     public var onDragMoved: ((NSPoint) -> Void)?
     public var onDragEnded: (() -> Void)?
+
+    /// Drawn inside an `NSGlassEffectView` (macOS 26+): no opaque surface or border of its own,
+    /// capsule-shaped pills, so the system glass shows through.
+    public var glassMode = false {
+        didSet { needsDisplay = true }
+    }
 
     private var buttons: [(action: Action, rect: NSRect, label: String, active: Bool)] = []
     private var hoveredIndex: Int?
@@ -65,30 +76,95 @@ public final class StatusBarView: NSView {
         wantsLayer = true
     }
 
+    // One layout drives both the panel size and the drawing, so the two can never drift apart
+    // (they used to: the size assumed 30/84 pt items that were drawn 26–28/80 pt wide, leaving
+    // ~27 pt of empty space on the right).
+    private static let barHeight: CGFloat = 34
+    private static let edgePadding: CGFloat = 8
+    private static let itemHeight: CGFloat = 24
+    private static let brandWidth: CGFloat = 26
+    private static let brandGap: CGFloat = 6
+    private static let pillWidth: CGFloat = 28
+    private static let modeTextWidth: CGFloat = 44
+    private static let speedWidth: CGFloat = 80
+    private static let punctuationWidth: CGFloat = 36
+    /// Space on each side of the thin line between groups (mode | meter | tools), as on Windows.
+    private static let separatorGap: CGFloat = 5
+    /// Where the 字/分 label starts inside the meter, after the three digits (as on Windows).
+    private static let speedLabelInset: CGFloat = 43
+    private static let gearWidth: CGFloat = 26
+    private static let itemGap: CGFloat = 4
+
+    private struct Layout {
+        var brand: NSRect
+        var items: [(action: Action, rect: NSRect, label: String, active: Bool)]
+        var speed: NSRect?
+        var separators: [CGFloat]
+        var width: CGFloat
+    }
+
+    /// The Windows status bar's arrangement in the Mac style: brand | 中/英 | meter | ，。 (and the
+    /// optional settings button). Full/half width and simplified/traditional are in the menu and
+    /// the settings window instead of on the bar.
+    private static func layout(for snap: MacStatusBarSnapshot) -> Layout {
+        let y = (barHeight - itemHeight) / 2
+        var x = edgePadding
+        let brand = NSRect(x: x, y: y, width: brandWidth, height: itemHeight)
+        x = brand.maxX
+        var items: [(action: Action, rect: NSRect, label: String, active: Bool)] = []
+        var speed: NSRect?
+        var separators: [CGFloat] = []
+
+        func place(_ width: CGFloat, gap: CGFloat = itemGap) -> NSRect {
+            let r = NSRect(x: x + gap, y: y, width: width, height: itemHeight)
+            x = r.maxX
+            return r
+        }
+        func separate() {
+            separators.append(x + separatorGap)
+            x += separatorGap * 2 + 1
+        }
+
+        // The brand badge folds the bar to just itself and unfolds it again.
+        items.append((.toggleCollapse, brand, "", false))
+        if !snap.collapsed {
+            let hasMode = snap.showModeIcon || snap.showModeText
+            let hasTools = snap.showPunctuation || snap.showSettingsButton
+            if hasMode {
+                let title = snap.showModeText
+                    ? (snap.chineseMode ? "拼音" : "英文")
+                    : (snap.chineseMode ? "中" : "英")
+                let r = place(snap.showModeText ? modeTextWidth : pillWidth, gap: brandGap)
+                items.append((.toggleChinese, r, title, snap.chineseMode))
+                if snap.speedometer || hasTools { separate() }
+            } else {
+                x += brandGap - itemGap
+            }
+            if snap.speedometer {
+                let r = place(speedWidth, gap: hasMode ? 0 : itemGap)
+                speed = r
+                items.append((.showSpeedPopover(r), r, "", false))
+                if hasTools { separate() }
+            }
+            let afterSeparator = hasMode || snap.speedometer
+            if snap.showPunctuation {
+                // The two marks show the current punctuation; the pill stays neutral like 半 did.
+                let r = place(punctuationWidth, gap: afterSeparator ? 0 : itemGap)
+                items.append((.togglePunctuation, r, snap.chinesePunctuation ? "，。" : ", .", false))
+            }
+            if snap.showSettingsButton {
+                let gap: CGFloat = (afterSeparator && !snap.showPunctuation) ? 0 : itemGap
+                items.append((.openMenu, place(gearWidth, gap: gap), "⚙", false))
+            }
+        }
+        return Layout(brand: brand, items: items, speed: speed, separators: separators, width: ceil(x + edgePadding))
+    }
+
     public func preferredSize() -> NSSize {
         guard let snap = snapshot else {
-            return NSSize(width: 240, height: 34)
+            return NSSize(width: 240, height: Self.barHeight)
         }
-        if snap.collapsed {
-            return NSSize(width: 44, height: 34)
-        }
-        var w: CGFloat = 10 + 30 + 6 // Padding + brand badge
-        if snap.showModeIcon || snap.showModeText {
-            w += (snap.showModeText ? 48 : 30) + 4
-        }
-        w += 30 + 4 // 半/全
-        if snap.showPunctuation {
-            w += 30 + 4
-        }
-        w += 30 + 4 // 简/繁
-        if snap.speedometer {
-            w += 84 + 4
-        }
-        if snap.showSettingsButton {
-            w += 28 + 4
-        }
-        w += 6
-        return NSSize(width: ceil(w), height: 34)
+        return NSSize(width: Self.layout(for: snap).width, height: Self.barHeight)
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -100,24 +176,27 @@ public final class StatusBarView: NSView {
             return
         }
 
-        buttons.removeAll()
+        let layout = Self.layout(for: snap)
+        buttons = layout.items
 
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let corner: CGFloat = clampedRadius(min(14.0, max(4.0, CGFloat(tok.cornerRadiusPt))), for: rect)
+        let corner: CGFloat = glassMode
+            ? rect.height / 2
+            : clampedRadius(min(14.0, max(4.0, CGFloat(tok.cornerRadiusPt))), for: rect)
         let outer = CGPath(roundedRect: rect, cornerWidth: corner, cornerHeight: corner, transform: nil)
+        let pillRadius: CGFloat = glassMode ? Self.itemHeight / 2 : 6
 
         ctx.saveGState()
         ctx.addPath(outer)
         ctx.clip()
-        ctx.setFillColor(tok.surface.nsColor.cgColor)
-        ctx.fill(rect)
-
-        var x: CGFloat = rect.minX + 8
-        let midY = rect.midY
+        if !glassMode {
+            ctx.setFillColor(tok.surface.nsColor.cgColor)
+            ctx.fill(rect)
+        }
 
         // 1. Brand capsule ("码" / drag handle, click expands when collapsed)
-        let brandRect = NSRect(x: x, y: midY - 12, width: 26, height: 24)
-        let brandR = clampedRadius(6, for: brandRect)
+        let brandRect = layout.brand
+        let brandR = clampedRadius(pillRadius, for: brandRect)
         let brandPath = CGPath(roundedRect: brandRect, cornerWidth: brandR, cornerHeight: brandR, transform: nil)
         ctx.saveGState()
         ctx.addPath(brandPath)
@@ -125,67 +204,73 @@ public final class StatusBarView: NSView {
         ctx.fillPath()
         ctx.restoreGState()
         drawCenteredText("码", in: brandRect, color: tok.selectedText.nsColor, size: 12, bold: true)
-        if snap.collapsed {
-            buttons.append((.toggleCollapse, brandRect, "", false))
+
+        // The wide meter's bar runs nearly edge to edge: a full capsule would clip its ends.
+        let speedRadius: CGFloat = glassMode ? 7 : 5
+        if glassMode, let sRect = layout.speed {
+            // Same quiet fill as the other items, so the meter reads as part of the bar.
+            let capsule = clampedRadius(speedRadius, for: sRect)
+            ctx.saveGState()
+            ctx.addPath(CGPath(roundedRect: sRect, cornerWidth: capsule, cornerHeight: capsule, transform: nil))
+            ctx.setFillColor(tok.text.nsColor.withAlphaComponent(0.06).cgColor)
+            ctx.fillPath()
+            ctx.restoreGState()
         }
-        x = brandRect.maxX + 6
-
-        if !snap.collapsed {
-            if snap.showModeIcon || snap.showModeText {
-                let title = snap.showModeText
-                    ? (snap.chineseMode ? "拼音" : "英文")
-                    : (snap.chineseMode ? "中" : "英")
-                let w: CGFloat = snap.showModeText ? 44 : 28
-                let r = NSRect(x: x, y: midY - 12, width: w, height: 24)
-                buttons.append((.toggleChinese, r, title, snap.chineseMode))
-                x = r.maxX + 4
+        if let sRect = layout.speed, let img = speedPanelImage {
+            let sR = clampedRadius(speedRadius, for: sRect)
+            let sPath = CGPath(roundedRect: sRect, cornerWidth: sR, cornerHeight: sR, transform: nil)
+            ctx.saveGState()
+            ctx.addPath(sPath)
+            ctx.clip()
+            // CoreGraphics image draw expects upright transform under flipped view
+            // On glass, keep the image's own proportions (the dot-matrix look is not 50 x 24).
+            var drawRect = NSRect(origin: .zero, size: sRect.size)
+            if glassMode, img.width > 0, img.height > 0 {
+                let fit = min(sRect.width / CGFloat(img.width), sRect.height / CGFloat(img.height))
+                let w = CGFloat(img.width) * fit, h = CGFloat(img.height) * fit
+                drawRect = NSRect(x: (sRect.width - w) / 2, y: (sRect.height - h) / 2, width: w, height: h)
             }
-
-            let fwRect = NSRect(x: x, y: midY - 12, width: 28, height: 24)
-            buttons.append((.toggleFullWidth, fwRect, snap.fullWidth ? "全" : "半", snap.fullWidth))
-            x = fwRect.maxX + 4
-
-            if snap.showPunctuation {
-                let pRect = NSRect(x: x, y: midY - 12, width: 28, height: 24)
-                buttons.append((.togglePunctuation, pRect, snap.chinesePunctuation ? "。" : ".", snap.chinesePunctuation))
-                x = pRect.maxX + 4
-            }
-
-            let tRect = NSRect(x: x, y: midY - 12, width: 28, height: 24)
-            buttons.append((.toggleTraditional, tRect, snap.traditional ? "繁" : "简", snap.traditional))
-            x = tRect.maxX + 4
-
-            if snap.speedometer {
-                let sRect = NSRect(x: x, y: midY - 12, width: 80, height: 24)
-                if let img = speedPanelImage {
-                    let sR = clampedRadius(5, for: sRect)
-                    let sPath = CGPath(roundedRect: sRect, cornerWidth: sR, cornerHeight: sR, transform: nil)
-                    ctx.saveGState()
-                    ctx.addPath(sPath)
-                    ctx.clip()
-                    // CoreGraphics image draw expects upright transform under flipped view
-                    ctx.translateBy(x: sRect.minX, y: sRect.maxY)
-                    ctx.scaleBy(x: 1, y: -1)
-                    ctx.draw(img, in: NSRect(x: 0, y: 0, width: sRect.width, height: sRect.height))
-                    ctx.restoreGState()
-                }
-                buttons.append((.showSpeedPopover(sRect), sRect, "", false))
-                x = sRect.maxX + 4
-            }
-
-            if snap.showSettingsButton {
-                let gRect = NSRect(x: x, y: midY - 12, width: 26, height: 24)
-                buttons.append((.openMenu, gRect, "⚙", false))
+            ctx.translateBy(x: sRect.minX, y: sRect.maxY)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.draw(img, in: drawRect)
+            ctx.restoreGState()
+            if let label = speedLabel {
+                let font = FontCatalog.resolveFont(family: tok.fontFamily, size: 10.5, weight: .semibold)
+                let area = NSRect(
+                    x: sRect.minX + Self.speedLabelInset,
+                    y: sRect.minY + 1,
+                    width: sRect.width - Self.speedLabelInset - 3,
+                    height: 19
+                )
+                let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: label.color]
+                let size = (label.text as NSString).size(withAttributes: attrs)
+                (label.text as NSString).draw(
+                    at: NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2),
+                    withAttributes: attrs
+                )
             }
         }
 
         // Draw interactive pills
+        for sx in layout.separators {
+            let h: CGFloat = 14
+            ctx.setFillColor(tok.text.nsColor.withAlphaComponent(glassMode ? 0.18 : 0.14).cgColor)
+            ctx.fill(NSRect(x: sx, y: (bounds.height - h) / 2, width: 1, height: h))
+        }
+
         for (idx, item) in buttons.enumerated() where !item.label.isEmpty {
             let hover = hoveredIndex == idx
-            let fill = item.active
-                ? tok.selectedStart.nsColor.withAlphaComponent(0.14)
-                : (hover ? tok.mutedText.nsColor.withAlphaComponent(0.12) : tok.headerSurface.nsColor.withAlphaComponent(0.75))
-            let bR = clampedRadius(6, for: item.rect)
+            let fill: NSColor
+            if glassMode {
+                fill = item.active
+                    ? tok.selectedStart.nsColor.withAlphaComponent(0.18)
+                    : tok.text.nsColor.withAlphaComponent(hover ? 0.14 : 0.06)
+            } else {
+                fill = item.active
+                    ? tok.selectedStart.nsColor.withAlphaComponent(0.14)
+                    : (hover ? tok.mutedText.nsColor.withAlphaComponent(0.12) : tok.headerSurface.nsColor.withAlphaComponent(0.75))
+            }
+            let bR = clampedRadius(pillRadius, for: item.rect)
             let bPath = CGPath(roundedRect: item.rect, cornerWidth: bR, cornerHeight: bR, transform: nil)
             ctx.saveGState()
             ctx.addPath(bPath)
@@ -198,12 +283,14 @@ public final class StatusBarView: NSView {
 
         ctx.restoreGState()
 
-        ctx.saveGState()
-        ctx.addPath(outer)
-        ctx.setStrokeColor(tok.border.nsColor.cgColor)
-        ctx.setLineWidth(1.0)
-        ctx.strokePath()
-        ctx.restoreGState()
+        if !glassMode {
+            ctx.saveGState()
+            ctx.addPath(outer)
+            ctx.setStrokeColor(tok.border.nsColor.cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.strokePath()
+            ctx.restoreGState()
+        }
     }
 
     public override func mouseDown(with event: NSEvent) {

@@ -37,8 +37,8 @@ public final class StatusBarPanelController: NSObject {
 
         self.statusView = StatusBarView(frame: initialRect)
         self.statusView.autoresizingMask = [.width, .height]
-        self.panel.contentView = self.statusView
         super.init()
+        applyChrome()
 
         self.statusView.onAction = { [weak self] action in
             self?.handleAction(action)
@@ -64,15 +64,20 @@ public final class StatusBarPanelController: NSObject {
             let frame = eng.renderSpeedPanelRgba(
                 systemDark: tokens.dark,
                 compact: false,
-                scaleFactor: scale
+                scaleFactor: scale,
+                glass: statusView.glassMode,
+                previewCpm: nil
             )
             statusView.speedPanelImage = RgbaImageHelper.cgImage(
                 width: frame.width,
                 height: frame.height,
                 rgba: frame.rgba
             )
+            statusView.speedLabel = eng.speedPanelLabel(systemDark: tokens.dark, glass: statusView.glassMode, previewCpm: nil)
+                .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
         } else {
             statusView.speedPanelImage = nil
+            statusView.speedLabel = nil
         }
 
         if !snapshot.visible {
@@ -91,6 +96,26 @@ public final class StatusBarPanelController: NSObject {
 
     public func hide() {
         panel.orderOut(nil)
+    }
+
+    /// Hosts the status view on system glass (macOS 26+, "玻璃效果" on) or directly, with the
+    /// skin's own opaque surface and border.
+    /// Applies a "玻璃效果" change made elsewhere (the settings app).
+    public func reloadChrome() {
+        guard GlassChrome.isEnabled != statusView.glassMode else { return }
+        applyChrome()
+        if let snap = statusView.snapshot, let tok = statusView.tokens {
+            refresh(snapshot: snap, tokens: tok)
+        }
+    }
+
+    private func applyChrome() {
+        statusView.glassMode = GlassChrome.install(
+            statusView,
+            in: panel,
+            glass: GlassChrome.isEnabled,
+            cornerRadius: panel.frame.height / 2
+        ) != nil
     }
 
     private func handleAction(_ action: StatusBarView.Action) {
@@ -165,14 +190,28 @@ public final class StatusBarPanelController: NSObject {
         let menu = NSMenu()
         let snap = statusView.snapshot
 
-        let collapseTitle = (snap?.collapsed == true) ? "展开状态栏" : "折叠状态栏"
+        let collapseTitle = (snap?.collapsed == true) ? "展开" : "折叠"
         let collapseItem = NSMenuItem(title: collapseTitle, action: #selector(menuToggleCollapse), keyEquivalent: "")
         collapseItem.target = self
         menu.addItem(collapseItem)
 
-        let hideItem = NSMenuItem(title: "隐藏悬浮状态栏（可从菜单栏找回）", action: #selector(menuHideToolbar), keyEquivalent: "")
+        // Brought back from the 码 menu bar item.
+        let hideItem = NSMenuItem(title: "隐藏状态栏", action: #selector(menuHideToolbar), keyEquivalent: "")
         hideItem.target = self
         menu.addItem(hideItem)
+
+        menu.addItem(.separator())
+
+        // Off the bar since it follows the Windows layout; simplified/traditional is also in the
+        // settings window. Full width is a session state, so it lives here only.
+        let fullWidthItem = NSMenuItem(title: "全角字符", action: #selector(menuToggleFullWidth), keyEquivalent: "")
+        fullWidthItem.target = self
+        fullWidthItem.state = snap?.fullWidth == true ? .on : .off
+        menu.addItem(fullWidthItem)
+        let traditionalItem = NSMenuItem(title: "繁体中文", action: #selector(menuToggleTraditional), keyEquivalent: "")
+        traditionalItem.target = self
+        traditionalItem.state = snap?.traditional == true ? .on : .off
+        menu.addItem(traditionalItem)
 
         menu.addItem(.separator())
 
@@ -186,12 +225,19 @@ public final class StatusBarPanelController: NSObject {
             }
             skinSub.addItem(item)
         }
-        let skinParent = NSMenuItem(title: "切换皮肤", action: nil, keyEquivalent: "")
+        let skinParent = NSMenuItem(title: "皮肤", action: nil, keyEquivalent: "")
         skinParent.submenu = skinSub
         menu.addItem(skinParent)
 
+        if GlassChrome.isSupported {
+            let glassItem = NSMenuItem(title: "玻璃效果", action: #selector(menuToggleGlass), keyEquivalent: "")
+            glassItem.target = self
+            glassItem.state = GlassChrome.isEnabled ? .on : .off
+            menu.addItem(glassItem)
+        }
+
         menu.addItem(.separator())
-        let settingsItem = NSMenuItem(title: "打开设置...", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
         return menu
@@ -208,6 +254,24 @@ public final class StatusBarPanelController: NSObject {
 
     @objc private func menuSelectSkin(_ sender: NSMenuItem) {
         onToggleField?("skin", true, UInt8(sender.tag))
+    }
+
+    @objc private func menuToggleFullWidth() {
+        handleAction(.toggleFullWidth)
+    }
+
+    @objc private func menuToggleTraditional() {
+        handleAction(.toggleTraditional)
+    }
+
+    @objc private func menuToggleGlass() {
+        GlassChrome.isEnabled.toggle()
+        applyChrome()
+        // Re-render the meter for the new chrome (transparent on glass, panel colour otherwise).
+        if let snap = statusView.snapshot, let tok = statusView.tokens {
+            refresh(snapshot: snap, tokens: tok)
+        }
+        statusView.needsDisplay = true
     }
 
     @objc private func menuOpenSettings() {

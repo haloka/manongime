@@ -11,6 +11,7 @@ private final class NonActivatingCandidatePanel: NSPanel {
 public final class CandidatePanelController {
     private let panel: NonActivatingCandidatePanel
     private let canvas: CandidateCanvasView
+    private var glassView: NSView?
 
     public init(
         onSelectCandidate: @escaping (UInt32) -> Void,
@@ -38,8 +39,20 @@ public final class CandidatePanelController {
         self.panel.contentView = self.canvas
     }
 
+    /// Re-hosts the canvas when the shared "玻璃效果" preference changed since the last update.
+    private func syncChrome(tokens: MacSkinTokens) {
+        let wantGlass = GlassChrome.isEnabled
+        if wantGlass != canvas.glassMode {
+            glassView = GlassChrome.install(canvas, in: panel, glass: wantGlass, cornerRadius: 0)
+            canvas.glassMode = glassView != nil
+        }
+    }
+
     public func update(viewModel: MacCandidateViewModel, tokens: MacSkinTokens, caretRect: NSRect) {
-        guard viewModel.visible, (!viewModel.rows.isEmpty || !viewModel.preeditDisplay.isEmpty) else {
+        syncChrome(tokens: tokens)
+        // The glass style shows no pinyin header, so it has nothing to show without candidates.
+        let hasContent = !viewModel.rows.isEmpty || (!canvas.glassMode && !viewModel.preeditDisplay.isEmpty)
+        guard viewModel.visible, hasContent else {
             hide()
             return
         }
@@ -47,6 +60,9 @@ public final class CandidatePanelController {
         canvas.viewModel = viewModel
 
         let size = canvas.preferredPanelSize()
+        if canvas.glassMode {
+            GlassChrome.setCornerRadius(canvas.glassCornerRadius(for: size), of: glassView)
+        }
         let origin = CaretLocator.panelOrigin(caretRect: caretRect, panelSize: size)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         panel.invalidateShadow()

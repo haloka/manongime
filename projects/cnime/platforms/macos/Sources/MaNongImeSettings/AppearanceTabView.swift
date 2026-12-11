@@ -8,6 +8,7 @@ public struct AppearanceTabView: View {
     @ObservedObject public var store: SettingsStore
     @State private var showFontPicker = false
     @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(GlassChrome.defaultsKey, store: GlassChrome.defaults) private var glassEffect = true
 
     public init(store: SettingsStore) {
         self.store = store
@@ -20,7 +21,11 @@ public struct AppearanceTabView: View {
 
             // Live CandidateCanvasView preview backed by real Rust skin tokens
             GroupBox("实时候选效果预览") {
-                CandidatePreviewRepresentable(store: store, systemDark: colorScheme == .dark)
+                CandidatePreviewRepresentable(
+                    store: store,
+                    systemDark: colorScheme == .dark,
+                    glass: GlassChrome.isSupported && glassEffect
+                )
                     .frame(height: store.config.preferences.appearance.orientation == 1 ? 96 : 210)
                     .padding(6)
             }
@@ -38,6 +43,11 @@ public struct AppearanceTabView: View {
                         .pickerStyle(.segmented)
                         .frame(width: 240)
                         .onChange(of: store.config.preferences.appearance.theme) { store.saveConfig() }
+                    }
+
+                    if GlassChrome.isSupported {
+                        Toggle("玻璃效果", isOn: $glassEffect)
+                            .onChange(of: glassEffect) { ControlClient().notifyConfigChanged() }
                     }
 
                     HStack {
@@ -126,7 +136,7 @@ public struct AppearanceTabView: View {
                         )
                     }
 
-                    Toggle("展示候选注解与拼写提示", isOn: $store.config.preferences.appearance.annotations)
+                    Toggle("候选注解", isOn: $store.config.preferences.appearance.annotations)
                         .onChange(of: store.config.preferences.appearance.annotations) { store.saveConfig() }
                 }
                 .padding(8)
@@ -138,6 +148,7 @@ public struct AppearanceTabView: View {
 private struct CandidatePreviewRepresentable: NSViewRepresentable {
     @ObservedObject var store: SettingsStore
     let systemDark: Bool
+    let glass: Bool
 
     final class Coordinator {
         var lastConfig: ConfigurationModel?
@@ -147,11 +158,12 @@ private struct CandidatePreviewRepresentable: NSViewRepresentable {
         Coordinator()
     }
 
-    func makeNSView(context: Context) -> CandidateCanvasView {
-        CandidateCanvasView(frame: .zero)
+    func makeNSView(context: Context) -> GlassPreviewHost {
+        GlassPreviewHost(content: CandidateCanvasView(frame: .zero))
     }
 
-    func updateNSView(_ nsView: CandidateCanvasView, context: Context) {
+    func updateNSView(_ host: GlassPreviewHost, context: Context) {
+        guard let nsView = host.content as? CandidateCanvasView else { return }
         guard let eng = store.previewEngine else { return }
         if context.coordinator.lastConfig != store.config {
             context.coordinator.lastConfig = store.config
@@ -187,7 +199,10 @@ private struct CandidatePreviewRepresentable: NSViewRepresentable {
                 MacCandidateRow(stableId: 5, displayText: "码", rawText: "码", indexInPage: 4),
             ]
         )
+        nsView.glassMode = glass
         nsView.tokens = tok
         nsView.viewModel = vm
+        let size = nsView.preferredPanelSize()
+        host.update(glass: glass, contentSize: size, cornerRadius: nsView.glassCornerRadius(for: size))
     }
 }

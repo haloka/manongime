@@ -24,7 +24,8 @@ use ime_p2p_host::{
 use ime_preferences::{Configuration, Phrase, ShiftSide};
 use ime_ui_shared::candidate_skin::{CandidateSkinSpec, DecorationPreset};
 use ime_ui_shared::speed_readout::{
-    self, PanelLook, matrix_rows, render_matrix_dots_rgba, render_readout_panel_rgba,
+    self, PanelLook, matrix_rows, render_matrix_dots_rgba, render_matrix_dots_rgba_transparent,
+    render_readout_panel_rgba, render_readout_panel_rgba_transparent,
 };
 use ime_ui_shared::typing_speed::{SessionKey, SpeedPhase, TypingSpeed, utc_offset_day};
 use ime_user_data::UserData;
@@ -143,6 +144,15 @@ pub struct MacSkinTokens {
     pub planet: MacRgb,
     pub planet_shadow: MacRgb,
     pub planet_ring: MacRgb,
+}
+
+/// The text beside the speed digits (字/分, or 区间 for a summary) and its colour, as the Windows
+/// status bar draws it.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MacSpeedLabel {
+    pub text: String,
+    pub color: MacRgb,
+    pub alpha: f32,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -340,6 +350,17 @@ pub struct MacImeEngine {
 }
 
 impl MacImeEngine {
+    /// The meter's speed: the live reading, or for a settings preview a fixed sample.
+    fn speed_for_panel(&self, preview_cpm: Option<u32>) -> (u32, u32, SpeedPhase) {
+        match preview_cpm {
+            Some(cpm) => (cpm, cpm.max(132), SpeedPhase::Running),
+            None => {
+                let reading = self.typing_speed.reading();
+                (reading.cpm, reading.today_best, reading.phase)
+            }
+        }
+    }
+
     fn boot(
         data_dir: PathBuf,
         bundle_dir: Option<PathBuf>,
@@ -697,11 +718,55 @@ impl MacImeEngine {
         Self::build_tokens(&cfg, &self.base_skin, system_dark)
     }
 
+    /// The label drawn beside the digits of the full (not compact) seven-segment readout; none for
+    /// the dot matrix. `glass` and `preview_cpm` match `render_speed_panel_rgba`'s.
+    pub fn speed_panel_label(
+        &self,
+        system_dark: bool,
+        glass: bool,
+        preview_cpm: Option<u32>,
+    ) -> Option<MacSpeedLabel> {
+        let cfg = self
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let dark = is_effective_dark(cfg.preferences.appearance.theme, system_dark);
+        let panel = if dark {
+            &cfg.preferences.appearance.speed_dark
+        } else {
+            &cfg.preferences.appearance.speed_light
+        };
+        let (cpm, _, phase) = self.speed_for_panel(preview_cpm);
+        let off = phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
+        let PanelLook::Readout(style) = speed_readout::look_for(panel, dark, cfg.preferences.appearance.skin)
+        else {
+            return None;
+        };
+        let color = style.tier(cpm);
+        let (rgb, alpha) = if glass {
+            style.glass_label(color, off)
+        } else {
+            (style.label(color, off), 1.0)
+        };
+        let text = if phase == SpeedPhase::Summary { "区间" } else { "字/分" };
+        Some(MacSpeedLabel {
+            text: text.to_owned(),
+            color: MacRgb { r: rgb[0], g: rgb[1], b: rgb[2] },
+            alpha,
+        })
+    }
+
+    /// `glass`: for the status bar's glass chrome (macOS 26+): no panel background, the readout
+    /// in the speed tier colour. `preview_cpm`: draw this speed instead of the live reading (the
+    /// settings preview).
     pub fn render_speed_panel_rgba(
         &self,
         system_dark: bool,
         compact: bool,
         scale_factor: f32,
+        glass: bool,
+        preview_cpm: Option<u32>,
     ) -> MacRgbaFrame {
         let cfg = self
             .config
@@ -715,12 +780,21 @@ impl MacImeEngine {
             &cfg.preferences.appearance.speed_light
         };
         let reading = self.typing_speed.reading();
-        let off = reading.phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
+        let (cpm, today_best, phase) = self.speed_for_panel(preview_cpm);
+        let off = phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
         let frame = match speed_readout::look_for(panel, dark, cfg.preferences.appearance.skin) {
+            PanelLook::Readout(style) if glass => render_readout_panel_rgba_transparent(
+                style,
+                cpm,
+                today_best,
+                off,
+                compact,
+                scale_factor,
+            ),
             PanelLook::Readout(style) => render_readout_panel_rgba(
                 style,
-                reading.cpm,
-                reading.today_best,
+                cpm,
+                today_best,
                 off,
                 compact,
                 scale_factor,
@@ -731,7 +805,11 @@ impl MacImeEngine {
                     .iter()
                     .map(|&v| matrix_rows(v as f32, reading.today_best))
                     .collect();
-                render_matrix_dots_rgba(&rows, compact, scale_factor)
+                if glass {
+                    render_matrix_dots_rgba_transparent(&rows, compact, scale_factor)
+                } else {
+                    render_matrix_dots_rgba(&rows, compact, scale_factor)
+                }
             }
         };
         MacRgbaFrame {
@@ -876,6 +954,12 @@ impl MacImeEngine {
             .clone();
         cfg.preferences.toolbar.position = Some([x, y]);
         self.apply_config_internal(cfg)
+    }
+
+    /// Whether local clipboard changes would be sent anywhere: the phone listener runs and
+    /// clipboard sync is on. The host reads the pasteboard only while this is true.
+    pub fn clipboard_sync_active(&self) -> bool {
+        self.p2p_switch.listen_addr().is_some() && self.p2p_switch.clipboard_sync_enabled()
     }
 
     pub fn push_local_clipboard_text(&self, text: String) {
@@ -1581,7 +1665,7 @@ mod tests {
         engine
             .set_status_field("skin".to_owned(), true, Some(2))
             .unwrap();
-        let panel = engine.render_speed_panel_rgba(false, false, 2.0);
+        let panel = engine.render_speed_panel_rgba(false, false, 2.0, false, None);
         assert_eq!(panel.rgba.len(), (panel.width * panel.height * 4) as usize);
         let matrix = engine.render_speed_matrix_rgba(false, 2.0);
         assert_eq!(matrix.rgba.len(), (matrix.width * matrix.height * 4) as usize);

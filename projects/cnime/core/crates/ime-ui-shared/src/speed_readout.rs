@@ -243,12 +243,28 @@ impl PanelStyle {
 
     /// Segment and bar colours; with the meter off the digits show as faded dashes.
     pub fn colors(&self, color: [u8; 3], off: bool) -> ReadoutColors {
-        let fill = self.fill(color);
+        self.colors_over(self.fill(color), color, off)
+    }
+
+    /// The same colours faded toward `base` instead of the panel fill. Painting the readout on
+    /// black and on white with `base` equal to the canvas yields each pixel's opacity, which is
+    /// how [`render_readout_panel_rgba_transparent`] works.
+    fn colors_over(&self, base: [u8; 3], color: [u8; 3], off: bool) -> ReadoutColors {
         ReadoutColors {
-            lit: if off { mix(fill, color, 0.35) } else { color },
-            ghost: mix(fill, color, self.ghost),
+            lit: if off { mix(base, color, 0.35) } else { color },
+            ghost: mix(base, color, self.ghost),
             bar_lit: color,
-            bar_unlit: mix(fill, color, self.bar_unlit),
+            bar_unlit: mix(base, color, self.bar_unlit),
+        }
+    }
+
+    /// The 字/分 label's colour and opacity on a transparent readout: [`Self::label`] with the
+    /// panel fill taken away, so with the meter off it is the tier colour, faded.
+    pub fn glass_label(&self, color: [u8; 3], off: bool) -> ([u8; 3], f32) {
+        if off {
+            (color, 0.45)
+        } else {
+            (mix(color, self.label_toward, self.label_amount), 1.0)
         }
     }
 
@@ -532,15 +548,104 @@ pub fn render_readout_panel_rgba(
     compact: bool,
     scale: f32,
 ) -> RgbaFrame {
+    let color = style.tier(cpm);
+    let layout = if compact {
+        ReadoutLayout::Compact
+    } else {
+        ReadoutLayout::Full
+    };
+    let pixels = readout_pixels(
+        style.fill(color),
+        style.colors(color, off),
+        cpm,
+        today_best,
+        off,
+        layout,
+        scale,
+    );
+    RgbaFrame {
+        width: pixels.width as u32,
+        height: pixels.height as u32,
+        rgba: pixels.to_rgba_bytes(),
+    }
+}
+
+/// The readout without its panel, for hosts that draw the meter on a material such as macOS
+/// glass: transparent where the panel would be, digits and lit bar steps in the speed tier
+/// colour, unlit segments and steps only faintly so; the host draws the 字/分 label beside the
+/// digits, as on an opaque panel (see [`PanelStyle::glass_label`]). Painted once on black and
+/// once on white; the difference is each pixel's coverage, so anti-aliased edges stay smooth. Premultiplied RGBA (the black pass is exactly colour × coverage), as
+/// `CGImageAlphaInfo.premultipliedLast` expects.
+pub fn render_readout_panel_rgba_transparent(
+    style: PanelStyle,
+    cpm: u32,
+    today_best: u32,
+    off: bool,
+    compact: bool,
+    scale: f32,
+) -> RgbaFrame {
+    const BLACK: [u8; 3] = [0, 0, 0];
+    const WHITE: [u8; 3] = [255, 255, 255];
+    let color = style.tier(cpm);
+    // Without the panel behind them, the skin's ghost and unlit-bar amounts make the readout
+    // murky; keep only a hint of them.
+    let colors_over = |base: [u8; 3]| ReadoutColors {
+        lit: if off { mix(base, color, 0.35) } else { color },
+        ghost: mix(base, color, 0.07),
+        bar_lit: color,
+        bar_unlit: mix(base, color, 0.16),
+    };
+    let layout = if compact {
+        ReadoutLayout::Compact
+    } else {
+        ReadoutLayout::Full
+    };
+    let on_black = readout_pixels(BLACK, colors_over(BLACK), cpm, today_best, off, layout, scale);
+    let on_white = readout_pixels(WHITE, colors_over(WHITE), cpm, today_best, off, layout, scale);
+    let mut rgba = Vec::with_capacity(on_black.data.len() * 4);
+    for (&black, &white) in on_black.data.iter().zip(&on_white.data) {
+        let (b, w) = (unpack(black), unpack(white));
+        // white - black = 255 * (1 - alpha) in every channel; average out rounding.
+        let spread: f32 = (0..3)
+            .map(|i| f32::from(w[i]) - f32::from(b[i]))
+            .sum::<f32>()
+            / 3.0;
+        let alpha = ((1.0 - spread / 255.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+        // Premultiplied colour cannot exceed its alpha.
+        rgba.extend_from_slice(&[b[0].min(alpha), b[1].min(alpha), b[2].min(alpha), alpha]);
+    }
+    RgbaFrame {
+        width: on_black.width as u32,
+        height: on_black.height as u32,
+        rgba,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadoutLayout {
+    Full,
+    Compact,
+}
+
+fn readout_pixels(
+    background: [u8; 3],
+    colors: ReadoutColors,
+    cpm: u32,
+    today_best: u32,
+    off: bool,
+    layout: ReadoutLayout,
+    scale: f32,
+) -> Pixels {
     let scale = scale.clamp(1.0, 4.0);
-    let logical_w = if compact { 38.0_f32 } else { 80.0_f32 };
+    let logical_w = match layout {
+        ReadoutLayout::Full => 80.0_f32,
+        ReadoutLayout::Compact => 38.0,
+    };
     let logical_h = 24.0_f32;
     let width = (logical_w * scale).round().max(1.0) as usize;
     let height = (logical_h * scale).round().max(1.0) as usize;
-    let color = style.tier(cpm);
-    let colors = style.colors(color, off);
-    let geometry = if compact {
-        ReadoutGeometry {
+    let geometry = match layout {
+        ReadoutLayout::Compact => ReadoutGeometry {
             digit_left: 2.0,
             digit_top: 3.0,
             digit_width: 8.0,
@@ -548,9 +653,8 @@ pub fn render_readout_panel_rgba(
             stroke: 2.0,
             digit_gap: 2.5,
             bar: Some([2.0, 18.0, 34.0, 1.5]),
-        }
-    } else {
-        ReadoutGeometry {
+        },
+        ReadoutLayout::Full => ReadoutGeometry {
             digit_left: 4.0,
             digit_top: 1.5,
             digit_width: 10.0,
@@ -558,7 +662,7 @@ pub fn render_readout_panel_rgba(
             stroke: 2.4,
             digit_gap: 2.0,
             bar: Some([4.0, 21.0, 72.0, 2.0]),
-        }
+        },
     };
     let text = if off {
         [' ', '-', '-']
@@ -572,20 +676,30 @@ pub fn render_readout_panel_rgba(
         let full = today_best.max(60) as f32;
         ((cpm as f32 / full * BAR_STEPS as f32).round() as usize).min(BAR_STEPS)
     };
-    let mut pixels = Pixels::new(width, height, scale, 0.0, 0.0, style.fill(color));
+    let mut pixels = Pixels::new(width, height, scale, 0.0, 0.0, background);
     paint(&mut pixels, &geometry, text, lit_bars, colors);
-    RgbaFrame {
-        width: width as u32,
-        height: height as u32,
-        rgba: pixels.to_rgba_bytes(),
-    }
+    pixels
 }
 
 /// Renders the 15x4 (or compact 7x4) dot matrix block on crisp whole device pixels.
-pub fn render_matrix_dots_rgba(
+pub fn render_matrix_dots_rgba(history_rows: &[u8], compact: bool, scale: f32) -> RgbaFrame {
+    matrix_dots_rgba(history_rows, compact, scale, false)
+}
+
+/// The dot matrix with its panel left transparent (unlit dots stay visible), for glass hosts.
+pub fn render_matrix_dots_rgba_transparent(
     history_rows: &[u8],
     compact: bool,
     scale: f32,
+) -> RgbaFrame {
+    matrix_dots_rgba(history_rows, compact, scale, true)
+}
+
+fn matrix_dots_rgba(
+    history_rows: &[u8],
+    compact: bool,
+    scale: f32,
+    transparent: bool,
 ) -> RgbaFrame {
     let scale = scale.clamp(1.0, 4.0);
     let columns: usize = if compact { 7 } else { 15 };
@@ -622,7 +736,12 @@ pub fn render_matrix_dots_rgba(
     let mut rgba = Vec::with_capacity(data.len() * 4);
     for px in data {
         let [r, g, b] = unpack(px);
-        rgba.extend_from_slice(&[r, g, b, 255]);
+        if transparent && px == pack(MATRIX_PANEL) {
+            // Premultiplied transparent pixel.
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
     }
     RgbaFrame {
         width: width as u32,
@@ -813,6 +932,21 @@ mod tests {
 
     #[test]
     fn rgba_readout_and_matrix_helpers_produce_valid_opaque_buffers() {
+        let clear = render_readout_panel_rgba_transparent(DARK, 86, 132, false, false, 2.0);
+        assert_eq!(clear.rgba.len(), (clear.width * clear.height * 4) as usize);
+        // The panel itself is fully transparent; lit segments are opaque in the tier colour.
+        assert_eq!(clear.rgba[3], 0, "top-left corner is panel, not readout");
+        let lit = DARK.tier(86);
+        assert!(
+            clear
+                .rgba
+                .chunks(4)
+                .any(|px| px[3] == 255 && px[..3] == lit[..])
+        );
+        assert!(
+            clear.rgba.chunks(4).any(|px| px[3] > 0 && px[3] < 255),
+            "ghost/edge pixels are translucent"
+        );
         let panel = render_readout_panel_rgba(DARK, 86, 132, false, false, 2.0);
         assert_eq!(panel.width, 160);
         assert_eq!(panel.height, 48);

@@ -16,12 +16,12 @@ public struct AboutTabView: View {
 
             GroupBox("码农输入法 (MaNongIme for macOS)") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("版本：0.5.0 (macOS 14+ InputMethodKit 原生架构)")
+                    Text("版本 0.5.0")
                         .font(.headline)
-                    Text("共享 Rust Core：`ime-desktop-engine` + `ime-lexicon` + `ime-model-ort` (ONNX Runtime 1.24.4) + `ime-p2p-quic`")
+                    Text("与 Windows 版共用同一套 Rust 输入引擎。")
                         .font(.callout)
                         .foregroundColor(.secondary)
-                    Text("设计目标：候选窗、悬浮工具条、快捷键逻辑、OpenCC 简繁转换与后量子跨设备协同与 Windows 版本保持一致。")
+                    Text("候选、状态栏与快捷键与 Windows 版保持一致。")
                         .font(.callout)
                         .foregroundColor(.secondary)
                 }
@@ -31,7 +31,7 @@ public struct AboutTabView: View {
             GroupBox("开源协议与第三方声明") {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("本软件遵循 GNU General Public License v3.0 (GPL-3.0-only) 发布。")
-                    Text("内置组件声明（随安装包分发在 Contents/Resources/Licenses/）：")
+                    Text("内置组件：")
                         .font(.callout)
                         .foregroundColor(.secondary)
                     Text("• Microsoft ONNX Runtime 1.24.4 (MIT License)")

@@ -18,9 +18,9 @@ public struct PrivacyTabView: View {
 
             GroupBox("本地个性化学习与加密") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Toggle("从日常选择中学习词频与上下文搭配", isOn: $store.config.preferences.privacy.learning)
+                    Toggle("从输入中学习词频", isOn: $store.config.preferences.privacy.learning)
                         .onChange(of: store.config.preferences.privacy.learning) { store.saveConfig() }
-                    Toggle("记录匿名测速统计与使用观察（受 Keychain AES-256-GCM 保护）", isOn: $store.config.preferences.privacy.observations)
+                    Toggle("记录测速与使用统计（加密保存）", isOn: $store.config.preferences.privacy.observations)
                         .onChange(of: store.config.preferences.privacy.observations) { store.saveConfig() }
 
                     if !store.speedLine.isEmpty {
@@ -45,11 +45,11 @@ public struct PrivacyTabView: View {
                 .padding(8)
             }
 
-            GroupBox("跨设备协同 (后量子 P2P QUIC · 默认关闭)") {
+            GroupBox("手机协同") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Toggle("开启协同监听（允许已配对手机与桌面互传词频）", isOn: $store.config.preferences.collaboration.listen)
+                    Toggle("允许已配对的手机连接", isOn: $store.config.preferences.collaboration.listen)
                         .onChange(of: store.config.preferences.collaboration.listen) { store.saveConfig() }
-                    Toggle("开启端到端加密剪贴板同步（自动跳过密码管理器 ConcealedType）", isOn: $store.config.preferences.collaboration.clipboard_sync)
+                    Toggle("同步剪贴板（端到端加密）", isOn: $store.config.preferences.collaboration.clipboard_sync)
                         .onChange(of: store.config.preferences.collaboration.clipboard_sync) { store.saveConfig() }
                         .disabled(!store.config.preferences.collaboration.listen)
 
@@ -61,7 +61,7 @@ public struct PrivacyTabView: View {
                         HStack {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundColor(.orange)
-                            Text("收到远端手机推送的 Lua 扩展脚本待人工审核")
+                            Text("有待审核的 Lua 脚本")
                             Spacer()
                             Button("审核脚本...") {
                                 showLuaReviewSheet = true

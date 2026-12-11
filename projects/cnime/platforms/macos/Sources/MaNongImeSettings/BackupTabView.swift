@@ -14,9 +14,9 @@ public struct BackupTabView: View {
             Text("备份恢复")
                 .font(.title2.bold())
 
-            GroupBox("完整配置与词库备份 (.cnimebak)") {
+            GroupBox("备份与恢复") {
                 VStack(alignment: .leading, spacing: 12) {
-                    Text("导出的 `.cnimebak` 备份包包含当前全部输入配置、自定义短语以及加密个人词频 CRDT 快照，可在重装系统或迁移 Mac 时恢复。")
+                    Text("导出全部设置、短语和个人词频，重装或换机后可恢复。")
                         .font(.callout)
                         .foregroundColor(.secondary)
 
@@ -34,7 +34,7 @@ public struct BackupTabView: View {
                     }
 
                     if !store.serverOnline {
-                        Text("提示：请先在顶部输入法菜单切换到“码农输入法”，再执行词库导入导出。")
+                        Text("导入导出前，请先切换到码农输入法。")
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
@@ -50,7 +50,7 @@ public struct BackupTabView: View {
                     Text("控制通道：\(store.client.socketPath)")
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
-                    Text("主密钥保管：macOS 登录钥匙串 (Keychain Services · service=com.manongime.inputmethod.MaNongIme)")
+                    Text("密钥：保存在登录钥匙串")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

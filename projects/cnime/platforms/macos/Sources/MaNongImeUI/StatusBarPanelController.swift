@@ -59,6 +59,8 @@ public final class StatusBarPanelController: NSObject {
     public func refresh(snapshot: MacStatusBarSnapshot, tokens: MacSkinTokens) {
         statusView.snapshot = snapshot
         statusView.tokens = tokens
+        statusView.showsSpeedUnit = GlassChrome.showsSpeedUnit
+        GlassChrome.matchAppearance(of: panel, dark: tokens.dark)
         if snapshot.speedometer, let eng = engine {
             let scale = Float(panel.backingScaleFactor > 0 ? panel.backingScaleFactor : 2.0)
             let frame = eng.renderSpeedPanelRgba(
@@ -66,6 +68,7 @@ public final class StatusBarPanelController: NSObject {
                 compact: false,
                 scaleFactor: scale,
                 glass: statusView.glassMode,
+                narrow: !statusView.showsSpeedUnit,
                 previewCpm: nil
             )
             statusView.speedPanelImage = RgbaImageHelper.cgImage(
@@ -86,8 +89,21 @@ public final class StatusBarPanelController: NSObject {
         }
 
         let size = statusView.preferredSize()
-        let origin = isDragging ? panel.frame.origin : resolvedOrigin(snapshot: snapshot, size: size)
+        var origin = isDragging ? panel.frame.origin : resolvedOrigin(snapshot: snapshot, size: size)
+        // Folding, unfolding or a new item changed the width of a bar placed where the user left
+        // it: keep the screen edge nearer to it fixed (as on Windows), so a bar parked at the
+        // right folds into its right end and unfolds leftward, and remember the new spot.
+        var movedSavedPosition = false
+        if !isDragging, panel.isVisible, panel.frame.size != size,
+           snapshot.rememberPosition, snapshot.hasSavedPosition {
+            origin = clampOrigin(resizedOrigin(from: panel.frame, to: size), size: size)
+            movedSavedPosition = true
+        }
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        if movedSavedPosition {
+            // After the frame is set: saving refreshes the bar, which must see the new size.
+            DispatchQueue.main.async { [weak self] in self?.persistCurrentOrigin() }
+        }
         panel.invalidateShadow()
         if !panel.isVisible {
             panel.orderFrontRegardless()
@@ -100,10 +116,13 @@ public final class StatusBarPanelController: NSObject {
 
     /// Hosts the status view on system glass (macOS 26+, "玻璃效果" on) or directly, with the
     /// skin's own opaque surface and border.
-    /// Applies a "玻璃效果" change made elsewhere (the settings app).
+    /// Applies a "玻璃效果" or "字/分" change made elsewhere (the settings app).
     public func reloadChrome() {
-        guard GlassChrome.isEnabled != statusView.glassMode else { return }
-        applyChrome()
+        let unitChanged = GlassChrome.showsSpeedUnit != statusView.showsSpeedUnit
+        guard GlassChrome.isEnabled != statusView.glassMode || unitChanged else { return }
+        if GlassChrome.isEnabled != statusView.glassMode {
+            applyChrome()
+        }
         if let snap = statusView.snapshot, let tok = statusView.tokens {
             refresh(snapshot: snap, tokens: tok)
         }
@@ -296,6 +315,15 @@ public final class StatusBarPanelController: NSObject {
         }
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         return NSPoint(x: visible.maxX - size.width - 28, y: visible.minY + 42)
+    }
+
+    /// Windows' `resized_origin`: the edge of the screen nearer the bar's centre stays put.
+    private func resizedOrigin(from frame: NSRect, to size: NSSize) -> NSPoint {
+        let screen = NSScreen.screens.first(where: { NSPointInRect(NSPoint(x: frame.midX, y: frame.midY), $0.frame) })
+            ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? frame
+        let keepRight = frame.midX > visible.midX
+        return NSPoint(x: keepRight ? frame.maxX - size.width : frame.minX, y: frame.maxY - size.height)
     }
 
     private func clampOrigin(_ pt: NSPoint, size: NSSize) -> NSPoint {

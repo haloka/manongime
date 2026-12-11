@@ -201,6 +201,7 @@ private struct CandidatePreviewRepresentable: NSViewRepresentable {
         )
         nsView.glassMode = glass
         nsView.tokens = tok
+        host.appearance = NSAppearance(named: tok.dark ? .darkAqua : .aqua)
         nsView.viewModel = vm
         let size = nsView.preferredPanelSize()
         host.update(glass: glass, contentSize: size, cornerRadius: nsView.glassCornerRadius(for: size))

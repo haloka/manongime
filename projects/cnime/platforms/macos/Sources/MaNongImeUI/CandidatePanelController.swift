@@ -46,13 +46,13 @@ public final class CandidatePanelController {
             glassView = GlassChrome.install(canvas, in: panel, glass: wantGlass, cornerRadius: 0)
             canvas.glassMode = glassView != nil
         }
+        // The glass follows the skin's light/dark look, so the skin's text colours read on it.
+        GlassChrome.matchAppearance(of: panel, dark: tokens.dark)
     }
 
     public func update(viewModel: MacCandidateViewModel, tokens: MacSkinTokens, caretRect: NSRect) {
         syncChrome(tokens: tokens)
-        // The glass style shows no pinyin header, so it has nothing to show without candidates.
-        let hasContent = !viewModel.rows.isEmpty || (!canvas.glassMode && !viewModel.preeditDisplay.isEmpty)
-        guard viewModel.visible, hasContent else {
+        guard viewModel.visible, (!viewModel.rows.isEmpty || !viewModel.preeditDisplay.isEmpty) else {
             hide()
             return
         }

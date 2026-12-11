@@ -546,14 +546,11 @@ pub fn render_readout_panel_rgba(
     today_best: u32,
     off: bool,
     compact: bool,
+    narrow: bool,
     scale: f32,
 ) -> RgbaFrame {
     let color = style.tier(cpm);
-    let layout = if compact {
-        ReadoutLayout::Compact
-    } else {
-        ReadoutLayout::Full
-    };
+    let layout = ReadoutLayout::pick(compact, narrow);
     let pixels = readout_pixels(
         style.fill(color),
         style.colors(color, off),
@@ -582,6 +579,7 @@ pub fn render_readout_panel_rgba_transparent(
     today_best: u32,
     off: bool,
     compact: bool,
+    narrow: bool,
     scale: f32,
 ) -> RgbaFrame {
     const BLACK: [u8; 3] = [0, 0, 0];
@@ -595,11 +593,7 @@ pub fn render_readout_panel_rgba_transparent(
         bar_lit: color,
         bar_unlit: mix(base, color, 0.16),
     };
-    let layout = if compact {
-        ReadoutLayout::Compact
-    } else {
-        ReadoutLayout::Full
-    };
+    let layout = ReadoutLayout::pick(compact, narrow);
     let on_black = readout_pixels(BLACK, colors_over(BLACK), cpm, today_best, off, layout, scale);
     let on_white = readout_pixels(WHITE, colors_over(WHITE), cpm, today_best, off, layout, scale);
     let mut rgba = Vec::with_capacity(on_black.data.len() * 4);
@@ -625,7 +619,24 @@ pub fn render_readout_panel_rgba_transparent(
 enum ReadoutLayout {
     Full,
     Compact,
+    /// Digits and bar only, for hosts that hide the 字/分 label beside the digits.
+    Narrow,
 }
+
+impl ReadoutLayout {
+    fn pick(compact: bool, narrow: bool) -> Self {
+        if compact {
+            Self::Compact
+        } else if narrow {
+            Self::Narrow
+        } else {
+            Self::Full
+        }
+    }
+}
+
+/// Logical width of the readout without its 字/分 label (`narrow`).
+pub const NARROW_READOUT_WIDTH: f32 = 50.0;
 
 fn readout_pixels(
     background: [u8; 3],
@@ -640,6 +651,7 @@ fn readout_pixels(
     let logical_w = match layout {
         ReadoutLayout::Full => 80.0_f32,
         ReadoutLayout::Compact => 38.0,
+        ReadoutLayout::Narrow => NARROW_READOUT_WIDTH,
     };
     let logical_h = 24.0_f32;
     let width = (logical_w * scale).round().max(1.0) as usize;
@@ -662,6 +674,15 @@ fn readout_pixels(
             stroke: 2.4,
             digit_gap: 2.0,
             bar: Some([4.0, 21.0, 72.0, 2.0]),
+        },
+        ReadoutLayout::Narrow => ReadoutGeometry {
+            digit_left: 7.0,
+            digit_top: 1.5,
+            digit_width: 10.0,
+            digit_height: 16.0,
+            stroke: 2.4,
+            digit_gap: 2.0,
+            bar: Some([8.0, 20.5, 34.0, 2.0]),
         },
     };
     let text = if off {
@@ -932,7 +953,7 @@ mod tests {
 
     #[test]
     fn rgba_readout_and_matrix_helpers_produce_valid_opaque_buffers() {
-        let clear = render_readout_panel_rgba_transparent(DARK, 86, 132, false, false, 2.0);
+        let clear = render_readout_panel_rgba_transparent(DARK, 86, 132, false, false, false, 2.0);
         assert_eq!(clear.rgba.len(), (clear.width * clear.height * 4) as usize);
         // The panel itself is fully transparent; lit segments are opaque in the tier colour.
         assert_eq!(clear.rgba[3], 0, "top-left corner is panel, not readout");
@@ -947,11 +968,18 @@ mod tests {
             clear.rgba.chunks(4).any(|px| px[3] > 0 && px[3] < 255),
             "ghost/edge pixels are translucent"
         );
-        let panel = render_readout_panel_rgba(DARK, 86, 132, false, false, 2.0);
+        let panel = render_readout_panel_rgba(DARK, 86, 132, false, false, false, 2.0);
         assert_eq!(panel.width, 160);
         assert_eq!(panel.height, 48);
         assert_eq!(panel.rgba.len(), 160 * 48 * 4);
         assert!(panel.rgba.chunks_exact(4).all(|c| c[3] == 255));
+        // Without the 字/分 label the readout narrows; both painters agree on its size.
+        let narrow = render_readout_panel_rgba(DARK, 86, 132, false, false, true, 2.0);
+        assert_eq!(narrow.width, (NARROW_READOUT_WIDTH * 2.0) as u32);
+        assert_eq!(narrow.height, 48);
+        assert!(narrow.rgba.chunks_exact(4).all(|c| c[3] == 255));
+        let narrow_clear = render_readout_panel_rgba_transparent(DARK, 86, 132, false, false, true, 2.0);
+        assert_eq!((narrow_clear.width, narrow_clear.height), (narrow.width, narrow.height));
 
         let dots = render_matrix_dots_rgba(&[1, 2, 3, 4, 2, 1, 0, 3, 2, 1, 4, 3, 2, 1, 3], false, 2.0);
         assert!(dots.width > 0 && dots.height > 0);

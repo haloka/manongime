@@ -759,13 +759,15 @@ impl MacImeEngine {
 
     /// `glass`: for the status bar's glass chrome (macOS 26+): no panel background, the readout
     /// in the speed tier colour. `preview_cpm`: draw this speed instead of the live reading (the
-    /// settings preview).
+    /// settings preview). `narrow`: the readout without room for the 字/分 label (the host hides
+    /// it); ignored for the dot matrix and when `compact`.
     pub fn render_speed_panel_rgba(
         &self,
         system_dark: bool,
         compact: bool,
         scale_factor: f32,
         glass: bool,
+        narrow: bool,
         preview_cpm: Option<u32>,
     ) -> MacRgbaFrame {
         let cfg = self
@@ -789,6 +791,7 @@ impl MacImeEngine {
                 today_best,
                 off,
                 compact,
+                narrow,
                 scale_factor,
             ),
             PanelLook::Readout(style) => render_readout_panel_rgba(
@@ -797,6 +800,7 @@ impl MacImeEngine {
                 today_best,
                 off,
                 compact,
+                narrow,
                 scale_factor,
             ),
             PanelLook::Matrix => {
@@ -1665,7 +1669,7 @@ mod tests {
         engine
             .set_status_field("skin".to_owned(), true, Some(2))
             .unwrap();
-        let panel = engine.render_speed_panel_rgba(false, false, 2.0, false, None);
+        let panel = engine.render_speed_panel_rgba(false, false, 2.0, false, false, None);
         assert_eq!(panel.rgba.len(), (panel.width * panel.height * 4) as usize);
         let matrix = engine.render_speed_matrix_rgba(false, 2.0);
         assert_eq!(matrix.rgba.len(), (matrix.width * matrix.height * 4) as usize);

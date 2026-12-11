@@ -33,6 +33,15 @@ public enum GlassChrome {
         }
     }
 
+    /// Mac-only "字/分" switch for the status bar's speed meter, in the same suite. Off: the meter
+    /// shows only its digits and narrows to fit them.
+    public static let speedUnitKey = "MaNongImeSpeedUnitLabel"
+
+    public static var showsSpeedUnit: Bool {
+        get { defaults.object(forKey: speedUnitKey) as? Bool ?? true }
+        set { defaults.set(newValue, forKey: speedUnitKey) }
+    }
+
     /// Puts `content` into `panel`, wrapped in a glass view with `cornerRadius` when `glass`.
     /// Returns the glass view (keep it to change the radius later: the glass hosts `content` in
     /// an inner container, so `content.superview` is not the glass view), or nil without glass.
@@ -57,6 +66,14 @@ public enum GlassChrome {
         panel.hasShadow = true
         panel.invalidateShadow()
         return nil
+    }
+
+    /// Gives `window` (and so its glass) the skin's light or dark look.
+    public static func matchAppearance(of window: NSWindow, dark: Bool) {
+        let name: NSAppearance.Name = dark ? .darkAqua : .aqua
+        if window.appearance?.name != name {
+            window.appearance = NSAppearance(named: name)
+        }
     }
 
     /// Sets the corner radius of a glass view returned by `install`.

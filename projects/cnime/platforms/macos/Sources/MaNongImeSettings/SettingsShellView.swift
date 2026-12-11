@@ -28,10 +28,18 @@ public enum SettingsTab: String, CaseIterable, Identifiable {
 public struct SettingsShellView: View {
     @ObservedObject public var store: SettingsStore
     @State private var selectedTab: SettingsTab = .general
+    @State private var hoveredTab: SettingsTab?
     @Environment(\.colorScheme) private var colorScheme
 
     public init(store: SettingsStore) {
         self.store = store
+    }
+
+    private func sidebarFill(for tab: SettingsTab) -> Color {
+        if selectedTab == tab {
+            return SettingsPalette.accent(for: colorScheme).opacity(0.14)
+        }
+        return hoveredTab == tab ? Color.primary.opacity(0.06) : Color.clear
     }
 
     public var body: some View {
@@ -69,11 +77,20 @@ public struct SettingsShellView: View {
                         .padding(.vertical, 8)
                         .background(
                             RoundedRectangle(cornerRadius: 7)
-                                .fill(selectedTab == tab ? SettingsPalette.accent(for: colorScheme).opacity(0.14) : Color.clear)
+                                .fill(sidebarFill(for: tab))
                         )
+                        // The whole row is the button, not just its icon and title.
+                        .contentShape(RoundedRectangle(cornerRadius: 7))
                         .foregroundColor(selectedTab == tab ? SettingsPalette.accent(for: colorScheme) : .primary)
                     }
                     .buttonStyle(.plain)
+                    .onHover { inside in
+                        if inside {
+                            hoveredTab = tab
+                        } else if hoveredTab == tab {
+                            hoveredTab = nil
+                        }
+                    }
                     .padding(.horizontal, 8)
                 }
 

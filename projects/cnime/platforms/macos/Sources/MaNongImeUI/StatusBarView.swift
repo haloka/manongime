@@ -31,6 +31,11 @@ public final class StatusBarView: NSView {
         didSet { needsDisplay = true }
     }
 
+    /// The "字/分" switch (settings): off, the meter shows only its digits and narrows to fit.
+    public var showsSpeedUnit = true {
+        didSet { needsDisplay = true }
+    }
+
     public var onAction: ((Action) -> Void)?
     public var onContextMenu: ((NSEvent) -> Void)?
     public var onDragMoved: ((NSPoint) -> Void)?
@@ -87,7 +92,9 @@ public final class StatusBarView: NSView {
     private static let pillWidth: CGFloat = 28
     private static let modeTextWidth: CGFloat = 44
     private static let speedWidth: CGFloat = 80
-    private static let punctuationWidth: CGFloat = 36
+    /// The meter without its 字/分 label (the Rust readout's `NARROW_READOUT_WIDTH`).
+    private static let narrowSpeedWidth: CGFloat = 50
+    private static let punctuationWidth: CGFloat = 28
     /// Space on each side of the thin line between groups (mode | meter | tools), as on Windows.
     private static let separatorGap: CGFloat = 5
     /// Where the 字/分 label starts inside the meter, after the three digits (as on Windows).
@@ -103,10 +110,10 @@ public final class StatusBarView: NSView {
         var width: CGFloat
     }
 
-    /// The Windows status bar's arrangement in the Mac style: brand | 中/英 | meter | ，。 (and the
+    /// The Windows status bar's arrangement in the Mac style: brand | 中/英 | meter | 。 (and the
     /// optional settings button). Full/half width and simplified/traditional are in the menu and
     /// the settings window instead of on the bar.
-    private static func layout(for snap: MacStatusBarSnapshot) -> Layout {
+    private static func layout(for snap: MacStatusBarSnapshot, showsSpeedUnit: Bool) -> Layout {
         let y = (barHeight - itemHeight) / 2
         var x = edgePadding
         let brand = NSRect(x: x, y: y, width: brandWidth, height: itemHeight)
@@ -141,16 +148,16 @@ public final class StatusBarView: NSView {
                 x += brandGap - itemGap
             }
             if snap.speedometer {
-                let r = place(speedWidth, gap: hasMode ? 0 : itemGap)
+                let r = place(showsSpeedUnit ? speedWidth : narrowSpeedWidth, gap: hasMode ? 0 : itemGap)
                 speed = r
                 items.append((.showSpeedPopover(r), r, "", false))
                 if hasTools { separate() }
             }
             let afterSeparator = hasMode || snap.speedometer
             if snap.showPunctuation {
-                // The two marks show the current punctuation; the pill stays neutral like 半 did.
+                // One mark for the current punctuation (。 Chinese, . English); the pill stays neutral.
                 let r = place(punctuationWidth, gap: afterSeparator ? 0 : itemGap)
-                items.append((.togglePunctuation, r, snap.chinesePunctuation ? "，。" : ", .", false))
+                items.append((.togglePunctuation, r, snap.chinesePunctuation ? "。" : ".", false))
             }
             if snap.showSettingsButton {
                 let gap: CGFloat = (afterSeparator && !snap.showPunctuation) ? 0 : itemGap
@@ -164,7 +171,7 @@ public final class StatusBarView: NSView {
         guard let snap = snapshot else {
             return NSSize(width: 240, height: Self.barHeight)
         }
-        return NSSize(width: Self.layout(for: snap).width, height: Self.barHeight)
+        return NSSize(width: Self.layout(for: snap, showsSpeedUnit: showsSpeedUnit).width, height: Self.barHeight)
     }
 
     public override func draw(_ dirtyRect: NSRect) {
@@ -176,7 +183,7 @@ public final class StatusBarView: NSView {
             return
         }
 
-        let layout = Self.layout(for: snap)
+        let layout = Self.layout(for: snap, showsSpeedUnit: showsSpeedUnit)
         buttons = layout.items
 
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
@@ -234,7 +241,7 @@ public final class StatusBarView: NSView {
             ctx.scaleBy(x: 1, y: -1)
             ctx.draw(img, in: drawRect)
             ctx.restoreGState()
-            if let label = speedLabel {
+            if showsSpeedUnit, let label = speedLabel {
                 let font = FontCatalog.resolveFont(family: tok.fontFamily, size: 10.5, weight: .semibold)
                 let area = NSRect(
                     x: sRect.minX + Self.speedLabelInset,
@@ -278,7 +285,11 @@ public final class StatusBarView: NSView {
             ctx.fillPath()
             ctx.restoreGState()
             let textColor = item.active ? tok.selectedStart.nsColor : tok.text.nsColor
-            drawCenteredText(item.label, in: item.rect, color: textColor, size: 12, bold: item.active)
+            if case .togglePunctuation = item.action {
+                drawPunctuationMark(item.label, in: item.rect, color: textColor)
+            } else {
+                drawCenteredText(item.label, in: item.rect, color: textColor, size: 12, bold: item.active)
+            }
         }
 
         ctx.restoreGState()
@@ -348,6 +359,19 @@ public final class StatusBarView: NSView {
 
     private func clampedRadius(_ r: CGFloat, for rect: NSRect) -> CGFloat {
         min(max(0, r), min(rect.width, rect.height) / 2.0)
+    }
+
+    /// A lone 。 or . sits low and to one side of its advance; centre its ink horizontally and
+    /// keep it on the line the other labels share, so it still reads as a full stop.
+    private func drawPunctuationMark(_ mark: String, in rect: NSRect, color: NSColor) {
+        let font = NSFont.systemFont(ofSize: 16, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let text = NSAttributedString(string: mark, attributes: attrs)
+        let ink = text.boundingRect(with: .zero, options: [.usesLineFragmentOrigin, .usesDeviceMetrics])
+        let line = (mark as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12)])
+        // Baseline of a 12 pt label centred in the pill, as for 中 / 码.
+        let baseline = rect.midY - line.height / 2 + NSFont.systemFont(ofSize: 12).ascender
+        text.draw(at: NSPoint(x: rect.midX - ink.midX, y: baseline - font.ascender))
     }
 
     private func drawCenteredText(_ text: String, in rect: NSRect, color: NSColor, size: CGFloat, bold: Bool) {

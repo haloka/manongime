@@ -8,6 +8,7 @@ public struct ToolbarTabView: View {
     @ObservedObject public var store: SettingsStore
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage(GlassChrome.defaultsKey, store: GlassChrome.defaults) private var glassEffect = true
+    @AppStorage(GlassChrome.speedUnitKey, store: GlassChrome.defaults) private var speedUnit = true
 
     public init(store: SettingsStore) {
         self.store = store
@@ -22,7 +23,8 @@ public struct ToolbarTabView: View {
                 StatusBarPreviewRepresentable(
                     store: store,
                     systemDark: colorScheme == .dark,
-                    glass: GlassChrome.isSupported && glassEffect
+                    glass: GlassChrome.isSupported && glassEffect,
+                    showsSpeedUnit: speedUnit
                 )
                     .frame(height: 44)
                     .padding(8)
@@ -50,6 +52,11 @@ public struct ToolbarTabView: View {
                         .onChange(of: store.config.preferences.toolbar.punctuation) { store.saveConfig() }
                     Toggle("打字速度", isOn: $store.config.preferences.toolbar.speedometer)
                         .onChange(of: store.config.preferences.toolbar.speedometer) { store.saveConfig() }
+                    // Mac-only, like 玻璃效果: kept outside the config shared with Windows.
+                    Toggle("显示“字/分”", isOn: $speedUnit)
+                        .disabled(!store.config.preferences.toolbar.speedometer)
+                        .padding(.leading, 20)
+                        .onChange(of: speedUnit) { ControlClient().notifyConfigChanged() }
                     Toggle("设置按钮", isOn: $store.config.preferences.toolbar.settings_button)
                         .onChange(of: store.config.preferences.toolbar.settings_button) { store.saveConfig() }
                 }
@@ -66,6 +73,7 @@ private struct StatusBarPreviewRepresentable: NSViewRepresentable {
     @ObservedObject var store: SettingsStore
     let systemDark: Bool
     let glass: Bool
+    let showsSpeedUnit: Bool
 
     final class Coordinator {
         var lastConfig: ConfigurationModel?
@@ -97,9 +105,12 @@ private struct StatusBarPreviewRepresentable: NSViewRepresentable {
             compact: false,
             scaleFactor: 2.0,
             glass: glass,
+            narrow: !showsSpeedUnit,
             previewCpm: Self.previewCpm
         )
         nsView.glassMode = glass
+        host.appearance = NSAppearance(named: tok.dark ? .darkAqua : .aqua)
+        nsView.showsSpeedUnit = showsSpeedUnit
         nsView.snapshot = snap
         nsView.tokens = tok
         nsView.speedPanelImage = RgbaImageHelper.cgImage(width: frame.width, height: frame.height, rgba: frame.rgba)

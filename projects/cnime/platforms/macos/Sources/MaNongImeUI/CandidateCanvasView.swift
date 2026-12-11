@@ -18,175 +18,22 @@ public final class CandidateCanvasView: NSView {
         }
     }
 
-    /// Drawn inside an `NSGlassEffectView` (macOS 26+) in the system input method style; see
-    /// "Glass: system input method style" below.
+    /// Drawn inside an `NSGlassEffectView` (macOS 26+, "玻璃效果"): the skin's own layout and
+    /// colours, over glass. The surface and header become translucent tints of the skin colours,
+    /// the glass supplies the edge (no border) and the corners are rounder to match the status bar.
     public var glassMode = false {
         didSet { needsDisplay = true }
     }
 
-    // MARK: - Glass: system input method style (macOS 26+)
-    //
-    // On glass the window follows the built-in Pinyin input method rather than the skin: small
-    // grey numbers, the selection as an accent-colour capsule, no pinyin header (the pinyin is
-    // already marked in the text field) and system label colours, which adapt to whatever is
-    // behind the glass. The skin still supplies the layout (a horizontal capsule or a vertical
-    // list), the font family and the size.
+    /// How strongly the skin's surface and header still tint the glass.
+    private static let glassSurfaceAlpha: CGFloat = 0.45
+    private static let glassHeaderAlpha: CGFloat = 0.7
+    private static let glassMinCornerRadius: CGFloat = 14
 
-    private struct GlassLayout {
-        var items: [(index: UInt32, rect: NSRect, number: String, word: String, numberWidth: CGFloat)]
-        var separatorX: CGFloat?
-        var prevRect: NSRect?
-        var nextRect: NSRect?
-        var size: NSSize
-        var vertical: Bool
-    }
-
-    private static let glassInset: CGFloat = 4       // capsule edge to the selection capsule
-    private static let glassItemGap: CGFloat = 2
-    private static let glassItemLead: CGFloat = 9    // selection capsule edge to the number
-    private static let glassItemTrail: CGFloat = 12  // word to the selection capsule edge
-    private static let glassNumberGap: CGFloat = 5
-    private static let glassPagerButton: CGFloat = 20
-    /// Corner radius of the vertical list; its rows follow it, `glassInset` further in.
-    private static let glassListCornerRadius: CGFloat = 14
-
-    private static func glassNumberFont(for candidateFont: NSFont) -> NSFont {
-        NSFont.monospacedDigitSystemFont(ofSize: max(10, candidateFont.pointSize * 0.62), weight: .regular)
-    }
-
-    private func glassLayout(vm: MacCandidateViewModel, tok: MacSkinTokens) -> GlassLayout {
-        let candFont = FontCatalog.resolveFont(family: tok.fontFamily, size: CGFloat(tok.candidateFontPt))
-        let numFont = Self.glassNumberFont(for: candFont)
-        let itemH = ceil(candFont.ascender - candFont.descender + candFont.leading) + 10
-        let vertical = tok.orientation != 1
-        let inset = Self.glassInset
-        var items: [(index: UInt32, rect: NSRect, number: String, word: String, numberWidth: CGFloat)] = []
-        var widths: [CGFloat] = []
-        for row in vm.rows {
-            let number = "\(row.indexInPage + 1)"
-            let numberWidth = measureTextWidth(number, font: numFont)
-            let wordWidth = measureTextWidth(row.displayText, font: candFont)
-            widths.append(Self.glassItemLead + numberWidth + Self.glassNumberGap + wordWidth + Self.glassItemTrail)
-            items.append((row.indexInPage, .zero, number, row.displayText, numberWidth))
-        }
-        let b = Self.glassPagerButton
-        let paged = vm.totalPages > 1
-
-        if vertical {
-            // One row per candidate, all as wide as the widest; the pager sits in a footer.
-            let rowW = max(widths.max() ?? 0, paged ? (b * 2 + 2 + 8) : 0, 120)
-            var y = inset
-            for i in items.indices {
-                if i > 0 { y += Self.glassItemGap }
-                items[i].rect = NSRect(x: inset, y: y, width: rowW, height: itemH)
-                y += itemH
-            }
-            var prevRect: NSRect?
-            var nextRect: NSRect?
-            if paged {
-                y += 2
-                nextRect = NSRect(x: inset + rowW - b - 4, y: y, width: b, height: b)
-                prevRect = NSRect(x: nextRect!.minX - b - 2, y: y, width: b, height: b)
-                y += b
-            }
-            let size = NSSize(width: ceil(rowW + inset * 2), height: ceil(y + inset))
-            return GlassLayout(items: items, separatorX: nil, prevRect: prevRect, nextRect: nextRect, size: size, vertical: true)
-        }
-
-        let height = itemH + inset * 2
-        var x = inset
-        for i in items.indices {
-            if i > 0 { x += Self.glassItemGap }
-            items[i].rect = NSRect(x: x, y: inset, width: widths[i], height: itemH)
-            x += widths[i]
-        }
-        var separatorX: CGFloat?
-        var prevRect: NSRect?
-        var nextRect: NSRect?
-        if paged {
-            x += 6
-            separatorX = x
-            x += 6
-            prevRect = NSRect(x: x, y: (height - b) / 2, width: b, height: b)
-            nextRect = NSRect(x: x + b + 2, y: (height - b) / 2, width: b, height: b)
-            x = nextRect!.maxX + 4
-        }
-        x += inset
-        return GlassLayout(
-            items: items,
-            separatorX: separatorX,
-            prevRect: prevRect,
-            nextRect: nextRect,
-            size: NSSize(width: ceil(max(x, height * 2)), height: ceil(height)),
-            vertical: false
-        )
-    }
-
-    /// Corner radius of the glass behind the window: a full capsule for the horizontal strip,
-    /// a rounded rectangle for the vertical list.
+    /// The corner radius of the window on glass, for a panel of `size`.
     public func glassCornerRadius(for size: NSSize) -> CGFloat {
-        tokens?.orientation == 1 ? size.height / 2 : min(Self.glassListCornerRadius, size.height / 2)
-    }
-
-    private func drawGlass(ctx: CGContext, vm: MacCandidateViewModel, tok: MacSkinTokens) {
-        let layout = glassLayout(vm: vm, tok: tok)
-        let candFont = FontCatalog.resolveFont(family: tok.fontFamily, size: CGFloat(tok.candidateFontPt))
-        let numFont = Self.glassNumberFont(for: candFont)
-        let accent = NSColor.controlAccentColor
-        prevPageRect = layout.prevRect
-        nextPageRect = layout.nextRect
-
-        for item in layout.items {
-            rowHitRects.append((index: item.index, rect: item.rect))
-            let isSelected = item.index == vm.selectedInPage
-            let isHovered = hoveredRowIndex == item.index
-            if isSelected || isHovered {
-                // Concentric with the window's corners: a capsule in the strip, the list's radius
-                // minus the inset in the vertical list.
-                let r = layout.vertical
-                    ? min(Self.glassListCornerRadius - Self.glassInset, item.rect.height / 2)
-                    : item.rect.height / 2
-                ctx.saveGState()
-                ctx.addPath(CGPath(roundedRect: item.rect, cornerWidth: r, cornerHeight: r, transform: nil))
-                ctx.setFillColor((isSelected ? accent : NSColor.labelColor.withAlphaComponent(0.08)).cgColor)
-                ctx.fillPath()
-                ctx.restoreGState()
-            }
-            let numColor = isSelected ? NSColor.white.withAlphaComponent(0.85) : NSColor.secondaryLabelColor
-            let wordColor = isSelected ? NSColor.white : NSColor.labelColor
-            let wordSize = (item.word as NSString).size(withAttributes: [.font: candFont])
-            // Numbers sit on the word's baseline, as in the system panel.
-            let wordY = item.rect.midY - wordSize.height / 2
-            let numY = wordY + (candFont.ascender - numFont.ascender)
-            let numX = item.rect.minX + Self.glassItemLead
-            (item.number as NSString).draw(
-                at: NSPoint(x: numX, y: numY),
-                withAttributes: [.font: numFont, .foregroundColor: numColor]
-            )
-            (item.word as NSString).draw(
-                at: NSPoint(x: numX + item.numberWidth + Self.glassNumberGap, y: wordY),
-                withAttributes: [.font: candFont, .foregroundColor: wordColor]
-            )
-        }
-
-        if let sx = layout.separatorX {
-            let h = layout.size.height * 0.5
-            ctx.setFillColor(NSColor.separatorColor.cgColor)
-            ctx.fill(NSRect(x: sx - 0.5, y: (layout.size.height - h) / 2, width: 1, height: h))
-        }
-        let chevronFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
-        for (rect, glyph, enabled) in [
-            (layout.prevRect, "‹", vm.hasPrevPage),
-            (layout.nextRect, "›", vm.hasNextPage),
-        ] {
-            guard let rect else { continue }
-            let color = enabled ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor
-            let size = (glyph as NSString).size(withAttributes: [.font: chevronFont])
-            (glyph as NSString).draw(
-                at: NSPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2),
-                withAttributes: [.font: chevronFont, .foregroundColor: color]
-            )
-        }
+        let skin = CGFloat(tokens?.cornerRadiusPt ?? 0)
+        return min(max(skin, Self.glassMinCornerRadius), min(size.width, size.height) / 2)
     }
 
     public var onSelectCandidate: ((UInt32) -> Void)?
@@ -229,9 +76,6 @@ public final class CandidateCanvasView: NSView {
     public func preferredPanelSize() -> NSSize {
         guard let vm = viewModel, let tok = tokens else {
             return NSSize(width: 260, height: 120)
-        }
-        if glassMode {
-            return glassLayout(vm: vm, tok: tok).size
         }
         let pad = CGFloat(tok.paddingPt)
         let headerH = tok.showHeader ? CGFloat(tok.headerHeightPt) : 0
@@ -284,13 +128,10 @@ public final class CandidateCanvasView: NSView {
         prevPageRect = nil
         nextPageRect = nil
 
-        if glassMode {
-            drawGlass(ctx: ctx, vm: vm, tok: tok)
-            return
-        }
-
         let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let corner = clampedRadius(CGFloat(tok.cornerRadiusPt), for: rect)
+        let corner = glassMode
+            ? clampedRadius(glassCornerRadius(for: bounds.size), for: rect)
+            : clampedRadius(CGFloat(tok.cornerRadiusPt), for: rect)
         let outerPath = CGPath(
             roundedRect: rect,
             cornerWidth: corner,
@@ -302,9 +143,10 @@ public final class CandidateCanvasView: NSView {
         ctx.addPath(outerPath)
         ctx.clip()
 
-        // 1. Background surface
-        ctx.setFillColor(tok.surface.nsColor.cgColor)
-        ctx.fill(rect)
+        // 1. Background surface (a tint of it over glass)
+        let surface = glassMode ? tok.surface.nsColor.withAlphaComponent(Self.glassSurfaceAlpha) : tok.surface.nsColor
+        ctx.setFillColor(surface.cgColor)
+        ctx.fill(glassMode ? bounds : rect)
 
         let pad = CGFloat(tok.paddingPt)
         var cursorY = rect.minY
@@ -314,15 +156,22 @@ public final class CandidateCanvasView: NSView {
             let headerRect = NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: CGFloat(tok.headerHeightPt))
             if let grad = CGGradient(
                 colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [tok.headerSurface.nsColor.cgColor, tok.headerEnd.nsColor.cgColor] as CFArray,
+                colors: [tok.headerSurface.nsColor, tok.headerEnd.nsColor]
+                    .map { glassMode ? $0.withAlphaComponent(Self.glassHeaderAlpha) : $0 }
+                    .map(\.cgColor) as CFArray,
                 locations: [0.0, 1.0]
             ) {
+                // Unclipped, the diagonal gradient also covers most of the list and leaves a
+                // wedge in the far corner; on opaque skins the two colours hide it, on glass not.
+                ctx.saveGState()
+                if glassMode { ctx.clip(to: headerRect) }
                 ctx.drawLinearGradient(
                     grad,
                     start: CGPoint(x: headerRect.minX, y: headerRect.minY),
                     end: CGPoint(x: headerRect.maxX, y: headerRect.maxY),
                     options: []
                 )
+                ctx.restoreGState()
             } else {
                 ctx.setFillColor(tok.headerSurface.nsColor.cgColor)
                 ctx.fill(headerRect)
@@ -354,7 +203,6 @@ public final class CandidateCanvasView: NSView {
         let numFont = NSFont.monospacedDigitSystemFont(ofSize: max(11, CGFloat(tok.candidateFontPt) * 0.78), weight: .semibold)
         let inset = CGFloat(tok.selectionInsetPt)
         let selRadius = CGFloat(tok.selectionRadiusPt)
-        let mutedNumber = tok.mutedText.nsColor
 
         if tok.orientation == 1 {
             // Horizontal single-row strip
@@ -383,7 +231,7 @@ public final class CandidateCanvasView: NSView {
                 }
 
                 let textColor = isSelected ? tok.selectedText.nsColor : tok.text.nsColor
-                let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.88) : mutedNumber
+                let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.88) : tok.mutedText.nsColor
                 (numText as NSString).draw(
                     at: NSPoint(x: pillRect.minX + 7, y: pillRect.midY - numSize.height / 2.0),
                     withAttributes: [.font: numFont, .foregroundColor: numColor]
@@ -418,7 +266,7 @@ public final class CandidateCanvasView: NSView {
                 }
 
                 let textColor = isSelected ? tok.selectedText.nsColor : tok.text.nsColor
-                let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.90) : mutedNumber
+                let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.90) : tok.mutedText.nsColor
                 let numText = "\(row.indexInPage + 1)."
                 let numSize = (numText as NSString).size(withAttributes: [.font: numFont])
                 let wordSize = (row.displayText as NSString).size(withAttributes: [.font: candFont])
@@ -467,7 +315,8 @@ public final class CandidateCanvasView: NSView {
 
         ctx.restoreGState()
 
-        // 4. Outer crisp border
+        // 4. Outer crisp border (the glass draws its own edge)
+        guard !glassMode else { return }
         ctx.saveGState()
         ctx.addPath(outerPath)
         ctx.setStrokeColor(tok.border.nsColor.cgColor)

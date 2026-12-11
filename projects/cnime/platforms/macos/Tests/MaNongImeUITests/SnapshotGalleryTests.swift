@@ -105,7 +105,7 @@ final class SnapshotGalleryTests: XCTestCase {
         XCTAssertLessThan(below.y + panelSize.height, midCaret.minY)
     }
 
-    func testGlassCandidateStripIsOneCapsuleRow() throws {
+    func testGlassCandidatesKeepTheSkinLayout() throws {
         let tmp = FileManager.default.temporaryDirectory
             .appendingPathComponent("cnime-glass-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
@@ -126,46 +126,54 @@ final class SnapshotGalleryTests: XCTestCase {
         let vm = session.candidateViewModel()
         XCTAssertFalse(vm.rows.isEmpty)
 
-        // Glass follows the skin's layout: one capsule row for horizontal, a rounded list for vertical.
-        let tokens = engine.skinTokensFor(
-            skinId: 0, themeMode: 1, orientation: 1, uiScale: 100,
-            showHeaderDiagnostics: false, systemDark: false
-        )
-        let view = CandidateCanvasView(frame: .zero)
-        view.glassMode = true
-        view.tokens = tokens
-        view.viewModel = vm
-        let size = view.preferredPanelSize()
-        XCTAssertLessThan(size.height, 60, "one row, no pinyin header")
-        XCTAssertGreaterThan(size.width, size.height * 2)
-        XCTAssertEqual(view.glassCornerRadius(for: size), size.height / 2)
+        // Glass only changes the chrome: every skin keeps its own size (header, rows, pager) in
+        // both orientations, with corners at least as round as the status bar's items.
+        var gallery: [(NSImage, NSSize, CGFloat)] = []
+        for skinId: UInt8 in 0...3 {
+            for orient: UInt8 in [0, 1] {
+                let tokens = engine.skinTokensFor(
+                    skinId: skinId, themeMode: 1, orientation: orient, uiScale: 100,
+                    showHeaderDiagnostics: false, systemDark: false
+                )
+                let plain = CandidateCanvasView(frame: .zero)
+                plain.tokens = tokens
+                plain.viewModel = vm
+                let glass = CandidateCanvasView(frame: .zero)
+                glass.glassMode = true
+                glass.tokens = tokens
+                glass.viewModel = vm
+                let size = glass.preferredPanelSize()
+                XCTAssertEqual(size, plain.preferredPanelSize(), "skin=\(skinId) orientation=\(orient)")
+                let radius = glass.glassCornerRadius(for: size)
+                XCTAssertGreaterThanOrEqual(radius, min(14, size.height / 2))
+                XCTAssertGreaterThanOrEqual(radius, min(CGFloat(tokens.cornerRadiusPt), size.height / 2))
+                XCTAssertLessThanOrEqual(radius, size.height / 2)
 
-        let list = CandidateCanvasView(frame: .zero)
-        list.glassMode = true
-        list.tokens = engine.skinTokensFor(
-            skinId: 0, themeMode: 1, orientation: 0, uiScale: 100,
-            showHeaderDiagnostics: false, systemDark: false
-        )
-        list.viewModel = vm
-        let listSize = list.preferredPanelSize()
-        if vm.rows.count > 1 {
-            XCTAssertGreaterThan(listSize.height, size.height * 1.5, "one row per candidate")
+                glass.frame = NSRect(origin: .zero, size: size)
+                let rep = try XCTUnwrap(glass.bitmapImageRepForCachingDisplay(in: glass.bounds))
+                glass.cacheDisplay(in: glass.bounds, to: rep)
+                let image = NSImage(size: size)
+                image.addRepresentation(rep)
+                gallery.append((image, size, radius))
+            }
         }
-        XCTAssertEqual(list.glassCornerRadius(for: listSize), 14)
 
-        // Optional preview for eyeballing the layout: CNIME_SNAPSHOT_DIR=/some/dir swift test
+        // Optional preview for eyeballing: CNIME_SNAPSHOT_DIR=/some/dir swift test
         if let dir = ProcessInfo.processInfo.environment["CNIME_SNAPSHOT_DIR"] {
-            view.frame = NSRect(origin: .zero, size: size)
-            let strip = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.cacheDisplay(in: view.bounds, to: strip)
-            let image = NSImage(size: size)
-            image.addRepresentation(strip)
-            let out = NSImage(size: size)
+            let cellW = (gallery.map(\.1.width).max() ?? 300) + 32
+            let cellH = (gallery.map(\.1.height).max() ?? 200) + 32
+            let out = NSImage(size: NSSize(width: cellW * 2, height: cellH * 4))
             out.lockFocus()
-            // Stand-in for the glass, which only the window server can draw.
-            NSColor(white: 0.62, alpha: 1).setFill()
-            NSBezierPath(roundedRect: NSRect(origin: .zero, size: size), xRadius: size.height / 2, yRadius: size.height / 2).fill()
-            image.draw(in: NSRect(origin: .zero, size: size))
+            NSColor(white: 0.95, alpha: 1).setFill()
+            NSRect(origin: .zero, size: out.size).fill()
+            for (i, (image, size, radius)) in gallery.enumerated() {
+                let origin = NSPoint(x: CGFloat(i % 2) * cellW + 16, y: out.size.height - CGFloat(i / 2 + 1) * cellH + 16)
+                let rect = NSRect(origin: origin, size: size)
+                // Stand-in for the glass, which only the window server can draw.
+                NSColor(white: 0.84, alpha: 1).setFill()
+                NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+                image.draw(in: rect)
+            }
             out.unlockFocus()
             let png = NSBitmapImageRep(data: try XCTUnwrap(out.tiffRepresentation))?
                 .representation(using: .png, properties: [:])
@@ -183,14 +191,15 @@ final class SnapshotGalleryTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
         let engine = try MacImeEngine.newInMemoryForTests(dataDir: tmp.path)
 
-        func bar(dark: Bool) throws -> NSImage {
+        func bar(dark: Bool, unit: Bool) throws -> NSImage {
             let tok = engine.skinTokens(systemDark: dark)
             let view = StatusBarView(frame: .zero)
             view.glassMode = true
+            view.showsSpeedUnit = unit
             view.snapshot = engine.statusBarSnapshot(systemDark: dark)
             view.tokens = tok
             let frame = engine.renderSpeedPanelRgba(
-                systemDark: dark, compact: false, scaleFactor: 2.0, glass: true, previewCpm: 86
+                systemDark: dark, compact: false, scaleFactor: 2.0, glass: true, narrow: !unit, previewCpm: 86
             )
             view.speedPanelImage = RgbaImageHelper.cgImage(width: frame.width, height: frame.height, rgba: frame.rgba)
             view.speedLabel = engine.speedPanelLabel(systemDark: dark, glass: true, previewCpm: 86)
@@ -205,18 +214,21 @@ final class SnapshotGalleryTests: XCTestCase {
         }
 
         let cellW: CGFloat = 320, cellH: CGFloat = 64
-        let out = NSImage(size: NSSize(width: cellW * 2, height: cellH))
+        // Top row with 字/分, bottom row without.
+        let out = NSImage(size: NSSize(width: cellW * 2, height: cellH * 2))
         out.lockFocus()
         for (col, dark) in [false, true].enumerated() {
-            let cell = NSRect(x: CGFloat(col) * cellW, y: 0, width: cellW, height: cellH)
+          for (row, unit) in [false, true].enumerated() {
+            let cell = NSRect(x: CGFloat(col) * cellW, y: CGFloat(row) * cellH, width: cellW, height: cellH)
             NSColor(white: dark ? 0.13 : 0.95, alpha: 1).setFill()
             cell.fill()
-            let image = try bar(dark: dark)
+            let image = try bar(dark: dark, unit: unit)
             let capsule = NSRect(origin: NSPoint(x: cell.minX + 16, y: cell.midY - image.size.height / 2), size: image.size)
             // Stand-in for the glass, which only the window server can draw.
             NSColor(white: dark ? 0.42 : 0.84, alpha: 1).setFill()
             NSBezierPath(roundedRect: capsule, xRadius: capsule.height / 2, yRadius: capsule.height / 2).fill()
             image.draw(in: capsule)
+          }
         }
         out.unlockFocus()
         let png = NSBitmapImageRep(data: try XCTUnwrap(out.tiffRepresentation))?
@@ -240,11 +252,11 @@ final class SnapshotGalleryTests: XCTestCase {
         XCTAssertEqual(size.height, 34)
         XCTAssertGreaterThan(size.width, 150)
 
-        let panel = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: false, previewCpm: nil)
+        let panel = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: false, narrow: false, previewCpm: nil)
         XCTAssertNotNil(RgbaImageHelper.cgImage(width: panel.width, height: panel.height, rgba: panel.rgba))
 
         // The width is exactly the drawn items plus the same 8 pt padding on both sides:
-        // 码 | 中 | meter | ，。 ⚙, with a 1 pt line and 5 pt either side between groups.
+        // 码 | 中 | meter | 。 ⚙, with a 1 pt line and 5 pt either side between groups.
         let hasMode = snap.showModeIcon || snap.showModeText
         let hasTools = snap.showPunctuation || snap.showSettingsButton
         var expected: CGFloat = 8 + 26 // padding + brand badge
@@ -259,7 +271,7 @@ final class SnapshotGalleryTests: XCTestCase {
             if hasTools { expected += 11 }
         }
         let afterSeparator = hasMode || snap.speedometer
-        if snap.showPunctuation { expected += (afterSeparator ? 0 : 4) + 36 }
+        if snap.showPunctuation { expected += (afterSeparator ? 0 : 4) + 28 }
         if snap.showSettingsButton { expected += ((afterSeparator && !snap.showPunctuation) ? 0 : 4) + 26 }
         expected += 8
         XCTAssertEqual(size.width, ceil(expected))
@@ -267,8 +279,15 @@ final class SnapshotGalleryTests: XCTestCase {
         bar.glassMode = true
         XCTAssertEqual(bar.preferredSize(), size, "glass chrome must not change the layout")
 
+        // Without 字/分 the meter keeps only its digits: 30 pt narrower, and so is its image.
+        bar.showsSpeedUnit = false
+        XCTAssertEqual(bar.preferredSize().width, size.width - (snap.speedometer ? 30 : 0))
+        let narrow = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: true, narrow: true, previewCpm: nil)
+        XCTAssertEqual(narrow.width, 100, "50 pt at 2x")
+        bar.showsSpeedUnit = true
+
         // The seven-segment meter carries its 字/分 label on both chromes, as on Windows.
-        let glassPanel = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: true, previewCpm: nil)
+        let glassPanel = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: true, narrow: false, previewCpm: nil)
         XCTAssertEqual(glassPanel.width, 160, "80 pt at 2x")
         if snap.speedometer {
             XCTAssertEqual(engine.speedPanelLabel(systemDark: false, glass: true, previewCpm: nil)?.text, "字/分")

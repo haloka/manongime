@@ -19,7 +19,7 @@ public struct SpeedReadoutMotion {
     /// A rise counts as speeding up when it is at least 5 字/分 and an eighth of the old speed,
     /// from a reading that already means typing (20 字/分 or more).
     public static func isBoost(from old: UInt32, to new: UInt32) -> Bool {
-        guard new >= 20, new > old else { return false }
+        guard old >= 20, new > old else { return false }
         return new - old >= max(5, old / 8)
     }
 
@@ -51,14 +51,24 @@ public struct SpeedReadoutMotion {
     /// A new live reading. Returns whether something is now animating.
     @discardableResult
     public mutating func update(cpm: UInt32, todayBest: UInt32, now: CFTimeInterval, reduceMotion: Bool) -> Bool {
-        defer { lastBest = max(lastBest ?? 0, todayBest) }
-        guard let current = shown, !reduceMotion else {
+        defer { lastBest = todayBest }
+        guard shown != nil, !reduceMotion else {
             shown = Double(cpm)
             rollStart = nil
             boostStart = nil
             recordStart = nil
             return false
         }
+        if let start = rollStart {
+            let t = (now - start) / Self.rollDuration
+            if t >= 1 {
+                shown = rollTo
+                rollStart = nil
+            } else if t > 0 {
+                shown = rollFrom + (rollTo - rollFrom) * Self.easeOut(t)
+            }
+        }
+        let current = shown ?? Double(cpm)
         let previousTarget = UInt32(max(0, rollTo.rounded()))
         if rollStart == nil, UInt32(max(0, current.rounded())) == cpm { return isAnimating }
         if rollStart != nil, previousTarget == cpm { return isAnimating }
@@ -110,7 +120,8 @@ public struct SpeedReadoutMotion {
     }
 
     /// Back to no reading, e.g. when the meter is switched off.
-    public mutating func reset() {
+    public mutating func reset(todayBest: UInt32? = nil) {
         self = SpeedReadoutMotion()
+        lastBest = todayBest
     }
 }

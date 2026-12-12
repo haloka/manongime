@@ -37,7 +37,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         setupPanels()
         setupMenuBarStatusItem()
         registerNotifications()
-        startClipboardSyncTimer()
+        updateClipboardSyncTimer()
         let connectionName = Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String
             ?? "MaNongIme_1_Connection"
         let bundleID = Bundle.main.bundleIdentifier ?? "com.manongime.inputmethod.MaNongIme"
@@ -132,27 +132,39 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
-    private func startClipboardSyncTimer() {
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-            self?.pollPasteboardSync()
-        }
-        // Let the system coalesce wakeups; clipboard sync does not need exact 0.4 s ticks.
-        timer.tolerance = 0.2
-        clipboardTimer = timer
-    }
-
-    private func pollPasteboardSync() {
-        guard let eng = engine else { return }
-        // Read the pasteboard only while phone clipboard sync is actually on: otherwise there is
-        // no reason to look at what the user copies (and newer macOS may ask the user about it).
-        let active = eng.clipboardSyncActive()
+    private func updateClipboardSyncTimer() {
+        let active = engine?.clipboardSyncActive() ?? false
         if active != clipboardSyncWasActive {
             clipboardSyncWasActive = active
             Log.clipboard.notice("phone clipboard sync \(active ? "active" : "inactive", privacy: .public)")
             if active {
                 // Only what is copied from now on is shared, not what was copied while sync was off.
                 lastPasteboardChangeCount = NSPasteboard.general.changeCount
+            } else {
+                // Drain any stale remote text so it cannot be written while sync is off.
+                _ = engine?.takePendingRemoteClipboard()
             }
+        }
+        if active {
+            if clipboardTimer == nil {
+                let timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+                    self?.pollPasteboardSync()
+                }
+                // Let the system coalesce wakeups; clipboard sync does not need exact 0.4 s ticks.
+                timer.tolerance = 0.2
+                clipboardTimer = timer
+            }
+        } else {
+            clipboardTimer?.invalidate()
+            clipboardTimer = nil
+        }
+    }
+
+    private func pollPasteboardSync() {
+        guard let eng = engine else { return }
+        guard eng.clipboardSyncActive() else {
+            updateClipboardSyncTimer()
+            return
         }
         if let remoteText = eng.takePendingRemoteClipboard() {
             let pb = NSPasteboard.general
@@ -163,7 +175,6 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        guard active else { return }
         let pb = NSPasteboard.general
         if pb.changeCount != lastPasteboardChangeCount {
             lastPasteboardChangeCount = pb.changeCount
@@ -206,6 +217,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         activeController?.reloadEnginePreferences()
+        updateClipboardSyncTimer()
         // "玻璃效果" may have been switched in the settings app (shared defaults suite).
         GlassChrome.defaults.synchronize()
         statusBarPanel.reloadChrome()

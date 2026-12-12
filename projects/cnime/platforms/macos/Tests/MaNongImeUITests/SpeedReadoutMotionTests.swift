@@ -7,7 +7,8 @@ import XCTest
 final class SpeedReadoutMotionTests: XCTestCase {
     func testBoostNeedsAClearRiseFromRealTyping() {
         XCTAssertTrue(SpeedReadoutMotion.isBoost(from: 40, to: 50))
-        XCTAssertTrue(SpeedReadoutMotion.isBoost(from: 0, to: 30))
+        XCTAssertTrue(SpeedReadoutMotion.isBoost(from: 20, to: 25))
+        XCTAssertFalse(SpeedReadoutMotion.isBoost(from: 0, to: 30), "starting from idle is not a boost")
         XCTAssertFalse(SpeedReadoutMotion.isBoost(from: 40, to: 44), "under 5 字/分")
         XCTAssertFalse(SpeedReadoutMotion.isBoost(from: 120, to: 130), "under an eighth of 120")
         XCTAssertTrue(SpeedReadoutMotion.isBoost(from: 120, to: 135))
@@ -78,6 +79,22 @@ final class SpeedReadoutMotionTests: XCTestCase {
         XCTAssertFalse(m.isAnimating)
     }
 
+    func testDayRolloverOrResetAllowsNewRecordAndMidRollUpdateContinuesSmoothly() {
+        var m = SpeedReadoutMotion()
+        m.update(cpm: 140, todayBest: 140, now: 0, reduceMotion: false)
+        // Simulate midnight rollover or cleared stats: todayBest drops to 0.
+        m.reset(todayBest: 0)
+        XCTAssertFalse(m.update(cpm: 70, todayBest: 70, now: 1, reduceMotion: false))
+        XCTAssertTrue(m.update(cpm: 85, todayBest: 85, now: 2, reduceMotion: false))
+        XCTAssertNotNil(m.recordPhase(now: 2), "should celebrate new day's best after todayBest dropped")
+
+        // Mid-roll update should advance from interpolated reading rather than old rollFrom.
+        XCTAssertTrue(m.update(cpm: 120, todayBest: 120, now: 2 + SpeedReadoutMotion.rollDuration / 2, reduceMotion: false))
+        let mid = try! XCTUnwrap(m.shownCpm)
+        XCTAssertGreaterThan(mid, 77)
+        XCTAssertLessThan(mid, 85)
+    }
+
     /// Writes speed-effects.png (CNIME_SNAPSHOT_DIR): frames of the after-images (top rows, the last one without glass) and
     /// the record glow (bottom rows), light and dark, with and without 字/分.
     func testExportSpeedEffectFrames() throws {
@@ -99,6 +116,13 @@ final class SpeedReadoutMotionTests: XCTestCase {
                 previewCpm: 128, shownCpm: nil
             )
             view.speedPanelImage = RgbaImageHelper.cgImage(width: frame.width, height: frame.height, rgba: frame.rgba)
+            if !glass && boost != nil {
+                let trail = engine.renderSpeedPanelRgba(
+                    systemDark: dark, compact: false, scaleFactor: 2.0, glass: true, narrow: !unit,
+                    previewCpm: 128, shownCpm: nil
+                )
+                view.speedBoostImage = RgbaImageHelper.cgImage(width: trail.width, height: trail.height, rgba: trail.rgba)
+            }
             view.speedLabel = engine.speedPanelLabel(systemDark: dark, glass: glass, previewCpm: 128, shownCpm: nil)
                 .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
             view.speedBoostPhase = boost

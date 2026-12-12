@@ -142,6 +142,13 @@ public struct AppearanceTabView: View {
                 .padding(8)
             }
         }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: GlassChrome.didChangeNotification)) { _ in
+            GlassChrome.defaults.synchronize()
+            let updated = GlassChrome.defaults.object(forKey: GlassChrome.defaultsKey) as? Bool ?? true
+            if glassEffect != updated {
+                glassEffect = updated
+            }
+        }
     }
 }
 

@@ -63,6 +63,17 @@ public struct ToolbarTabView: View {
                 .padding(8)
             }
         }
+        .onReceive(DistributedNotificationCenter.default().publisher(for: GlassChrome.didChangeNotification)) { _ in
+            GlassChrome.defaults.synchronize()
+            let updatedGlass = GlassChrome.defaults.object(forKey: GlassChrome.defaultsKey) as? Bool ?? true
+            if glassEffect != updatedGlass {
+                glassEffect = updatedGlass
+            }
+            let updatedUnit = GlassChrome.defaults.object(forKey: GlassChrome.speedUnitKey) as? Bool ?? true
+            if speedUnit != updatedUnit {
+                speedUnit = updatedUnit
+            }
+        }
     }
 }
 

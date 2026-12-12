@@ -25,7 +25,8 @@ platforms/macos/
 
 ## 二、构建依赖
 
-- **macOS 14+** 与 **Xcode 15.2+**（含 `swift`、`codesign`、`pkgbuild`、`productbuild`、`xcrun notarytool`）
+- **运行环境**：macOS 14+（「玻璃效果」需要 macOS 26+）
+- **构建环境**：macOS 26+ 与 **Xcode 26+**（`NSGlassEffectView` 需 macOS 26 SDK；含 `swift`、`codesign`、`pkgbuild`、`productbuild`、`xcrun notarytool`）
 - **Rust Stable Toolchain (`1.88+`)**，以及目标架构：
   ```bash
   rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -81,7 +82,7 @@ platforms/macos/
 未做 Developer ID 签名与公证的 Ad-Hoc 安装包，按以下步骤安装：
 
 1. 双击 `MaNongIme-<版本>-macOS.pkg`。如提示无法验证开发者，打开 **系统设置 → 隐私与安全性**，点「仍要打开」后按提示安装（需要输入开机密码）。
-2. **首次安装**：装好后注销或重启一次，再到 **系统设置 → 键盘 → 输入法** 点「+」，在「简体中文」下添加「码农输入法」。
+2. **首次安装**：安装脚本会自动尝试注册并启用输入法；如果顶部输入法菜单仍未出现，可注销或重启一次，或到 **系统设置 → 键盘 → 输入法** 点「+」，在「简体中文」下手动添加「码农输入法」。
 3. **升级**：直接安装新版本即可，无需重启，也无需重新添加。Ad-Hoc 签名每次构建都会变化，升级后首次使用时钥匙串会要求输入开机密码授权读取加密密钥；如果此时输入法卡住，先切换到其他输入法（如苹果拼音），在弹窗中输入密码并点「始终允许」，再切回码农输入法。
 
 ---

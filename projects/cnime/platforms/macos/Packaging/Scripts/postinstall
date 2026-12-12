@@ -13,9 +13,9 @@ TARGET_UID="$(id -u "$TARGET_USER" 2>/dev/null || true)"
 if [ -d "$APP_PATH" ] && [ -n "$TARGET_UID" ]; then
     /usr/bin/pkill -u "$TARGET_UID" -x MaNongIme || true
     /usr/bin/pkill -u "$TARGET_UID" -x MaNongImeSettings || true
-    launchctl asuser "$TARGET_UID" /usr/bin/sudo -u "$TARGET_USER" \
+    launchctl asuser "$TARGET_UID" /usr/bin/sudo -H -u "$TARGET_USER" \
         /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_PATH" || true
-    launchctl asuser "$TARGET_UID" /usr/bin/sudo -u "$TARGET_USER" \
+    launchctl asuser "$TARGET_UID" /usr/bin/sudo -H -u "$TARGET_USER" \
         "$APP_PATH/Contents/MacOS/MaNongIme" --register-tis || true
 fi
 

@@ -26,6 +26,11 @@ public final class StatusBarView: NSView {
         didSet { needsDisplay = true }
     }
 
+    /// Transparent readout image for boost after-images when `glassMode` is off.
+    public var speedBoostImage: CGImage? {
+        didSet { needsDisplay = true }
+    }
+
     /// 字/分 (or 区间) beside the digits, in the meter's own colour; nil for the dot matrix.
     public var speedLabel: (text: String, color: NSColor)? {
         didSet { needsDisplay = true }
@@ -154,11 +159,12 @@ public final class StatusBarView: NSView {
                 let r = place(snap.showModeText ? modeTextWidth : pillWidth, gap: brandGap)
                 items.append((.toggleChinese, r, title, snap.chineseMode))
                 if snap.speedometer || hasTools { separate() }
-            } else {
+            } else if snap.speedometer || hasTools {
                 x += brandGap - itemGap
             }
             if snap.speedometer {
-                let r = place(showsSpeedUnit ? speedWidth : narrowSpeedWidth, gap: hasMode ? 0 : itemGap)
+                let speedSlotWidth: CGFloat = (showsSpeedUnit || snap.speedIsMatrix) ? speedWidth : narrowSpeedWidth
+                let r = place(speedSlotWidth, gap: hasMode ? 0 : itemGap)
                 speed = r
                 items.append((.showSpeedPopover(r), r, "", false))
                 if hasTools { separate() }
@@ -239,10 +245,15 @@ public final class StatusBarView: NSView {
             ctx.saveGState()
             ctx.addPath(sPath)
             ctx.clip()
+            if !glassMode && snap.speedIsMatrix {
+                // Keep dot-matrix background dark blue (`MATRIX_PANEL`) around aspect-fitted dots.
+                ctx.setFillColor(NSColor(srgbRed: 0x07 / 255.0, green: 0x0E / 255.0, blue: 0x22 / 255.0, alpha: 1.0).cgColor)
+                ctx.fill(sRect)
+            }
             // CoreGraphics image draw expects upright transform under flipped view
-            // On glass, keep the image's own proportions (the dot-matrix look is not 50 x 24).
+            // On glass or dot matrix, keep the image's own proportions (the dot-matrix look is not 80 x 24).
             var drawRect = NSRect(origin: .zero, size: sRect.size)
-            if glassMode, img.width > 0, img.height > 0 {
+            if (glassMode || snap.speedIsMatrix), img.width > 0, img.height > 0 {
                 let fit = min(sRect.width / CGFloat(img.width), sRect.height / CGFloat(img.height))
                 let w = CGFloat(img.width) * fit, h = CGFloat(img.height) * fit
                 drawRect = NSRect(x: (sRect.width - w) / 2, y: (sRect.height - h) / 2, width: w, height: h)
@@ -250,15 +261,17 @@ public final class StatusBarView: NSView {
             ctx.translateBy(x: sRect.minX, y: sRect.maxY)
             ctx.scaleBy(x: 1, y: -1)
             ctx.draw(img, in: drawRect)
-            if let p = speedBoostPhase, speedLabel != nil {
-                // "加速": fading after-images trail behind the digits, as if they shot forward,
-                // and catch up with them.
+            if let p = speedBoostPhase, speedLabel != nil, let trailImg = glassMode ? img : speedBoostImage {
+                // "加速": fading after-images trail behind the digits (clipped above the bar),
+                // using a transparent digits image so non-glass skins do not smear their panel fill.
                 let catchUp = 1 - CGFloat(SpeedReadoutMotion.easeOut(Double(p)))
+                ctx.saveGState()
+                ctx.clip(to: NSRect(x: 0, y: 5, width: sRect.width, height: max(0, sRect.height - 5)))
                 for (k, alpha) in [(1, 0.34), (2, 0.2), (3, 0.1)] {
                     ctx.setAlpha(CGFloat(alpha) * catchUp)
-                    ctx.draw(img, in: drawRect.offsetBy(dx: -CGFloat(k) * 4 * catchUp, dy: 0))
+                    ctx.draw(trailImg, in: drawRect.offsetBy(dx: -CGFloat(k) * 4 * catchUp, dy: 0))
                 }
-                ctx.setAlpha(1)
+                ctx.restoreGState()
             }
             ctx.restoreGState()
             if showsSpeedUnit, let label = speedLabel {
@@ -384,8 +397,6 @@ public final class StatusBarView: NSView {
         min(max(0, r), min(rect.width, rect.height) / 2.0)
     }
 
-    /// A lone 。 or . sits low and to one side of its advance; centre its ink horizontally and
-    /// keep it on the line the other labels share, so it still reads as a full stop.
     /// The record glow over the meter's bar; geometry follows the Rust readout
     /// (`speed_readout.rs`: digits from x 4, or 7 when narrow, bar at y 21 / 20.5).
     private func drawSpeedEffects(in sRect: NSRect, clip: CGPath, color: NSColor, ctx: CGContext) {
@@ -422,6 +433,8 @@ public final class StatusBarView: NSView {
         ctx.restoreGState()
     }
 
+    /// A lone 。 or . sits low and to one side of its advance; centre its ink horizontally and
+    /// keep it on the line the other labels share, so it still reads as a full stop.
     private func drawPunctuationMark(_ mark: String, in rect: NSRect, color: NSColor) {
         let font = NSFont.systemFont(ofSize: 16, weight: .semibold)
         let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]

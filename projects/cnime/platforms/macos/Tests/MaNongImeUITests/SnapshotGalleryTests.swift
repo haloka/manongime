@@ -262,7 +262,7 @@ final class SnapshotGalleryTests: XCTestCase {
         if hasMode {
             expected += 6 + (snap.showModeText ? 44 : 28)
             if snap.speedometer || hasTools { expected += 11 }
-        } else {
+        } else if snap.speedometer || hasTools {
             expected += 2
         }
         if snap.speedometer {
@@ -291,6 +291,27 @@ final class SnapshotGalleryTests: XCTestCase {
         if snap.speedometer {
             XCTAssertEqual(engine.speedPanelLabel(systemDark: false, glass: true, previewCpm: nil, shownCpm: nil)?.text, "字/分")
             XCTAssertEqual(engine.speedPanelLabel(systemDark: false, glass: false, previewCpm: nil, shownCpm: nil)?.text, "字/分")
+        }
+
+        // Dot matrix stays 80 pt wide even when 字/分 is switched off.
+        if let jsonData = engine.configJson().data(using: .utf8),
+           var cfg = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+           var prefs = cfg["preferences"] as? [String: Any],
+           var app = prefs["appearance"] as? [String: Any],
+           var speedLight = app["speed_light"] as? [String: Any] {
+            speedLight["style"] = 6 // ime_preferences::SPEED_STYLE_MATRIX
+            app["speed_light"] = speedLight
+            prefs["appearance"] = app
+            cfg["preferences"] = prefs
+            let updatedData = try JSONSerialization.data(withJSONObject: cfg)
+            let updatedJson = try XCTUnwrap(String(data: updatedData, encoding: .utf8))
+            try engine.updateConfigJson(json: updatedJson)
+            let matrixSnap = engine.statusBarSnapshot(systemDark: false)
+            XCTAssertTrue(matrixSnap.speedIsMatrix)
+            bar.snapshot = matrixSnap
+            let matrixFull = bar.preferredSize()
+            bar.showsSpeedUnit = false
+            XCTAssertEqual(bar.preferredSize(), matrixFull, "dot matrix keeps full width when 字/分 is off")
         }
     }
 }

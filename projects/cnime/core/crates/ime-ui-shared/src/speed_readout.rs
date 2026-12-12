@@ -243,18 +243,12 @@ impl PanelStyle {
 
     /// Segment and bar colours; with the meter off the digits show as faded dashes.
     pub fn colors(&self, color: [u8; 3], off: bool) -> ReadoutColors {
-        self.colors_over(self.fill(color), color, off)
-    }
-
-    /// The same colours faded toward `base` instead of the panel fill. Painting the readout on
-    /// black and on white with `base` equal to the canvas yields each pixel's opacity, which is
-    /// how [`render_readout_panel_rgba_transparent`] works.
-    fn colors_over(&self, base: [u8; 3], color: [u8; 3], off: bool) -> ReadoutColors {
+        let fill = self.fill(color);
         ReadoutColors {
-            lit: if off { mix(base, color, 0.35) } else { color },
-            ghost: mix(base, color, self.ghost),
+            lit: if off { mix(fill, color, 0.35) } else { color },
+            ghost: mix(fill, color, self.ghost),
             bar_lit: color,
-            bar_unlit: mix(base, color, self.bar_unlit),
+            bar_unlit: mix(fill, color, self.bar_unlit),
         }
     }
 

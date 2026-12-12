@@ -128,7 +128,7 @@ public final class CandidateCanvasView: NSView {
         prevPageRect = nil
         nextPageRect = nil
 
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let rect = glassMode ? bounds : bounds.insetBy(dx: 0.5, dy: 0.5)
         let corner = glassMode
             ? clampedRadius(glassCornerRadius(for: bounds.size), for: rect)
             : clampedRadius(CGFloat(tok.cornerRadiusPt), for: rect)
@@ -146,7 +146,7 @@ public final class CandidateCanvasView: NSView {
         // 1. Background surface (a tint of it over glass)
         let surface = glassMode ? tok.surface.nsColor.withAlphaComponent(Self.glassSurfaceAlpha) : tok.surface.nsColor
         ctx.setFillColor(surface.cgColor)
-        ctx.fill(glassMode ? bounds : rect)
+        ctx.fill(rect)
 
         let pad = CGFloat(tok.paddingPt)
         var cursorY = rect.minY
@@ -162,9 +162,9 @@ public final class CandidateCanvasView: NSView {
                 locations: [0.0, 1.0]
             ) {
                 // Unclipped, the diagonal gradient also covers most of the list and leaves a
-                // wedge in the far corner; on opaque skins the two colours hide it, on glass not.
+                // wedge in the far corner.
                 ctx.saveGState()
-                if glassMode { ctx.clip(to: headerRect) }
+                ctx.clip(to: headerRect)
                 ctx.drawLinearGradient(
                     grad,
                     start: CGPoint(x: headerRect.minX, y: headerRect.minY),
@@ -173,7 +173,8 @@ public final class CandidateCanvasView: NSView {
                 )
                 ctx.restoreGState()
             } else {
-                ctx.setFillColor(tok.headerSurface.nsColor.cgColor)
+                let headerFill = glassMode ? tok.headerSurface.nsColor.withAlphaComponent(Self.glassHeaderAlpha) : tok.headerSurface.nsColor
+                ctx.setFillColor(headerFill.cgColor)
                 ctx.fill(headerRect)
             }
 

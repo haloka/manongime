@@ -54,6 +54,7 @@ public final class MaNongImeController: IMKInputController {
 
     public override func deactivateServer(_ sender: Any!) {
         commitComposition(sender)
+        lastCaretRect = nil
         AppDelegate.shared?.candidatePanel?.hide()
         AppDelegate.shared?.statusBarPanel?.hide()
         if AppDelegate.shared?.activeController === self {
@@ -76,6 +77,7 @@ public final class MaNongImeController: IMKInputController {
             )
         }
         s.cancelComposition()
+        lastCaretRect = nil
         AppDelegate.shared?.candidatePanel?.hide()
     }
 
@@ -87,6 +89,7 @@ public final class MaNongImeController: IMKInputController {
         if IsSecureEventInputEnabled() {
             Log.input.debug("secure event input on: passing keys through")
             session?.cancelComposition()
+            lastCaretRect = nil
             AppDelegate.shared?.candidatePanel?.hide()
             return false
         }
@@ -165,6 +168,7 @@ public final class MaNongImeController: IMKInputController {
 
     public func notifyFrontAppChanged(bundleId: String) {
         guard let s = ensureSession() else { return }
+        lastCaretRect = nil
         _ = s.activateApp(bundleId: bundleId, systemDark: isSystemDarkAppearance())
         AppDelegate.shared?.candidatePanel?.hide()
         AppDelegate.shared?.refreshStatusBar()
@@ -217,6 +221,7 @@ public final class MaNongImeController: IMKInputController {
             if vm.visible && vm.nextWordActive {
                 updateCandidateOverlay(client: client, session: session)
             } else {
+                lastCaretRect = nil
                 AppDelegate.shared?.candidatePanel?.hide()
             }
         }

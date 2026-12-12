@@ -7,6 +7,17 @@ import AppKit
 public enum GlassChrome {
     public static let defaultsKey = "MaNongImeStatusBarGlass"
     public static let suiteName = "com.manongime.inputmethod.shared"
+    public static let didChangeNotification = Notification.Name("com.manongime.inputmethod.MaNongIme.GlassChromeDidChange")
+    public static let initialEnableKey = "MaNongImeDidInitialEnable"
+
+    public static func postDidChangeNotification() {
+        DistributedNotificationCenter.default().postNotificationName(
+            didChangeNotification,
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
 
     /// The shared suite. The first read moves a value set before the suite existed (in the input
     /// method's own defaults, from the status bar menu) into it.
@@ -122,6 +133,9 @@ public final class GlassPreviewHost: NSView {
             content.frame = NSRect(origin: .zero, size: contentSize)
         } else {
             if let view = glassView {
+                if #available(macOS 26.0, *) {
+                    (view as? NSGlassEffectView)?.contentView = nil
+                }
                 view.removeFromSuperview()
                 glassView = nil
             }

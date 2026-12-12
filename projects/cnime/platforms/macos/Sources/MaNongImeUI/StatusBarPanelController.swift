@@ -20,6 +20,10 @@ public final class StatusBarPanelController: NSObject {
     public var onToggleField: ((String, Bool, UInt8?) -> Void)?
     public var onOpenSettings: (() -> Void)?
 
+    deinit {
+        motionTimer?.invalidate()
+    }
+
     public init(engine: MacImeEngine) {
         self.engine = engine
         let initialRect = NSRect(x: 0, y: 0, width: 260, height: 34)
@@ -63,24 +67,37 @@ public final class StatusBarPanelController: NSObject {
         statusView.tokens = tokens
         statusView.showsSpeedUnit = GlassChrome.showsSpeedUnit
         GlassChrome.matchAppearance(of: panel, dark: tokens.dark)
-        if snapshot.speedometer, engine != nil {
-            let animating = motion.update(
-                cpm: snapshot.cpm,
-                todayBest: snapshot.todayBestCpm,
-                now: CACurrentMediaTime(),
-                reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            )
-            renderSpeed(dark: tokens.dark)
-            if animating { startMotionTimer() }
-        } else {
-            stopMotion()
-            statusView.speedPanelImage = nil
-            statusView.speedLabel = nil
-        }
 
         if !snapshot.visible {
+            stopMotion(todayBest: snapshot.todayBestCpm)
+            statusView.speedPanelImage = nil
+            statusView.speedLabel = nil
             panel.orderOut(nil)
             return
+        }
+
+        if snapshot.speedometer, !snapshot.collapsed, engine != nil {
+            if snapshot.speedIsMatrix || snapshot.speedOff {
+                stopMotion(todayBest: snapshot.todayBestCpm)
+                renderSpeed(dark: tokens.dark)
+            } else {
+                let animating = motion.update(
+                    cpm: snapshot.cpm,
+                    todayBest: snapshot.todayBestCpm,
+                    now: CACurrentMediaTime(),
+                    reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                )
+                renderSpeed(dark: tokens.dark)
+                if animating {
+                    startMotionTimer()
+                } else {
+                    stopMotionTimer()
+                }
+            }
+        } else {
+            stopMotion(todayBest: snapshot.todayBestCpm)
+            statusView.speedPanelImage = nil
+            statusView.speedLabel = nil
         }
 
         let size = statusView.preferredSize()
@@ -96,8 +113,7 @@ public final class StatusBarPanelController: NSObject {
         }
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
         if movedSavedPosition {
-            // After the frame is set: saving refreshes the bar, which must see the new size.
-            DispatchQueue.main.async { [weak self] in self?.persistCurrentOrigin() }
+            persistCurrentOrigin()
         }
         panel.invalidateShadow()
         if !panel.isVisible {
@@ -106,7 +122,7 @@ public final class StatusBarPanelController: NSObject {
     }
 
     public func hide() {
-        stopMotion()
+        stopMotion(todayBest: statusView.snapshot?.todayBestCpm)
         panel.orderOut(nil)
     }
 
@@ -131,13 +147,36 @@ public final class StatusBarPanelController: NSObject {
         )
         statusView.speedLabel = eng.speedPanelLabel(systemDark: dark, glass: statusView.glassMode, previewCpm: nil, shownCpm: shown)
             .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
-        applyEffectPhases(now: CACurrentMediaTime())
+        let now = CACurrentMediaTime()
+        if !statusView.glassMode && statusView.speedLabel != nil && motion.boostPhase(now: now) != nil {
+            let trail = eng.renderSpeedPanelRgba(
+                systemDark: dark,
+                compact: false,
+                scaleFactor: scale,
+                glass: true,
+                narrow: !statusView.showsSpeedUnit,
+                previewCpm: nil,
+                shownCpm: shown
+            )
+            statusView.speedBoostImage = RgbaImageHelper.cgImage(
+                width: trail.width,
+                height: trail.height,
+                rgba: trail.rgba
+            )
+        } else {
+            statusView.speedBoostImage = nil
+        }
+        applyEffectPhases(now: now)
     }
 
     private func applyEffectPhases(now: CFTimeInterval) {
         // The after-images and glow belong to the seven-segment readout, not the dot matrix.
         let readout = statusView.speedLabel != nil
-        statusView.speedBoostPhase = readout ? motion.boostPhase(now: now) : nil
+        let boost = readout ? motion.boostPhase(now: now) : nil
+        statusView.speedBoostPhase = boost
+        if boost == nil {
+            statusView.speedBoostImage = nil
+        }
         statusView.speedRecordPhase = readout ? motion.recordPhase(now: now) : nil
     }
 
@@ -161,31 +200,29 @@ public final class StatusBarPanelController: NSObject {
             applyEffectPhases(now: now)
         }
         if !running {
-            motionTimer?.invalidate()
-            motionTimer = nil
+            stopMotionTimer()
         }
     }
 
-    private func stopMotion() {
+    private func stopMotionTimer() {
         motionTimer?.invalidate()
         motionTimer = nil
-        motion.reset()
+    }
+
+    private func stopMotion(todayBest: UInt32? = nil) {
+        stopMotionTimer()
+        motion.reset(todayBest: todayBest)
         statusView.speedBoostPhase = nil
+        statusView.speedBoostImage = nil
         statusView.speedRecordPhase = nil
     }
 
     /// Hosts the status view on system glass (macOS 26+, "玻璃效果" on) or directly, with the
     /// skin's own opaque surface and border.
-    /// Applies a "玻璃效果" or "字/分" change made elsewhere (the settings app).
+    /// Applies a "玻璃效果" change made elsewhere (the settings app); `refreshStatusBar()` follows.
     public func reloadChrome() {
-        let unitChanged = GlassChrome.showsSpeedUnit != statusView.showsSpeedUnit
-        guard GlassChrome.isEnabled != statusView.glassMode || unitChanged else { return }
-        if GlassChrome.isEnabled != statusView.glassMode {
-            applyChrome()
-        }
-        if let snap = statusView.snapshot, let tok = statusView.tokens {
-            refresh(snapshot: snap, tokens: tok)
-        }
+        guard GlassChrome.isEnabled != statusView.glassMode else { return }
+        applyChrome()
     }
 
     private func applyChrome() {
@@ -345,6 +382,8 @@ public final class StatusBarPanelController: NSObject {
 
     @objc private func menuToggleGlass() {
         GlassChrome.isEnabled.toggle()
+        GlassChrome.defaults.synchronize()
+        GlassChrome.postDidChangeNotification()
         applyChrome()
         // Re-render the meter for the new chrome (transparent on glass, panel colour otherwise).
         if let snap = statusView.snapshot, let tok = statusView.tokens {

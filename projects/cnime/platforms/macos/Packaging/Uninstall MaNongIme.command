@@ -17,6 +17,7 @@ pkill -x MaNongImeSettings || true
 if command -v pkgutil >/dev/null 2>&1 && pkgutil --pkg-info com.manongime.inputmethod.MaNongIme.pkg >/dev/null 2>&1; then
     sudo pkgutil --forget com.manongime.inputmethod.MaNongIme.pkg >/dev/null 2>&1 || true
 fi
+defaults delete com.manongime.inputmethod.shared MaNongImeDidInitialEnable >/dev/null 2>&1 || true
 
 echo "输入法程序已移除。"
 echo "您的词库、设置与 P2P 凭据仍保留在 ~/Library/Application Support/MaNongIme/（如需彻底清除可手动删除该目录）。"

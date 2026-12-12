@@ -59,4 +59,4 @@ cp -R "$APP_BUNDLE" "$INSTALL_DIR/MaNongIme.app"
 "$INSTALL_DIR/MaNongIme.app/Contents/MacOS/MaNongIme" --register-tis || true
 
 echo "Installed MaNongIme.app to $INSTALL_DIR/MaNongIme.app"
-echo "Open System Settings > Keyboard > Input Sources and add '码农输入法' if this is your first install."
+echo "Input source registration/enable attempted automatically; if it does not appear in the input menu, open System Settings > Keyboard > Input Sources and add '码农输入法'."

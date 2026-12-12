@@ -251,6 +251,8 @@ pub struct MacStatusBarSnapshot {
     pub cpm: u32,
     pub today_units: u64,
     pub today_best_cpm: u32,
+    pub speed_is_matrix: bool,
+    pub speed_off: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -809,10 +811,16 @@ impl MacImeEngine {
                 scale_factor,
             ),
             PanelLook::Matrix => {
-                let rows: Vec<u8> = reading
-                    .history
+                let (history, best): ([u32; 15], u32) = match preview_cpm {
+                    Some(sample) => (
+                        [0, 24, 38, 52, 66, 74, 62, 80, 96, 112, 132, 118, 94, 82, sample],
+                        sample.max(132),
+                    ),
+                    None => (reading.history, reading.today_best),
+                };
+                let rows: Vec<u8> = history
                     .iter()
-                    .map(|&v| matrix_rows(v as f32, reading.today_best))
+                    .map(|&v| matrix_rows(v as f32, best))
                     .collect();
                 if glass {
                     render_matrix_dots_rgba_transparent(&rows, compact, scale_factor)
@@ -859,7 +867,6 @@ impl MacImeEngine {
     }
 
     pub fn status_bar_snapshot(&self, system_dark: bool) -> MacStatusBarSnapshot {
-        let _ = system_dark;
         let cfg = self
             .config
             .read()
@@ -869,7 +876,18 @@ impl MacImeEngine {
             .live_session_mode
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let dark = is_effective_dark(cfg.preferences.appearance.theme, system_dark);
+        let speed_panel = if dark {
+            &cfg.preferences.appearance.speed_dark
+        } else {
+            &cfg.preferences.appearance.speed_light
+        };
+        let speed_is_matrix = matches!(
+            speed_readout::look_for(speed_panel, dark, cfg.preferences.appearance.skin),
+            PanelLook::Matrix
+        );
         let reading = self.typing_speed.reading();
+        let speed_off = reading.phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
         let pos = cfg.preferences.toolbar.position.unwrap_or([0, 0]);
         MacStatusBarSnapshot {
             chinese_mode,
@@ -892,6 +910,8 @@ impl MacImeEngine {
             cpm: reading.cpm,
             today_units: reading.today_units,
             today_best_cpm: reading.today_best,
+            speed_is_matrix,
+            speed_off,
         }
     }
 
@@ -1618,6 +1638,8 @@ mod tests {
         let dir = temp_test_dir("e2e");
         let engine = MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned())
             .expect("boot engine");
+        assert!(engine.status_bar_snapshot(false).speed_off);
+        assert!(!engine.status_bar_snapshot(false).speed_is_matrix);
 
         // Add phrase via UDS dispatcher JSON
         let add_line = serde_json::json!({
@@ -1678,6 +1700,28 @@ mod tests {
         assert_eq!(panel.rgba.len(), (panel.width * panel.height * 4) as usize);
         let matrix = engine.render_speed_matrix_rgba(false, 2.0);
         assert_eq!(matrix.rgba.len(), (matrix.width * matrix.height * 4) as usize);
+
+        // Verify speed_off is false after typing, speed_is_matrix, and Dot Matrix preview_cpm rendering
+        assert!(!engine.status_bar_snapshot(false).speed_off);
+        assert!(!engine.status_bar_snapshot(false).speed_is_matrix);
+        let mut cfg_json: serde_json::Value = serde_json::from_str(&engine.config_json()).unwrap();
+        cfg_json["preferences"]["appearance"]["speed_light"]["style"] =
+            serde_json::json!(ime_preferences::SPEED_STYLE_MATRIX);
+        engine.update_config_json(cfg_json.to_string()).unwrap();
+        assert!(engine.status_bar_snapshot(false).speed_is_matrix);
+        let matrix_preview =
+            engine.render_speed_panel_rgba(false, false, 2.0, true, true, Some(86), None);
+        assert_eq!(
+            matrix_preview.rgba.len(),
+            (matrix_preview.width * matrix_preview.height * 4) as usize
+        );
+        assert!(
+            matrix_preview
+                .rgba
+                .chunks_exact(4)
+                .any(|px| px[3] == 255 && px[..3] == speed_readout::MATRIX_ROWS[0]),
+            "dot matrix preview should render lit sample dots"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

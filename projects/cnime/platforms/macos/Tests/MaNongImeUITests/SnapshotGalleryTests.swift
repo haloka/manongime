@@ -313,5 +313,45 @@ final class SnapshotGalleryTests: XCTestCase {
             bar.showsSpeedUnit = false
             XCTAssertEqual(bar.preferredSize(), matrixFull, "dot matrix keeps full width when 字/分 is off")
         }
+
+        // ui_scale scales candidate fonts & row heights proportionally up to 200%.
+        let tokens100 = engine.skinTokensFor(
+            skinId: 0, themeMode: 1, orientation: 0, uiScale: 100,
+            showHeaderDiagnostics: false, systemDark: false
+        )
+        let tokens150 = engine.skinTokensFor(
+            skinId: 0, themeMode: 1, orientation: 0, uiScale: 150,
+            showHeaderDiagnostics: false, systemDark: false
+        )
+        XCTAssertEqual(tokens150.candidateFontPt, tokens100.candidateFontPt * 1.5, accuracy: 0.01)
+        XCTAssertEqual(tokens150.rowHeightPt, tokens100.rowHeightPt * 1.5, accuracy: 0.01)
+    }
+
+    func testDockedOriginPreservesNearEdgesAcrossResolutionChange() {
+        let size = NSSize(width: 220, height: 34)
+        let savedWork = NSRect(x: 0, y: 0, width: 2560, height: 1415)
+        let targetWork = NSRect(x: 0, y: 0, width: 1440, height: 875)
+
+        // Bottom-right anchored (28 pt from right, 42 pt from bottom)
+        let savedBottomRight = NSPoint(x: 2560 - size.width - 28, y: 42)
+        let restoredBottomRight = StatusBarPanelController.resolveDockedOrigin(
+            savedOrigin: savedBottomRight,
+            savedWorkArea: savedWork,
+            targetWorkArea: targetWork,
+            size: size
+        )
+        XCTAssertEqual(restoredBottomRight.x, 1440 - size.width - 28, accuracy: 0.5)
+        XCTAssertEqual(restoredBottomRight.y, 42, accuracy: 0.5)
+
+        // Top-left anchored (16 pt from left, 20 pt from top)
+        let savedTopLeft = NSPoint(x: 16, y: 1415 - size.height - 20)
+        let restoredTopLeft = StatusBarPanelController.resolveDockedOrigin(
+            savedOrigin: savedTopLeft,
+            savedWorkArea: savedWork,
+            targetWorkArea: targetWork,
+            size: size
+        )
+        XCTAssertEqual(restoredTopLeft.x, 16, accuracy: 0.5)
+        XCTAssertEqual(restoredTopLeft.y, 875 - size.height - 20, accuracy: 0.5)
     }
 }

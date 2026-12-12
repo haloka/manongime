@@ -53,6 +53,16 @@ INSTALL_DIR="$HOME/Library/Input Methods"
 mkdir -p "$INSTALL_DIR"
 pkill -x MaNongIme || true
 pkill -x MaNongImeSettings || true
+tries=0
+while [ "$tries" -lt 20 ]; do
+    if ! pgrep -x MaNongIme >/dev/null 2>&1 && ! pgrep -x MaNongImeSettings >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+    tries=$((tries + 1))
+done
+pkill -9 -x MaNongIme >/dev/null 2>&1 || true
+pkill -9 -x MaNongImeSettings >/dev/null 2>&1 || true
 rm -rf "$INSTALL_DIR/MaNongIme.app"
 cp -R "$APP_BUNDLE" "$INSTALL_DIR/MaNongIme.app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALL_DIR/MaNongIme.app" || true

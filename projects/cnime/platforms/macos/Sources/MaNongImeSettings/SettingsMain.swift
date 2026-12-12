@@ -54,6 +54,7 @@ public struct AppearanceModel: Codable, Equatable {
     public var skin: UInt8 = 0
     public var orientation: UInt8 = 0
     public var ui_scale: UInt8 = 100
+    public var high_dpi_ui_scale: UInt8 = 0
     public var font: String = FontCatalog.defaultFamily
     public var font_generation: UInt8 = 1
     public var candidate_size: UInt8 = 18
@@ -73,6 +74,7 @@ public struct AppearanceModel: Codable, Equatable {
         self.skin = try c.decodeIfPresent(UInt8.self, forKey: .skin) ?? 0
         self.orientation = try c.decodeIfPresent(UInt8.self, forKey: .orientation) ?? 0
         self.ui_scale = try c.decodeIfPresent(UInt8.self, forKey: .ui_scale) ?? 100
+        self.high_dpi_ui_scale = try c.decodeIfPresent(UInt8.self, forKey: .high_dpi_ui_scale) ?? 0
         self.font = try c.decodeIfPresent(String.self, forKey: .font) ?? FontCatalog.defaultFamily
         self.font_generation = try c.decodeIfPresent(UInt8.self, forKey: .font_generation) ?? 1
         self.candidate_size = try c.decodeIfPresent(UInt8.self, forKey: .candidate_size) ?? 18
@@ -113,6 +115,8 @@ public struct ToolbarModel: Codable, Equatable {
     public var remember_position: Bool = true
     public var collapsed: Bool = false
     public var position: [Int32]? = nil
+    public var position_work_area: [Int32]? = nil
+    public var position_dpi: UInt16? = nil
     public var speedometer: Bool = true
     public var punctuation: Bool = true
     public var mode_icon: Bool = true
@@ -127,6 +131,8 @@ public struct ToolbarModel: Codable, Equatable {
         self.remember_position = try c.decodeIfPresent(Bool.self, forKey: .remember_position) ?? true
         self.collapsed = try c.decodeIfPresent(Bool.self, forKey: .collapsed) ?? false
         self.position = try c.decodeIfPresent([Int32].self, forKey: .position)
+        self.position_work_area = try c.decodeIfPresent([Int32].self, forKey: .position_work_area)
+        self.position_dpi = try c.decodeIfPresent(UInt16.self, forKey: .position_dpi)
         self.speedometer = try c.decodeIfPresent(Bool.self, forKey: .speedometer) ?? true
         self.punctuation = try c.decodeIfPresent(Bool.self, forKey: .punctuation) ?? true
         self.mode_icon = try c.decodeIfPresent(Bool.self, forKey: .mode_icon) ?? true

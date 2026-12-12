@@ -248,6 +248,11 @@ pub struct MacStatusBarSnapshot {
     pub position_x: i32,
     pub position_y: i32,
     pub has_saved_position: bool,
+    pub has_saved_work_area: bool,
+    pub saved_work_left: i32,
+    pub saved_work_bottom: i32,
+    pub saved_work_right: i32,
+    pub saved_work_top: i32,
     pub cpm: u32,
     pub today_units: u64,
     pub today_best_cpm: u32,
@@ -570,10 +575,15 @@ impl MacImeEngine {
     fn build_tokens(cfg: &Configuration, base: &CandidateSkinSpec, system_dark: bool) -> MacSkinTokens {
         let resolved = CandidateSkinSpec::resolve_from_base(base, Some(cfg), system_dark);
         let dark = is_effective_dark(cfg.preferences.appearance.theme, system_dark);
+        let scale = K_MAC_PT_SCALE
+            * (f64::from(resolved.ui_scale.clamp(
+                ime_preferences::UI_SCALE_MIN,
+                ime_preferences::UI_SCALE_MAX,
+            )) / 100.0);
         let window_corner = resolved.window_corner;
         let corner_radius_pt = match window_corner {
-            ime_preferences::skins::WindowCorner::Round => (resolved.corner_radius as f64) * K_MAC_PT_SCALE,
-            ime_preferences::skins::WindowCorner::RoundSmall => 5.0 * K_MAC_PT_SCALE,
+            ime_preferences::skins::WindowCorner::Round => (resolved.corner_radius as f64) * scale,
+            ime_preferences::skins::WindowCorner::RoundSmall => 5.0 * scale,
             ime_preferences::skins::WindowCorner::Square => 0.0,
         };
         let font_family = if resolved.font_family.trim().is_empty()
@@ -590,24 +600,24 @@ impl MacImeEngine {
             ui_scale_pct: resolved.ui_scale,
             window_corner: window_corner as u8,
             corner_radius_pt,
-            selection_radius_pt: (resolved.selection_radius as f64) * K_MAC_PT_SCALE,
-            selection_inset_pt: (resolved.selection_inset as f64) * K_MAC_PT_SCALE,
-            padding_pt: (resolved.padding as f64) * K_MAC_PT_SCALE,
-            gap_pt: (resolved.gap as f64) * K_MAC_PT_SCALE,
+            selection_radius_pt: (resolved.selection_radius as f64) * scale,
+            selection_inset_pt: (resolved.selection_inset as f64) * scale,
+            padding_pt: (resolved.padding as f64) * scale,
+            gap_pt: (resolved.gap as f64) * scale,
             border_width_pt: (resolved.border_width as f64).max(1.0) * K_MAC_PT_SCALE,
             separator_width_pt: (resolved.separator_width as f64) * K_MAC_PT_SCALE,
-            header_height_pt: (resolved.logical_header_height() as f64) * K_MAC_PT_SCALE,
-            row_height_pt: (resolved.logical_row_height() as f64) * K_MAC_PT_SCALE,
-            text_left_pt: (resolved.text_left() as f64) * K_MAC_PT_SCALE,
-            width_pt: (resolved.width as f64) * K_MAC_PT_SCALE,
-            max_width_pt: (resolved.max_width as f64) * K_MAC_PT_SCALE,
+            header_height_pt: (resolved.logical_header_height() as f64) * scale,
+            row_height_pt: (resolved.logical_row_height() as f64) * scale,
+            text_left_pt: (resolved.text_left() as f64) * scale,
+            width_pt: (resolved.width as f64) * scale,
+            max_width_pt: (resolved.max_width as f64) * scale,
             font_family,
-            candidate_font_pt: (resolved.candidate_font_size as f64) * K_MAC_PT_SCALE,
-            annotation_font_pt: (resolved.annotation_font_size as f64) * K_MAC_PT_SCALE,
-            preedit_font_pt: (resolved.effective_preedit_font_size() as f64) * K_MAC_PT_SCALE,
-            preview_font_pt: (resolved.preview_font_size as f64) * K_MAC_PT_SCALE,
-            planet_scale: f64::from(resolved.planet_scale()),
-            planet_reserve_pt: (resolved.planet_reserve() as f64) * K_MAC_PT_SCALE,
+            candidate_font_pt: (resolved.candidate_font_size as f64) * scale,
+            annotation_font_pt: (resolved.annotation_font_size as f64) * scale,
+            preedit_font_pt: (resolved.effective_preedit_font_size() as f64) * scale,
+            preview_font_pt: (resolved.preview_font_size as f64) * scale,
+            planet_scale: f64::from(resolved.planet_scale()) * (scale / K_MAC_PT_SCALE),
+            planet_reserve_pt: (resolved.planet_reserve() as f64) * scale,
             decoration: match resolved.decoration {
                 DecorationPreset::Cosmic => "cosmic".to_owned(),
                 DecorationPreset::None => "none".to_owned(),
@@ -717,7 +727,10 @@ impl MacImeEngine {
         cfg.preferences.appearance.set_skin(skin_id);
         cfg.preferences.appearance.theme = theme_mode;
         cfg.preferences.appearance.orientation = orientation;
-        cfg.preferences.appearance.ui_scale = ui_scale.clamp(75, 140);
+        cfg.preferences.appearance.ui_scale = ui_scale.clamp(
+            ime_preferences::UI_SCALE_MIN,
+            ime_preferences::UI_SCALE_MAX,
+        );
         cfg.preferences.appearance.diagnostics = show_header_diagnostics;
         Self::build_tokens(&cfg, &self.base_skin, system_dark)
     }
@@ -889,6 +902,7 @@ impl MacImeEngine {
         let reading = self.typing_speed.reading();
         let speed_off = reading.phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
         let pos = cfg.preferences.toolbar.position.unwrap_or([0, 0]);
+        let work = cfg.preferences.toolbar.position_work_area.unwrap_or([0, 0, 0, 0]);
         MacStatusBarSnapshot {
             chinese_mode,
             full_width,
@@ -907,6 +921,11 @@ impl MacImeEngine {
             position_x: pos[0],
             position_y: pos[1],
             has_saved_position: cfg.preferences.toolbar.position.is_some(),
+            has_saved_work_area: cfg.preferences.toolbar.position_work_area.is_some(),
+            saved_work_left: work[0],
+            saved_work_bottom: work[1],
+            saved_work_right: work[2],
+            saved_work_top: work[3],
             cpm: reading.cpm,
             today_units: reading.today_units,
             today_best_cpm: reading.today_best,
@@ -982,6 +1001,32 @@ impl MacImeEngine {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         cfg.preferences.toolbar.position = Some([x, y]);
+        self.apply_config_internal(cfg)
+    }
+
+    pub fn save_toolbar_position_in_work_area(
+        &self,
+        x: i32,
+        y: i32,
+        work_left: i32,
+        work_bottom: i32,
+        work_right: i32,
+        work_top: i32,
+        dpi: u16,
+    ) -> Result<(), MacFfiError> {
+        let mut cfg = self
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        cfg.preferences.toolbar.position = Some([x, y]);
+        cfg.preferences.toolbar.position_work_area =
+            if work_right > work_left && work_top > work_bottom {
+                Some([work_left, work_bottom, work_right, work_top])
+            } else {
+                None
+            };
+        cfg.preferences.toolbar.position_dpi = (48..=960).contains(&dpi).then_some(dpi);
         self.apply_config_internal(cfg)
     }
 
@@ -1691,6 +1736,32 @@ mod tests {
             assert_eq!(light.orientation, 0);
             assert_eq!(dark.orientation, 1);
         }
+
+        // Verify ui_scale actually scales MacSkinTokens up to 200%
+        let scale_100 = engine.skin_tokens_for(0, 1, 0, 100, false, false);
+        let scale_150 = engine.skin_tokens_for(0, 1, 0, 150, false, false);
+        let scale_200 = engine.skin_tokens_for(0, 1, 0, 200, false, false);
+        assert_eq!(scale_200.ui_scale_pct, 200);
+        assert!((scale_150.candidate_font_pt - scale_100.candidate_font_pt * 1.5).abs() < 0.01);
+        assert!((scale_150.row_height_pt - scale_100.row_height_pt * 1.5).abs() < 0.01);
+        assert!((scale_150.width_pt - scale_100.width_pt * 1.5).abs() < 0.01);
+
+        // Verify save_toolbar_position_in_work_area persists edge-docking metadata
+        engine
+            .save_toolbar_position_in_work_area(1600, 42, 0, 25, 1920, 1080, 192)
+            .unwrap();
+        let saved_snap = engine.status_bar_snapshot(false);
+        assert!(saved_snap.has_saved_position);
+        assert!(saved_snap.has_saved_work_area);
+        assert_eq!(
+            (
+                saved_snap.saved_work_left,
+                saved_snap.saved_work_bottom,
+                saved_snap.saved_work_right,
+                saved_snap.saved_work_top
+            ),
+            (0, 25, 1920, 1080)
+        );
 
         // Verify Frost/Ink SPEED_STYLE_SKIN and RGBA speed panel / matrix
         engine

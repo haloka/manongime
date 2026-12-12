@@ -21,12 +21,14 @@ public struct AppearanceTabView: View {
 
             // Live CandidateCanvasView preview backed by real Rust skin tokens
             GroupBox("实时候选效果预览") {
+                let baseH: CGFloat = store.config.preferences.appearance.orientation == 1 ? 96 : 210
+                let previewScale = max(1.0, Double(store.config.preferences.appearance.ui_scale) / 100.0)
                 CandidatePreviewRepresentable(
                     store: store,
                     systemDark: colorScheme == .dark,
                     glass: GlassChrome.isSupported && glassEffect
                 )
-                    .frame(height: store.config.preferences.appearance.orientation == 1 ? 96 : 210)
+                    .frame(height: ceil(baseH * previewScale))
                     .padding(6)
             }
 
@@ -59,7 +61,12 @@ public struct AppearanceTabView: View {
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 240)
-                        .onChange(of: store.config.preferences.appearance.orientation) { store.saveConfig() }
+                        .onChange(of: store.config.preferences.appearance.orientation) {
+                            if store.config.preferences.appearance.orientation == 1 && store.config.preferences.appearance.diagnostics {
+                                store.config.preferences.appearance.diagnostics = false
+                            }
+                            store.saveConfig()
+                        }
                     }
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
@@ -127,11 +134,14 @@ public struct AppearanceTabView: View {
                                 get: { Double(store.config.preferences.appearance.ui_scale) },
                                 set: { store.config.preferences.appearance.ui_scale = UInt8($0.rounded()) }
                             ),
-                            in: 75...140,
+                            in: 75...200,
                             step: 5,
                             label: { EmptyView() },
                             onEditingChanged: { editing in
-                                if !editing { store.saveConfig() }
+                                if !editing {
+                                    store.config.preferences.appearance.high_dpi_ui_scale = 0
+                                    store.saveConfig()
+                                }
                             }
                         )
                     }

@@ -22,6 +22,7 @@ public final class StatusBarPanelController: NSObject {
 
     deinit {
         motionTimer?.invalidate()
+        NotificationCenter.default.removeObserver(self)
     }
 
     public init(engine: MacImeEngine) {
@@ -60,6 +61,19 @@ public final class StatusBarPanelController: NSObject {
             self?.isDragging = false
             self?.persistCurrentOrigin()
         }
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleBackingPropertiesChanged),
+            name: NSWindow.didChangeBackingPropertiesNotification,
+            object: panel
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
     }
 
     public func refresh(snapshot: MacStatusBarSnapshot, tokens: MacSkinTokens) {
@@ -74,6 +88,22 @@ public final class StatusBarPanelController: NSObject {
             statusView.speedLabel = nil
             panel.orderOut(nil)
             return
+        }
+
+        let size = statusView.preferredSize()
+        var origin = isDragging ? panel.frame.origin : resolvedOrigin(snapshot: snapshot, size: size)
+        // Folding, unfolding or a new item changed the width of a bar placed where the user left
+        // it: keep the screen edge nearer to it fixed (as on Windows), so a bar parked at the
+        // right folds into its right end and unfolds leftward, and remember the new spot.
+        var movedSavedPosition = false
+        if !isDragging, panel.isVisible, panel.frame.size != size,
+           snapshot.rememberPosition, snapshot.hasSavedPosition {
+            origin = clampOrigin(resizedOrigin(from: panel.frame, to: size), size: size)
+            movedSavedPosition = true
+        }
+        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        if movedSavedPosition {
+            persistCurrentOrigin()
         }
 
         if snapshot.speedometer, !snapshot.collapsed, engine != nil {
@@ -100,21 +130,6 @@ public final class StatusBarPanelController: NSObject {
             statusView.speedLabel = nil
         }
 
-        let size = statusView.preferredSize()
-        var origin = isDragging ? panel.frame.origin : resolvedOrigin(snapshot: snapshot, size: size)
-        // Folding, unfolding or a new item changed the width of a bar placed where the user left
-        // it: keep the screen edge nearer to it fixed (as on Windows), so a bar parked at the
-        // right folds into its right end and unfolds leftward, and remember the new spot.
-        var movedSavedPosition = false
-        if !isDragging, panel.isVisible, panel.frame.size != size,
-           snapshot.rememberPosition, snapshot.hasSavedPosition {
-            origin = clampOrigin(resizedOrigin(from: panel.frame, to: size), size: size)
-            movedSavedPosition = true
-        }
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
-        if movedSavedPosition {
-            persistCurrentOrigin()
-        }
         panel.invalidateShadow()
         if !panel.isVisible {
             panel.orderFrontRegardless()
@@ -396,6 +411,18 @@ public final class StatusBarPanelController: NSObject {
         onOpenSettings?()
     }
 
+    @objc private func handleBackingPropertiesChanged() {
+        guard panel.isVisible, let snap = statusView.snapshot, let tok = statusView.tokens else { return }
+        if snap.speedometer, !snap.collapsed {
+            renderSpeed(dark: tok.dark)
+        }
+    }
+
+    @objc private func handleScreenParametersChanged() {
+        guard panel.isVisible, !isDragging, let snap = statusView.snapshot, let tok = statusView.tokens else { return }
+        refresh(snapshot: snap, tokens: tok)
+    }
+
     private func moveBy(delta: NSPoint) {
         var origin = NSPoint(x: panel.frame.origin.x + delta.x, y: panel.frame.origin.y + delta.y)
         origin = clampOrigin(origin, size: panel.frame.size)
@@ -404,13 +431,77 @@ public final class StatusBarPanelController: NSObject {
 
     private func persistCurrentOrigin() {
         guard statusView.snapshot?.rememberPosition == true else { return }
-        let o = panel.frame.origin
-        try? engine?.saveToolbarPosition(x: Int32(round(o.x)), y: Int32(round(o.y)))
+        let f = panel.frame
+        let center = NSPoint(x: f.midX, y: f.midY)
+        let screen = panel.screen
+            ?? NSScreen.screens.first(where: { NSPointInRect(center, $0.frame) })
+            ?? NSScreen.main ?? NSScreen.screens.first
+        let vis = screen?.visibleFrame ?? f
+        let scale = max(1.0, Double(panel.backingScaleFactor > 0 ? panel.backingScaleFactor : (screen?.backingScaleFactor ?? 2.0)))
+        let dpi = UInt16(round(scale * 96.0))
+        try? engine?.saveToolbarPositionInWorkArea(
+            x: Int32(round(f.origin.x)),
+            y: Int32(round(f.origin.y)),
+            workLeft: Int32(round(vis.minX)),
+            workBottom: Int32(round(vis.minY)),
+            workRight: Int32(round(vis.maxX)),
+            workTop: Int32(round(vis.maxY)),
+            dpi: dpi
+        )
+    }
+
+    /// Preserves distance to the nearer horizontal and vertical work-area edges when restoring
+    /// onto a monitor or resolution whose `visibleFrame` differs from where the position was saved.
+    public static func resolveDockedOrigin(
+        savedOrigin: NSPoint,
+        savedWorkArea: NSRect?,
+        targetWorkArea: NSRect,
+        size: NSSize
+    ) -> NSPoint {
+        var pt = savedOrigin
+        if let saved = savedWorkArea,
+           abs(saved.minX - targetWorkArea.minX) > 1
+           || abs(saved.minY - targetWorkArea.minY) > 1
+           || abs(saved.maxX - targetWorkArea.maxX) > 1
+           || abs(saved.maxY - targetWorkArea.maxY) > 1 {
+            let keepRight = savedOrigin.x + size.width / 2 > saved.midX
+            let keepTop = savedOrigin.y + size.height / 2 > saved.midY
+            let x = keepRight
+                ? targetWorkArea.maxX - (saved.maxX - (savedOrigin.x + size.width)) - size.width
+                : targetWorkArea.minX + (savedOrigin.x - saved.minX)
+            let y = keepTop
+                ? targetWorkArea.maxY - (saved.maxY - (savedOrigin.y + size.height)) - size.height
+                : targetWorkArea.minY + (savedOrigin.y - saved.minY)
+            pt = NSPoint(x: x, y: y)
+        }
+        let x = min(max(pt.x, targetWorkArea.minX + 4), max(targetWorkArea.minX + 4, targetWorkArea.maxX - size.width - 4))
+        let y = min(max(pt.y, targetWorkArea.minY + 4), max(targetWorkArea.minY + 4, targetWorkArea.maxY - size.height - 4))
+        return NSPoint(x: round(x), y: round(y))
     }
 
     private func resolvedOrigin(snapshot: MacStatusBarSnapshot, size: NSSize) -> NSPoint {
         if snapshot.rememberPosition && snapshot.hasSavedPosition {
-            return clampOrigin(NSPoint(x: CGFloat(snapshot.positionX), y: CGFloat(snapshot.positionY)), size: size)
+            let savedOrigin = NSPoint(x: CGFloat(snapshot.positionX), y: CGFloat(snapshot.positionY))
+            let savedWork: NSRect? = snapshot.hasSavedWorkArea
+                ? NSRect(
+                    x: CGFloat(snapshot.savedWorkLeft),
+                    y: CGFloat(snapshot.savedWorkBottom),
+                    width: CGFloat(snapshot.savedWorkRight - snapshot.savedWorkLeft),
+                    height: CGFloat(snapshot.savedWorkTop - snapshot.savedWorkBottom)
+                )
+                : nil
+            let refRect = savedWork ?? NSRect(origin: savedOrigin, size: size)
+            let center = NSPoint(x: savedOrigin.x + size.width / 2, y: savedOrigin.y + size.height / 2)
+            let screen = NSScreen.screens.first(where: { NSPointInRect(center, $0.frame) })
+                ?? (savedWork != nil ? NSScreen.screens.first(where: { $0.visibleFrame.intersects(refRect) }) : nil)
+                ?? NSScreen.main ?? NSScreen.screens.first
+            guard let vis = screen?.visibleFrame else { return savedOrigin }
+            return Self.resolveDockedOrigin(
+                savedOrigin: savedOrigin,
+                savedWorkArea: savedWork,
+                targetWorkArea: vis,
+                size: size
+            )
         }
         let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
         return NSPoint(x: visible.maxX - size.width - 28, y: visible.minY + 42)

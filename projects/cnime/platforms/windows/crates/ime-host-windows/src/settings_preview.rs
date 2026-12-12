@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+mod dpi_util;
+#[allow(dead_code)]
 mod input_config_store;
 #[allow(dead_code)]
 mod speed_readout;
@@ -12,6 +14,7 @@ mod settings_window {
 }
 use std::sync::{Arc, Mutex};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    dpi_util::enable_per_monitor_v2();
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let root = arguments
         .first()

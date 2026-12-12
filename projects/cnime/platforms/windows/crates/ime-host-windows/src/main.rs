@@ -5,6 +5,8 @@ mod candidate_skin;
 mod candidate_window;
 mod clipboard_watcher;
 mod daily_use_log;
+#[allow(dead_code)]
+mod dpi_util;
 mod engine_current;
 mod input_config_store;
 mod settings_window;
@@ -158,6 +160,7 @@ fn connect_candidate_ui_client(
 }
 
 fn main() {
+    dpi_util::enable_per_monitor_v2();
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     let result = if supervisor::requested(&arguments) {
         supervisor::run(&arguments)

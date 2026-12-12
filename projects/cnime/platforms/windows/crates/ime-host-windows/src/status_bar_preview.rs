@@ -1,5 +1,7 @@
 //! Standalone native preview; no engine, installed configuration, or user applications.
 #[allow(dead_code)]
+mod dpi_util;
+#[allow(dead_code)]
 mod input_config_store;
 #[allow(dead_code)]
 mod speed_readout;
@@ -14,6 +16,7 @@ mod status_bar {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    dpi_util::enable_per_monitor_v2();
     let mut args = std::env::args_os().skip(1);
     match (args.next(), args.next(), args.next()) {
         (None, None, None) => status_bar::run_preview(),

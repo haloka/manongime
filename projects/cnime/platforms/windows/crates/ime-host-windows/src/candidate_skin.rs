@@ -75,6 +75,7 @@ pub(crate) struct CandidateSkin {
     pub(crate) selection_gradient: bool,
     pub(crate) horizontal: bool,
     pub(crate) ui_scale: u8,
+    pub(crate) high_dpi_ui_scale: u8,
     pub(crate) decoration: DecorationPreset,
 }
 
@@ -127,6 +128,7 @@ impl Default for CandidateSkin {
             selection_gradient: true,
             horizontal: false,
             ui_scale: 100,
+            high_dpi_ui_scale: 0,
             decoration: DecorationPreset::Cosmic,
         }
     }
@@ -178,7 +180,18 @@ impl CandidateSkin {
         self.preedit_font_size = i32::from(p.preedit_size);
         self.header_height = i32::from(p.header_height);
         self.row_height = i32::from(p.row_height);
-        self.ui_scale = p.ui_scale.clamp(75, 140);
+        self.ui_scale = p.ui_scale.clamp(
+            ime_preferences_windows::UI_SCALE_MIN,
+            ime_preferences_windows::UI_SCALE_MAX,
+        );
+        self.high_dpi_ui_scale = if p.high_dpi_ui_scale == 0 {
+            0
+        } else {
+            p.high_dpi_ui_scale.clamp(
+                ime_preferences_windows::UI_SCALE_MIN,
+                ime_preferences_windows::UI_SCALE_MAX,
+            )
+        };
         self.show_diagnostics = p.diagnostics;
         self.show_annotations = p.annotations && p.diagnostics;
         self.horizontal = p.orientation == 1 && !p.diagnostics;
@@ -186,6 +199,13 @@ impl CandidateSkin {
             let by_header = (self.width * i32::from(p.header_height)) / 48;
             let by_font = (self.width * (i32::from(p.candidate_size) + 12)) / 30;
             self.width = by_header.min(by_font).clamp(210, self.width);
+        } else if p.header_height > 48 || p.candidate_size > 18 {
+            let by_header = (self.width * i32::from(p.header_height)) / 48;
+            let by_font = (self.width * (i32::from(p.candidate_size) + 12)) / 30;
+            self.width = self
+                .width
+                .max(by_header.max(by_font))
+                .min(self.max_width);
         }
         let dark = p.dark(system_dark());
         let skin = skins::skin(p.skin);
@@ -227,7 +247,20 @@ impl CandidateSkin {
     }
 
     pub(crate) fn effective_dpi(&self, dpi: u32) -> u32 {
-        ((dpi.max(1) * u32::from(self.ui_scale.clamp(75, 140)) + 50) / 100).max(48)
+        let pct = if dpi >= ime_preferences_windows::HIGH_DPI_THRESHOLD
+            && self.high_dpi_ui_scale != 0
+        {
+            self.high_dpi_ui_scale.clamp(
+                ime_preferences_windows::UI_SCALE_MIN,
+                ime_preferences_windows::UI_SCALE_MAX,
+            )
+        } else {
+            self.ui_scale.clamp(
+                ime_preferences_windows::UI_SCALE_MIN,
+                ime_preferences_windows::UI_SCALE_MAX,
+            )
+        };
+        ((dpi.max(1) * u32::from(pct) + 50) / 100).max(48)
     }
 
     pub(crate) fn effective_preedit_font_size(&self) -> i32 {
@@ -576,6 +609,7 @@ impl SkinDocument {
             selection_gradient: self.features.selection_gradient,
             horizontal: false,
             ui_scale: 100,
+            high_dpi_ui_scale: 0,
             decoration,
         })
     }
@@ -963,5 +997,19 @@ mod tests {
         assert_eq!(skin.row_height, 24);
         assert_eq!(skin.font_family, "Microsoft YaHei UI");
         assert_eq!(skin.surface, rgb(0x1B, 0x1F, 0x2C));
+    }
+
+    #[test]
+    fn high_dpi_ui_scale_and_large_font_expand_width_on_high_dpi_only() {
+        let mut config = ime_preferences_windows::Configuration::default();
+        config.preferences.appearance.ui_scale = 100;
+        config.preferences.appearance.high_dpi_ui_scale = 125;
+        config.preferences.appearance.candidate_size = 26;
+
+        let mut skin = CandidateSkin::default();
+        skin.apply_preferences(&config);
+        assert_eq!(skin.effective_dpi(96), 96);
+        assert_eq!(skin.effective_dpi(192), 240);
+        assert!(skin.width > 304 && skin.width <= skin.max_width);
     }
 }

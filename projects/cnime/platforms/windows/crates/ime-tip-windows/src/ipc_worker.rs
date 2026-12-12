@@ -1688,6 +1688,9 @@ fn control_worker_loop(
         }
         match command {
             WorkerCommand::InputConfigGet { token, deadline } => {
+                if !cfg!(test) && config.endpoint_scope.is_none() {
+                    ime_preferences_windows::refresh_profile();
+                }
                 let _request = RequestGuard::new(stats, observer);
                 let result = process_input_config(queue, token, deadline, None, config);
                 stats.completed_requests.fetch_add(1, Ordering::AcqRel);

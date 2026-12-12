@@ -420,12 +420,12 @@ internal static class Setup
         var changes = new Changes();
         changes.Upgraded = action == "upgrade";
         changes.PreviousDll = Json.Str(current, "current_dll");
-        changes.HostWasRunning = current != null && Hosts.Owned(Json.Str(current, "current_model_host")).Count > 0;
+        changes.HostWasRunning = Hosts.SameSessionCount() > 0 || (current != null && Hosts.Owned(Json.Str(current, "current_model_host")).Count > 0);
         result.Add("hosts_running_before", new JObject { { "current", changes.HostWasRunning } });
         try {
             if (changes.Upgraded) progress("正在停止旧版本输入引擎…");
             changes.HostsStopped = true;
-            result.Add("host_stop", Hosts.Stop(Json.Str(current, "current_model_host")));
+            StopInstalledHosts(root, current, result);
 
             progress(changes.Upgraded
                 ? "正在覆盖更新系统文件；请在管理员确认窗口中选择“是”…"
@@ -483,6 +483,11 @@ internal static class Setup
                 outcome.Notes.Add("没能把输入法加入切换列表，请在“设置 → 时间和语言 → 语言和区域 → 中文(简体) → 语言选项 → 键盘”中添加“" + DisplayName + "”。");
             }
 
+            if (Hosts.SameSessionCount() > 0) {
+                progress("正在停止残留输入引擎以应用设置…");
+                result.Add("host_stop_post_machine", Hosts.Stop(newHost));
+            }
+
             string configPath = UserPreferences.DefaultConfigPath;
             changes.ConfigPath = configPath;
             changes.PreviousConfigBytes = File.Exists(configPath) ? File.ReadAllBytes(configPath) : null;
@@ -523,6 +528,13 @@ internal static class Setup
                 outcome.Notes.Add("新输入引擎已立即生效，无需重启电脑（Windows 桌面外壳将在下次注销或登录时自动切换新版桥接层）。");
             }
             RegisterUninstaller();
+            if (userChoice != null || effectiveChoice.FontChoice == InstallerFontChoice.SystemYaHei) {
+                string savedPrefsPath = Path.ChangeExtension(configPath, "saved-preferences.json");
+                if (File.Exists(savedPrefsPath)) {
+                    try { File.Delete(savedPrefsPath); }
+                    catch (Exception) { }
+                }
+            }
             return 0;
         }
         catch (Exception error) {
@@ -588,12 +600,14 @@ internal static class Setup
     static JObject Restart(Startup.Snapshot startup, string hostPath, string root)
     {
         if (Startup.TaskPointsInto(startup, Startup.TaskName, root) && Startup.StartIfPresent(Startup.TaskName)) {
+            bool hasExactHost = !String.IsNullOrEmpty(hostPath) && File.Exists(hostPath);
             DateTime deadline = DateTime.UtcNow.AddSeconds(30);
             while (DateTime.UtcNow < deadline) {
-                if (Hosts.Owned(hostPath).Count > 0) return new JObject { { "task", Startup.TaskName }, { "host_running", true } };
+                bool running = hasExactHost ? Hosts.Owned(hostPath).Count > 0 : Hosts.SameSessionCount() > 0;
+                if (running) return new JObject { { "task", Startup.TaskName }, { "host_running", true } };
                 Thread.Sleep(200);
             }
-            throw new TimeoutException("The restored task " + Startup.TaskName + " did not start " + hostPath);
+            throw new TimeoutException("The restored task " + Startup.TaskName + " did not start " + (hostPath ?? "model host"));
         }
         return new JObject { { "task", null }, { "host_running", false }, { "reason", "no logon task to restart; the host starts at the next sign-in" } };
     }

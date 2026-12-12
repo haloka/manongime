@@ -24,6 +24,82 @@ const PHONES_CLASS: PCWSTR = w!("MaNongIme.PairedPhones.v1");
 const HUB_CLASS: PCWSTR = w!("MaNongIme.HubCenter.v1");
 const LUA_REVIEW_CLASS: PCWSTR = w!("MaNongIme.LuaReview.v1");
 
+fn dialog_rect_for_parent(parent: HWND, logical_w: i32, logical_h: i32) -> (i32, i32, i32, i32, u32) {
+    let dpi = crate::dpi_util::window_dpi(parent);
+    let w = scale(logical_w, dpi);
+    let h = scale(logical_h, dpi);
+    let mut pr = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(parent, &raw mut pr);
+    }
+    let monitor = unsafe { MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let (x, y) = if unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        let work = info.rcWork;
+        let max_x = work.right.saturating_sub(w).max(work.left);
+        let max_y = work.bottom.saturating_sub(h).max(work.top);
+        let raw_x = pr.left + ((pr.right - pr.left) - w) / 2;
+        let raw_y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+        (raw_x.clamp(work.left, max_x), raw_y.clamp(work.top, max_y))
+    } else {
+        (
+            pr.left + ((pr.right - pr.left) - w) / 2,
+            pr.top + ((pr.bottom - pr.top) - h) / 2,
+        )
+    };
+    (x, y, w, h, dpi)
+}
+
+fn replace_dialog_font(slot: &Cell<HFONT>, next: HFONT) -> HFONT {
+    let old = slot.replace(next);
+    if !old.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(old.0));
+        }
+    }
+    next
+}
+
+fn move_dialog_child(hwnd: HWND, id: u16, x: i32, y: i32, w: i32, h: i32, dpi: u32, font: HFONT) {
+    if let Ok(child) = unsafe { GetDlgItem(Some(hwnd), id as i32) }
+        && !child.is_invalid()
+    {
+        unsafe {
+            let _ = SetWindowPos(
+                child,
+                None,
+                scale(x, dpi),
+                scale(y, dpi),
+                scale(w, dpi),
+                scale(h, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SendMessageW(child, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        }
+    }
+}
+
+fn apply_dialog_dpi_rect(hwnd: HWND, lparam: LPARAM) {
+    let suggested = lparam.0 as *const RECT;
+    if !suggested.is_null() {
+        let r = unsafe { *suggested };
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                r.top,
+                r.right.saturating_sub(r.left),
+                r.bottom.saturating_sub(r.top),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+        };
+    }
+}
+
 fn pairing_font(height_px: i32, bold: bool) -> HFONT {
     unsafe {
         CreateFontW(
@@ -258,11 +334,11 @@ struct QrDialog {
     hwnd: Cell<HWND>,
     parent: HWND,
     service: Arc<SettingsService>,
-    dpi: u32,
+    dpi: Cell<u32>,
     dark: bool,
     bg_brush: HBRUSH,
-    font_normal: HFONT,
-    font_sas: HFONT,
+    font_normal: Cell<HFONT>,
+    font_sas: Cell<HFONT>,
     attached: Cell<bool>,
     closed: Cell<bool>,
     mut_state: RefCell<QrDialogMut>,
@@ -273,11 +349,13 @@ impl Drop for QrDialog {
         if !self.bg_brush.0.is_null() {
             let _ = unsafe { DeleteObject(HGDIOBJ(self.bg_brush.0)) };
         }
-        if !self.font_normal.0.is_null() {
-            let _ = unsafe { DeleteObject(HGDIOBJ(self.font_normal.0)) };
+        let fn_h = self.font_normal.get();
+        if !fn_h.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(fn_h.0)) };
         }
-        if !self.font_sas.0.is_null() {
-            let _ = unsafe { DeleteObject(HGDIOBJ(self.font_sas.0)) };
+        let fs_h = self.font_sas.get();
+        if !fs_h.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(fs_h.0)) };
         }
     }
 }
@@ -468,15 +546,7 @@ pub(crate) fn show_qr_pairing_dialog(
     let instance = unsafe { GetModuleHandleW(None) }.map_err(io::Error::other)?;
     ensure_dialog_class(HINSTANCE(instance.0), QR_CLASS, Some(qr_dialog_proc))?;
 
-    let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
-    let w = scale(480, dpi);
-    let h = scale(600, dpi);
-    let mut pr = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(parent, &raw mut pr);
-    }
-    let x = pr.left + ((pr.right - pr.left) - w) / 2;
-    let y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    let (x, y, w, h, dpi) = dialog_rect_for_parent(parent, 480, 600);
 
     let bg_color = if dark { rgb(32, 32, 32) } else { rgb(249, 249, 248) };
     let bg_brush = unsafe { CreateSolidBrush(bg_color) };
@@ -487,11 +557,11 @@ pub(crate) fn show_qr_pairing_dialog(
         hwnd: Cell::new(HWND::default()),
         parent,
         service,
-        dpi,
+        dpi: Cell::new(dpi),
         dark,
         bg_brush,
-        font_normal,
-        font_sas,
+        font_normal: Cell::new(font_normal),
+        font_sas: Cell::new(font_sas),
         attached: Cell::new(false),
         closed: Cell::new(false),
         mut_state: RefCell::new(QrDialogMut {
@@ -603,7 +673,7 @@ fn qr_dialog_proc_inner(
         let dlg = unsafe { &*ptr_raw };
         dlg.attached.set(true);
         dlg.hwnd.set(hwnd);
-        let dpi = dlg.dpi;
+        let dpi = dlg.dpi.get();
         let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
 
         let make_ctrl = |class: PCWSTR,
@@ -640,13 +710,13 @@ fn qr_dialog_proc_inner(
             h
         };
 
-        let sas_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_CENTER, 24, 286, 420, 38, IDC_QR_SAS_LBL, dlg.font_sas);
-        let status_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_LEFT, 24, 330, 420, 96, IDC_QR_STATUS_LBL, dlg.font_normal);
-        let accept_btn = make_ctrl(w!("BUTTON"), "确认配对", BS_PUSHBUTTON as u32, 110, 434, 115, 34, IDC_QR_ACCEPT, dlg.font_normal);
-        let reject_btn = make_ctrl(w!("BUTTON"), "拒绝", BS_PUSHBUTTON as u32, 245, 434, 115, 34, IDC_QR_REJECT, dlg.font_normal);
-        let copy_btn = make_ctrl(w!("BUTTON"), "复制配对链接", BS_PUSHBUTTON as u32, 24, 492, 146, 36, IDC_QR_COPY, dlg.font_normal);
-        let refresh_btn = make_ctrl(w!("BUTTON"), "刷新二维码", BS_PUSHBUTTON as u32, 184, 492, 130, 36, IDC_QR_REFRESH, dlg.font_normal);
-        let close_btn = make_ctrl(w!("BUTTON"), "关闭", BS_PUSHBUTTON as u32, 328, 492, 116, 36, IDC_QR_CLOSE, dlg.font_normal);
+        let sas_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_CENTER, 24, 286, 420, 38, IDC_QR_SAS_LBL, dlg.font_sas.get());
+        let status_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_LEFT, 24, 330, 420, 96, IDC_QR_STATUS_LBL, dlg.font_normal.get());
+        let accept_btn = make_ctrl(w!("BUTTON"), "确认配对", BS_PUSHBUTTON as u32, 110, 434, 115, 34, IDC_QR_ACCEPT, dlg.font_normal.get());
+        let reject_btn = make_ctrl(w!("BUTTON"), "拒绝", BS_PUSHBUTTON as u32, 245, 434, 115, 34, IDC_QR_REJECT, dlg.font_normal.get());
+        let copy_btn = make_ctrl(w!("BUTTON"), "复制配对链接", BS_PUSHBUTTON as u32, 24, 492, 146, 36, IDC_QR_COPY, dlg.font_normal.get());
+        let refresh_btn = make_ctrl(w!("BUTTON"), "刷新二维码", BS_PUSHBUTTON as u32, 184, 492, 130, 36, IDC_QR_REFRESH, dlg.font_normal.get());
+        let close_btn = make_ctrl(w!("BUTTON"), "关闭", BS_PUSHBUTTON as u32, 328, 492, 116, 36, IDC_QR_CLOSE, dlg.font_normal.get());
 
         {
             let mut st = dlg.mut_state.borrow_mut();
@@ -704,7 +774,7 @@ fn qr_dialog_proc_inner(
                 let st = dlg.mut_state.borrow();
                 (st.qr_side, st.qr_modules.clone())
             };
-            let dpi = dlg.dpi;
+            let dpi = dlg.dpi.get();
             let area = RECT {
                 left: scale(110, dpi),
                 top: scale(18, dpi),
@@ -746,6 +816,24 @@ fn qr_dialog_proc_inner(
             }
             unsafe {
                 let _ = EndPaint(hwnd, &ps);
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = crate::dpi_util::wparam_dpi(wparam, hwnd);
+            dlg.dpi.set(new_dpi);
+            let font_normal = replace_dialog_font(&dlg.font_normal, pairing_font(scale(14, new_dpi), false));
+            let font_sas = replace_dialog_font(&dlg.font_sas, pairing_font(scale(26, new_dpi), true));
+            apply_dialog_dpi_rect(hwnd, lparam);
+            move_dialog_child(hwnd, IDC_QR_SAS_LBL, 24, 286, 420, 38, new_dpi, font_sas);
+            move_dialog_child(hwnd, IDC_QR_STATUS_LBL, 24, 330, 420, 96, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_ACCEPT, 110, 434, 115, 34, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_REJECT, 245, 434, 115, 34, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_COPY, 24, 492, 146, 36, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_REFRESH, 184, 492, 130, 36, new_dpi, font_normal);
+            move_dialog_child(hwnd, IDC_QR_CLOSE, 328, 492, 116, 36, new_dpi, font_normal);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
             }
             return LRESULT(0);
         }
@@ -837,11 +925,11 @@ struct PhonesDialog {
     hwnd: Cell<HWND>,
     parent: HWND,
     service: Arc<SettingsService>,
-    dpi: u32,
+    dpi: Cell<u32>,
     dark: bool,
     bg_brush: HBRUSH,
     list_bg_brush: HBRUSH,
-    font: HFONT,
+    font: Cell<HFONT>,
     attached: Cell<bool>,
     closed: Cell<bool>,
     mut_state: RefCell<PhonesDialogMut>,
@@ -855,8 +943,9 @@ impl Drop for PhonesDialog {
         if !self.list_bg_brush.0.is_null() {
             let _ = unsafe { DeleteObject(HGDIOBJ(self.list_bg_brush.0)) };
         }
-        if !self.font.0.is_null() {
-            let _ = unsafe { DeleteObject(HGDIOBJ(self.font.0)) };
+        let fh = self.font.get();
+        if !fh.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(fh.0)) };
         }
     }
 }
@@ -906,15 +995,7 @@ pub(crate) fn show_paired_phones_dialog(
     let instance = unsafe { GetModuleHandleW(None) }.map_err(io::Error::other)?;
     ensure_dialog_class(HINSTANCE(instance.0), PHONES_CLASS, Some(phones_dialog_proc))?;
 
-    let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
-    let w = scale(460, dpi);
-    let h = scale(340, dpi);
-    let mut pr = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(parent, &raw mut pr);
-    }
-    let x = pr.left + ((pr.right - pr.left) - w) / 2;
-    let y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    let (x, y, w, h, dpi) = dialog_rect_for_parent(parent, 460, 340);
 
     let bg_color = if dark { rgb(32, 32, 32) } else { rgb(249, 249, 248) };
     let list_bg_color = if dark { rgb(44, 44, 44) } else { rgb(255, 255, 255) };
@@ -926,11 +1007,11 @@ pub(crate) fn show_paired_phones_dialog(
         hwnd: Cell::new(HWND::default()),
         parent,
         service,
-        dpi,
+        dpi: Cell::new(dpi),
         dark,
         bg_brush,
         list_bg_brush,
-        font,
+        font: Cell::new(font),
         attached: Cell::new(false),
         closed: Cell::new(false),
         mut_state: RefCell::new(PhonesDialogMut {
@@ -1028,7 +1109,7 @@ fn phones_dialog_proc_inner(
         let dlg = unsafe { &*ptr_raw };
         dlg.attached.set(true);
         dlg.hwnd.set(hwnd);
-        let dpi = dlg.dpi;
+        let dpi = dlg.dpi.get();
         let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
 
         let list = unsafe {
@@ -1049,7 +1130,7 @@ fn phones_dialog_proc_inner(
         }
         .unwrap_or_default();
         unsafe {
-            SendMessageW(list, WM_SETFONT, Some(WPARAM(dlg.font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(list, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
         }
         dlg.mut_state.borrow_mut().list_hwnd = list;
 
@@ -1073,7 +1154,7 @@ fn phones_dialog_proc_inner(
             }
             .unwrap_or_default();
             unsafe {
-                SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font.0 as usize)), Some(LPARAM(1)));
+                SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
             }
         }
         dlg.reload();
@@ -1114,6 +1195,19 @@ fn phones_dialog_proc_inner(
                 FillRect(HDC(wparam.0 as *mut _), &rc, dlg.bg_brush);
             }
             return LRESULT(1);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = crate::dpi_util::wparam_dpi(wparam, hwnd);
+            dlg.dpi.set(new_dpi);
+            let font = replace_dialog_font(&dlg.font, pairing_font(scale(14, new_dpi), false));
+            apply_dialog_dpi_rect(hwnd, lparam);
+            move_dialog_child(hwnd, IDC_PHONES_LIST, 20, 18, 404, 210, new_dpi, font);
+            move_dialog_child(hwnd, IDC_PHONES_UNPAIR, 20, 246, 110, 34, new_dpi, font);
+            move_dialog_child(hwnd, IDC_PHONES_CLOSE, 314, 246, 110, 34, new_dpi, font);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            return LRESULT(0);
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xffff) as u16;
@@ -1176,12 +1270,12 @@ fn phones_dialog_proc_inner(
 struct LuaReviewDialog {
     hwnd: Cell<HWND>,
     parent: HWND,
-    dpi: u32,
+    dpi: Cell<u32>,
     dark: bool,
     bg_brush: HBRUSH,
     edit_bg_brush: HBRUSH,
-    font_ui: HFONT,
-    font_mono: HFONT,
+    font_ui: Cell<HFONT>,
+    font_mono: Cell<HFONT>,
     header_text: String,
     script_crlf: String,
     attached: Cell<bool>,
@@ -1197,11 +1291,13 @@ impl Drop for LuaReviewDialog {
         if !self.edit_bg_brush.0.is_null() {
             let _ = unsafe { DeleteObject(HGDIOBJ(self.edit_bg_brush.0)) };
         }
-        if !self.font_ui.0.is_null() {
-            let _ = unsafe { DeleteObject(HGDIOBJ(self.font_ui.0)) };
+        let fu = self.font_ui.get();
+        if !fu.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(fu.0)) };
         }
-        if !self.font_mono.0.is_null() {
-            let _ = unsafe { DeleteObject(HGDIOBJ(self.font_mono.0)) };
+        let fm = self.font_mono.get();
+        if !fm.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(fm.0)) };
         }
     }
 }
@@ -1220,15 +1316,7 @@ pub(crate) fn show_lua_review_dialog(
         Some(lua_review_dialog_proc),
     )?;
 
-    let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
-    let w = scale(640, dpi);
-    let h = scale(540, dpi);
-    let mut pr = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(parent, &raw mut pr);
-    }
-    let x = pr.left + ((pr.right - pr.left) - w) / 2;
-    let y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    let (x, y, w, h, dpi) = dialog_rect_for_parent(parent, 640, 540);
 
     let bg_color = if dark { rgb(32, 32, 32) } else { rgb(249, 249, 248) };
     let edit_bg_color = if dark { rgb(24, 24, 24) } else { rgb(255, 255, 255) };
@@ -1248,12 +1336,12 @@ pub(crate) fn show_lua_review_dialog(
     let dlg = Rc::new(LuaReviewDialog {
         hwnd: Cell::new(HWND::default()),
         parent,
-        dpi,
+        dpi: Cell::new(dpi),
         dark,
         bg_brush,
         edit_bg_brush,
-        font_ui,
-        font_mono,
+        font_ui: Cell::new(font_ui),
+        font_mono: Cell::new(font_mono),
         header_text,
         script_crlf,
         attached: Cell::new(false),
@@ -1350,7 +1438,7 @@ fn lua_review_dialog_proc_inner(
         let dlg = unsafe { &*ptr_raw };
         dlg.attached.set(true);
         dlg.hwnd.set(hwnd);
-        let dpi = dlg.dpi;
+        let dpi = dlg.dpi.get();
         let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
 
         let w_hdr = wide(&dlg.header_text);
@@ -1372,7 +1460,7 @@ fn lua_review_dialog_proc_inner(
         }
         .unwrap_or_default();
         unsafe {
-            SendMessageW(hdr, WM_SETFONT, Some(WPARAM(dlg.font_ui.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(hdr, WM_SETFONT, Some(WPARAM(dlg.font_ui.get().0 as usize)), Some(LPARAM(1)));
         }
 
         let edit = unsafe {
@@ -1401,7 +1489,7 @@ fn lua_review_dialog_proc_inner(
         .unwrap_or_default();
         let w_script = wide(&dlg.script_crlf);
         unsafe {
-            SendMessageW(edit, WM_SETFONT, Some(WPARAM(dlg.font_mono.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(edit, WM_SETFONT, Some(WPARAM(dlg.font_mono.get().0 as usize)), Some(LPARAM(1)));
             // Allow full script lengths well beyond the 32 KiB default EDIT buffer limit.
             SendMessageW(edit, EM_SETLIMITTEXT_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
             let _ = SetWindowTextW(edit, PCWSTR(w_script.as_ptr()));
@@ -1431,7 +1519,7 @@ fn lua_review_dialog_proc_inner(
             }
             .unwrap_or_default();
             unsafe {
-                SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font_ui.0 as usize)), Some(LPARAM(1)));
+                SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font_ui.get().0 as usize)), Some(LPARAM(1)));
             }
         }
         return LRESULT(1);
@@ -1484,6 +1572,22 @@ fn lua_review_dialog_proc_inner(
                 SetBkColor(dc, bg);
             }
             return LRESULT(dlg.edit_bg_brush.0 as isize);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = crate::dpi_util::wparam_dpi(wparam, hwnd);
+            dlg.dpi.set(new_dpi);
+            let font_ui = replace_dialog_font(&dlg.font_ui, pairing_font(scale(14, new_dpi), false));
+            let font_mono = replace_dialog_font(&dlg.font_mono, pairing_mono_font(scale(13, new_dpi)));
+            apply_dialog_dpi_rect(hwnd, lparam);
+            move_dialog_child(hwnd, IDC_LUA_HEADER_LBL, 20, 14, 584, 68, new_dpi, font_ui);
+            move_dialog_child(hwnd, IDC_LUA_SCRIPT_EDIT, 20, 88, 584, 342, new_dpi, font_mono);
+            move_dialog_child(hwnd, IDC_LUA_APPROVE, 20, 446, 136, 36, new_dpi, font_ui);
+            move_dialog_child(hwnd, IDC_LUA_REJECT, 168, 446, 136, 36, new_dpi, font_ui);
+            move_dialog_child(hwnd, IDC_LUA_CANCEL, 494, 446, 110, 36, new_dpi, font_ui);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            return LRESULT(0);
         }
         WM_ERASEBKGND => {
             let mut rc = RECT::default();
@@ -1558,11 +1662,11 @@ struct HubDialog {
     hwnd: Cell<HWND>,
     parent: HWND,
     service: Arc<SettingsService>,
-    dpi: u32,
+    dpi: Cell<u32>,
     dark: bool,
     bg_brush: HBRUSH,
     list_bg_brush: HBRUSH,
-    font: HFONT,
+    font: Cell<HFONT>,
     attached: Cell<bool>,
     closed: Cell<bool>,
     mut_state: RefCell<HubDialogMut>,
@@ -1576,8 +1680,9 @@ impl Drop for HubDialog {
         if !self.list_bg_brush.is_invalid() {
             let _ = unsafe { DeleteObject(HGDIOBJ(self.list_bg_brush.0)) };
         }
-        if !self.font.is_invalid() {
-            let _ = unsafe { DeleteObject(HGDIOBJ(self.font.0)) };
+        let fh = self.font.get();
+        if !fh.is_invalid() {
+            let _ = unsafe { DeleteObject(HGDIOBJ(fh.0)) };
         }
     }
 }
@@ -1701,15 +1806,7 @@ pub(crate) fn show_hub_account_dialog(
     let instance = unsafe { GetModuleHandleW(None) }.map_err(io::Error::other)?;
     ensure_dialog_class(HINSTANCE(instance.0), HUB_CLASS, Some(hub_dialog_proc))?;
 
-    let dpi = unsafe { GetDpiForWindow(parent) }.max(96);
-    let w = scale(520, dpi);
-    let h = scale(420, dpi);
-    let mut pr = RECT::default();
-    unsafe {
-        let _ = GetWindowRect(parent, &raw mut pr);
-    }
-    let x = pr.left + ((pr.right - pr.left) - w) / 2;
-    let y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    let (x, y, w, h, dpi) = dialog_rect_for_parent(parent, 520, 420);
     let bg_color = if dark { rgb(32, 32, 32) } else { rgb(249, 249, 248) };
     let list_bg_color = if dark { rgb(44, 44, 44) } else { rgb(255, 255, 255) };
     let bg_brush = unsafe { CreateSolidBrush(bg_color) };
@@ -1720,11 +1817,11 @@ pub(crate) fn show_hub_account_dialog(
         hwnd: Cell::new(HWND::default()),
         parent,
         service,
-        dpi,
+        dpi: Cell::new(dpi),
         dark,
         bg_brush,
         list_bg_brush,
-        font,
+        font: Cell::new(font),
         attached: Cell::new(false),
         closed: Cell::new(false),
         mut_state: RefCell::new(HubDialogMut {
@@ -1830,7 +1927,7 @@ fn hub_dialog_proc_inner(
         let dlg = unsafe { &*ptr_raw };
         dlg.attached.set(true);
         dlg.hwnd.set(hwnd);
-        let dpi = dlg.dpi;
+        let dpi = dlg.dpi.get();
         let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
 
         let status = unsafe {
@@ -1851,7 +1948,7 @@ fn hub_dialog_proc_inner(
         }
         .unwrap_or_default();
         unsafe {
-            SendMessageW(status, WM_SETFONT, Some(WPARAM(dlg.font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(status, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
         }
 
         let list = unsafe {
@@ -1872,7 +1969,7 @@ fn hub_dialog_proc_inner(
         }
         .unwrap_or_default();
         unsafe {
-            SendMessageW(list, WM_SETFONT, Some(WPARAM(dlg.font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(list, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
         }
 
         let mut link_btn = HWND::default();
@@ -1902,7 +1999,7 @@ fn hub_dialog_proc_inner(
             }
             .unwrap_or_default();
             unsafe {
-                SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font.0 as usize)), Some(LPARAM(1)));
+                SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
             }
             if id == IDC_HUB_LINK_OR_UNLINK {
                 link_btn = btn;
@@ -1968,6 +2065,22 @@ fn hub_dialog_proc_inner(
                 FillRect(HDC(wparam.0 as *mut _), &rc, dlg.bg_brush);
             }
             return LRESULT(1);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = crate::dpi_util::wparam_dpi(wparam, hwnd);
+            dlg.dpi.set(new_dpi);
+            let font = replace_dialog_font(&dlg.font, pairing_font(scale(14, new_dpi), false));
+            apply_dialog_dpi_rect(hwnd, lparam);
+            move_dialog_child(hwnd, IDC_HUB_STATUS_LBL, 20, 16, 464, 100, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_PEERS_LIST, 20, 124, 464, 185, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_LINK_OR_UNLINK, 20, 326, 132, 36, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_OPEN_WEB, 160, 326, 102, 36, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_REVIEW_LUA, 270, 326, 122, 36, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_CLOSE, 400, 326, 84, 36, new_dpi, font);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            return LRESULT(0);
         }
         WM_TIMER if wparam.0 == IDT_HUB_POLL => {
             let should_poll = dlg.mut_state.borrow().polling;

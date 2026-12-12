@@ -68,6 +68,7 @@ pub struct CandidateSkinSpec {
     pub selection_gradient: bool,
     pub horizontal: bool,
     pub ui_scale: u8,
+    pub high_dpi_ui_scale: u8,
     pub decoration: DecorationPreset,
 }
 
@@ -119,6 +120,7 @@ impl Default for CandidateSkinSpec {
             selection_gradient: true,
             horizontal: false,
             ui_scale: 100,
+            high_dpi_ui_scale: 0,
             decoration: DecorationPreset::Cosmic,
         }
     }
@@ -165,7 +167,18 @@ impl CandidateSkinSpec {
         self.preedit_font_size = i32::from(p.preedit_size);
         self.header_height = i32::from(p.header_height);
         self.row_height = i32::from(p.row_height);
-        self.ui_scale = p.ui_scale.clamp(75, 140);
+        self.ui_scale = p.ui_scale.clamp(
+            ime_preferences::UI_SCALE_MIN,
+            ime_preferences::UI_SCALE_MAX,
+        );
+        self.high_dpi_ui_scale = if p.high_dpi_ui_scale == 0 {
+            0
+        } else {
+            p.high_dpi_ui_scale.clamp(
+                ime_preferences::UI_SCALE_MIN,
+                ime_preferences::UI_SCALE_MAX,
+            )
+        };
         self.show_diagnostics = p.diagnostics;
         self.show_annotations = p.annotations && p.diagnostics;
         self.horizontal = p.orientation == 1 && !p.diagnostics;
@@ -173,6 +186,13 @@ impl CandidateSkinSpec {
             let by_header = (self.width * i32::from(p.header_height)) / 48;
             let by_font = (self.width * (i32::from(p.candidate_size) + 12)) / 30;
             self.width = by_header.min(by_font).clamp(210, self.width);
+        } else if p.header_height > 48 || p.candidate_size > 18 {
+            let by_header = (self.width * i32::from(p.header_height)) / 48;
+            let by_font = (self.width * (i32::from(p.candidate_size) + 12)) / 30;
+            self.width = self
+                .width
+                .max(by_header.max(by_font))
+                .min(self.max_width);
         }
         let dark = p.dark(system_dark);
         let skin = skins::skin(p.skin);
@@ -212,7 +232,18 @@ impl CandidateSkinSpec {
     }
 
     pub fn effective_dpi(&self, dpi: u32) -> u32 {
-        ((dpi.max(1) * u32::from(self.ui_scale.clamp(75, 140)) + 50) / 100).max(48)
+        let pct = if dpi >= ime_preferences::HIGH_DPI_THRESHOLD && self.high_dpi_ui_scale != 0 {
+            self.high_dpi_ui_scale.clamp(
+                ime_preferences::UI_SCALE_MIN,
+                ime_preferences::UI_SCALE_MAX,
+            )
+        } else {
+            self.ui_scale.clamp(
+                ime_preferences::UI_SCALE_MIN,
+                ime_preferences::UI_SCALE_MAX,
+            )
+        };
+        ((dpi.max(1) * u32::from(pct) + 50) / 100).max(48)
     }
 
     pub fn effective_preedit_font_size(&self) -> i32 {
@@ -554,6 +585,7 @@ impl SkinDocument {
             selection_gradient: self.features.selection_gradient,
             horizontal: false,
             ui_scale: 100,
+            high_dpi_ui_scale: 0,
             decoration,
         })
     }
@@ -641,5 +673,30 @@ mod tests {
             sha256_upper_hex(b"abc"),
             "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD"
         );
+    }
+
+    #[test]
+    fn high_dpi_ui_scale_and_large_font_expand_width_on_high_dpi_only() {
+        let mut config = ime_preferences::Configuration::default();
+        config.preferences.appearance.ui_scale = 100;
+        config.preferences.appearance.high_dpi_ui_scale = 125;
+        config.preferences.appearance.candidate_size = 26;
+
+        let skin = CandidateSkinSpec::resolve_from_base(
+            &CandidateSkinSpec::default(),
+            Some(&config),
+            false,
+        );
+        assert_eq!(skin.effective_dpi(96), 96);
+        assert_eq!(skin.effective_dpi(192), 240);
+        assert!(skin.width > 304 && skin.width <= skin.max_width);
+
+        config.preferences.appearance.ui_scale = 200;
+        let scaled = CandidateSkinSpec::resolve_from_base(
+            &CandidateSkinSpec::default(),
+            Some(&config),
+            false,
+        );
+        assert_eq!(scaled.ui_scale, 200);
     }
 }

@@ -10,8 +10,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateSolidBrush,
     DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
     DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FillRect, GetMonitorInfoW, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, Rectangle, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, Rectangle, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -21,14 +22,18 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleExW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::Win32::UI::HiDpi::{GetDpiForWindow, LogicalToPhysicalPointForPerMonitorDPI};
+use windows::Win32::UI::HiDpi::{
+    AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
+    GetWindowDpiAwarenessContext, LogicalToPhysicalPointForPerMonitorDPI, MDT_EFFECTIVE_DPI,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GWL_EXSTYLE,
-    GWLP_USERDATA, GetAncestor, GetClientRect, GetWindowLongPtrW, GetWindowLongW, HWND_TOPMOST,
-    IsWindow, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, UnregisterClassW, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    GWLP_USERDATA, GetAncestor, GetClientRect, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    HWND_TOPMOST, IsWindow, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    UnregisterClassW, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY,
+    WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result};
 
@@ -119,6 +124,22 @@ pub(crate) fn is_empty_anchor(rect: RECT) -> bool {
     rect.left == rect.right && rect.top == rect.bottom
 }
 
+fn monitor_effective_dpi(monitor: HMONITOR) -> Option<u32> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut dpi_x = 0_u32;
+    let mut dpi_y = 0_u32;
+    // SAFETY: `monitor` is non-null and output locals are writable.
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }.is_ok()
+        && dpi_x > 0
+    {
+        Some(dpi_x.max(96))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn to_physical_anchor_rect(anchor: RECT, host_window: Option<HWND>) -> RECT {
     if is_empty_anchor(anchor) {
         return anchor;
@@ -132,6 +153,13 @@ pub(crate) fn to_physical_anchor_rect(anchor: RECT, host_window: Option<HWND>) -
     // SAFETY: hwnd was validated via IsWindow above.
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let target = if root.is_invalid() { hwnd } else { root };
+    let ctx = unsafe { GetWindowDpiAwarenessContext(target) };
+    if unsafe {
+        AreDpiAwarenessContextsEqual(ctx, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).as_bool()
+            || AreDpiAwarenessContextsEqual(ctx, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE).as_bool()
+    } {
+        return anchor;
+    }
     let mut top_left = POINT {
         x: anchor.left,
         y: anchor.top,
@@ -154,7 +182,29 @@ pub(crate) fn to_physical_anchor_rect(anchor: RECT, host_window: Option<HWND>) -
             bottom: bottom_right.y,
         }
     } else {
-        anchor
+        let win_dpi = unsafe { GetDpiForWindow(target) }.max(96);
+        let mon_dpi = monitor_effective_dpi(unsafe {
+            MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST)
+        })
+        .unwrap_or(win_dpi);
+        let mut win_rect = RECT::default();
+        if mon_dpi != win_dpi && unsafe { GetWindowRect(target, &mut win_rect) }.is_ok() {
+            let scale_rel = |v: i32, origin: i32| -> i32 {
+                origin.saturating_add(
+                    ((i64::from(v.saturating_sub(origin)) * i64::from(mon_dpi)
+                        + i64::from(win_dpi / 2))
+                        / i64::from(win_dpi)) as i32,
+                )
+            };
+            RECT {
+                left: scale_rel(anchor.left, win_rect.left),
+                top: scale_rel(anchor.top, win_rect.top),
+                right: scale_rel(anchor.right, win_rect.left),
+                bottom: scale_rel(anchor.bottom, win_rect.top),
+            }
+        } else {
+            anchor
+        }
     }
 }
 
@@ -202,10 +252,20 @@ pub(crate) fn requires_inproc_topmost_fallback(host_window: Option<HWND>) -> boo
     ex_style & WS_EX_TOPMOST.0 != 0
 }
 
-#[derive(Default)]
 struct StripState {
     line: String,
+    dpi: u32,
     destroyed: bool,
+}
+
+impl Default for StripState {
+    fn default() -> Self {
+        Self {
+            line: String::new(),
+            dpi: 96,
+            destroyed: false,
+        }
+    }
 }
 
 impl StripState {
@@ -330,8 +390,16 @@ impl EmergencyCandidateStrip {
     }
 
     fn place_and_show(&mut self, anchor: RECT) {
+        let pt = POINT {
+            x: anchor.left,
+            y: anchor.bottom,
+        };
+        // SAFETY: pt is a stack local POINT and MONITOR_DEFAULTTONEAREST always returns a monitor.
+        let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
         // SAFETY: hwnd is a valid top-level popup window owned by this strip.
-        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
+        let dpi = monitor_effective_dpi(monitor)
+            .unwrap_or_else(|| unsafe { GetDpiForWindow(self.hwnd) }.max(96));
+        self.state.borrow_mut().dpi = dpi;
         let scale = |logical: i32| ((logical * dpi as i32) + 48) / 96;
         let char_count = i32::try_from(self.state.borrow().line.chars().count()).unwrap_or(64);
         let width = (char_count.saturating_mul(scale(13)).saturating_add(scale(28)))
@@ -339,12 +407,6 @@ impl EmergencyCandidateStrip {
         let height = scale(34).max(24);
         let gap = scale(4);
 
-        let pt = POINT {
-            x: anchor.left,
-            y: anchor.bottom,
-        };
-        // SAFETY: pt is a stack local POINT and MONITOR_DEFAULTTONEAREST always returns a monitor.
-        let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFO {
             cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
             ..Default::default()
@@ -417,7 +479,7 @@ impl Drop for EmergencyCandidateStrip {
     }
 }
 
-fn paint_strip(hwnd: HWND, line: &str) {
+fn paint_strip(hwnd: HWND, line: &str, state_dpi: u32) {
     let mut ps = PAINTSTRUCT::default();
     // SAFETY: paired with EndPaint below for this WM_PAINT dispatch.
     let hdc: HDC = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -439,7 +501,11 @@ fn paint_strip(hwnd: HWND, line: &str) {
         SelectObject(hdc, old_brush);
         SelectObject(hdc, old_pen);
 
-        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+        let dpi = if state_dpi >= 96 {
+            state_dpi as i32
+        } else {
+            GetDpiForWindow(hwnd).max(96) as i32
+        };
         let font_height = -((15 * dpi) + 48) / 96;
         let face = HSTRING::from("Microsoft YaHei UI");
         let font: HFONT = CreateFontW(
@@ -505,15 +571,45 @@ unsafe extern "system" fn strip_wnd_proc(
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_DPICHANGED => {
+            let hi = ((wparam.0 >> 16) & 0xffff) as u32;
+            let new_dpi = if hi >= 48 {
+                hi.max(96)
+            } else {
+                unsafe { GetDpiForWindow(hwnd) }.max(96)
+            };
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<StripState>;
+            if !ptr.is_null() {
+                unsafe { &*ptr }.borrow_mut().dpi = new_dpi;
+            }
+            let suggested = lparam.0 as *const RECT;
+            if !suggested.is_null() {
+                let r = unsafe { *suggested };
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        r.right.saturating_sub(r.left),
+                        r.bottom.saturating_sub(r.top),
+                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+                    )
+                };
+            }
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            LRESULT(0)
+        }
         WM_PAINT => {
             // SAFETY: GWLP_USERDATA is either 0 or a live RefCell<StripState> owned by EmergencyCandidateStrip.
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<StripState>;
-            let line = if ptr.is_null() {
-                String::new()
+            let (line, dpi) = if ptr.is_null() {
+                (String::new(), 96)
             } else {
-                unsafe { &*ptr }.borrow().line.clone()
+                let s = unsafe { &*ptr }.borrow();
+                (s.line.clone(), s.dpi)
             };
-            paint_strip(hwnd, &line);
+            paint_strip(hwnd, &line, dpi);
             LRESULT(0)
         }
         WM_NCDESTROY => {

@@ -547,8 +547,9 @@ fn popup_font_picker(
     entries: &[crate::system_fonts::FontChoice],
     current_font: &str,
     dark: bool,
-    dpi: u32,
+    _dpi: u32,
 ) -> io::Result<Option<String>> {
+    let dpi = crate::dpi_util::window_dpi(anchor_hwnd);
     let instance = unsafe { GetModuleHandleW(None) }.map_err(io::Error::other)?;
     let mut existing = WNDCLASSW::default();
     if unsafe { GetClassInfoW(Some(HINSTANCE(instance.0)), FONT_PICKER_CLASS, &raw mut existing) }
@@ -873,7 +874,7 @@ unsafe fn font_picker_proc_inner(
             }
             LRESULT(0)
         }
-        WM_CANCELMODE | WM_CLOSE => {
+        WM_CANCELMODE | WM_CLOSE | WM_DPICHANGED => {
             shared.borrow_mut().closed = true;
             LRESULT(0)
         }

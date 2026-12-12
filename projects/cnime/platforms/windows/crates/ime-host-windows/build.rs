@@ -7,6 +7,7 @@ fn main() {
         std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo always sets CARGO_MANIFEST_DIR"),
     );
     let resource_script = manifest_dir.join("resources/ime-host-windows.rc");
+    let dpi_manifest = manifest_dir.join("resources/per-monitor-v2.manifest");
     let icon_directory = manifest_dir.join("../ime-tip-windows/resources/icons");
     let output_directory =
         std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo always sets OUT_DIR"));
@@ -27,6 +28,7 @@ fn main() {
     );
 
     println!("cargo::rerun-if-changed={}", resource_script.display());
+    println!("cargo::rerun-if-changed={}", dpi_manifest.display());
     for icon in ["app.ico", "mode-chinese.ico", "mode-direct.ico"] {
         println!(
             "cargo::rerun-if-changed={}",

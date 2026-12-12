@@ -6,6 +6,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 internal enum InstallerMode
@@ -124,7 +125,7 @@ internal sealed class PillButton : Button
             g.FillRectangle(clear, ClientRectangle);
         }
 
-        float dpiScale = DeviceDpi > 0 ? DeviceDpi / 96f : 1f;
+        float dpiScale = InstallerDialog.ScaleForControl(this);
         float radius = 8f * dpiScale;
         float w = Math.Max(4f, Width);
         float h = Math.Max(4f, Height);
@@ -232,7 +233,8 @@ internal sealed class FlatLinkButton : Control
         );
 
         if (Focused && ShowFocusCues) {
-            using (var pen = new Pen(InstallerDialog.ColorAccentPrimary, 1f)) {
+            float dpiScale = InstallerDialog.ScaleForControl(this);
+            using (var pen = new Pen(InstallerDialog.ColorAccentPrimary, Math.Max(1f, dpiScale))) {
                 pen.DashStyle = DashStyle.Dot;
                 g.DrawRectangle(pen, 0, 0, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
             }
@@ -290,7 +292,7 @@ internal sealed class SegmentedBar : Control
     int HitIndex(int x)
     {
         if (items.Length == 0) return -1;
-        float dpiScale = DeviceDpi > 0 ? DeviceDpi / 96f : 1f;
+        float dpiScale = InstallerDialog.ScaleForControl(this);
         float pad = 4f * dpiScale;
         float gap = 4f * dpiScale;
         float innerW = Math.Max(1f, Width - pad * 2f);
@@ -367,7 +369,7 @@ internal sealed class SegmentedBar : Control
             g.FillRectangle(clear, ClientRectangle);
         }
 
-        float dpiScale = DeviceDpi > 0 ? DeviceDpi / 96f : 1f;
+        float dpiScale = InstallerDialog.ScaleForControl(this);
         float outerRadius = 10f * dpiScale;
         float innerRadius = 7f * dpiScale;
         float pad = 4f * dpiScale;
@@ -437,8 +439,8 @@ internal sealed class SegmentedBar : Control
                     ? InstallerDialog.ColorAccentText
                     : (selected ? InstallerDialog.ColorTextSecondary : InstallerDialog.ColorTextMuted);
 
-                TextRenderer.DrawText(g, item.Title, titleFont, titleRect, titleColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
-                TextRenderer.DrawText(g, item.Note, nf, noteRect, noteColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                TextRenderer.DrawText(g, item.Title, titleFont, titleRect, titleColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                TextRenderer.DrawText(g, item.Note, nf, noteRect, noteColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
             }
         }
 
@@ -517,7 +519,17 @@ internal sealed class InstallerDialog : Form
     string lastLogPath;
     string launchExePath;
     string copyPayload;
+    const int DesignClientWidth = 640;
+    const int WmSize = 0x0005;
+    const int SizeRestored = 0;
+    const int WmDisplayChange = 0x007E;
+    const int WmDpiChanged = 0x02E0;
+
     float uiScale = 1f;
+    int windowDpi = 96;
+    Rectangle activeWorkArea = new Rectangle(0, 0, 1920, 1032);
+    bool handlingDpiChange = false;
+    bool pendingRestoreSync = false;
 
     Bitmap exeIconBitmap;
     int exeIconPx;
@@ -557,30 +569,93 @@ internal sealed class InstallerDialog : Form
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = true;
-        StartPosition = FormStartPosition.CenterScreen;
+        StartPosition = FormStartPosition.Manual;
         Text = TitleFor(options);
         BackColor = ColorPageBg;
 
         ownedFormIcon = Native.ExtractExeFormIcon();
         if (ownedFormIcon != null) Icon = ownedFormIcon;
 
-        uiScale = DeviceDpi > 0 ? DeviceDpi / 96f : 1f;
-        InitializePreferenceDefaults();
+        Native.DisplayMetrics initialDisplay = Native.QueryDisplayForCursor();
+        windowDpi = initialDisplay.Dpi > 0 ? initialDisplay.Dpi : 96;
+        if (initialDisplay.WorkArea.Width > 0 && initialDisplay.WorkArea.Height > 0) {
+            activeWorkArea = initialDisplay.WorkArea;
+        }
+        CreateParams initCp = CreateParams;
+        uiScale = ComputeEffectiveScaleForMetrics(windowDpi, activeWorkArea, MaxSessionClientHeight(), initCp.Style, initCp.ExStyle);
+
+        InitializePreferenceDefaults(initialDisplay);
         RebuildFonts();
         InitializeControls();
         SetInitialContent();
         ApplyStageUi();
-        LayoutElements();
+
+        Size initOuter = Native.OuterSizeForClientAndDpi(S(DesignClientWidth), S(TargetClientHeight()), initCp.Style, initCp.ExStyle, windowDpi);
+        if (activeWorkArea.Width > 0 && activeWorkArea.Height > 0) {
+            Location = new Point(
+                activeWorkArea.Left + Math.Max(0, (activeWorkArea.Width - initOuter.Width) / 2),
+                activeWorkArea.Top + Math.Max(0, (activeWorkArea.Height - initOuter.Height) / 2)
+            );
+        }
 
         FormClosing += delegate(object sender, FormClosingEventArgs e) {
             if (stage == InstallerStage.Running || restartingApps) e.Cancel = true;
         };
-        DpiChanged += delegate(object sender, DpiChangedEventArgs e) {
-            uiScale = e.DeviceDpiNew > 0 ? e.DeviceDpiNew / 96f : 1f;
-            RebuildFonts();
-            LayoutElements();
-            Invalidate();
-        };
+    }
+
+    internal float UiScale { get { return uiScale; } }
+    internal int WindowDpi { get { return windowDpi; } }
+    internal Rectangle OrientBarBoundsForTest { get { return orientBar.Bounds; } }
+    internal Rectangle SizeBarBoundsForTest { get { return sizeBar.Bounds; } }
+    internal Rectangle FontBarBoundsForTest { get { return fontBar.Bounds; } }
+    internal Rectangle ActionButtonBoundsForTest { get { return actionButton.Bounds; } }
+    internal Rectangle CloseButtonBoundsForTest { get { return closeButton.Bounds; } }
+    internal int ScaledForTest(int logicalPx) { return S(logicalPx); }
+
+    internal static float ScaleForControl(Control control)
+    {
+        if (control != null) {
+            var dialog = control.FindForm() as InstallerDialog;
+            if (dialog != null && dialog.uiScale > 0f) return dialog.uiScale;
+            if (control.IsHandleCreated) {
+                int dpi = Native.QueryDisplayForWindow(control.Handle).Dpi;
+                if (dpi > 0) return dpi / 96f;
+            }
+        }
+        int curDpi = Native.QueryDisplayForCursor().Dpi;
+        return curDpi > 0 ? curDpi / 96f : 1f;
+    }
+
+    internal static float ComputeEffectiveScaleForMetrics(
+        int dpi,
+        Rectangle workArea,
+        int maxDesignClientHeight,
+        int windowStyle,
+        int windowExStyle)
+    {
+        int safeDpi = dpi > 0 ? dpi : 96;
+        float rawScale = safeDpi / 96f;
+        if (workArea.Width <= 0 || workArea.Height <= 0) return rawScale;
+
+        Size sampleOuter = Native.OuterSizeForClientAndDpi(200, 200, windowStyle, windowExStyle, safeDpi);
+        int nonClientW = Math.Max(0, sampleOuter.Width - 200);
+        int nonClientH = Math.Max(0, sampleOuter.Height - 200);
+        const int workMargin = 16;
+
+        int availClientW = workArea.Width - nonClientW - workMargin;
+        int availClientH = workArea.Height - nonClientH - workMargin;
+        if (availClientW <= 240 || availClientH <= 220) return Math.Max(0.75f, rawScale);
+
+        int designH = Math.Max(400, maxDesignClientHeight);
+        float maxScaleW = (float)availClientW / (float)DesignClientWidth;
+        float maxScaleH = (float)availClientH / (float)designH;
+        float fitted = Math.Min(rawScale, Math.Min(maxScaleW, maxScaleH));
+        return Math.Max(0.75f, fitted);
+    }
+
+    int MaxSessionClientHeight()
+    {
+        return allowPreferenceSelection ? 630 : 498;
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -592,14 +667,99 @@ internal sealed class InstallerDialog : Form
             ColorTranslator.ToWin32(ColorPageBg),
             ColorTranslator.ToWin32(ColorTextSecondary)
         );
-        float actualScale = DeviceDpi > 0 ? DeviceDpi / 96f : 1f;
-        if (Math.Abs(actualScale - uiScale) > 0.001f) {
-            uiScale = actualScale;
+        SyncDisplayAndLayout(Native.QueryDisplayForWindow(Handle), null, true);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WmDpiChanged) {
+            HandleWmDpiChanged(m.WParam, m.LParam);
+            m.Result = IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref m);
+        if (!IsHandleCreated || handlingDpiChange) return;
+
+        if (m.Msg == WmDisplayChange) {
+            if (Native.IsIconic(Handle)) {
+                pendingRestoreSync = true;
+                return;
+            }
+            handlingDpiChange = true;
+            try {
+                SyncDisplayAndLayout(Native.QueryDisplayForWindow(Handle), null, false);
+            }
+            finally {
+                handlingDpiChange = false;
+            }
+        }
+        else if (m.Msg == WmSize && ((int)(m.WParam.ToInt64() & 0xFFFF) == SizeRestored) && pendingRestoreSync && !Native.IsIconic(Handle)) {
+            pendingRestoreSync = false;
+            handlingDpiChange = true;
+            try {
+                SyncDisplayAndLayout(Native.QueryDisplayForWindow(Handle), null, false);
+            }
+            finally {
+                handlingDpiChange = false;
+            }
+        }
+    }
+
+    void HandleWmDpiChanged(IntPtr wParam, IntPtr lParam)
+    {
+        if (handlingDpiChange || !IsHandleCreated) return;
+        long wp = wParam.ToInt64();
+        int newDpi = (int)((wp >> 16) & 0xFFFF);
+        if (newDpi <= 0) newDpi = (int)(wp & 0xFFFF);
+        if (newDpi <= 0) newDpi = Native.QueryDisplayForWindow(Handle).Dpi;
+
+        if (Native.IsIconic(Handle)) {
+            if (newDpi > 0) windowDpi = newDpi;
+            pendingRestoreSync = true;
+            return;
+        }
+
+        handlingDpiChange = true;
+        try {
+            Native.NativeRect? suggested = null;
+            Native.DisplayMetrics display;
+            if (lParam != IntPtr.Zero) {
+                var rect = (Native.NativeRect)Marshal.PtrToStructure(lParam, typeof(Native.NativeRect));
+                suggested = rect;
+                display = Native.QueryDisplayForRect(rect, newDpi);
+            }
+            else {
+                display = Native.QueryDisplayForWindow(Handle);
+                display.Dpi = newDpi;
+            }
+
+            SyncDisplayAndLayout(display, suggested, false);
+        }
+        finally {
+            handlingDpiChange = false;
+        }
+    }
+
+    void SyncDisplayAndLayout(Native.DisplayMetrics display, Native.NativeRect? suggestedOuter, bool recenterInWorkArea)
+    {
+        int nextDpi = display.Dpi > 0 ? display.Dpi : 96;
+        Rectangle nextWork = display.WorkArea.Width > 0 && display.WorkArea.Height > 0
+            ? display.WorkArea
+            : activeWorkArea;
+        CreateParams cp = CreateParams;
+        float nextScale = ComputeEffectiveScaleForMetrics(nextDpi, nextWork, MaxSessionClientHeight(), cp.Style, cp.ExStyle);
+        bool scaleChanged = Math.Abs(nextScale - uiScale) > 0.001f;
+
+        windowDpi = nextDpi;
+        activeWorkArea = nextWork;
+        if (scaleChanged) {
+            uiScale = nextScale;
             RebuildFonts();
             RefreshPreferenceControls();
-            LayoutElements();
-            Invalidate();
         }
+
+        LayoutElementsWithPlacement(suggestedOuter, recenterInWorkArea);
+        Invalidate(true);
     }
 
     protected override void Dispose(bool disposing)
@@ -745,7 +905,7 @@ internal sealed class InstallerDialog : Form
         actionButton.Font = buttonFont;
         closeButton.Font = buttonFont;
         secondaryAction.Font = smallBoldFont;
-        orientBar.SetFonts(smallFont, smallBoldFont, monoFont);
+        orientBar.SetFonts(smallFont, smallBoldFont, smallFont);
         sizeBar.SetFonts(smallFont, smallBoldFont, smallFont);
         fontBar.SetFonts(smallFont, smallBoldFont, smallFont);
         logLink.Font = smallFont;
@@ -762,11 +922,14 @@ internal sealed class InstallerDialog : Form
         return allowPreferenceSelection && stage == InstallerStage.Ready;
     }
 
-    void InitializePreferenceDefaults()
+    void InitializePreferenceDefaults(Native.DisplayMetrics display)
     {
         if (!allowPreferenceSelection) return;
-        Rectangle screen = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : new Rectangle(0, 0, 1920, 1080);
-        int logicalH = (int)Math.Round(screen.Height / Math.Max(1f, uiScale));
+        Rectangle screen = display.MonitorBounds.Width > 0 && display.MonitorBounds.Height > 0
+            ? display.MonitorBounds
+            : (Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : new Rectangle(0, 0, 1920, 1080));
+        float nativeMonitorScale = display.Dpi > 0 ? display.Dpi / 96f : uiScale;
+        int logicalH = (int)Math.Round(screen.Height / Math.Max(1f, nativeMonitorScale));
         if (logicalH <= 900) recommendedPreset = InstallerSizePreset.Compact;
         else if (logicalH >= 1320) recommendedPreset = InstallerSizePreset.Large;
         else recommendedPreset = InstallerSizePreset.Standard;
@@ -928,22 +1091,57 @@ internal sealed class InstallerDialog : Form
         return 456; // Failed
     }
 
+    int MeasureLinkWidth(string text, int minWidth)
+    {
+        if (String.IsNullOrEmpty(text) || smallFont == null) return minWidth;
+        Size sz = TextRenderer.MeasureText(text, smallFont, new Size(S(240), S(24)), TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+        return Math.Max(minWidth, sz.Width + S(6));
+    }
+
     void LayoutElements()
     {
-        int w = 640;
-        int h = TargetClientHeight();
-        ClientSize = new Size(S(w), S(h));
+        LayoutElementsWithPlacement(null, false);
+    }
 
-        if (ShowPreferencesUi()) {
-            orientBar.SetBounds(S(132), S(124), S(468), S(44));
-            sizeBar.SetBounds(S(132), S(186), S(468), S(44));
-            fontBar.SetBounds(S(132), S(248), S(468), S(44));
+    void LayoutElementsWithPlacement(Native.NativeRect? suggestedOuter, bool recenterInWorkArea)
+    {
+        int targetW = S(DesignClientWidth);
+        int targetH = S(TargetClientHeight());
+        if (IsHandleCreated) {
+            CreateParams cp = CreateParams;
+            Native.ResizeWindowForClientDpi(
+                Handle,
+                targetW,
+                targetH,
+                cp.Style,
+                cp.ExStyle,
+                windowDpi,
+                suggestedOuter,
+                activeWorkArea,
+                recenterInWorkArea
+            );
+        }
+        else {
+            ClientSize = new Size(targetW, targetH);
         }
 
-        int footerTop = S(h - 78);
+        int clientW = ClientSize.Width > 0 ? ClientSize.Width : targetW;
+        int clientH = ClientSize.Height > 0 ? ClientSize.Height : targetH;
+        int margin = S(40);
+
+        if (ShowPreferencesUi()) {
+            int barLeft = S(132);
+            int barW = Math.Max(S(240), clientW - barLeft - margin);
+            int barH = S(44);
+            orientBar.SetBounds(barLeft, S(124), barW, barH);
+            sizeBar.SetBounds(barLeft, S(186), barW, barH);
+            fontBar.SetBounds(barLeft, S(248), barW, barH);
+        }
+
+        int footerTop = clientH - S(78);
         int btnY = footerTop + S(19);
         int btnH = S(40);
-        int rightEdge = S(w - 40);
+        int rightEdge = clientW - margin;
         int gap = S(12);
 
         if (showPrimaryAction) {
@@ -957,16 +1155,16 @@ internal sealed class InstallerDialog : Form
             closeButton.SetBounds(rightEdge - closeW, btnY, closeW, btnH);
         }
 
-        secondaryAction.SetBounds(S(40), btnY + S(1), S(148), S(38));
+        secondaryAction.SetBounds(margin, btnY + S(1), S(148), S(38));
 
-        int linkLeft = showSecondaryAction ? secondaryAction.Right + S(16) : S(40);
+        int linkLeft = showSecondaryAction ? secondaryAction.Right + S(16) : margin;
         int linkY = btnY + S(10);
         int linkH = S(20);
         logLink.Text = options.Mode == InstallerMode.Uninstall ? "查看卸载日志" : "查看安装日志";
-        logLink.SetBounds(linkLeft, linkY, S(86), linkH);
-        copyLink.SetBounds(logLink.Right + S(14), linkY, S(64), linkH);
+        logLink.SetBounds(linkLeft, linkY, MeasureLinkWidth(logLink.Text, S(86)), linkH);
+        copyLink.SetBounds(logLink.Right + S(14), linkY, MeasureLinkWidth(copyLink.Text, S(64)), linkH);
         int restartLeft = logLink.Visible ? logLink.Right + S(14) : linkLeft;
-        restartAppsLink.SetBounds(restartLeft, linkY, S(116), linkH);
+        restartAppsLink.SetBounds(restartLeft, linkY, MeasureLinkWidth(restartAppsLink.Text, S(116)), linkH);
     }
 
     void SetInitialContent()
@@ -1083,7 +1281,7 @@ internal sealed class InstallerDialog : Form
 
         RefreshPreferenceControls();
         LayoutElements();
-        Invalidate();
+        Invalidate(true);
     }
 
     void StylePrimaryButton(PillButton button)
@@ -1388,16 +1586,18 @@ internal sealed class InstallerDialog : Form
         PaintFooterLeftMetadata(g, margin, footerTop);
 
         if (ShowPreferencesUi()) {
-            Rectangle orientLbl = new Rectangle(margin, S(124), S(76), S(44));
+            Rectangle orientLbl = new Rectangle(margin, S(124), S(86), S(44));
             TextRenderer.DrawText(g, "候选排列", bodyFont, orientLbl, ColorTextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-            Rectangle sizeLbl = new Rectangle(margin, S(186), S(76), S(44));
+            Rectangle sizeLbl = new Rectangle(margin, S(186), S(86), S(44));
             TextRenderer.DrawText(g, "界面尺寸", bodyFont, sizeLbl, ColorTextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-            Rectangle fontLbl = new Rectangle(margin, S(248), S(76), S(44));
+            Rectangle fontLbl = new Rectangle(margin, S(248), S(86), S(44));
             TextRenderer.DrawText(g, "候选字体", bodyFont, fontLbl, ColorTextPrimary, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
 
-            PaintCandidatePreviewStage(g, new Rectangle(margin, S(318), contentW, S(204)));
+            int stageTop = S(318);
+            int stageH = Math.Min(S(204), Math.Max(S(110), footerTop - S(16) - stageTop));
+            PaintCandidatePreviewStage(g, new Rectangle(margin, stageTop, contentW, stageH));
             return;
         }
 
@@ -1551,8 +1751,15 @@ internal sealed class InstallerDialog : Form
                 ? "沿用原有字号与缩放"
                 : "安装后可在设置或状态栏随时修改");
 
-        Rectangle leftCapRect = new Rectangle(stageRect.Left + S(24), stageRect.Top + S(16), S(292), S(18));
-        Rectangle rightCapRect = new Rectangle(stageRect.Right - S(236), stageRect.Top + S(16), S(212), S(18));
+        int innerLeft = stageRect.Left + S(24);
+        int innerRight = stageRect.Right - S(24);
+        int capY = stageRect.Top + S(16);
+        int capH = S(20);
+        Size rightMeasured = TextRenderer.MeasureText(g, rightCap, smallFont, new Size(S(280), capH), TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        int rightW = Math.Min(S(252), rightMeasured.Width + S(6));
+        Rectangle rightCapRect = new Rectangle(innerRight - rightW, capY, rightW, capH);
+        int leftW = Math.Max(S(160), rightCapRect.Left - S(10) - innerLeft);
+        Rectangle leftCapRect = new Rectangle(innerLeft, capY, leftW, capH);
         TextRenderer.DrawText(g, leftCap, smallFont, leftCapRect, ColorTextMuted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
         TextRenderer.DrawText(g, rightCap, smallFont, rightCapRect, ColorTextMuted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
 

@@ -1,11 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Windows.Forms;
 
 // Isolated checks of Setup.exe's per-user steps (docs/124), compiled by check-windows-installer.ps1
 // with the build's Setup.generated.cs. A test task name, endpoint scope, data directory and
@@ -402,7 +404,138 @@ internal static class InstallerChecks
             Require(Machine.ContainsOnlyTombstones(tombRoot), "Both font license folders should be accepted as known tombstones.");
             return new JObject { { "font_count", Machine.DownloadableFonts.Length } };
         });
+        Check("installer_ui_per_monitor_dpi_and_workarea_fit", delegate {
+            const int fixedDialogStyle = unchecked((int)0x80C80000); // WS_POPUP | WS_CAPTION | WS_SYSMENU
+            const int fixedDialogExStyle = 0x00010101; // WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CONTROLPARENT
+
+            Rectangle work4k = new Rectangle(0, 0, 3840, 2064);
+            foreach (int dpi in new[] { 96, 120, 144, 168, 192, 240 }) {
+                float expected = dpi / 96f;
+                float actual = InstallerDialog.ComputeEffectiveScaleForMetrics(dpi, work4k, 630, fixedDialogStyle, fixedDialogExStyle);
+                Require(Math.Abs(actual - expected) < 0.001f,
+                    "4K work area should preserve native DPI scale at " + dpi + " DPI, got " + actual);
+            }
+
+            Rectangle work1080p175 = new Rectangle(0, 0, 1920, 996);
+            float scale1080p175 = InstallerDialog.ComputeEffectiveScaleForMetrics(168, work1080p175, 630, fixedDialogStyle, fixedDialogExStyle);
+            Size outer1080p175 = Native.OuterSizeForClientAndDpi(
+                (int)Math.Round(640 * scale1080p175),
+                (int)Math.Round(630 * scale1080p175),
+                fixedDialogStyle,
+                fixedDialogExStyle,
+                168
+            );
+            Require(scale1080p175 < 1.75f && scale1080p175 > 1.25f && outer1080p175.Height <= work1080p175.Height,
+                "1080p @ 175% must clamp effective UI scale so outer window height fits work area (" + outer1080p175.Height + " vs " + work1080p175.Height + ").");
+
+            Rectangle work1080p200 = new Rectangle(0, 0, 1920, 984);
+            float scale1080p200 = InstallerDialog.ComputeEffectiveScaleForMetrics(192, work1080p200, 630, fixedDialogStyle, fixedDialogExStyle);
+            Size outer1080p200 = Native.OuterSizeForClientAndDpi(
+                (int)Math.Round(640 * scale1080p200),
+                (int)Math.Round(630 * scale1080p200),
+                fixedDialogStyle,
+                fixedDialogExStyle,
+                192
+            );
+            Require(scale1080p200 < 2.0f && outer1080p200.Height <= work1080p200.Height,
+                "1080p @ 200% must clamp effective UI scale so outer window height fits work area (" + outer1080p200.Height + " vs " + work1080p200.Height + ").");
+
+            IntPtr prevCtx = IntPtr.Zero;
+            try { prevCtx = SetThreadDpiAwarenessContext((IntPtr)(-4)); }
+            catch (Exception) { }
+            try {
+                var opts = new InstallerDialogOptions {
+                    Mode = InstallerMode.Upgrade,
+                    ProductName = "当码农想要个输入法",
+                    Version = "2026.12.12-test0001",
+                    InstalledVersionHint = "960B5BD9FEB0",
+                    AllowPreferenceSelection = true,
+                    ExistingAppearance = new ExistingUserAppearance {
+                        Exists = true,
+                        Orientation = 1,
+                        UiScale = 100,
+                        Font = UserPreferences.DefaultFontFamily,
+                        FontGeneration = UserPreferences.CurrentFontGeneration
+                    }
+                };
+                using (var dialog = new InstallerDialog(opts)) {
+                    IntPtr hwnd = dialog.Handle;
+                    Require(hwnd != IntPtr.Zero, "Failed to create offscreen InstallerDialog HWND.");
+
+                    var scalesObserved = new List<double>();
+                    foreach (int dpi in new[] { 96, 120, 144, 168, 192, 96 }) {
+                        var suggested = new Native.NativeRect {
+                            Left = 60,
+                            Top = 40,
+                            Right = 60 + (int)Math.Round(656.0 * dpi / 96.0),
+                            Bottom = 40 + (int)Math.Round(675.0 * dpi / 96.0)
+                        };
+                        IntPtr rectMem = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Native.NativeRect)));
+                        try {
+                            Marshal.StructureToPtr(suggested, rectMem, false);
+                            IntPtr wParam = (IntPtr)((dpi << 16) | (dpi & 0xFFFF));
+                            SendMessageW(hwnd, 0x02E0, wParam, rectMem);
+                        }
+                        finally {
+                            Marshal.FreeHGlobal(rectMem);
+                        }
+
+                        Require(dialog.WindowDpi == dpi, "WindowDpi did not update on WM_DPICHANGED to " + dpi);
+                        int margin = dialog.ScaledForTest(40);
+                        int expectedW = dialog.ScaledForTest(640);
+                        int expectedH = dialog.ScaledForTest(630);
+                        Require(dialog.ClientSize.Width == expectedW && dialog.ClientSize.Height == expectedH,
+                            "ClientSize mismatch at " + dpi + " DPI: got " + dialog.ClientSize + ", expected " + expectedW + "x" + expectedH);
+
+                        int expectedRight = dialog.ClientSize.Width - margin;
+                        Require(dialog.OrientBarBoundsForTest.Right == expectedRight &&
+                            dialog.SizeBarBoundsForTest.Right == expectedRight &&
+                            dialog.FontBarBoundsForTest.Right == expectedRight &&
+                            dialog.ActionButtonBoundsForTest.Right == expectedRight,
+                            "Controls drifted from right content edge at " + dpi + " DPI: barRight=" +
+                            dialog.OrientBarBoundsForTest.Right + ", btnRight=" + dialog.ActionButtonBoundsForTest.Right +
+                            ", expected=" + expectedRight);
+
+                        int footerTop = dialog.ClientSize.Height - dialog.ScaledForTest(78);
+                        Require(dialog.ActionButtonBoundsForTest.Top == footerTop + dialog.ScaledForTest(19) &&
+                            dialog.ActionButtonBoundsForTest.Bottom < dialog.ClientSize.Height,
+                            "Footer buttons drifted from footer band at " + dpi + " DPI.");
+
+                        scalesObserved.Add(Math.Round(dialog.UiScale, 3));
+
+                        if (dpi == 168) {
+                            using (var bmp = new Bitmap(dialog.ClientSize.Width, dialog.ClientSize.Height)) {
+                                dialog.DrawToBitmap(bmp, new Rectangle(0, 0, bmp.Width, bmp.Height));
+                            }
+                            dialog.ApplySnapshotStateForTest(InstallerStage.Succeeded, 3, 100, null, null, "测试提示行", null, null, 1, InstallerSizePreset.KeepExisting);
+                            Require(dialog.ClientSize.Height == dialog.ScaledForTest(498) &&
+                                dialog.CloseButtonBoundsForTest.Right == dialog.ClientSize.Width - margin,
+                                "Succeeded stage layout drifted at 168 DPI.");
+                            dialog.ApplySnapshotStateForTest(InstallerStage.Ready, -1, 0, null, null, null, null, null, 1, InstallerSizePreset.KeepExisting);
+                        }
+                    }
+
+                    return new JObject {
+                        { "scale_1080p_175", Math.Round(scale1080p175, 4) },
+                        { "scale_1080p_200", Math.Round(scale1080p200, 4) },
+                        { "wm_dpichanged_scales", scalesObserved }
+                    };
+                }
+            }
+            finally {
+                if (prevCtx != IntPtr.Zero) {
+                    try { SetThreadDpiAwarenessContext(prevCtx); }
+                    catch (Exception) { }
+                }
+            }
+        });
     }
+
+    [DllImport("user32.dll")]
+    static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern IntPtr SendMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);

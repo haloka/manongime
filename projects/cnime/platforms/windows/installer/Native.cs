@@ -80,6 +80,263 @@ internal static class Native
     static extern IntPtr SendMessageTimeoutW(
         IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out IntPtr result);
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativePoint
+    {
+        internal int X;
+        internal int Y;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeRect
+    {
+        internal int Left;
+        internal int Top;
+        internal int Right;
+        internal int Bottom;
+
+        internal int Width { get { return Right - Left; } }
+        internal int Height { get { return Bottom - Top; } }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MonitorInfo
+    {
+        internal uint Size;
+        internal NativeRect Monitor;
+        internal NativeRect Work;
+        internal uint Flags;
+    }
+
+    internal struct DisplayMetrics
+    {
+        internal int Dpi;
+        internal Rectangle MonitorBounds;
+        internal Rectangle WorkArea;
+    }
+
+    [DllImport("user32.dll")]
+    static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    static extern uint GetDpiForSystem();
+
+    [DllImport("user32.dll")]
+    static extern bool GetCursorPos(out NativePoint point);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromPoint(NativePoint pt, uint flags);
+
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MonitorInfo info);
+
+    [DllImport("shcore.dll")]
+    static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool AdjustWindowRectExForDpi(ref NativeRect rect, int style, bool hasMenu, int exStyle, uint dpi);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool GetWindowRect(IntPtr hwnd, out NativeRect rect);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool GetClientRect(IntPtr hwnd, out NativeRect rect);
+
+    [DllImport("user32.dll")]
+    internal static extern bool IsIconic(IntPtr hwnd);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool SetWindowPos(IntPtr hwnd, IntPtr hwndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+    const uint MonitorDefaultToNearest = 2;
+    const int MdtEffectiveDpi = 0;
+    const uint SwpNoMove = 0x0002;
+    const uint SwpNoZOrder = 0x0004;
+    const uint SwpNoActivate = 0x0010;
+
+    static DisplayMetrics FillDisplayFromMonitor(IntPtr monitor, int overrideDpi)
+    {
+        var metrics = new DisplayMetrics {
+            Dpi = overrideDpi > 0 ? overrideDpi : 0,
+            MonitorBounds = new Rectangle(0, 0, 1920, 1080),
+            WorkArea = new Rectangle(0, 0, 1920, 1032)
+        };
+        if (monitor != IntPtr.Zero) {
+            var info = new MonitorInfo();
+            info.Size = (uint)Marshal.SizeOf(typeof(MonitorInfo));
+            if (GetMonitorInfoW(monitor, ref info)) {
+                if (info.Monitor.Width > 0 && info.Monitor.Height > 0) {
+                    metrics.MonitorBounds = new Rectangle(info.Monitor.Left, info.Monitor.Top, info.Monitor.Width, info.Monitor.Height);
+                }
+                if (info.Work.Width > 0 && info.Work.Height > 0) {
+                    metrics.WorkArea = new Rectangle(info.Work.Left, info.Work.Top, info.Work.Width, info.Work.Height);
+                }
+            }
+            if (metrics.Dpi <= 0) {
+                try {
+                    uint dpiX;
+                    uint dpiY;
+                    if (GetDpiForMonitor(monitor, MdtEffectiveDpi, out dpiX, out dpiY) == 0 && dpiX > 0) {
+                        metrics.Dpi = (int)dpiX;
+                    }
+                }
+                catch (Exception) { }
+            }
+        }
+        if (metrics.Dpi <= 0) {
+            try {
+                uint sysDpi = GetDpiForSystem();
+                if (sysDpi > 0) metrics.Dpi = (int)sysDpi;
+            }
+            catch (Exception) { }
+        }
+        if (metrics.Dpi <= 0) metrics.Dpi = 96;
+        return metrics;
+    }
+
+    internal static DisplayMetrics QueryDisplayForPoint(NativePoint pt, int overrideDpi)
+    {
+        IntPtr monitor = IntPtr.Zero;
+        try { monitor = MonitorFromPoint(pt, MonitorDefaultToNearest); }
+        catch (Exception) { }
+        return FillDisplayFromMonitor(monitor, overrideDpi);
+    }
+
+    internal static DisplayMetrics QueryDisplayForCursor()
+    {
+        NativePoint pt;
+        if (!GetCursorPos(out pt)) {
+            pt.X = 0;
+            pt.Y = 0;
+        }
+        return QueryDisplayForPoint(pt, 0);
+    }
+
+    internal static DisplayMetrics QueryDisplayForWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return QueryDisplayForCursor();
+        int dpi = 0;
+        try {
+            uint winDpi = GetDpiForWindow(hwnd);
+            if (winDpi > 0) dpi = (int)winDpi;
+        }
+        catch (Exception) { }
+        IntPtr monitor = IntPtr.Zero;
+        try { monitor = MonitorFromWindow(hwnd, MonitorDefaultToNearest); }
+        catch (Exception) { }
+        return FillDisplayFromMonitor(monitor, dpi);
+    }
+
+    internal static DisplayMetrics QueryDisplayForRect(NativeRect rect, int overrideDpi)
+    {
+        var center = new NativePoint {
+            X = rect.Left + rect.Width / 2,
+            Y = rect.Top + rect.Height / 2
+        };
+        return QueryDisplayForPoint(center, overrideDpi);
+    }
+
+    internal static Size OuterSizeForClientAndDpi(int clientWidth, int clientHeight, int style, int exStyle, int dpi)
+    {
+        int safeDpi = dpi > 0 ? dpi : 96;
+        var rect = new NativeRect {
+            Left = 0,
+            Top = 0,
+            Right = clientWidth,
+            Bottom = clientHeight
+        };
+        try {
+            if (AdjustWindowRectExForDpi(ref rect, style, false, exStyle, (uint)safeDpi)) {
+                return new Size(Math.Max(clientWidth, rect.Width), Math.Max(clientHeight, rect.Height));
+            }
+        }
+        catch (Exception) { }
+        int fallbackFrameW = (int)Math.Round(16.0 * safeDpi / 96.0);
+        int fallbackFrameH = (int)Math.Round(39.0 * safeDpi / 96.0);
+        return new Size(clientWidth + fallbackFrameW, clientHeight + fallbackFrameH);
+    }
+
+    internal static void ResizeWindowForClientDpi(
+        IntPtr hwnd,
+        int clientWidth,
+        int clientHeight,
+        int style,
+        int exStyle,
+        int dpi,
+        NativeRect? suggestedOuter,
+        Rectangle workArea,
+        bool recenterInWorkArea)
+    {
+        if (hwnd == IntPtr.Zero || IsIconic(hwnd)) return;
+        Size outer = OuterSizeForClientAndDpi(clientWidth, clientHeight, style, exStyle, dpi);
+        int x = 0;
+        int y = 0;
+        uint flags = SwpNoZOrder | SwpNoActivate;
+
+        if (suggestedOuter.HasValue) {
+            NativeRect sug = suggestedOuter.Value;
+            NativePoint cursor;
+            if (sug.Width > 0 && GetCursorPos(out cursor) &&
+                cursor.X >= sug.Left && cursor.X <= sug.Right &&
+                cursor.Y >= sug.Top && cursor.Y <= sug.Bottom) {
+                double ratioX = (double)(cursor.X - sug.Left) / (double)sug.Width;
+                x = (int)Math.Round(cursor.X - ratioX * outer.Width);
+                y = sug.Top;
+                if (workArea.Height > 0 && y < workArea.Top) y = workArea.Top;
+            }
+            else {
+                x = sug.Left + (sug.Width - outer.Width) / 2;
+                y = sug.Top + (sug.Height - outer.Height) / 2;
+                if (workArea.Width > 0 && workArea.Height > 0) {
+                    if (x + outer.Width > workArea.Right) x = workArea.Right - outer.Width;
+                    if (x < workArea.Left) x = workArea.Left;
+                    if (y + outer.Height > workArea.Bottom) y = workArea.Bottom - outer.Height;
+                    if (y < workArea.Top) y = workArea.Top;
+                }
+            }
+        }
+        else if (recenterInWorkArea && workArea.Width > 0 && workArea.Height > 0) {
+            x = workArea.Left + Math.Max(0, (workArea.Width - outer.Width) / 2);
+            y = workArea.Top + Math.Max(0, (workArea.Height - outer.Height) / 2);
+        }
+        else {
+            NativeRect current;
+            if (GetWindowRect(hwnd, out current)) {
+                x = current.Left;
+                y = current.Top;
+                if (workArea.Width > 0 && workArea.Height > 0) {
+                    if (y + outer.Height > workArea.Bottom) y = Math.Max(workArea.Top, workArea.Bottom - outer.Height);
+                    if (x + outer.Width > workArea.Right) x = Math.Max(workArea.Left, workArea.Right - outer.Width);
+                }
+            }
+            else {
+                flags |= SwpNoMove;
+            }
+        }
+
+        SetWindowPos(hwnd, IntPtr.Zero, x, y, outer.Width, outer.Height, flags);
+
+        NativeRect actualClient;
+        if (GetClientRect(hwnd, out actualClient) && actualClient.Width > 0 && actualClient.Height > 0) {
+            int dx = clientWidth - actualClient.Width;
+            int dy = clientHeight - actualClient.Height;
+            if ((dx != 0 || dy != 0) && Math.Abs(dx) <= 64 && Math.Abs(dy) <= 96) {
+                SetWindowPos(
+                    hwnd,
+                    IntPtr.Zero,
+                    0,
+                    0,
+                    Math.Max(clientWidth, outer.Width + dx),
+                    Math.Max(clientHeight, outer.Height + dy),
+                    SwpNoMove | SwpNoZOrder | SwpNoActivate
+                );
+            }
+        }
+    }
+
     internal static bool ActivateSystemFont(string fontPath)
     {
         if (String.IsNullOrEmpty(fontPath) || !File.Exists(fontPath)) return false;

@@ -277,7 +277,8 @@ public final class StatusBarPanelController: NSObject {
             return
         }
         guard let eng = engine else { return }
-        let matrix = eng.renderSpeedMatrixRgba(compact: false, scaleFactor: 2.0)
+        let scale = Float(panel.backingScaleFactor > 0 ? panel.backingScaleFactor : 2.0)
+        let matrix = eng.renderSpeedMatrixRgba(compact: false, scaleFactor: scale)
         let matrixImg = RgbaImageHelper.cgImage(width: matrix.width, height: matrix.height, rgba: matrix.rgba)
 
         let vc = NSViewController()
@@ -298,7 +299,7 @@ public final class StatusBarPanelController: NSObject {
             let imgView = NSImageView(frame: NSRect(x: 12, y: 12, width: 196, height: 38))
             imgView.image = NSImage(
                 cgImage: cgImg,
-                size: NSSize(width: CGFloat(matrix.width) / 2.0, height: CGFloat(matrix.height) / 2.0)
+                size: NSSize(width: CGFloat(matrix.width) / CGFloat(scale), height: CGFloat(matrix.height) / CGFloat(scale))
             )
             imgView.imageScaling = .scaleProportionallyUpOrDown
             root.addSubview(imgView)
@@ -439,15 +440,37 @@ public final class StatusBarPanelController: NSObject {
         let vis = screen?.visibleFrame ?? f
         let scale = max(1.0, Double(panel.backingScaleFactor > 0 ? panel.backingScaleFactor : (screen?.backingScaleFactor ?? 2.0)))
         let dpi = UInt16(round(scale * 96.0))
+        let x = Int32(round(f.origin.x))
+        let y = Int32(round(f.origin.y))
+        let workLeft = Int32(round(vis.minX))
+        let workBottom = Int32(round(vis.minY))
+        let workRight = Int32(round(vis.maxX))
+        let workTop = Int32(round(vis.maxY))
         try? engine?.saveToolbarPositionInWorkArea(
-            x: Int32(round(f.origin.x)),
-            y: Int32(round(f.origin.y)),
-            workLeft: Int32(round(vis.minX)),
-            workBottom: Int32(round(vis.minY)),
-            workRight: Int32(round(vis.maxX)),
-            workTop: Int32(round(vis.maxY)),
+            x: x,
+            y: y,
+            workLeft: workLeft,
+            workBottom: workBottom,
+            workRight: workRight,
+            workTop: workTop,
             dpi: dpi
         )
+        if var snap = statusView.snapshot {
+            snap.positionX = x
+            snap.positionY = y
+            snap.hasSavedPosition = true
+            if workRight > workLeft && workTop > workBottom {
+                snap.hasSavedWorkArea = true
+                snap.savedWorkLeft = workLeft
+                snap.savedWorkBottom = workBottom
+                snap.savedWorkRight = workRight
+                snap.savedWorkTop = workTop
+            } else {
+                snap.hasSavedWorkArea = false
+            }
+            statusView.snapshot = snap
+        }
+        ControlClient.notifyHostConfigChanged()
     }
 
     /// Preserves distance to the nearer horizontal and vertical work-area edges when restoring

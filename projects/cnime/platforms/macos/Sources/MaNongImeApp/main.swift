@@ -23,7 +23,8 @@ if CommandLine.arguments.contains("--register-tis") {
                 guard let raw = TISGetInputSourceProperty(source, key) else { return false }
                 let obj = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue()
                 guard CFGetTypeID(obj) == CFBooleanGetTypeID() else { return false }
-                return CFBooleanGetValue((obj as! CFBoolean))
+                let boolean = Unmanaged<CFBoolean>.fromOpaque(raw).takeUnretainedValue()
+                return CFBooleanGetValue(boolean)
             }
             if flag(kTISPropertyInputSourceIsEnabled) {
                 markInitialized = true

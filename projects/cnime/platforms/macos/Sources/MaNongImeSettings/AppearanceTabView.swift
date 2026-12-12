@@ -21,7 +21,9 @@ public struct AppearanceTabView: View {
 
             // Live CandidateCanvasView preview backed by real Rust skin tokens
             GroupBox("实时候选效果预览") {
-                let baseH: CGFloat = store.config.preferences.appearance.orientation == 1 ? 96 : 210
+                let isHorizontal = store.config.preferences.appearance.orientation == 1
+                    && !store.config.preferences.appearance.diagnostics
+                let baseH: CGFloat = isHorizontal ? 96 : 210
                 let previewScale = max(1.0, Double(store.config.preferences.appearance.ui_scale) / 100.0)
                 CandidatePreviewRepresentable(
                     store: store,

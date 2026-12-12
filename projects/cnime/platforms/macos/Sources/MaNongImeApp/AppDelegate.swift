@@ -95,6 +95,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             try? self.engine.setStatusField(field: field, value: value, intValue: intValue)
             self.activeController?.syncStatusField(field: field, value: value)
             self.refreshStatusBar()
+            if field != "full_width" {
+                ControlClient.notifyHostConfigChanged()
+            }
         }
         statusBarPanel.onOpenSettings = { [weak self] in
             self?.openSettingsApp()
@@ -236,6 +239,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let snap = engine.statusBarSnapshot(systemDark: isSystemDarkAppearance())
         try? engine.setStatusField(field: "toolbar_visible", value: !snap.visible, intValue: nil)
         refreshStatusBar()
+        ControlClient.notifyHostConfigChanged()
     }
 
     @objc private func openSettingsFromMenu() {

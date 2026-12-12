@@ -534,15 +534,17 @@ impl MacImeEngine {
             .status_full_width
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *self
+        let mut live = self
             .live_session_mode
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = (
-            next.chinese_mode,
-            full_width,
-            next.full_width_punctuation,
-            next.traditional,
-        );
+            .unwrap_or_else(PoisonError::into_inner);
+        if next.chinese_mode != current.chinese_mode {
+            live.0 = next.chinese_mode;
+        }
+        live.1 = full_width;
+        live.2 = next.full_width_punctuation;
+        live.3 = next.traditional;
+        drop(live);
         self.p2p_switch.apply_collaboration_config(
             next.preferences.collaboration.listen,
             next.preferences.collaboration.clipboard_sync,
@@ -596,7 +598,7 @@ impl MacImeEngine {
         MacSkinTokens {
             skin_id: cfg.preferences.appearance.skin,
             dark,
-            orientation: cfg.preferences.appearance.orientation,
+            orientation: u8::from(resolved.horizontal),
             ui_scale_pct: resolved.ui_scale,
             window_corner: window_corner as u8,
             corner_radius_pt,
@@ -1575,10 +1577,19 @@ impl MacImeSession {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        self.inner
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.apply_preferences(cfg);
+        let v = inner.view_state();
+        *self
+            .engine
+            .live_session_mode
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .apply_preferences(cfg);
+            .unwrap_or_else(PoisonError::into_inner) = (
+            v.chinese_mode,
+            v.full_width_mode,
+            v.chinese_punctuation,
+            v.traditional,
+        );
     }
 }
 
@@ -1728,13 +1739,15 @@ mod tests {
         let snap = engine.status_bar_snapshot(false);
         assert!(snap.today_units > 0, "typing speed meter must count committed units");
 
-        // Verify all 4 skins resolve cleanly with k_mac = 0.82 scaling
+        // Verify all 4 skins resolve cleanly with k_mac = 0.82 scaling and diagnostics forces vertical
         for skin in 0..=3 {
             let light = engine.skin_tokens_for(skin, 1, 0, 100, false, false);
-            let dark = engine.skin_tokens_for(skin, 2, 1, 100, true, true);
+            let dark_horiz = engine.skin_tokens_for(skin, 2, 1, 100, false, true);
+            let dark_diag = engine.skin_tokens_for(skin, 2, 1, 100, true, true);
             assert!((light.candidate_font_pt - 18.0 * K_MAC_PT_SCALE).abs() < 0.5);
             assert_eq!(light.orientation, 0);
-            assert_eq!(dark.orientation, 1);
+            assert_eq!(dark_horiz.orientation, 1);
+            assert_eq!(dark_diag.orientation, 0);
         }
 
         // Verify ui_scale actually scales MacSkinTokens up to 200%
@@ -1746,6 +1759,10 @@ mod tests {
         assert!((scale_150.row_height_pt - scale_100.row_height_pt * 1.5).abs() < 0.01);
         assert!((scale_150.width_pt - scale_100.width_pt * 1.5).abs() < 0.01);
 
+        // Terminal auto-English mode must survive unrelated config writes (drag position, skin switch)
+        let term_snap = session.activate_app("com.apple.Terminal".to_owned(), false);
+        assert!(!term_snap.chinese_mode);
+
         // Verify save_toolbar_position_in_work_area persists edge-docking metadata
         engine
             .save_toolbar_position_in_work_area(1600, 42, 0, 25, 1920, 1080, 192)
@@ -1753,6 +1770,7 @@ mod tests {
         let saved_snap = engine.status_bar_snapshot(false);
         assert!(saved_snap.has_saved_position);
         assert!(saved_snap.has_saved_work_area);
+        assert!(!saved_snap.chinese_mode, "saving toolbar position must preserve session English mode");
         assert_eq!(
             (
                 saved_snap.saved_work_left,
@@ -1767,6 +1785,8 @@ mod tests {
         engine
             .set_status_field("skin".to_owned(), true, Some(2))
             .unwrap();
+        session.reload_config();
+        assert!(!engine.status_bar_snapshot(false).chinese_mode, "changing skin must preserve session English mode");
         let panel = engine.render_speed_panel_rgba(false, false, 2.0, false, false, None, None);
         assert_eq!(panel.rgba.len(), (panel.width * panel.height * 4) as usize);
         let matrix = engine.render_speed_matrix_rgba(false, 2.0);

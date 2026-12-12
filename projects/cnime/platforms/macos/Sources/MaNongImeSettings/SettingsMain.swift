@@ -245,6 +245,8 @@ public final class SettingsStore: ObservableObject {
     public let previewEngine: MacImeEngine?
     private let previewDir: URL
     private var isHydrating = false
+    private var lastSyncedConfig = ConfigurationModel()
+    private var cancellables = Set<AnyCancellable>()
 
     public init() {
         let dir = FileManager.default.temporaryDirectory
@@ -253,6 +255,22 @@ public final class SettingsStore: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         self.previewEngine = try? MacImeEngine.newInMemoryForTests(dataDir: dir.path)
         refreshAll()
+        DistributedNotificationCenter.default()
+            .publisher(for: ControlClient.hostConfigDidChangeNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshAll()
+                }
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default
+            .publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshAll()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     deinit {
@@ -270,7 +288,10 @@ public final class SettingsStore: ObservableObject {
                let cfgData = try? JSONSerialization.data(withJSONObject: cfgObj),
                let parsed = try? JSONDecoder().decode(ConfigurationModel.self, from: cfgData) {
                 isHydrating = true
-                self.config = parsed
+                self.lastSyncedConfig = parsed
+                if self.config != parsed {
+                    self.config = parsed
+                }
                 isHydrating = false
             }
             if let speed = obj["speed"] as? [String: Any] {
@@ -289,12 +310,13 @@ public final class SettingsStore: ObservableObject {
     }
 
     public func saveConfig() {
-        guard !isHydrating else { return }
+        guard !isHydrating, config != lastSyncedConfig else { return }
         do {
-            config.revision &+= 1
+            config.revision = max(config.revision, lastSyncedConfig.revision) &+ 1
             let data = try JSONEncoder().encode(config)
             guard let json = String(data: data, encoding: .utf8) else { return }
             _ = try client.saveConfigJson(json)
+            lastSyncedConfig = config
             statusMessage = "已保存"
         } catch {
             statusMessage = "保存失败：\(error.localizedDescription)"

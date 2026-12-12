@@ -25,6 +25,7 @@ public enum ControlClientError: Error, LocalizedError {
 /// with offline `preferences.json` read/write fallback when no input client has started the server yet.
 public final class ControlClient {
     public static let configDidChangeNotification = Notification.Name("com.manongime.inputmethod.MaNongIme.ConfigDidChange")
+    public static let hostConfigDidChangeNotification = Notification.Name("com.manongime.inputmethod.MaNongIme.HostConfigDidChange")
 
     public let dataDir: URL
     public let socketPath: String
@@ -124,6 +125,15 @@ public final class ControlClient {
     public func notifyConfigChanged() {
         DistributedNotificationCenter.default().postNotificationName(
             Self.configDidChangeNotification,
+            object: nil,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+    }
+
+    public static func notifyHostConfigChanged() {
+        DistributedNotificationCenter.default().postNotificationName(
+            hostConfigDidChangeNotification,
             object: nil,
             userInfo: nil,
             deliverImmediately: true

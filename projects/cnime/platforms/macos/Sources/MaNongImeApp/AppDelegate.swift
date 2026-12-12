@@ -9,16 +9,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public static private(set) weak var shared: AppDelegate?
 
     public var imkServer: IMKServer?
-    public private(set) var engine: MacImeEngine!
-    public private(set) var candidatePanel: CandidatePanelController!
-    public private(set) var statusBarPanel: StatusBarPanelController!
+    public private(set) var engine: MacImeEngine?
+    public private(set) var candidatePanel: CandidatePanelController?
+    public private(set) var statusBarPanel: StatusBarPanelController?
     public weak var activeController: MaNongImeController?
 
     private var statusItem: NSStatusItem?
     private var clipboardTimer: Timer?
+    private var speedDecayTimer: Timer?
     private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
     private var lastWrittenRemoteText: String?
     private var clipboardSyncWasActive = false
+    private var themeObserver: NSObjectProtocol?
+    private var appearanceObservation: NSKeyValueObservation?
 
     private static let concealedPasteboardTypes: [NSPasteboard.PasteboardType] = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
@@ -47,6 +50,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     public func applicationWillTerminate(_ notification: Notification) {
         clipboardTimer?.invalidate()
         clipboardTimer = nil
+        speedDecayTimer?.invalidate()
+        speedDecayTimer = nil
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        if let themeObserver {
+            DistributedNotificationCenter.default().removeObserver(themeObserver)
+            self.themeObserver = nil
+        }
+        engine?.shutdown()
     }
 
     private func bootEngine() {
@@ -74,9 +86,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 "engine ready in \(Log.elapsedMs(since: started), format: .fixed(precision: 0), privacy: .public) ms, neural model \(ortPath != nil ? "on" : "off (MKN only)", privacy: .public)"
             )
         } catch {
-            // Typing still works, but without the real dictionaries: make this loud.
-            Log.engine.fault("openBundle failed, falling back to in-memory test mode: \(String(describing: error), privacy: .public)")
-            engine = try! MacImeEngine.newInMemoryForTests(dataDir: dataDir.path)
+            // Typing still works in memory without mutating real user-data.cnimemc2.
+            Log.engine.fault("openBundle failed, falling back to safe degraded mode: \(String(describing: error), privacy: .public)")
+            if let degraded = try? MacImeEngine.newDegradedFallback(dataDir: dataDir.path) {
+                engine = degraded
+            } else {
+                engine = try? MacImeEngine.newPreviewOnly()
+            }
         }
     }
 
@@ -89,19 +105,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.activeController?.turnPageFromMouse(delta: delta)
             }
         )
-        statusBarPanel = StatusBarPanelController(engine: engine)
-        statusBarPanel.onToggleField = { [weak self] field, value, intValue in
-            guard let self else { return }
-            try? self.engine.setStatusField(field: field, value: value, intValue: intValue)
-            self.activeController?.syncStatusField(field: field, value: value)
+        guard let engine else { return }
+        let bar = StatusBarPanelController(engine: engine)
+        bar.onToggleField = { [weak self] field, value, intValue in
+            guard let self, let engine = self.engine else { return }
+            try? engine.setStatusField(field: field, value: value, intValue: intValue)
+            self.activeController?.syncStatusFieldFromHost(field: field, value: value)
             self.refreshStatusBar()
             if field != "full_width" {
                 ControlClient.notifyHostConfigChanged()
             }
         }
-        statusBarPanel.onOpenSettings = { [weak self] in
+        bar.onOpenSettings = { [weak self] in
             self?.openSettingsApp()
         }
+        statusBarPanel = bar
     }
 
     private func setupMenuBarStatusItem() {
@@ -133,6 +151,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWorkspace.didActivateApplicationNotification,
             object: nil
         )
+        themeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshStatusBar()
+        }
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                self?.refreshStatusBar()
+            }
+        }
     }
 
     private func updateClipboardSyncTimer() {
@@ -196,14 +226,38 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func refreshStatusBar() {
+        guard let engine, let statusBarPanel else { return }
+        engine.saveTypingSpeedIfDue()
         let dark = isSystemDarkAppearance()
         let snap = activeController?.currentStatusSnapshot(systemDark: dark)
             ?? engine.statusBarSnapshot(systemDark: dark)
         let tokens = engine.skinTokens(systemDark: dark)
         statusBarPanel.refresh(snapshot: snap, tokens: tokens)
+        if snap.visible && snap.speedometer && !snap.collapsed && !snap.speedOff {
+            if speedDecayTimer == nil {
+                let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                    self?.tickSpeedDecay()
+                }
+                timer.tolerance = 0.25
+                RunLoop.main.add(timer, forMode: .common)
+                speedDecayTimer = timer
+            }
+        } else {
+            speedDecayTimer?.invalidate()
+            speedDecayTimer = nil
+        }
+    }
+
+    private func tickSpeedDecay() {
+        refreshStatusBar()
+    }
+
+    public func flushTypingSpeedIfDue() {
+        engine?.saveTypingSpeedIfDue()
     }
 
     @objc private func handleExternalConfigReload() {
+        guard let engine else { return }
         let path = ControlClient().prefsPath
         if let data = try? Data(contentsOf: path),
            let json = String(data: data, encoding: .utf8) {
@@ -223,7 +277,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         updateClipboardSyncTimer()
         // "玻璃效果" may have been switched in the settings app (shared defaults suite).
         GlassChrome.defaults.synchronize()
-        statusBarPanel.reloadChrome()
+        statusBarPanel?.reloadChrome()
         refreshStatusBar()
     }
 
@@ -236,6 +290,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleToolbarVisible() {
+        guard let engine else { return }
         let snap = engine.statusBarSnapshot(systemDark: isSystemDarkAppearance())
         try? engine.setStatusField(field: "toolbar_visible", value: !snap.visible, intValue: nil)
         refreshStatusBar()

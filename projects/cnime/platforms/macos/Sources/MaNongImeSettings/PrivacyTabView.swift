@@ -16,12 +16,15 @@ public struct PrivacyTabView: View {
             Text("学习与记录")
                 .font(.title2.bold())
 
-            GroupBox("本地个性化学习与加密") {
+            GroupBox("本地个性化学习与统计") {
                 VStack(alignment: .leading, spacing: 12) {
                     Toggle("从输入中学习词频", isOn: $store.config.preferences.privacy.learning)
                         .onChange(of: store.config.preferences.privacy.learning) { store.saveConfig() }
-                    Toggle("记录测速与使用统计（加密保存）", isOn: $store.config.preferences.privacy.observations)
+                    Toggle("记录打字测速与每日字数统计（仅限本机）", isOn: $store.config.preferences.privacy.observations)
                         .onChange(of: store.config.preferences.privacy.observations) { store.saveConfig() }
+                    Text("个人词频与 P2P 凭据均通过 macOS 登录钥匙串 AES-256-GCM 加密保存；所有数据仅保留在本机。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
 
                     if !store.speedLine.isEmpty {
                         Text(store.speedLine)
@@ -48,9 +51,15 @@ public struct PrivacyTabView: View {
             GroupBox("手机协同") {
                 VStack(alignment: .leading, spacing: 12) {
                     Toggle("允许已配对的手机连接", isOn: $store.config.preferences.collaboration.listen)
-                        .onChange(of: store.config.preferences.collaboration.listen) { store.saveConfig() }
+                        .onChange(of: store.config.preferences.collaboration.listen) {
+                            store.saveConfig()
+                            store.refreshP2pState()
+                        }
                     Toggle("同步剪贴板（端到端加密）", isOn: $store.config.preferences.collaboration.clipboard_sync)
-                        .onChange(of: store.config.preferences.collaboration.clipboard_sync) { store.saveConfig() }
+                        .onChange(of: store.config.preferences.collaboration.clipboard_sync) {
+                            store.saveConfig()
+                            store.refreshP2pState()
+                        }
                         .disabled(!store.config.preferences.collaboration.listen)
 
                     Text("状态：\(store.p2pStatusLine)")

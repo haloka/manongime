@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>当码农想要个输入法 (MaNongIme) — 纯本地离线开源 Windows 中文拼音输入法</title>
-  <meta name="description" content="不联网，照样打得准。当码农想要个输入法（MaNongIme）是一款 Rust 编写的开源 Windows 11 中文拼音输入法：默认 100% 本地离线运行、零广告零遥测、DPAPI 加密个人词库、免配置开箱即用，GPL-3.0 协议开源免费下载。">
-  <meta name="keywords" content="离线输入法,纯本地输入法,无广告输入法,中文拼音输入法,开源输入法,Windows 11输入法,Rust输入法,隐私输入法,MaNongIme,当码农想要个输入法">
+  <title>当码农想要个输入法 (MaNongIme) — 纯本地无广告 Windows 11 / macOS 26 开源全拼输入法</title>
+  <meta name="description" content="不联网，照样打得准。当码农想要个输入法（MaNongIme）是用 Rust 写的开源中文全拼输入法，主力支持 Windows 11 与 macOS 26：字打得准、占内存少、电脑端脱机就能用，没广告没统计，GPL-3.0 免费开源。">
+  <meta name="keywords" content="离线输入法,纯本地输入法,全拼输入法,无广告输入法,开源输入法,Windows 11输入法,macOS 26输入法,Rust输入法,隐私输入法,MaNongIme,当码农想要个输入法">
   <meta name="robots" content="index, follow">
-  <meta name="theme-color" content="#F2F2EE" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#FAF9F6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111110" media="(prefers-color-scheme: dark)">
   <meta name="color-scheme" content="light dark">
   <meta name="application-name" content="当码农想要个输入法">
   <link rel="canonical" href="https://ime.socie.link/">
@@ -19,16 +19,16 @@
   <meta property="og:locale" content="zh_CN">
   <meta property="og:site_name" content="当码农想要个输入法 (MaNongIme)">
   <meta property="og:title" content="当码农想要个输入法 — 不联网，照样打得准">
-  <meta property="og:description" content="Rust 编写的纯本地开源 Windows 11 中文拼音输入法。默认零联网、零广告、开箱即用，本地 DPAPI 加密词库，可选后量子多端协同。">
+  <meta property="og:description" content="Rust 写的纯本地开源中文全拼输入法，支持 Windows 11 与 macOS 26。字打得准、占内存少、电脑端完全脱机就能用；手机端和电脑配对后也能有同样准确度。">
   <meta property="og:url" content="https://ime.socie.link/">
   <meta property="og:image" content="https://ime.socie.link/assets/og-cover.png">
-  <meta property="og:image:width" content="1200">
-  <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="当码农想要个输入法 — 不联网，照样打得准（纯本地开源 Windows 11 中文拼音输入法）">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="当码农想要个输入法 — 不联网，照样打得准（纯本地开源 Windows 11 / macOS 26 中文全拼输入法）">
 
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="当码农想要个输入法 — 不联网，照样打得准">
-  <meta name="twitter:description" content="Rust 编写的纯本地开源 Windows 11 中文拼音输入法。默认零联网、零广告、开箱即用，GPL-3.0 开源。">
+  <meta name="twitter:description" content="Rust 写的纯本地开源全拼输入法，支持 Windows 11 与 macOS 26。打得准、占内存少、电脑端脱机就能用。">
   <meta name="twitter:image" content="https://ime.socie.link/assets/og-cover.png">
 
   <link rel="stylesheet" href="/styles.css">
@@ -41,11 +41,11 @@
         "@type": "SoftwareApplication",
         "name": "当码农想要个输入法",
         "alternateName": "MaNongIme",
-        "description": "一款使用 Rust 编写的纯本地开源 Windows 11 中文拼音输入法，默认 100% 离线运行、零广告零遥测，支持本地神经重排、DPAPI 加密个人词库与可选后量子 P2P 多端协同。",
+        "description": "用 Rust 写的纯本地开源中文全拼输入法，主力支持 Windows 11 x64 与 macOS 26（第一级支持：自动打包发版，有 Bug 及时修）。字打得准、占资源少、电脑端完全脱机就能用；Android 为第二级支持，和电脑配对借用算力后可达到电脑端的准确度。",
         "url": "https://ime.socie.link/",
         "downloadUrl": "https://github.com/haloka/manongime/releases",
-        "operatingSystem": "Windows 11 x64",
-        "softwareRequirements": "Windows 11 (64-bit)",
+        "operatingSystem": "Windows 11 x64, macOS 26",
+        "softwareRequirements": "Windows 11 (64-bit) / macOS 26",
         "applicationCategory": "UtilitiesApplication",
         "inLanguage": "zh-CN",
         "isAccessibleForFree": true,
@@ -65,42 +65,50 @@
         "mainEntity": [
           {
             "@type": "Question",
-            "name": "真的完全不联网吗？为什么页面上有「多端协同」入口？",
+            "name": "真的完全不联网吗？那页面上的「多端协同」是干嘛的？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "默认单机模式下 100% 零网络请求、不监听端口、不生成设备凭据，连自动检查更新都不会做。「多端协同」是默认关闭的可选功能，仅当你主动配对设备时才启用：设备间通过 ML-DSA-87 认证与 ML-KEM-1024 + AES-256-GCM QUIC 端到端直连，协同中心 imehub.socie.link 只负责设备关联与握手信令，零转发、零留存任何输入内容。"
+              "text": "电脑端默认真的一点网都不联——不开端口、不传统计，连自动检查更新都没有，脱机就能直接用。「多端协同」默认是关的，只有你拿手机配对电脑时才会开启：两台设备通过 ML-DSA-87 和 ML-KEM-1024 + AES-256-GCM 直接连，imehub.socie.link 只负责配对握手，不转发也不保存你打的任何字。"
             }
           },
           {
             "@type": "Question",
-            "name": "和 Rime（小狼毫）或微软拼音有什么区别？",
+            "name": "支持双拼、五笔吗？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "相比 Rime，当码农想要个输入法开箱即用，自带编译好的词库、本地神经重排模型和 4 套现成皮肤，不需要编写 YAML 配置或手动拼装方案；相比微软拼音，它在整句准确度、简繁词级转换、中英混输、按键容错以及面向开发者的防误触 Shift、im-select 兼容和数字后自动半角标点上做了专门打磨。"
+              "text": "不支持，以后也不打算加。这个输入法只做全拼（带常用简拼、中英混输、简繁转换和纠错），双拼、五笔不在计划里，省下精力把全拼的准确度和低内存做好。"
             }
           },
           {
             "@type": "Question",
-            "name": "首次运行安装包提示「Windows 已保护你的电脑」安全吗？",
+            "name": "Windows 11、macOS 26 和 Android 的支持力度有什么不一样？手机脱机也一样准吗？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "这是因为作为个人开源项目，目前尚未购买商业 EV 代码签名证书，触发了 Windows SmartScreen 对未知发布者的常规提醒。所有发布包均由 GitHub Actions 从公开源码自动构建并附带 SHA256SUMS.txt，你可以在校验哈希后点击「更多信息 → 仍要运行」，或直接按仓库说明从源码本地编译。"
+              "text": "Windows 11 和 macOS 26 是第一级支持：自动打包发版，有 Bug 及时修，电脑端自带完整词库和重排模型，脱机就够准。Android 是第二级支持：目前还不稳定、不自动发包、Bug 修得也慢，只能自己编 APK；而且手机端为了省体积没塞大模型，脱机只有基础词库，得和电脑配对借用算力，才能有电脑端那样的准确度。"
             }
           },
           {
             "@type": "Question",
-            "name": "支持 Windows 10、macOS 或 Android 吗？",
+            "name": "和 Rime（小狼毫）、微软拼音比有什么不一样？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "当前官方发布安装包面向 Windows 11 x64（原生 TSF 架构）。仓库内同时包含共用同一套 Rust 核心引擎的 Android 软键盘源码（支持 26 键、九宫格 T9 与扫码配对电脑），目前支持按 Android 目录说明自行构建 APK；macOS 暂未支持。"
+              "text": "比 Rime 省心：只做全拼，自带词库、重排模型和 4 套皮肤，装上就能用，不用写 YAML 配方案；比微软拼音顺手：整句更准，带词级简繁转换和中英混输，还专门修了短按 Shift 防误触、im-select 兼容、数字后自动半角标点这些写代码的小痛点。"
             }
           },
           {
             "@type": "Question",
-            "name": "个人词库存在哪里？密码框会被学习记录吗？",
+            "name": "安装时弹出「Windows 已保护你的电脑」或 macOS「无法验证开发者」安全吗？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "Windows 端用户配置与学习数据全部保存在本机 %LOCALAPPDATA%\\MaNongIme 目录，个人词频和自造词通过当前 Windows 账户的 DPAPI 加密存储。遇到密码、PIN 等敏感输入框时会自动停用观察与学习，你也可以随时在设置窗口关闭学习、撤回或一键清空全部数据。"
+              "text": "安全。个人开源项目没买很贵的商业签名证书，系统才会有这个常规提醒。所有安装包都由 GitHub Actions 从公开源码自动构建，旁边附了 SHA256SUMS 校验文件；对一下哈希值再放行就行，不放心也可以自己拉源码编译。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "个人词库存在哪？输密码会被记下来吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "全存在你自己电脑上：Windows 在 %LOCALAPPDATA%\\MaNongIme（DPAPI 加密），macOS 在 ~/Library/Application Support/MaNongIme（钥匙串 AES-256-GCM 加密）。碰到密码框、PIN 框会自动停止学习；设置里也能随时撤回刚学的词，或者一键清空。"
             }
           }
         ]
@@ -110,182 +118,802 @@
   </script>
 </head>
 <body>
-  <div class="page">
-    <div class="fold">
-      <header class="topbar">
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="topbar-left">
         <a class="brand" href="/">
-          <img class="brand-icon" src="/assets/panda-large.png" alt="当码农想要个输入法图标" width="44" height="44">
-          <span class="brand-text">
-            <span class="brand-en">MaNongIme</span>
-            <span class="slash" aria-hidden="true">/</span>
-            <span class="brand-zh">当码农想要个输入法</span>
-          </span>
+          <img class="brand-icon" src="/assets/panda-large.png" alt="当码农想要个输入法图标" width="34" height="34">
+          <span class="brand-zh">当码农想要个输入法</span>
+          <span class="brand-en mono">MaNongIme</span>
         </a>
-        <nav class="meta-nav" aria-label="页面导航与项目链接">
-          <a href="#features">特性</a>
-          <span class="dot" aria-hidden="true">&middot;</span>
-          <a href="#faq">常见问题</a>
-          <span class="dot" aria-hidden="true">&middot;</span>
-          <a href="https://github.com/haloka/manongime/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GPL-3.0</a>
-          <span class="dot" aria-hidden="true">&middot;</span>
-          <a href="https://github.com/haloka/manongime" target="_blank" rel="noopener noreferrer">GITHUB</a>
-        </nav>
-      </header>
+        <span class="ver-badge">v0.9 开源</span>
+      </div>
 
-      <main>
-        <div class="split">
-          <section class="hero" aria-labelledby="hero-title">
-            <div class="hero-copy">
-              <h1 id="hero-title" class="headline">不联网，<br>照样打得准</h1>
-              <p class="lede">默认纯本地运行的开源中文拼音输入法。单机模式下拼音转换、神经重排与个人词库学习全部在本机完成，零广告、无遥测，免配置开箱即用；亦可选开启端到端后量子多端算力协同。</p>
-            </div>
+      <nav class="top-nav" aria-label="页面导航">
+        <a href="#features">为什么好用</a>
+        <a href="#benchmarks">实测数据</a>
+        <a href="#skins">皮肤外观</a>
+        <a href="#developers">写代码细节</a>
+        <a href="#privacy">隐私与协同</a>
+        <a href="#faq">常见问题</a>
+      </nav>
 
-            <div class="cta">
-              <div class="actions">
-                <a class="btn-download" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">下载安装包（Windows 11 x64）</a>
-                <div class="sub-links">
-                  <a href="https://imehub.socie.link" target="_blank" rel="noopener noreferrer">多端协同</a>
-                  <span class="slash" aria-hidden="true">/</span>
-                  <a href="https://github.com/haloka/manongime" target="_blank" rel="noopener noreferrer">源码</a>
-                  <span class="slash" aria-hidden="true">/</span>
-                  <a href="https://github.com/haloka/manongime/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私说明</a>
-                </div>
-              </div>
-              <p class="update-note">单机默认一点网都不联，也不会自动检查更新——连催你升级的本事都没有，记得隔段时间来这儿看看，手动更一下～</p>
-            </div>
-          </section>
+      <div class="topbar-actions">
+        <a class="gh-link mono" href="https://github.com/haloka/manongime" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+        <a class="btn-nav-dl" href="#download">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span>立即下载</span>
+        </a>
+      </div>
+    </div>
+  </header>
 
-          <section class="showcase" aria-label="输入法候选框示例与技术规格">
-            <div class="ime-card" aria-label="输入法候选栏演示">
-              <div class="ime-preedit">
-                <span class="pinyin">dangmanongxiangyaogeshurufa</span><span class="caret" aria-hidden="true"></span>
-              </div>
-              <ol class="ime-candidates">
-                <li class="is-active">
-                  <span class="idx">1.</span>
-                  <span class="cand">当码农想要个输入法</span>
-                </li>
-                <li>
-                  <span class="idx">2.</span>
-                  <span class="cand">当忙农想要个...</span>
-                </li>
-                <li>
-                  <span class="idx">3.</span>
-                  <span class="cand">忙农想...</span>
-                </li>
-                <li>
-                  <span class="idx">4.</span>
-                  <span class="cand mono">dangmanong...</span>
-                </li>
-              </ol>
-            </div>
-
-            <dl class="specs">
-              <div class="spec-item">
-                <dt>运行方式：</dt>
-                <dd>默认本机离线（可选 <span class="mono">PQC</span> 协同）</dd>
-              </div>
-              <div class="spec-item">
-                <dt>引擎核心：</dt>
-                <dd class="mono">Rust + Win11 TSF</dd>
-              </div>
-              <div class="spec-item">
-                <dt>个人词库：</dt>
-                <dd>本地 <span class="mono">DPAPI</span> 加密</dd>
-              </div>
-              <div class="spec-item">
-                <dt>开源协议：</dt>
-                <dd class="mono">GPL-3.0</dd>
-              </div>
-            </dl>
-          </section>
+  <main>
+    <!-- Band 01: Centered Hero + Pure-CSS Cascaded Stage -->
+    <section class="hero-band" aria-labelledby="hero-title">
+      <div class="container hero-inner">
+        <div class="trust-pill">
+          <span class="trust-dot" aria-hidden="true"></span>
+          <strong class="trust-strong">默认不联网</strong>
+          <span class="trust-sep" aria-hidden="true"></span>
+          <span class="trust-sub">只做全拼 · 无广告 · 支持 Windows 11 / macOS 26</span>
         </div>
 
-        <section id="features" class="section" aria-labelledby="features-title">
-          <div class="section-head">
-            <p class="section-kicker mono">01 / FEATURES</p>
-            <h2 id="features-title" class="section-title">为什么值得换一个纯本地输入法</h2>
+        <h1 id="hero-title" class="hero-headline">
+          <span class="hl-line">纯本地、无广告的全拼输入法</span>
+          <span class="hl-line">不联网，照样<span class="hl-accent">打得准<span class="hl-underline" aria-hidden="true"></span></span></span>
+        </h1>
+
+        <p class="hero-subhead">
+          Rust 写的开源输入法，只做全拼，不做双拼和五笔。字打得准、占内存少，电脑端脱机就能用；自带词库和 4 套皮肤，不用折腾配置。
+        </p>
+
+        <div class="hero-cta-stack">
+          <div class="hero-dual-ctas">
+            <a class="cta-btn cta-primary" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>下载 Windows 11 版</span>
+              <span class="cta-badge mono">Setup.exe · 47.4 MiB</span>
+            </a>
+            <a class="cta-btn cta-secondary" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>
+              <span>下载 macOS 26 版</span>
+              <span class="cta-badge mono">.pkg · Universal2</span>
+            </a>
+          </div>
+          <div class="hero-tertiary-links">
+            <a href="#download">Android 源码（实验性）</a>
+            <span aria-hidden="true">&middot;</span>
+            <a href="https://imehub.socie.link" target="_blank" rel="noopener noreferrer">多端协同 (imehub)</a>
+            <span aria-hidden="true">&middot;</span>
+            <a href="https://github.com/haloka/manongime/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">GPL-3.0 协议</a>
+            <span aria-hidden="true">&middot;</span>
+            <a href="https://github.com/haloka/manongime/blob/main/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私说明</a>
+          </div>
+        </div>
+
+        <ul class="hero-checkmarks" aria-label="输入法特点">
+          <li>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            <span>默认不联网 · 0 广告</span>
+          </li>
+          <li>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            <span>只做全拼 · 不做双拼五笔</span>
+          </li>
+          <li>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            <span>1.84 ms 响应 · 约 61 MiB 内存</span>
+          </li>
+          <li>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+            <span>主力支持 Win11 / macOS 26</span>
+          </li>
+        </ul>
+
+        <!-- Pure CSS Interactive Showcase Stage (Zero JS) -->
+        <div class="stage-interactive">
+          <input class="stage-radio" type="radio" name="hero-stage" id="stage-tab-1" checked>
+          <input class="stage-radio" type="radio" name="hero-stage" id="stage-tab-2">
+          <input class="stage-radio" type="radio" name="hero-stage" id="stage-tab-3">
+          <input class="stage-radio" type="radio" name="hero-stage" id="stage-tab-4">
+
+          <div class="mode-switcher" role="tablist" aria-label="实机截图切换">
+            <label for="stage-tab-1" class="mode-tab tab-1"><span class="tab-dot" aria-hidden="true"></span>整句输入 · 奶油宇宙</label>
+            <label for="stage-tab-2" class="mode-tab tab-2"><span class="tab-dot" aria-hidden="true"></span>代码中英混输 · 霜蓝深色</label>
+            <label for="stage-tab-3" class="mode-tab tab-3"><span class="tab-dot" aria-hidden="true"></span>联想不抢空格 · 素色</label>
+            <label for="stage-tab-4" class="mode-tab tab-4"><span class="tab-dot" aria-hidden="true"></span>原生设置窗口</label>
           </div>
 
-          <div class="feature-grid">
-            <article class="feature-item">
-              <p class="feature-idx mono">01</p>
-              <h3>默认零联网，零广告零遥测</h3>
-              <p>不弹热词与皮肤广告，不发后台统计，默认状态下不监听网络端口、不产生任何外部请求，彻底告别商业输入法的隐私焦虑与全家桶。</p>
+          <div class="cascaded-stage">
+            <div class="stage-glow" aria-hidden="true"></div>
+            <div class="stage-back stage-back-left" aria-hidden="true">
+              <img src="/assets/screenshots/typing-dark-horizontal.png" alt="" width="1120" height="540">
+            </div>
+            <div class="stage-back stage-back-right" aria-hidden="true">
+              <img src="/assets/screenshots/settings-appearance.png" alt="" width="1036" height="733">
+            </div>
+
+            <div class="stage-main-window">
+              <img class="stage-img img-1" src="/assets/screenshots/typing-sentence.png" alt="整句输入与悬浮测速条（奶油宇宙 · 霞鹜文楷）" width="1160" height="722">
+              <img class="stage-img img-2" src="/assets/screenshots/typing-dark-horizontal.png" alt="代码编辑器里中英混输（霜蓝深色 · 横排）" width="1120" height="540">
+              <img class="stage-img img-3" src="/assets/screenshots/typing-next-word.png" alt="不抢空格的下一词联想（素色浅色）" width="1040" height="620">
+              <img class="stage-img img-4" src="/assets/screenshots/settings-appearance.png" alt="原生设置窗口实时预览" width="1036" height="733">
+            </div>
+
+            <div class="float-badge fb-left-top">
+              <span class="fb-icon fb-ok" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+              </span>
+              <span class="fb-copy">
+                <strong>默认不联网</strong>
+                <span class="mono">不开端口 · 没广告弹窗</span>
+              </span>
+            </div>
+
+            <div class="float-badge fb-right-top">
+              <span class="fb-icon fb-accent" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              </span>
+              <span class="fb-copy">
+                <strong>1.84 ms 按键响应</strong>
+                <span class="mono">P95 9.21ms · 纯 CPU 离线</span>
+              </span>
+            </div>
+
+            <div class="float-badge fb-left-bottom">
+              <span class="fb-icon fb-blue" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              </span>
+              <span class="fb-copy">
+                <strong>89.42% 技术文档首选</strong>
+                <span class="mono">前三 96.77% · 4,860 句实测</span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <dl class="hero-metrics-strip" aria-label="核心实测数据">
+          <div class="hmetric">
+            <dt>按键响应（中位数）</dt>
+            <dd class="hmetric-val mono is-accent">1.84 ms</dd>
+            <dd class="hmetric-sub mono">P95 9.21ms · 实机实测</dd>
+          </div>
+          <div class="hmetric">
+            <dt>技术文档首选率</dt>
+            <dd class="hmetric-val mono">89.42%</dd>
+            <dd class="hmetric-sub mono">前三 96.77% · 4,860 句</dd>
+          </div>
+          <div class="hmetric">
+            <dt>空闲内存占用</dt>
+            <dd class="hmetric-val mono">60.76 MiB</dd>
+            <dd class="hmetric-sub mono">纯 CPU · 含重排模型</dd>
+          </div>
+          <div class="hmetric">
+            <dt>默认联网请求</dt>
+            <dd class="hmetric-val mono">0 次</dd>
+            <dd class="hmetric-sub mono">GPL-3.0 开源 · 随时抓包</dd>
+          </div>
+        </dl>
+
+        <p class="honest-note">单机默认一点网都不联，也不会自动检查更新——连催你升级的本事都没有，记得隔段时间来官网顺手更一下～</p>
+      </div>
+    </section>
+
+    <!-- Band 02: Core Bento Showcase -->
+    <section id="features" class="section-band" aria-labelledby="features-title">
+      <div class="container">
+        <header class="section-head-centered">
+          <span class="section-pill">为什么好用</span>
+          <h2 id="features-title" class="section-title">受够了弹窗广告，又懒得折腾配置？</h2>
+          <p class="section-lead">没有热词弹窗，也不用写 YAML，装上就能顺手打字。</p>
+        </header>
+
+        <div class="bento-grid">
+          <article class="bento-card bento-dark-card">
+            <span class="tag-pill tag-blue">中英混输 · 写代码顺手</span>
+            <h3>写代码和文档，不用来回切英文</h3>
+            <p>自带常见技术词和专有名词，中文里夹着代码直接敲就行；深色横排候选框放进 VS Code 和终端里刚刚好。</p>
+            <div class="bento-shot">
+              <img src="/assets/screenshots/typing-dark-horizontal.png" alt="代码编辑器里中英混输截图" width="1120" height="540" loading="lazy">
+            </div>
+          </article>
+
+          <article class="bento-card bento-warm-card">
+            <div class="bento-warm-top">
+              <span class="tag-pill tag-accent">干净省心</span>
+              <div class="big-zero-row">
+                <span class="big-zero mono">0</span>
+                <div>
+                  <strong>广告弹窗 · 后台统计 · 全家桶</strong>
+                  <p class="muted-small">默认单机运行，不碰外网</p>
+                </div>
+              </div>
+              <p class="bento-warm-lead">不想忍受商业输入法的弹窗和上报，也不想折腾复杂的配置文件——双击装好就能用。</p>
+            </div>
+            <ul class="promise-list">
+              <li>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
+                <span>默认不开端口，不发任何网络请求</span>
+              </li>
+              <li>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
+                <span>单文件安装包自带词库、模型和 4 套皮肤</span>
+              </li>
+              <li>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>
+                <span>代码 GPL-3.0 开源，经得起随时抓包</span>
+              </li>
+            </ul>
+          </article>
+
+          <article class="bento-card bento-light-card">
+            <span class="tag-pill tag-ok">不抢按键</span>
+            <h3>下一词联想，不抢空格和回车</h3>
+            <p>字上屏后按数字 1–5 接着选词，空格还是空格，回车还是换行。</p>
+            <div class="bento-shot bento-shot-light">
+              <img src="/assets/screenshots/typing-next-word.png" alt="不抢空格的下一词联想截图" width="1040" height="620" loading="lazy">
+            </div>
+          </article>
+
+          <div class="bento-stack-col">
+            <article class="bento-card bento-compact-card">
+              <div class="compact-head">
+                <span class="icon-badge ib-blue" aria-hidden="true">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>
+                </span>
+                <h3>外壳和引擎分进程跑，不卡编辑器</h3>
+              </div>
+              <div class="pipe-chip mono">MaNongImeTip.dll ⇄ Named Pipe ⇄ MaNongImeHost.exe</div>
+              <p>换皮肤、更词库不用关 VS Code 和浏览器；就算引擎崩了也会自动降级，不会卡死前台软件。</p>
             </article>
 
-            <article class="feature-item">
-              <p class="feature-idx mono">02</p>
-              <h3>免配置开箱即用，自带 4 套皮肤</h3>
-              <p>无需手写 YAML 或四处拼装词库，单文件安装包内置系统词库、本地神经重排模型，以及奶油宇宙、素色、霜蓝、墨白 4 套深浅双色皮肤。</p>
-            </article>
-
-            <article class="feature-item">
-              <p class="feature-idx mono">03</p>
-              <h3>原生 TSF 进程外架构，不卡编辑器</h3>
-              <p>静态链接的极简 TSF 桥接层与独立引擎宿主分离：升级词库或切换皮肤无需关闭 VS Code、Chrome 与记事本，引擎异常自动降级不拖垮前台软件。</p>
-            </article>
-
-            <article class="feature-item">
-              <p class="feature-idx mono">04</p>
-              <h3>为开发者打磨的顺手细节</h3>
-              <p>300ms 短按 <span class="mono">Shift</span> 防误触、兼容 <span class="mono">im-select</span>、数字后 <span class="mono">.</span> 与 <span class="mono">:</span> 自动保持半角、不抢空格的数字直选下一词联想，并支持全拼、简拼、中英混输、OpenCC 简繁转换与容错纠错。</p>
-            </article>
-
-            <article class="feature-item">
-              <p class="feature-idx mono">05</p>
-              <h3>DPAPI 加密学习，密码框自动停学</h3>
-              <p>个人词频与自造词仅使用当前 Windows 账户的 <span class="mono">DPAPI</span> 加密保存在本地目录；进入密码、PIN 等敏感输入框自动停用观察与学习，随时可撤回或一键清空。</p>
-            </article>
-
-            <article class="feature-item">
-              <p class="feature-idx mono">06</p>
-              <h3>可选后量子多端协同（默认关闭）</h3>
-              <p>需跨设备同步词频或手机借用电脑重排算力时，可手动开启基于 <span class="mono">ML-DSA-87</span> 与 <span class="mono">ML-KEM-1024 + AES-256-GCM</span> 的 P2P QUIC 直连；信令服务器零转发、零留存输入内容。</p>
+            <article class="bento-card bento-compact-card">
+              <div class="compact-head">
+                <span class="icon-badge ib-amber" aria-hidden="true">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
+                </span>
+                <h3>只做全拼，不做双拼和五笔</h3>
+              </div>
+              <div class="mini-chips mono">
+                <span>xi'an → 西安</span>
+                <span>简 ⇄ 繁转换</span>
+                <span>邻键漏键纠错</span>
+                <span>常见专有名词</span>
+              </div>
+              <p>不铺摊子，专心把全拼的整句准确度、简拼、中英混输和容错做好，顺便把内存压下来。</p>
             </article>
           </div>
-        </section>
+        </div>
+      </div>
+    </section>
 
-        <section id="faq" class="section" aria-labelledby="faq-title">
-          <div class="section-head">
-            <p class="section-kicker mono">02 / FAQ</p>
-            <h2 id="faq-title" class="section-title">常见问题</h2>
+    <!-- Band 03: Dark Benchmark Lab -->
+    <section id="benchmarks" class="lab-band" aria-labelledby="lab-title">
+      <div class="container">
+        <div class="lab-container">
+          <header class="lab-head">
+            <span class="lab-pill mono">RELEASE-BASELINE-V1 · V0.9 · DATA-2026.12.11</span>
+            <h2 id="lab-title">不吹玄学，拿 7,536 句离线实测说话</h2>
+            <p>纯 CPU 离线跑 · 关掉个人词频学习 · Windows 11 实机实测</p>
+          </header>
+
+          <div class="lab-kpis">
+            <div class="lab-kpi is-highlight">
+              <span class="lk-val mono">1.84 ms</span>
+              <strong>按键响应（中位数）</strong>
+              <span class="lk-sub mono">P95 9.21 ms · 100.00% ≤ 45ms</span>
+            </div>
+            <div class="lab-kpi">
+              <span class="lk-val mono">89.42%</span>
+              <strong>技术文档首选率</strong>
+              <span class="lk-sub mono">前三 96.77% · 4,860 句</span>
+            </div>
+            <div class="lab-kpi">
+              <span class="lk-val mono">82.31%</span>
+              <strong>全部样本首选率</strong>
+              <span class="lk-sub mono">6 场景均分 74.24% · 共 7,536 句</span>
+            </div>
+            <div class="lab-kpi">
+              <span class="lk-val mono">60.76 MiB</span>
+              <strong>空闲内存占用</strong>
+              <span class="lk-sub mono">词库与模型包 47.37 MiB</span>
+            </div>
           </div>
 
-          <div class="faq-list">
-            <details class="faq-item" open>
-              <summary>真的完全不联网吗？为什么页面上有「多端协同」入口？</summary>
-              <p>默认单机模式下 <strong>100% 零网络请求</strong>、不监听端口、不生成设备凭据，连自动检查更新都不会做。「多端协同」是默认关闭的可选功能，仅当你主动配对设备时才启用：设备间通过 <span class="mono">ML-DSA-87</span> 认证与 <span class="mono">ML-KEM-1024 + AES-256-GCM</span> QUIC 端到端直连，协同中心 <a href="https://imehub.socie.link" target="_blank" rel="noopener noreferrer">imehub.socie.link</a> 只负责设备关联与握手信令，零转发、零留存任何输入内容。</p>
+          <div class="lab-charts">
+            <div class="lab-panel">
+              <div class="panel-head">
+                <h3>6 类场景首选 / 前三准确率</h3>
+                <div class="legend mono">
+                  <span><i class="sw sw-t1"></i>首选 Top-1</span>
+                  <span><i class="sw sw-t3"></i>前三 Top-3</span>
+                </div>
+              </div>
+              <div class="scene-bars">
+                <div class="scene-row">
+                  <span class="sc-name">技术文档留出集</span>
+                  <div class="sc-track" aria-label="首选 89.42%, 前三 96.77%">
+                    <span class="bar-t1" style="width: 89.42%"></span>
+                    <span class="bar-t3" style="width: 7.35%"></span>
+                  </div>
+                  <span class="sc-pct mono">89.42% / 96.77%</span>
+                  <span class="sc-meta mono">4,860 句 · 2.13ms</span>
+                </div>
+                <div class="scene-row">
+                  <span class="sc-name">日常口语与研发短语</span>
+                  <div class="sc-track" aria-label="首选 81.36%, 前三 94.92%">
+                    <span class="bar-t1" style="width: 81.36%"></span>
+                    <span class="bar-t3" style="width: 13.56%"></span>
+                  </div>
+                  <span class="sc-pct mono">81.36% / 94.92%</span>
+                  <span class="sc-meta mono">118 句 · 2.40ms</span>
+                </div>
+                <div class="scene-row">
+                  <span class="sc-name">通用精确输入</span>
+                  <div class="sc-track" aria-label="首选 77.90%, 前三 87.12%">
+                    <span class="bar-t1" style="width: 77.90%"></span>
+                    <span class="bar-t3" style="width: 9.22%"></span>
+                  </div>
+                  <span class="sc-pct mono">77.90% / 87.12%</span>
+                  <span class="sc-meta mono">846 句 · 3.83ms</span>
+                </div>
+                <div class="scene-row">
+                  <span class="sc-name">用户反馈回归集</span>
+                  <div class="sc-track" aria-label="首选 73.12%, 前三 88.75%">
+                    <span class="bar-t1" style="width: 73.12%"></span>
+                    <span class="bar-t3" style="width: 15.63%"></span>
+                  </div>
+                  <span class="sc-pct mono">73.12% / 88.75%</span>
+                  <span class="sc-meta mono">160 句 · 4.17ms</span>
+                </div>
+                <div class="scene-row">
+                  <span class="sc-name">互联网实时长句</span>
+                  <div class="sc-track" aria-label="首选 64.83%, 前三 80.75%">
+                    <span class="bar-t1" style="width: 64.83%"></span>
+                    <span class="bar-t3" style="width: 15.92%"></span>
+                  </div>
+                  <span class="sc-pct mono">64.83% / 80.75%</span>
+                  <span class="sc-meta mono">1,200 句 · 8.25ms</span>
+                </div>
+                <div class="scene-row">
+                  <span class="sc-name">重复键容错</span>
+                  <div class="sc-track" aria-label="首选 58.81%, 前三 67.05%">
+                    <span class="bar-t1" style="width: 58.81%"></span>
+                    <span class="bar-t3" style="width: 8.24%"></span>
+                  </div>
+                  <span class="sc-pct mono">58.81% / 67.05%</span>
+                  <span class="sc-meta mono">352 句 · 7.13ms</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="lab-panel">
+              <div class="panel-head">
+                <h3>按键与整句响应耗时（45 ms 内不卡手）</h3>
+                <span class="goal-tag mono">≤ 45 ms 达标线</span>
+              </div>
+              <div class="legend lat-legend">
+                <span><i class="sw sw-p50"></i>P50 中位数</span>
+                <span><i class="sw sw-p95"></i>P95 分位</span>
+                <span><i class="sw sw-p99"></i>P99 尾延迟</span>
+              </div>
+              <div class="scale-ticks mono" aria-hidden="true">
+                <span>0 ms</span><span>15 ms</span><span>30 ms</span><span>45 ms</span>
+              </div>
+              <div class="lat-blocks">
+                <div class="lat-block">
+                  <div class="lat-top">
+                    <span>逐键响应 · IPC 往返（5,249 次按键）</span>
+                    <strong class="mono ok-txt">100.00% 达标</strong>
+                  </div>
+                  <div class="lat-track">
+                    <span class="seg-p50" style="width: 4.09%"></span>
+                    <span class="seg-p95" style="width: 16.38%"></span>
+                    <span class="seg-p99" style="width: 13.69%"></span>
+                  </div>
+                  <p class="lat-vals mono">P50 1.84 ms · P95 9.21 ms · P99 15.37 ms</p>
+                </div>
+
+                <div class="lat-block">
+                  <div class="lat-top">
+                    <span>整句解码 · 纯引擎（7,536 句）</span>
+                    <strong class="mono ok-txt">99.97% 达标</strong>
+                  </div>
+                  <div class="lat-track">
+                    <span class="seg-p50" style="width: 5.82%"></span>
+                    <span class="seg-p95" style="width: 23.58%"></span>
+                    <span class="seg-p99" style="width: 15.47%"></span>
+                  </div>
+                  <p class="lat-vals mono">P50 2.62 ms · P95 13.23 ms · P99 20.19 ms</p>
+                </div>
+
+                <div class="lat-block">
+                  <div class="lat-top">
+                    <span>整句解码 · IPC 往返（7,536 句）</span>
+                    <strong class="mono ok-txt">99.97% 达标</strong>
+                  </div>
+                  <div class="lat-track">
+                    <span class="seg-p50" style="width: 5.96%"></span>
+                    <span class="seg-p95" style="width: 23.62%"></span>
+                    <span class="seg-p99" style="width: 15.76%"></span>
+                  </div>
+                  <p class="lat-vals mono">P50 2.68 ms · P95 13.31 ms · P99 20.40 ms</p>
+                </div>
+              </div>
+              <p class="lab-env mono">i7-12700F · Windows 11 Build 26200 · 纯 CPU 离线 · 3 轮取中位数</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 04: Skins & Native Settings -->
+    <section id="skins" class="section-band" aria-labelledby="skins-title">
+      <div class="container">
+        <header class="section-head-centered">
+          <span class="section-pill">皮肤外观</span>
+          <h2 id="skins-title" class="section-title">自带 4 套皮肤，深浅色跟着系统走</h2>
+          <p class="section-lead">候选框和状态栏配色统一；打开设置就能换本机字体、调字号大小。</p>
+        </header>
+
+        <div class="skin-cards-row">
+          <div class="skin-card is-active">
+            <div class="skin-card-top">
+              <strong>奶油宇宙</strong>
+              <span class="rec-pill">默认</span>
+            </div>
+            <div class="swatches" aria-hidden="true">
+              <span style="background:#FFF7E4"></span>
+              <span style="background:#2E6BB1"></span>
+              <span style="background:#191D2B"></span>
+            </div>
+            <p>暖黄底配深蓝高亮，耐看不刺眼</p>
+          </div>
+          <div class="skin-card">
+            <div class="skin-card-top"><strong>素色</strong></div>
+            <div class="swatches" aria-hidden="true">
+              <span style="background:#FFFFFF"></span>
+              <span style="background:#E7EDF9"></span>
+              <span style="background:#242423"></span>
+            </div>
+            <p>干净白灰底，像系统自带</p>
+          </div>
+          <div class="skin-card">
+            <div class="skin-card-top"><strong>霜蓝</strong></div>
+            <div class="swatches" aria-hidden="true">
+              <span style="background:#F4F8FF"></span>
+              <span style="background:#2563EB"></span>
+              <span style="background:#131B2E"></span>
+            </div>
+            <p>冷白配亮蓝，配深色编辑器很清爽</p>
+          </div>
+          <div class="skin-card">
+            <div class="skin-card-top"><strong>墨白</strong></div>
+            <div class="swatches" aria-hidden="true">
+              <span style="background:#F9F9F6"></span>
+              <span style="background:#181817"></span>
+              <span style="background:#F0EFEA"></span>
+            </div>
+            <p>白底黑字直角，利落分明</p>
+          </div>
+        </div>
+
+        <figure class="skins-showcase-card">
+          <img src="/assets/screenshots/skins-showcase.png" alt="4 套内置皮肤浅色与深色模式截图" width="1396" height="976" loading="lazy">
+          <figcaption class="mono">4 套皮肤 × 浅色 / 深色实机截图</figcaption>
+        </figure>
+
+        <div class="settings-dual-grid">
+          <figure class="setting-card">
+            <img src="/assets/screenshots/settings-general.png" alt="常规设置窗口截图" width="1036" height="733" loading="lazy">
+            <figcaption>
+              <strong>常规设置 · 防误触与纠错</strong>
+              <p>Shift 切换、按软件记中英文、简繁输出和模糊音都在一页里。</p>
+            </figcaption>
+          </figure>
+          <figure class="setting-card">
+            <img src="/assets/screenshots/settings-appearance.png" alt="外观与候选设置窗口截图" width="1036" height="733" loading="lazy">
+            <figcaption>
+              <strong>外观与候选 · 边调边看效果</strong>
+              <p>横竖排、85%–110% 缩放和测速板配色，改完马上生效。</p>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 05: Developer Details -->
+    <section id="developers" class="section-band section-ruled" aria-labelledby="dev-title">
+      <div class="container">
+        <header class="section-head-centered">
+          <span class="section-pill">写代码细节</span>
+          <h2 id="dev-title" class="section-title">写代码常碰到的 6 个小毛病，顺手都治了</h2>
+          <p class="section-lead">少按几次切换键，思路就不容易断。</p>
+        </header>
+
+        <div class="dev-grid">
+          <article class="dev-card">
+            <div class="dev-card-top">
+              <span class="icon-badge ib-accent" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.001"/><path d="M10 8h.001"/><path d="M14 8h.001"/><path d="M18 8h.001"/><path d="M8 12h.001"/><path d="M12 12h.001"/><path d="M16 12h.001"/><path d="M7 16h10"/></svg>
+              </span>
+              <span class="dev-chip mono tc-accent">Shift ≤ 300ms</span>
+            </div>
+            <h3>防误触 Shift 切中英</h3>
+            <p>只认 300ms 内的单独短按。长按 Shift 或 Shift+点击/滚轮不会误切，也能只留左或右 Shift。</p>
+          </article>
+
+          <article class="dev-card">
+            <div class="dev-card-top">
+              <span class="icon-badge ib-blue" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+              </span>
+              <span class="dev-chip mono tc-blue">$ im-select 1033</span>
+            </div>
+            <h3>兼容 Vim / VS Code 插件</h3>
+            <p>按系统标准读写输入法开关，切回 Vim Normal 模式稳稳变回英文，也能按软件记住中英状态。</p>
+          </article>
+
+          <article class="dev-card">
+            <div class="dev-card-top">
+              <span class="icon-badge ib-ok" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/></svg>
+              </span>
+              <span class="dev-chip mono tc-ok">3.14 · 127.0.0.1:8080</span>
+            </div>
+            <h3>数字后自动半角标点</h3>
+            <p>中文状态下敲完数字接着按 <span class="mono">.</span> 或 <span class="mono">:</span>，自动出半角。打小数、版本号、IP 和时间不用切英文。</p>
+          </article>
+
+          <article class="dev-card">
+            <div class="dev-card-top">
+              <span class="icon-badge ib-blue" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+              </span>
+              <span class="dev-chip mono tc-blue">TIP.dll ⇄ Host.exe</span>
+            </div>
+            <h3>分进程跑，不卡编辑器</h3>
+            <p>外壳和引擎分开跑，换皮肤、更词库不用关 VS Code；引擎出问题自动降级，不拖死前台窗口。</p>
+          </article>
+
+          <article class="dev-card">
+            <div class="dev-card-top">
+              <span class="icon-badge ib-amber" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
+              </span>
+              <span class="dev-chip mono tc-amber">xi'an → 西安 · 简 ⇄ 繁</span>
+            </div>
+            <h3>简拼、简繁转换与纠错</h3>
+            <p>支持撇号分词、常用简拼、邻键/漏键纠错、模糊音、OpenCC 词级简繁和自定义短语。</p>
+          </article>
+
+          <article class="dev-card">
+            <div class="dev-card-top">
+              <span class="icon-badge ib-accent" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/></svg>
+              </span>
+              <span class="dev-chip mono tc-accent">[1][2][3] · 不抢空格</span>
+            </div>
+            <h3>联想不抢空格</h3>
+            <p>字上屏后按 1–5 选联想词，不碰你的空格和回车；<span class="mono">PageUp/Down</span> 翻页，<span class="mono">Esc</span> 关掉。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 06: Privacy & PQC Boundary -->
+    <section id="privacy" class="section-band section-ruled" aria-labelledby="privacy-title">
+      <div class="container">
+        <header class="section-head-centered">
+          <span class="section-pill">隐私与协同</span>
+          <h2 id="privacy-title" class="section-title">默认不联网，连端口都不开</h2>
+          <p class="section-lead">电脑端脱机就够准；多端协同默认关闭，开不开全看你自己。</p>
+        </header>
+
+        <div class="privacy-dual">
+          <article class="priv-card priv-offline">
+            <span class="tag-pill tag-ok mono">默认状态 · 不联网</span>
+            <h3>电脑端完全脱机可用</h3>
+            <ul class="priv-points">
+              <li>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>电脑端自带完整词库和重排模型，不联网就够准</span>
+              </li>
+              <li>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>个人词库存在本机（Win 用 DPAPI、macOS 进钥匙串加密），空闲内存约 61 MiB</span>
+              </li>
+              <li>
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+                <span>碰到密码框、PIN 框自动停止学习；随时能撤回或一键清空</span>
+              </li>
+            </ul>
+            <div class="priv-shot">
+              <img src="/assets/screenshots/settings-privacy.png" alt="学习与记录设置页截图" width="1036" height="733" loading="lazy">
+            </div>
+          </article>
+
+          <article class="priv-card priv-pqc">
+            <div>
+              <span class="tag-pill tag-muted mono">默认关闭 · 手动开启</span>
+              <h3>手机配对电脑：借电脑算力打得更准</h3>
+
+              <div class="pqc-diagram" aria-label="后量子 P2P QUIC 直接连接结构">
+                <div class="pqc-nodes">
+                  <div class="pqc-endpoint">
+                    <strong>电脑端引擎</strong>
+                    <span class="mono">词库 · 神经重排</span>
+                  </div>
+                  <div class="pqc-tunnel">
+                    <strong class="mono">⇄ QUIC 加密直连 ⇄</strong>
+                    <span class="mono">ML-DSA-87 · ML-KEM-1024</span>
+                    <span class="mono muted-xs">AES-256-GCM 密文通道</span>
+                  </div>
+                  <div class="pqc-endpoint">
+                    <strong>手机端</strong>
+                    <span class="mono">扫码配对 · 借用算力</span>
+                  </div>
+                </div>
+                <div class="pqc-signal">
+                  <strong class="mono">配对服务 imehub.socie.link + STUN (:3478)</strong>
+                  <p>只管设备配对和交换地址 · 不转发、不解密、不保存你打的任何字</p>
+                </div>
+              </div>
+
+              <ul class="priv-dots">
+                <li>手机端不塞大模型，省空间省电；和电脑配对后借用算力，准确度就和电脑一样了</li>
+                <li>两台设备用后量子加密直接连，顺带同步个人词频；剪贴板同步默认关闭</li>
+                <li>随时能在设置里关掉，或者去 <span class="mono">imehub.socie.link</span> 解绑设备</li>
+              </ul>
+            </div>
+
+            <a class="hub-cta-bar" href="https://imehub.socie.link" target="_blank" rel="noopener noreferrer">
+              <span>只管配对牵线，不碰你的打字内容</span>
+              <strong class="mono">imehub.socie.link ↗</strong>
+            </a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 07: Download Matrix + FAQ + Closing Banner -->
+    <section id="download" class="section-band section-ruled" aria-labelledby="download-title">
+      <div class="container dl-stack">
+        <header class="section-head-centered">
+          <span class="section-pill">下载安装</span>
+          <h2 id="download-title" class="section-title">免费开源，装上就能打字</h2>
+          <p class="section-lead">Windows 11 和 macOS 26 自动打包发版，有 Bug 及时修；安装包都附 SHA256 校验值。</p>
+        </header>
+
+        <div class="tier1-grid">
+          <article class="dl-card dl-card-rec">
+            <div class="dl-top">
+              <span class="dl-tag dl-tag-rec mono">第一级支持 · 自动发版 · 及时修 Bug</span>
+              <h3>Windows 11 x64</h3>
+              <p>主力维护。<span class="mono">Setup.exe</span> 单文件自带词库、重排模型和 4 套皮肤，完全脱机可用，双击就装好。</p>
+            </div>
+            <a class="cta-btn cta-primary cta-full" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>下载 Setup.exe</span>
+              <span class="cta-badge mono">47.4 MiB</span>
+            </a>
+          </article>
+
+          <article class="dl-card">
+            <div class="dl-top">
+              <span class="dl-tag mono">第一级支持 · 自动发版 · 及时修 Bug</span>
+              <h3>macOS 26</h3>
+              <p>主力维护。原生 <span class="mono">InputMethodKit</span> + SwiftUI 设置，支持 macOS 26 玻璃效果，完全脱机可用（Universal2 通用包，最低兼容 macOS 14）。</p>
+            </div>
+            <a class="cta-btn cta-secondary cta-full" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>
+              <span>下载 macOS .pkg</span>
+              <span class="cta-badge mono">Universal2</span>
+            </a>
+          </article>
+        </div>
+
+        <article class="tier2-card">
+          <div class="tier2-left">
+            <div class="tier2-head">
+              <span class="dl-tag mono">第二级支持 · 还不稳定 · 不自动发包</span>
+              <h3>Android 软键盘（需自己拉源码编 APK）</h3>
+            </div>
+            <p>目前还不稳定，Bug 修得慢，也不放进自动发版里。另外手机端没内置大模型，脱机只能用基础词库，要和电脑配对才能达到电脑端的准确度。</p>
+          </div>
+          <a class="tier2-btn mono" href="https://github.com/haloka/manongime/tree/main/projects/cnime/platforms/android" target="_blank" rel="noopener noreferrer">查看 Android 源码 ↗</a>
+        </article>
+
+        <div class="notice-banner">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <p>首次安装可能会弹提醒：个人开源项目没买商业签名证书，Windows SmartScreen 或 macOS 可能会提示未知开发者。安装包都由 <a href="https://github.com/haloka/manongime/actions/workflows/release.yml" target="_blank" rel="noopener noreferrer">GitHub Actions</a> 从公开源码自动编译，核对 <span class="mono">SHA256SUMS</span> 后点「仍要运行 / 仍要打开」就行，也可以自己拉源码编译。</p>
+        </div>
+
+        <div id="faq" class="faq-block">
+          <header class="section-head-centered">
+            <span class="section-pill">答疑</span>
+            <h2 class="section-title">常见问题</h2>
+            <p class="section-lead">装之前你可能关心的几件事。</p>
+          </header>
+
+          <div class="faq-cards">
+            <details class="faq-card" open>
+              <summary>
+                <span>真的完全不联网吗？那页面上的「多端协同」是干嘛的？</span>
+                <span class="faq-toggle mono" aria-hidden="true"></span>
+              </summary>
+              <p>电脑端默认<strong>真的一点网都不联</strong>——不开端口、不传统计，连自动检查更新都没有，脱机就能直接用。「多端协同」默认是关的，只有你拿手机配对电脑时才会开启：两台设备通过 <span class="mono">ML-DSA-87</span> 和 <span class="mono">ML-KEM-1024 + AES-256-GCM</span> 直接连，<a href="https://imehub.socie.link" target="_blank" rel="noopener noreferrer">imehub.socie.link</a> 只负责配对握手，不转发也不保存你打的任何字。</p>
             </details>
 
-            <details class="faq-item">
-              <summary>和 Rime（小狼毫）或微软拼音有什么区别？</summary>
-              <p>相比 Rime，当码农想要个输入法开箱即用，自带编译好的词库、本地神经重排模型和 4 套现成皮肤，不需要编写 YAML 配置或手动拼装方案；相比微软拼音，它在整句准确度、简繁词级转换、中英混输、按键容错以及面向开发者的防误触 <span class="mono">Shift</span>、<span class="mono">im-select</span> 兼容和数字后自动半角标点上做了专门打磨。</p>
+            <details class="faq-card" open>
+              <summary>
+                <span>支持双拼、五笔吗？</span>
+                <span class="faq-toggle mono" aria-hidden="true"></span>
+              </summary>
+              <p><strong>不支持，以后也不打算加。</strong>这个输入法只做<strong>全拼</strong>（带常用简拼、中英混输、简繁转换和纠错），双拼、五笔不在计划里，省下精力把全拼的准确度和低内存做好。</p>
             </details>
 
-            <details class="faq-item">
-              <summary>首次运行安装包提示「Windows 已保护你的电脑」安全吗？</summary>
-              <p>这是因为作为个人开源项目，目前尚未购买商业 EV 代码签名证书，触发了 Windows SmartScreen 对未知发布者的常规提醒。所有发布包均由 <a href="https://github.com/haloka/manongime/actions/workflows/release.yml" target="_blank" rel="noopener noreferrer">GitHub Actions</a> 从公开源码自动构建并附带 <span class="mono">SHA256SUMS.txt</span>，你可以在校验哈希后点击「更多信息 → 仍要运行」，或直接按仓库说明从源码本地编译。</p>
+            <details class="faq-card">
+              <summary>
+                <span>Windows 11、macOS 26 和 Android 的支持力度有什么不一样？手机脱机也一样准吗？</span>
+                <span class="faq-toggle mono" aria-hidden="true"></span>
+              </summary>
+              <p><strong>Windows 11</strong> 和 <strong>macOS 26</strong> 是第一级支持：自动打包发版，有 Bug 及时修，电脑端自带完整词库和重排模型，脱机就够准。<strong>Android</strong> 是第二级支持：目前还不稳定、不自动发包、Bug 修得也慢，只能自己编 APK；而且手机端为了省体积没塞大模型，脱机只有基础词库，得和电脑配对借用算力，才能有电脑端那样的准确度。</p>
             </details>
 
-            <details class="faq-item">
-              <summary>支持 Windows 10、macOS 或 Android 吗？</summary>
-              <p>当前官方发布安装包面向 <strong>Windows 11 x64</strong>（原生 TSF 架构）。仓库内同时包含共用同一套 Rust 核心引擎的 <a href="https://github.com/haloka/manongime/tree/main/projects/cnime/platforms/android" target="_blank" rel="noopener noreferrer">Android 软键盘源码</a>（支持 26 键、九宫格 T9 与扫码配对电脑），目前支持按 Android 目录说明自行构建 APK；macOS 暂未支持。</p>
+            <details class="faq-card">
+              <summary>
+                <span>和 Rime（小狼毫）、微软拼音比有什么不一样？</span>
+                <span class="faq-toggle mono" aria-hidden="true"></span>
+              </summary>
+              <p>比 Rime 省心：只做全拼，自带词库、重排模型和 4 套皮肤，装上就能用，不用写 YAML 配方案；比微软拼音顺手：整句更准，带词级简繁转换和中英混输，还专门修了短按 <span class="mono">Shift</span> 防误触、<span class="mono">im-select</span> 兼容、数字后自动半角标点这些写代码的小痛点。</p>
             </details>
 
-            <details class="faq-item">
-              <summary>个人词库存在哪里？密码框会被学习记录吗？</summary>
-              <p>Windows 端用户配置与学习数据全部保存在本机 <span class="mono">%LOCALAPPDATA%\MaNongIme</span> 目录，个人词频和自造词通过当前 Windows 账户的 <span class="mono">DPAPI</span> 加密存储。遇到密码、PIN 等敏感输入框时会自动停用观察与学习，你也可以随时在设置窗口关闭学习、撤回或一键清空全部数据。</p>
+            <details class="faq-card">
+              <summary>
+                <span>安装时弹出「Windows 已保护你的电脑」或 macOS「无法验证开发者」安全吗？</span>
+                <span class="faq-toggle mono" aria-hidden="true"></span>
+              </summary>
+              <p>安全。个人开源项目没买很贵的商业签名证书，系统才会有这个常规提醒。所有安装包都由 <a href="https://github.com/haloka/manongime/actions/workflows/release.yml" target="_blank" rel="noopener noreferrer">GitHub Actions</a> 从公开源码自动构建，旁边附了 <span class="mono">SHA256SUMS</span> 校验文件；对一下哈希值再放行就行，不放心也可以自己拉源码编译。</p>
+            </details>
+
+            <details class="faq-card">
+              <summary>
+                <span>个人词库存在哪？输密码会被记下来吗？</span>
+                <span class="faq-toggle mono" aria-hidden="true"></span>
+              </summary>
+              <p>全存在你自己电脑上：Windows 在 <span class="mono">%LOCALAPPDATA%\MaNongIme</span>（DPAPI 加密），macOS 在 <span class="mono">~/Library/Application Support/MaNongIme</span>（钥匙串 AES-256-GCM 加密）。碰到密码框、PIN 框会自动停止学习；设置里也能随时撤回刚学的词，或者一键清空。</p>
             </details>
           </div>
-        </section>
-      </main>
-    </div>
+        </div>
 
-    <footer class="site-footer">
-      <div class="footer-brand">
+        <div class="closing-banner">
+          <img class="closing-panda" src="/assets/panda-large.png" alt="" width="48" height="48">
+          <h2>换个安静、顺手的全拼输入法</h2>
+          <p>免费开源 · GPL-3.0 · 单机默认一点网都不联，记得隔段时间回 ime.socie.link 顺手升个级～</p>
+          <div class="closing-ctas">
+            <a class="cta-btn cta-primary" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              <span>下载 Windows 11 版</span>
+              <span class="cta-badge mono">Setup.exe · 47.4 MiB</span>
+            </a>
+            <a class="cta-btn cta-dark-ghost" href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9m16 0H4m16 0 1.28 2.55a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45L4 16"/></svg>
+              <span>下载 macOS 26 版</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-left">
+        <img src="/assets/panda-large.png" alt="" width="24" height="24">
         <strong>当码农想要个输入法</strong>
-        <span class="mono muted">MaNongIme · GPL-3.0</span>
+        <span class="mono muted">MaNongIme · GPL-3.0 · 纯静态无脚本官网</span>
       </div>
       <nav class="footer-links" aria-label="页脚链接">
         <a href="https://github.com/haloka/manongime/releases" target="_blank" rel="noopener noreferrer">下载安装包</a>
@@ -294,7 +922,7 @@
         <a href="https://github.com/haloka/manongime/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">第三方许可</a>
         <a href="https://github.com/haloka/manongime" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
       </nav>
-    </footer>
-  </div>
+    </div>
+  </footer>
 </body>
 </html>

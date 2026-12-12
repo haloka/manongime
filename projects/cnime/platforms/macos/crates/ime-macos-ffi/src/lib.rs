@@ -2,14 +2,14 @@ pub mod keychain_store;
 pub mod system_probe;
 pub mod uds_server;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ime_desktop_engine::{
@@ -46,7 +46,17 @@ const PREFS_FILENAME: &str = "input-config.json";
 const USER_DATA_FILENAME: &str = "user-data.cnimemc2";
 const SPEED_STATS_FILENAME: &str = "typing-speed.json";
 const BACKUP_MAGIC: &str = "CNIMEBK1";
+const MAX_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+static CONFIG_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootMode {
+    Production,
+    PreviewOnly,
+    DegradedFallback,
+    TestInMemory,
+}
 
 #[derive(Debug, uniffi::Error)]
 pub enum MacFfiError {
@@ -175,6 +185,7 @@ pub struct MacPairingQrFrame {
 #[derive(Clone, Copy, Debug, uniffi::Enum)]
 pub enum MacKeyKind {
     Char,
+    KeypadChar,
     Space,
     Return,
     Backspace,
@@ -205,6 +216,8 @@ pub struct MacKeyOutcome {
     pub preedit_text: Option<String>,
     pub show_candidates: bool,
     pub chinese_mode_toggled: bool,
+    pub status_changed: bool,
+    pub config_persisted: bool,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -212,6 +225,7 @@ pub struct MacCandidateRow {
     pub stable_id: u64,
     pub display_text: String,
     pub raw_text: String,
+    pub annotation: Option<String>,
     pub index_in_page: u32,
 }
 
@@ -300,45 +314,162 @@ fn macos_utc_day_clock() -> u32 {
     utc_offset_day(probe.local_utc_offset_minutes())
 }
 
+fn resolve_control_socket_path(data_dir: &Path) -> PathBuf {
+    let default_path = data_dir.join("run").join("control.sock");
+    #[cfg(unix)]
+    {
+        if default_path.to_string_lossy().len() >= 100 {
+            // macOS `sockaddr_un.sun_path` is 104 bytes; fall back to a per-UID short directory.
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: `libc::geteuid()` is always safe to call.
+            let euid = unsafe { libc::geteuid() };
+            let short_dir = PathBuf::from(format!("/tmp/cnime-{euid}"));
+            match fs::symlink_metadata(&short_dir) {
+                Ok(meta) => {
+                    if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == euid {
+                        return short_dir.join("c.sock");
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return short_dir.join("c.sock");
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    default_path
+}
+
 fn save_configuration_atomic(path: &Path, config: &Configuration) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_vec_pretty(config)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    {
+    let seq = CONFIG_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp-{}-{seq}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
         use std::io::Write;
-        let mut f = fs::File::create(&tmp)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(&json)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 
-fn load_configuration_or_default(path: &Path) -> Configuration {
-    let Ok(bytes) = fs::read(path) else {
-        let mut cfg = Configuration::default();
-        if cfg.preferences.appearance.font == ime_preferences::DEFAULT_FONT_FAMILY
-            || cfg.preferences.appearance.font.trim().is_empty()
-        {
-            cfg.preferences.appearance.font = ime_preferences::MACOS_FALLBACK_FONT_FAMILY.to_owned();
-        }
-        return cfg;
-    };
-    let mut cfg = serde_json::from_slice::<Configuration>(&bytes).unwrap_or_default();
-    if cfg.preferences.appearance.font == ime_preferences::LEGACY_DEFAULT_FONT_FAMILY
-        || cfg.preferences.appearance.font.trim().is_empty()
+fn is_speed_recording_enabled(cfg: &Configuration) -> bool {
+    cfg.preferences.toolbar.speedometer && cfg.preferences.privacy.observations
+}
+
+fn apply_macos_font_fallback(cfg: &mut Configuration, is_new: bool) {
+    let font = cfg.preferences.appearance.font.trim();
+    if font.is_empty()
+        || font == ime_preferences::LEGACY_DEFAULT_FONT_FAMILY
+        || (is_new && font == ime_preferences::DEFAULT_FONT_FAMILY)
+        || cfg.preferences.appearance.font.encode_utf16().count() > 128
+        || cfg.preferences.appearance.font.chars().any(char::is_control)
     {
         cfg.preferences.appearance.font = ime_preferences::MACOS_FALLBACK_FONT_FAMILY.to_owned();
     }
+}
+
+fn load_configuration_or_default(path: &Path) -> Configuration {
+    if path.as_os_str().is_empty() || !path.exists() {
+        let mut cfg = Configuration::default();
+        apply_macos_font_fallback(&mut cfg, true);
+        return cfg;
+    }
+    if let Ok(mut cfg) = ime_preferences::read_tolerant(path) {
+        apply_macos_font_fallback(&mut cfg, false);
+        return cfg;
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() <= ime_preferences::MAX_CONFIG_BYTES {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(mut cfg) = serde_json::from_slice::<Configuration>(&bytes) {
+                    cfg.revision = cfg.revision.max(1);
+                    cfg.preferences.appearance.ui_scale = cfg.preferences.appearance.ui_scale.clamp(
+                        ime_preferences::UI_SCALE_MIN,
+                        ime_preferences::UI_SCALE_MAX,
+                    );
+                    if cfg.preferences.appearance.high_dpi_ui_scale != 0 {
+                        cfg.preferences.appearance.high_dpi_ui_scale =
+                            cfg.preferences.appearance.high_dpi_ui_scale.clamp(
+                                ime_preferences::UI_SCALE_MIN,
+                                ime_preferences::UI_SCALE_MAX,
+                            );
+                    }
+                    cfg.preferences.appearance.page_size =
+                        cfg.preferences.appearance.page_size.clamp(3, 9);
+                    cfg.preferences.appearance.candidate_size =
+                        cfg.preferences.appearance.candidate_size.clamp(11, 32);
+                    cfg.preferences.appearance.preedit_size =
+                        cfg.preferences.appearance.preedit_size.clamp(11, 32);
+                    cfg.preferences.appearance.header_height =
+                        cfg.preferences.appearance.header_height.clamp(24, 64);
+                    cfg.preferences.appearance.row_height =
+                        cfg.preferences.appearance.row_height.clamp(22, 64);
+                    cfg.preferences.appearance.font_generation =
+                        ime_preferences::CURRENT_FONT_GENERATION;
+                    cfg.preferences.privacy.observation_limit_mb =
+                        cfg.preferences.privacy.observation_limit_mb.clamp(10, 500);
+                    let mut seen_phrases = BTreeSet::new();
+                    cfg.preferences.phrases.retain(|p| {
+                        let valid = !p.code.is_empty()
+                            && p.code.len() <= 64
+                            && p.code.bytes().any(|b| b.is_ascii_lowercase())
+                            && p.code
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b == b'\'' || b == b' ')
+                            && !p.text.is_empty()
+                            && p.text.chars().count() <= 64
+                            && !p.text.chars().any(char::is_control);
+                        valid && seen_phrases.insert((p.code.clone(), p.text.clone()))
+                    });
+                    cfg.preferences.phrases.truncate(ime_preferences::MAX_PHRASES);
+                    cfg.preferences.app_modes.retain(|k, _| {
+                        !k.is_empty() && k.len() <= 256 && !k.chars().any(char::is_control)
+                    });
+                    while cfg.preferences.app_modes.len() > 256 {
+                        if let Some(last) = cfg.preferences.app_modes.keys().next_back().cloned() {
+                            cfg.preferences.app_modes.remove(&last);
+                        } else {
+                            break;
+                        }
+                    }
+                    apply_macos_font_fallback(&mut cfg, false);
+                    if cfg.validate().is_ok() {
+                        return cfg;
+                    }
+                }
+            }
+        }
+    }
+    let mut cfg = Configuration::default();
+    apply_macos_font_fallback(&mut cfg, true);
     cfg
 }
 
 /// Top-level singleton host engine shared between macOS IMK controller and UDS settings IPC.
 #[derive(uniffi::Object)]
 pub struct MacImeEngine {
+    boot_mode: BootMode,
     data_dir: PathBuf,
     prefs_path: PathBuf,
     user_data_path: PathBuf,
@@ -346,6 +477,7 @@ pub struct MacImeEngine {
     runtime: Arc<DesktopRuntimeEngine>,
     personalization: Arc<PersonalizationState>,
     config: RwLock<Configuration>,
+    config_write_lock: Mutex<()>,
     typing_speed: Arc<TypingSpeed>,
     typing_revision: AtomicU64,
     p2p_switch: Arc<P2pSwitch>,
@@ -371,30 +503,48 @@ impl MacImeEngine {
     }
 
     fn boot(
+        boot_mode: BootMode,
         data_dir: PathBuf,
         bundle_dir: Option<PathBuf>,
         ort_dylib_path: Option<PathBuf>,
         key_provider: Arc<dyn MasterKeyProvider>,
         start_uds_server: bool,
     ) -> Result<Arc<Self>, MacFfiError> {
-        fs::create_dir_all(&data_dir)?;
         let prefs_path = data_dir.join(PREFS_FILENAME);
-        let config = load_configuration_or_default(&prefs_path);
-        ime_preferences::publish(config.clone());
+        let config = match boot_mode {
+            BootMode::PreviewOnly => load_configuration_or_default(Path::new("")),
+            BootMode::DegradedFallback => load_configuration_or_default(&prefs_path),
+            BootMode::Production | BootMode::TestInMemory => {
+                fs::create_dir_all(&data_dir)?;
+                load_configuration_or_default(&prefs_path)
+            }
+        };
+        if !matches!(boot_mode, BootMode::PreviewOnly) {
+            ime_preferences::publish(config.clone());
+        }
 
         let user_data_path = data_dir.join(USER_DATA_FILENAME);
-        let open_path = user_data_path.clone();
-        let open_keys = Arc::clone(&key_provider);
-        let personalization = Arc::new(PersonalizationState::open_with_backend(
-            move || {
-                let store = KeychainUserDataStore::open(&open_path, open_keys.as_ref())?;
-                Ok(Box::new(store))
-            },
-            config.preferences.privacy.learning,
-            None,
-        )?);
-        let p_reader = Arc::clone(&personalization);
-        let _ = ime_desktop_engine::HOST_USER_DATA_READER.set(Arc::new(move || p_reader.snapshot()));
+        let personalization = match boot_mode {
+            BootMode::PreviewOnly | BootMode::DegradedFallback => Arc::new(
+                PersonalizationState::open_in_memory(false)?,
+            ),
+            BootMode::Production | BootMode::TestInMemory => {
+                let open_path = user_data_path.clone();
+                let open_keys = Arc::clone(&key_provider);
+                let state = Arc::new(PersonalizationState::open_with_backend(
+                    move || {
+                        let store = KeychainUserDataStore::open(&open_path, open_keys.as_ref())?;
+                        Ok(Box::new(store))
+                    },
+                    config.preferences.privacy.learning,
+                    None,
+                )?);
+                let p_reader = Arc::clone(&state);
+                let _ = ime_desktop_engine::HOST_USER_DATA_READER
+                    .set(Arc::new(move || p_reader.snapshot()));
+                state
+            }
+        };
 
         let base_skin = bundle_dir
             .as_deref()
@@ -414,9 +564,12 @@ impl MacImeEngine {
             DesktopRuntimeEngine::new_for_tests(None, None, Some(Arc::clone(&personalization)))
         };
 
-        let speed_path = data_dir.join(SPEED_STATS_FILENAME);
+        let speed_path = match boot_mode {
+            BootMode::Production | BootMode::TestInMemory => Some(data_dir.join(SPEED_STATS_FILENAME)),
+            BootMode::PreviewOnly | BootMode::DegradedFallback => None,
+        };
         let typing_speed = Arc::new(TypingSpeed::open_with_clock(
-            Some(speed_path),
+            speed_path,
             macos_utc_day_clock,
         ));
         let seed_key = SessionKey {
@@ -424,13 +577,14 @@ impl MacImeEngine {
             thread_id: 1,
             session_id: 1,
         };
-        typing_speed.apply(
+        typing_speed.apply_with_enabled(
             seed_key,
             0,
             TypingCounters {
                 units: 0,
                 composing_ms: 0,
             },
+            is_speed_recording_enabled(&config),
         );
 
         let pending_remote_clipboard: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -459,7 +613,9 @@ impl MacImeEngine {
             })),
             Some(Arc::new(move |node_id| p_node.set_node_id(node_id))),
         ));
-        if config.preferences.collaboration.listen {
+        if matches!(boot_mode, BootMode::Production | BootMode::TestInMemory)
+            && config.preferences.collaboration.listen
+        {
             p2p_switch.apply_collaboration_config(
                 true,
                 config.preferences.collaboration.clipboard_sync,
@@ -474,6 +630,7 @@ impl MacImeEngine {
         );
 
         let engine = Arc::new(Self {
+            boot_mode,
             data_dir: data_dir.clone(),
             prefs_path,
             user_data_path,
@@ -481,6 +638,7 @@ impl MacImeEngine {
             runtime,
             personalization,
             config: RwLock::new(config),
+            config_write_lock: Mutex::new(()),
             typing_speed,
             typing_revision: AtomicU64::new(0),
             p2p_switch,
@@ -494,9 +652,10 @@ impl MacImeEngine {
             }),
         });
 
-        if start_uds_server {
-            let sock_path = data_dir.join("run").join("control.sock");
-            let dispatcher: Arc<dyn ControlDispatcher> = Arc::clone(&engine) as Arc<dyn ControlDispatcher>;
+        if start_uds_server && matches!(boot_mode, BootMode::Production | BootMode::TestInMemory) {
+            let sock_path = resolve_control_socket_path(&data_dir);
+            let dispatcher: Weak<dyn ControlDispatcher> =
+                Arc::downgrade(&engine) as Weak<dyn ControlDispatcher>;
             match UdsControlServer::start(sock_path, dispatcher) {
                 Ok(server) => {
                     *engine
@@ -513,19 +672,36 @@ impl MacImeEngine {
         Ok(engine)
     }
 
-    fn apply_config_internal(&self, mut next: Configuration) -> Result<(), MacFfiError> {
-        next.validate()
-            .map_err(|e| MacFfiError::from(format!("配置校验失败：{e}")))?;
+    fn mutate_config<F>(&self, mutator: F) -> Result<(), MacFfiError>
+    where
+        F: FnOnce(&mut Configuration) -> Result<bool, MacFfiError>,
+    {
+        let _write_guard = self
+            .config_write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let current = self
             .config
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let mut next = current.clone();
+        if !mutator(&mut next)? {
+            return Ok(());
+        }
+        next.validate()
+            .map_err(|e| MacFfiError::from(format!("配置校验失败：{e}")))?;
         if next.revision <= current.revision {
             next.revision = current.revision.saturating_add(1);
         }
-        save_configuration_atomic(&self.prefs_path, &next)?;
-        ime_preferences::publish(next.clone());
+        if !matches!(self.boot_mode, BootMode::PreviewOnly) {
+            if matches!(self.boot_mode, BootMode::DegradedFallback) {
+                let _ = save_configuration_atomic(&self.prefs_path, &next);
+            } else {
+                save_configuration_atomic(&self.prefs_path, &next)?;
+            }
+            ime_preferences::publish(next.clone());
+        }
         *self
             .config
             .write()
@@ -545,17 +721,65 @@ impl MacImeEngine {
         live.2 = next.full_width_punctuation;
         live.3 = next.traditional;
         drop(live);
-        self.p2p_switch.apply_collaboration_config(
-            next.preferences.collaboration.listen,
-            next.preferences.collaboration.clipboard_sync,
-        );
+        if matches!(self.boot_mode, BootMode::Production | BootMode::TestInMemory) {
+            self.p2p_switch.apply_collaboration_config(
+                next.preferences.collaboration.listen,
+                next.preferences.collaboration.clipboard_sync,
+            );
+        }
         Ok(())
+    }
+
+    fn apply_config_internal(&self, next: Configuration) -> Result<(), MacFfiError> {
+        self.mutate_config(move |cfg| {
+            *cfg = next;
+            Ok(true)
+        })
+    }
+
+    fn record_app_mode(&self, bundle_id: &str, chinese: bool) -> bool {
+        if !matches!(self.boot_mode, BootMode::Production | BootMode::TestInMemory) {
+            return false;
+        }
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return false;
+        }
+        let mut saved = false;
+        let _ = self.mutate_config(|cfg| {
+            if !cfg.preferences.general.remember_app_mode {
+                return Ok(false);
+            }
+            if cfg.preferences.app_modes.get(trimmed) == Some(&chinese) {
+                return Ok(false);
+            }
+            if !cfg.preferences.app_modes.contains_key(trimmed)
+                && cfg.preferences.app_modes.len() >= 256
+            {
+                if let Some(evict) = cfg.preferences.app_modes.keys().next().cloned() {
+                    cfg.preferences.app_modes.remove(&evict);
+                }
+            }
+            cfg.preferences
+                .app_modes
+                .insert(trimmed.to_owned(), chinese);
+            saved = true;
+            Ok(true)
+        });
+        saved
     }
 
     fn add_typing_units(&self, units: u32, elapsed_ms: u32) {
         if units == 0 {
             return;
         }
+        let enabled = {
+            let cfg = self
+                .config
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            is_speed_recording_enabled(&cfg)
+        };
         let revision = self.typing_revision.fetch_add(1, Ordering::Relaxed) + 1;
         let updated = {
             let mut total = self
@@ -571,7 +795,8 @@ impl MacImeEngine {
             thread_id: 1,
             session_id: 1,
         };
-        self.typing_speed.apply(key, revision, updated);
+        self.typing_speed
+            .apply_with_enabled(key, revision, updated, enabled);
     }
 
     fn build_tokens(cfg: &Configuration, base: &CandidateSkinSpec, system_dark: bool) -> MacSkinTokens {
@@ -669,6 +894,7 @@ impl MacImeEngine {
         start_uds_server: bool,
     ) -> Result<Arc<Self>, MacFfiError> {
         Self::boot(
+            BootMode::Production,
             PathBuf::from(data_dir),
             Some(PathBuf::from(bundle_dir)),
             ort_dylib_path.map(PathBuf::from),
@@ -678,8 +904,21 @@ impl MacImeEngine {
     }
 
     #[uniffi::constructor]
-    pub fn new_in_memory_for_tests(data_dir: String) -> Result<Arc<Self>, MacFfiError> {
+    pub fn new_preview_only() -> Result<Arc<Self>, MacFfiError> {
         Self::boot(
+            BootMode::PreviewOnly,
+            std::env::temp_dir().join("cnime-preview-only"),
+            None,
+            None,
+            Arc::new(keychain_store::MemoryMasterKeyProvider::default()),
+            false,
+        )
+    }
+
+    #[uniffi::constructor]
+    pub fn new_degraded_fallback(data_dir: String) -> Result<Arc<Self>, MacFfiError> {
+        Self::boot(
+            BootMode::DegradedFallback,
             PathBuf::from(data_dir),
             None,
             None,
@@ -688,13 +927,47 @@ impl MacImeEngine {
         )
     }
 
+    #[uniffi::constructor]
+    pub fn new_in_memory_for_tests(data_dir: String) -> Result<Arc<Self>, MacFfiError> {
+        Self::boot(
+            BootMode::TestInMemory,
+            PathBuf::from(data_dir),
+            None,
+            None,
+            Arc::new(keychain_store::MemoryMasterKeyProvider::default()),
+            false,
+        )
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self
+            .uds_server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.p2p_switch.apply_collaboration_config(false, false);
+        let _ = self.personalization.flush();
+        self.typing_speed.save(true);
+    }
+
+    pub fn save_typing_speed_if_due(&self) {
+        if matches!(self.boot_mode, BootMode::Production | BootMode::TestInMemory) {
+            self.typing_speed.save(false);
+        }
+    }
+
     pub fn new_session(self: &Arc<Self>) -> Arc<MacImeSession> {
         let cfg = self
             .config
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let inner = DesktopInputSession::new(Arc::clone(&self.runtime), cfg);
+        let mut inner = DesktopInputSession::new(Arc::clone(&self.runtime), cfg);
+        let full_width = *self
+            .status_full_width
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        inner.set_full_width_mode(full_width);
         let _id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         Arc::new(MacImeSession {
             engine: Arc::clone(self),
@@ -758,7 +1031,7 @@ impl MacImeEngine {
             &cfg.preferences.appearance.speed_light
         };
         let (cpm, _, phase) = self.speed_for_panel(preview_cpm, shown_cpm);
-        let off = phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
+        let off = phase == SpeedPhase::Off || !is_speed_recording_enabled(&cfg);
         let PanelLook::Readout(style) = speed_readout::look_for(panel, dark, cfg.preferences.appearance.skin)
         else {
             return None;
@@ -805,7 +1078,7 @@ impl MacImeEngine {
         };
         let reading = self.typing_speed.reading();
         let (cpm, today_best, phase) = self.speed_for_panel(preview_cpm, shown_cpm);
-        let off = phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
+        let off = phase == SpeedPhase::Off || !is_speed_recording_enabled(&cfg);
         let frame = match speed_readout::look_for(panel, dark, cfg.preferences.appearance.skin) {
             PanelLook::Readout(style) if glass => render_readout_panel_rgba_transparent(
                 style,
@@ -902,7 +1175,7 @@ impl MacImeEngine {
             PanelLook::Matrix
         );
         let reading = self.typing_speed.reading();
-        let speed_off = reading.phase == SpeedPhase::Off || !cfg.preferences.toolbar.speedometer;
+        let speed_off = reading.phase == SpeedPhase::Off || !is_speed_recording_enabled(&cfg);
         let pos = cfg.preferences.toolbar.position.unwrap_or([0, 0]);
         let work = cfg.preferences.toolbar.position_work_area.unwrap_or([0, 0, 0, 0]);
         MacStatusBarSnapshot {
@@ -942,68 +1215,62 @@ impl MacImeEngine {
         value: bool,
         int_value: Option<u8>,
     ) -> Result<(), MacFfiError> {
-        let mut cfg = self
-            .config
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        match field.as_str() {
-            "chinese_mode" => {
-                cfg.chinese_mode = value;
-                self.live_session_mode
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0 = value;
-            }
-            "full_width" => {
-                *self
-                    .status_full_width
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = value;
-                self.live_session_mode
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .1 = value;
-                return Ok(());
-            }
-            "chinese_punctuation" => {
-                cfg.full_width_punctuation = value;
-                self.live_session_mode
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .2 = value;
-            }
-            "traditional" => {
-                cfg.traditional = value;
-                self.live_session_mode
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .3 = value;
-            }
-            "skin" => {
-                if let Some(s) = int_value {
-                    cfg.preferences.appearance.set_skin(s);
-                }
-            }
-            "toolbar_visible" => {
-                cfg.preferences.toolbar.visible = value;
-            }
-            "toolbar_collapsed" => {
-                cfg.preferences.toolbar.collapsed = value;
-            }
-            _ => {}
+        if field == "full_width" {
+            *self
+                .status_full_width
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = value;
+            self.live_session_mode
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .1 = value;
+            return Ok(());
         }
-        self.apply_config_internal(cfg)
+        self.mutate_config(|cfg| {
+            match field.as_str() {
+                "chinese_mode" => {
+                    cfg.chinese_mode = value;
+                    self.live_session_mode
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0 = value;
+                }
+                "chinese_punctuation" => {
+                    cfg.full_width_punctuation = value;
+                    self.live_session_mode
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .2 = value;
+                }
+                "traditional" => {
+                    cfg.traditional = value;
+                    self.live_session_mode
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .3 = value;
+                }
+                "skin" => {
+                    if let Some(s) = int_value {
+                        cfg.preferences.appearance.set_skin(s);
+                    }
+                }
+                "toolbar_visible" => {
+                    cfg.preferences.toolbar.visible = value;
+                }
+                "toolbar_collapsed" => {
+                    cfg.preferences.toolbar.collapsed = value;
+                }
+                _ => return Ok(false),
+            }
+            Ok(true)
+        })
     }
 
     pub fn save_toolbar_position(&self, x: i32, y: i32) -> Result<(), MacFfiError> {
-        let mut cfg = self
-            .config
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        cfg.preferences.toolbar.position = Some([x, y]);
-        self.apply_config_internal(cfg)
+        self.mutate_config(|cfg| {
+            cfg.preferences.toolbar.position = Some([x, y]);
+            Ok(true)
+        })
     }
 
     pub fn save_toolbar_position_in_work_area(
@@ -1016,20 +1283,17 @@ impl MacImeEngine {
         work_top: i32,
         dpi: u16,
     ) -> Result<(), MacFfiError> {
-        let mut cfg = self
-            .config
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        cfg.preferences.toolbar.position = Some([x, y]);
-        cfg.preferences.toolbar.position_work_area =
-            if work_right > work_left && work_top > work_bottom {
-                Some([work_left, work_bottom, work_right, work_top])
-            } else {
-                None
-            };
-        cfg.preferences.toolbar.position_dpi = (48..=960).contains(&dpi).then_some(dpi);
-        self.apply_config_internal(cfg)
+        self.mutate_config(|cfg| {
+            cfg.preferences.toolbar.position = Some([x, y]);
+            cfg.preferences.toolbar.position_work_area =
+                if work_right > work_left && work_top > work_bottom {
+                    Some([work_left, work_bottom, work_right, work_top])
+                } else {
+                    None
+                };
+            cfg.preferences.toolbar.position_dpi = (48..=960).contains(&dpi).then_some(dpi);
+            Ok(true)
+        })
     }
 
     /// Whether local clipboard changes would be sent anywhere: the phone listener runs and
@@ -1136,9 +1400,7 @@ impl MacImeEngine {
     }
 
     pub fn control_socket_path(&self) -> String {
-        self.data_dir
-            .join("run")
-            .join("control.sock")
+        resolve_control_socket_path(&self.data_dir)
             .to_string_lossy()
             .into_owned()
     }
@@ -1148,48 +1410,39 @@ impl MacImeEngine {
             .map_err(|e| MacFfiError::from(format!("无效的数据操作：{e}")))?;
         match action {
             DataActionPayload::AddPhrase { code, text } => {
-                let mut cfg = self
-                    .config
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                cfg.preferences.phrases.push(Phrase { code, text });
-                self.apply_config_internal(cfg)?;
+                self.mutate_config(|cfg| {
+                    cfg.preferences.phrases.push(Phrase { code, text });
+                    Ok(true)
+                })?;
                 Ok(r#"{"status":"added"}"#.to_owned())
             }
             DataActionPayload::RemovePhrase { index } => {
-                let mut cfg = self
-                    .config
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                if index >= cfg.preferences.phrases.len() {
-                    return Err(MacFfiError::from("短语索引超出范围".to_owned()));
-                }
-                cfg.preferences.phrases.remove(index);
-                self.apply_config_internal(cfg)?;
+                self.mutate_config(|cfg| {
+                    if index >= cfg.preferences.phrases.len() {
+                        return Err(MacFfiError::from("短语索引超出范围".to_owned()));
+                    }
+                    cfg.preferences.phrases.remove(index);
+                    Ok(true)
+                })?;
                 Ok(r#"{"status":"removed"}"#.to_owned())
             }
             DataActionPayload::ImportPhrasesJson { phrases } => {
-                let mut cfg = self
-                    .config
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                let mut existing: BTreeMap<(String, String), ()> = cfg
-                    .preferences
-                    .phrases
-                    .iter()
-                    .map(|p| ((p.code.clone(), p.text.clone()), ()))
-                    .collect();
                 let mut added = 0_usize;
-                for p in phrases {
-                    if existing.insert((p.code.clone(), p.text.clone()), ()).is_none() {
-                        cfg.preferences.phrases.push(p);
-                        added += 1;
+                self.mutate_config(|cfg| {
+                    let mut existing: BTreeMap<(String, String), ()> = cfg
+                        .preferences
+                        .phrases
+                        .iter()
+                        .map(|p| ((p.code.clone(), p.text.clone()), ()))
+                        .collect();
+                    for p in phrases {
+                        if existing.insert((p.code.clone(), p.text.clone()), ()).is_none() {
+                            cfg.preferences.phrases.push(p);
+                            added += 1;
+                        }
                     }
-                }
-                self.apply_config_internal(cfg)?;
+                    Ok(added > 0)
+                })?;
                 Ok(serde_json::json!({ "status": "imported", "added": added }).to_string())
             }
             DataActionPayload::ClearLearning => {
@@ -1210,7 +1463,8 @@ impl MacImeEngine {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                let snap = self.personalization.snapshot();
+                let _ = self.personalization.flush();
+                let snap = self.personalization.full_snapshot();
                 let raw = snap.encode_snapshot()?;
                 let env = BackupEnvelope {
                     schema: BACKUP_MAGIC.to_owned(),
@@ -1223,16 +1477,43 @@ impl MacImeEngine {
                 };
                 let bytes = serde_json::to_vec_pretty(&env)
                     .map_err(|e| MacFfiError::from(e.to_string()))?;
-                fs::write(Path::new(&path), bytes)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(Path::new(&path), fs::Permissions::from_mode(0o600));
+                let target = Path::new(&path);
+                if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                let seq = CONFIG_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = target.with_extension(format!("cnimebak.tmp-{}-{seq}", std::process::id()));
+                let write_res = (|| -> io::Result<()> {
+                    use std::io::Write;
+                    let mut opts = fs::OpenOptions::new();
+                    opts.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    let mut f = opts.open(&tmp)?;
+                    f.write_all(&bytes)?;
+                    f.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err.into());
+                }
+                if let Err(err) = fs::rename(&tmp, target) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err.into());
                 }
                 Ok(r#"{"status":"exported"}"#.to_owned())
             }
             DataActionPayload::ImportBackup { path } => {
-                let bytes = fs::read(Path::new(&path))?;
+                let target = Path::new(&path);
+                let meta = fs::metadata(target)?;
+                if meta.len() > MAX_BACKUP_BYTES {
+                    return Err(MacFfiError::from("备份文件过大（超过 32 MB 限制）".to_owned()));
+                }
+                let bytes = fs::read(target)?;
                 let env: BackupEnvelope = serde_json::from_slice(&bytes)
                     .map_err(|e| MacFfiError::from(format!("备份格式无效：{e}")))?;
                 if env.schema != BACKUP_MAGIC {
@@ -1241,12 +1522,7 @@ impl MacImeEngine {
                 let raw = decode_base64(&env.user_data_b64)?;
                 let restored = UserData::decode_snapshot(&raw)?;
                 self.apply_config_internal(env.configuration)?;
-                let (_changed, chunks) = {
-                    // Merge CRDT state cleanly into active personalization snapshot.
-                    let chunks = restored.export_sync_chunks(0, 4 * 1024 * 1024)?;
-                    self.personalization.sync_crdt_chunks(&chunks, 0)?
-                };
-                let _ = chunks;
+                self.personalization.replace_snapshot(restored)?;
                 Ok(r#"{"status":"imported"}"#.to_owned())
             }
         }
@@ -1384,6 +1660,7 @@ impl MacImeSession {
         }
 
         let v = session.view_state();
+        let active_bundle = session.active_bundle_id().to_owned();
         *self
             .engine
             .live_session_mode
@@ -1395,12 +1672,44 @@ impl MacImeSession {
             v.traditional,
         );
 
+        let mut config_persisted = false;
+        if o.chinese_mode_toggled {
+            config_persisted = self.engine.record_app_mode(&active_bundle, v.chinese_mode);
+        }
+        if o.status_changed {
+            *self
+                .engine
+                .status_full_width
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = v.full_width_mode;
+            if !o.chinese_mode_toggled
+                && !matches!(
+                    self.engine.boot_mode,
+                    BootMode::PreviewOnly | BootMode::DegradedFallback
+                )
+            {
+                let mut mutated = false;
+                let _ = self.engine.mutate_config(|cfg| {
+                    let changed = cfg.full_width_punctuation != v.chinese_punctuation
+                        || cfg.traditional != v.traditional;
+                    cfg.full_width_punctuation = v.chinese_punctuation;
+                    cfg.traditional = v.traditional;
+                    mutated = changed;
+                    Ok(changed)
+                });
+                if mutated {
+                    config_persisted = true;
+                }
+            }
+        }
         MacKeyOutcome {
             handled: o.handled,
             commit_text: o.commit_text,
             preedit_text: o.preedit_text,
             show_candidates: o.show_candidates,
             chinese_mode_toggled: o.chinese_mode_toggled,
+            status_changed: o.status_changed || o.chinese_mode_toggled,
+            config_persisted,
         }
     }
 }
@@ -1444,7 +1753,13 @@ impl MacImeSession {
         };
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let out = inner.on_shift_flags(shift_down, other_modifiers, side, Instant::now());
-        self.convert_outcome(out, &inner)
+        let outcome = self.convert_outcome(out, &inner);
+        if outcome.chinese_mode_toggled {
+            let v = inner.view_state();
+            let bundle_id = inner.active_bundle_id().to_owned();
+            inner.set_app_mode(&bundle_id, v.chinese_mode);
+        }
+        outcome
     }
 
     pub fn handle_key_event(&self, event: MacKeyEvent) -> MacKeyOutcome {
@@ -1452,6 +1767,10 @@ impl MacImeSession {
             MacKeyKind::Char => {
                 let ch = event.character.chars().next().unwrap_or('\0');
                 DesktopKey::Char(ch)
+            }
+            MacKeyKind::KeypadChar => {
+                let ch = event.character.chars().next().unwrap_or('\0');
+                DesktopKey::KeypadChar(ch)
             }
             MacKeyKind::Space => DesktopKey::Space,
             MacKeyKind::Return => DesktopKey::Return,
@@ -1473,7 +1792,13 @@ impl MacImeSession {
             option: event.option,
             command: event.command,
         });
-        self.convert_outcome(out, &inner)
+        let outcome = self.convert_outcome(out, &inner);
+        if outcome.chinese_mode_toggled {
+            let v = inner.view_state();
+            let bundle_id = inner.active_bundle_id().to_owned();
+            inner.set_app_mode(&bundle_id, v.chinese_mode);
+        }
+        outcome
     }
 
     pub fn candidate_view_model(&self) -> MacCandidateViewModel {
@@ -1487,6 +1812,7 @@ impl MacImeSession {
                 stable_id: r.stable_id,
                 display_text: r.display_text,
                 raw_text: r.raw_text,
+                annotation: r.annotation,
                 index_in_page: r.index_in_page as u32,
             })
             .collect();
@@ -1530,11 +1856,47 @@ impl MacImeSession {
         self.engine.status_bar_snapshot(system_dark)
     }
 
-    pub fn set_chinese_mode(&self, enabled: bool) {
+    pub fn cancel_shift_tap(&self) {
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .set_chinese_mode(enabled);
+            .cancel_shift_tap();
+    }
+
+    pub fn apply_status_field_sync(&self, field: String, value: bool) {
+        let (active_bundle, chinese_mode) = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            match field.as_str() {
+                "chinese_mode" => inner.set_chinese_mode(value),
+                "full_width" => inner.set_full_width_mode(value),
+                "chinese_punctuation" => inner.set_chinese_punctuation(value),
+                "traditional" => inner.set_traditional(value),
+                _ => {}
+            }
+            let v = inner.view_state();
+            *self
+                .engine
+                .live_session_mode
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = (
+                v.chinese_mode,
+                v.full_width_mode,
+                v.chinese_punctuation,
+                v.traditional,
+            );
+            let bundle = inner.active_bundle_id().to_owned();
+            if field == "chinese_mode" {
+                inner.set_app_mode(&bundle, value);
+            }
+            (bundle, v.chinese_mode)
+        };
+        if field == "chinese_mode" {
+            self.engine.record_app_mode(&active_bundle, chinese_mode);
+        }
+    }
+
+    pub fn set_chinese_mode(&self, enabled: bool) {
+        self.apply_status_field_sync("chinese_mode".to_owned(), enabled);
         let _ = self
             .engine
             .set_status_field("chinese_mode".to_owned(), enabled, None);
@@ -1849,5 +2211,195 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn preview_only_has_zero_p2p_or_disk_side_effects() {
+        let preview = MacImeEngine::new_preview_only().unwrap();
+        let mut cfg: serde_json::Value = serde_json::from_str(&preview.config_json()).unwrap();
+        cfg["preferences"]["collaboration"]["listen"] = serde_json::json!(true);
+        cfg["preferences"]["collaboration"]["clipboard_sync"] = serde_json::json!(true);
+        preview.update_config_json(cfg.to_string()).unwrap();
+        assert!(
+            preview.p2p_switch.listen_addr().is_none(),
+            "preview_only engine must never start P2P listener"
+        );
+        assert!(!preview.clipboard_sync_active());
+    }
+
+    #[test]
+    fn degraded_fallback_never_touches_existing_user_data_file() {
+        let dir = temp_test_dir("degraded");
+        let ud_path = dir.join(USER_DATA_FILENAME);
+        let sentinel = b"REAL-ENCRYPTED-USER-DATA-MUST-STAY-INTACT";
+        fs::write(&ud_path, sentinel).unwrap();
+
+        let fallback = MacImeEngine::new_degraded_fallback(dir.to_string_lossy().into_owned()).unwrap();
+        let session = fallback.new_session();
+        let _ = session.handle_key_event(MacKeyEvent {
+            kind: MacKeyKind::Char,
+            character: "a".to_owned(),
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        fallback.shutdown();
+
+        assert_eq!(fs::read(&ud_path).unwrap(), sentinel);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remember_app_mode_persists_per_app_and_engine_breaks_uds_cycle() {
+        let dir = temp_test_dir("appmode");
+        let engine = MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+        let s0 = engine.new_session();
+        s0.activate_app("com.apple.TextEdit".to_owned(), false);
+        let _ = s0.on_shift_flags(true, false, false);
+        let unpersisted_tap = s0.on_shift_flags(false, false, false);
+        assert!(unpersisted_tap.chinese_mode_toggled);
+        assert!(unpersisted_tap.status_changed);
+        assert!(
+            !unpersisted_tap.config_persisted,
+            "Shift-tap without remember_app_mode should not broadcast host config change"
+        );
+        drop(s0);
+
+        let mut cfg: serde_json::Value = serde_json::from_str(&engine.config_json()).unwrap();
+        cfg["preferences"]["general"]["remember_app_mode"] = serde_json::json!(true);
+        engine.update_config_json(cfg.to_string()).unwrap();
+
+        let session = engine.new_session();
+        session.activate_app("com.apple.TextEdit".to_owned(), false);
+        let _ = session.on_shift_flags(true, false, false);
+        let tap = session.on_shift_flags(false, false, false);
+        assert!(tap.chinese_mode_toggled);
+        assert!(tap.config_persisted);
+
+        let parsed_cfg: serde_json::Value = serde_json::from_str(&engine.config_json()).unwrap();
+        assert_eq!(
+            parsed_cfg["preferences"]["app_modes"]["com.apple.TextEdit"],
+            serde_json::json!(false)
+        );
+
+        let s2 = engine.new_session();
+        let snap_notes = s2.activate_app("com.apple.Notes".to_owned(), false);
+        assert!(snap_notes.chinese_mode, "other apps keep default Chinese mode");
+        let snap_te = s2.activate_app("com.apple.TextEdit".to_owned(), false);
+        assert!(!snap_te.chinese_mode, "remembered English mode should be restored per bundle id");
+
+        let weak = Arc::downgrade(&engine);
+        engine.shutdown();
+        drop(session);
+        drop(s2);
+        drop(engine);
+        assert!(weak.upgrade().is_none(), "MacImeEngine should not leak via UdsControlServer Arc cycle");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_restore_recovers_learning_after_clear_and_privacy_gates_speed() {
+        let dir1 = temp_test_dir("restore1");
+        let dir2 = temp_test_dir("restore2");
+        let bak = dir1.join("full.cnimebak");
+
+        let e1 = MacImeEngine::new_in_memory_for_tests(dir1.to_string_lossy().into_owned()).unwrap();
+        e1.personalization.record_next_word_pair("码农", "编程");
+        let _ = e1.personalization.flush();
+        assert_eq!(e1.personalization.full_snapshot().next_word_pair_count(), 1);
+
+        // Temporarily disabling privacy.learning must not hide learned data during backup export.
+        let mut cfg1: serde_json::Value = serde_json::from_str(&e1.config_json()).unwrap();
+        cfg1["preferences"]["privacy"]["learning"] = serde_json::json!(false);
+        e1.update_config_json(cfg1.to_string()).unwrap();
+
+        let export = serde_json::json!({
+            "action": "export_backup",
+            "path": bak.to_string_lossy()
+        })
+        .to_string();
+        e1.apply_data_action_json(export).unwrap();
+
+        let e2 = MacImeEngine::new_in_memory_for_tests(dir2.to_string_lossy().into_owned()).unwrap();
+        e2.personalization.record_next_word_pair("临时", "数据");
+        e2.apply_data_action_json(r#"{"action":"clear_learning"}"#.to_owned())
+            .unwrap();
+        assert_eq!(e2.personalization.full_snapshot().next_word_pair_count(), 0);
+        assert!(e2.personalization.full_snapshot().clear_epoch() > 0);
+
+        let import = serde_json::json!({
+            "action": "import_backup",
+            "path": bak.to_string_lossy()
+        })
+        .to_string();
+        e2.apply_data_action_json(import).unwrap();
+        assert_eq!(
+            e2.personalization.full_snapshot().next_word_pair_count(),
+            1,
+            "snapshot restore must recover learned data even after local clear_learning"
+        );
+        let preds = e2.personalization.full_snapshot().predict_next_word_pairs(
+            "码农",
+            ime_desktop_engine::pipeline::current_learning_time_bucket(),
+            5,
+        );
+        assert_eq!(preds.first().map(|(w, _)| w.as_str()), Some("编程"));
+
+        // Privacy observations toggle gates typing speed counting & display.
+        let mut cfg2: serde_json::Value = serde_json::from_str(&e2.config_json()).unwrap();
+        cfg2["preferences"]["privacy"]["observations"] = serde_json::json!(false);
+        cfg2["preferences"]["phrases"] = serde_json::json!([{"code": "mac", "text": "苹果电脑"}]);
+        e2.update_config_json(cfg2.to_string()).unwrap();
+        assert!(e2.status_bar_snapshot(false).speed_off);
+
+        let units_before = e2.status_bar_snapshot(false).today_units;
+        let s = e2.new_session();
+        for ch in ["m", "a", "c"] {
+            let _ = s.handle_key_event(MacKeyEvent {
+                kind: MacKeyKind::Char,
+                character: ch.to_owned(),
+                shift: false,
+                control: false,
+                option: false,
+                command: false,
+            });
+        }
+        let _ = s.handle_key_event(MacKeyEvent {
+            kind: MacKeyKind::Space,
+            character: " ".to_owned(),
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert_eq!(
+            e2.status_bar_snapshot(false).today_units,
+            units_before,
+            "observations=false must stop recording typing speed units"
+        );
+        e2.save_typing_speed_if_due();
+
+        // Sanitize invalid offline phrase instead of deadlocking future mutate_config writes.
+        let dirty_dir = temp_test_dir("sanitize");
+        let dirty_prefs = dirty_dir.join(PREFS_FILENAME);
+        let mut dirty_cfg = Configuration::default();
+        dirty_cfg.preferences.phrases.push(Phrase {
+            code: "123".to_owned(),
+            text: "坏词".to_owned(),
+        });
+        dirty_cfg.preferences.phrases.push(Phrase {
+            code: "good".to_owned(),
+            text: "好词".to_owned(),
+        });
+        save_configuration_atomic(&dirty_prefs, &dirty_cfg).unwrap();
+        let cleaned = load_configuration_or_default(&dirty_prefs);
+        cleaned.validate().unwrap();
+        assert_eq!(cleaned.preferences.phrases.len(), 1);
+        assert_eq!(cleaned.preferences.phrases[0].code, "good");
+
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+        let _ = fs::remove_dir_all(&dirty_dir);
     }
 }

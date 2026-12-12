@@ -47,6 +47,7 @@ pub trait UserDataBackend {
     fn flush(&mut self) -> io::Result<()>;
     fn clear_learned(&mut self) -> io::Result<()>;
     fn restore_learning_from(&mut self, checkpoint: &UserData) -> io::Result<()>;
+    fn replace_snapshot(&mut self, restored: UserData) -> io::Result<()>;
     fn set_node_id(&mut self, node_id: [u8; 8]);
     fn record_next_word_pair(
         &mut self,
@@ -133,6 +134,17 @@ impl UserDataBackend for InMemoryUserDataBackend {
 
     fn restore_learning_from(&mut self, checkpoint: &UserData) -> io::Result<()> {
         self.data.restore_learning_from(checkpoint);
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn replace_snapshot(&mut self, mut restored: UserData) -> io::Result<()> {
+        let local_node = self.data.node_id();
+        if local_node != [0_u8; 8] {
+            restored.set_node_id(local_node);
+        }
+        restored.set_learning_enabled(self.data.learning_enabled());
+        self.data = restored;
         self.dirty = true;
         Ok(())
     }
@@ -781,9 +793,14 @@ pub enum PersonalizationWrite {
     },
     Clear(mpsc::SyncSender<io::Result<()>>),
     Undo(mpsc::SyncSender<io::Result<bool>>),
+    ReplaceSnapshot {
+        snapshot: Box<UserData>,
+        reply: mpsc::SyncSender<io::Result<()>>,
+    },
     /// Takes back what this commit taught, if it was the last thing learned.
     Retract(CommitToken),
     SetNodeId([u8; 8]),
+    Flush(mpsc::SyncSender<io::Result<()>>),
     SyncCrdt {
         incoming_chunks: Vec<Vec<u8>>,
         since_bucket: u32,
@@ -1002,6 +1019,25 @@ impl PersonalizationState {
                             let _ = reply.send(result);
                             continue;
                         }
+                        PersonalizationWrite::ReplaceSnapshot { snapshot, reply } => {
+                            let res = store
+                                .replace_snapshot(*snapshot)
+                                .and_then(|()| store.flush());
+                            if res.is_ok() {
+                                writer_epoch.fetch_add(1, Ordering::AcqRel);
+                                for decode in writer_recent
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .iter_mut()
+                                {
+                                    decode.feedback_recorded = true;
+                                }
+                                PersonalizationSnapshots::publish(&writer_snapshot, store.data());
+                                retractable.clear();
+                            }
+                            let _ = reply.send(res);
+                            continue;
+                        }
                         PersonalizationWrite::SetNodeId(node_id) => {
                             store.set_node_id(node_id);
                             continue;
@@ -1028,6 +1064,11 @@ impl PersonalizationState {
                                     save(&mut store, &mut unsaved_since, &mut requests_since_save);
                                 }
                             }
+                            continue;
+                        }
+                        PersonalizationWrite::Flush(reply) => {
+                            let res = store.flush();
+                            let _ = reply.send(res);
                             continue;
                         }
                         PersonalizationWrite::SyncCrdt {
@@ -1227,6 +1268,14 @@ impl PersonalizationState {
         })
     }
 
+    pub fn full_snapshot(&self) -> Arc<UserData> {
+        let snapshots = self
+            .snapshot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(&snapshots.enabled)
+    }
+
     pub fn record_next_word_pair(&self, prev_word: &str, next_word: &str) {
         if !self.learning_enabled() || prev_word.is_empty() || next_word.is_empty() {
             return;
@@ -1306,10 +1355,48 @@ impl PersonalizationState {
             .map_err(|_| io::Error::other("学习服务未返回结果"))?
     }
 
+    pub fn replace_snapshot(&self, snapshot: UserData) -> io::Result<()> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.writer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("学习服务未启动"))?
+            .send(PersonalizationWrite::ReplaceSnapshot {
+                snapshot: Box::new(snapshot),
+                reply,
+            })
+            .map_err(|_| io::Error::other("学习服务已停止"))?;
+        let res = response
+            .recv()
+            .map_err(|_| io::Error::other("学习服务未返回结果"))?;
+        if res.is_ok() {
+            self.composition_chains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.recent_commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+        res
+    }
+
     pub fn set_node_id(&self, node_id: [u8; 8]) {
         if let Some(writer) = &self.writer {
             let _ = writer.send(PersonalizationWrite::SetNodeId(node_id));
         }
+    }
+
+    pub fn flush(&self) -> io::Result<()> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.writer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("学习服务未启动"))?
+            .send(PersonalizationWrite::Flush(reply))
+            .map_err(|_| io::Error::other("学习服务已停止"))?;
+        response
+            .recv()
+            .map_err(|_| io::Error::other("学习服务未返回结果"))?
     }
 
     pub fn sync_crdt_chunks(
@@ -3408,7 +3495,28 @@ pub fn decode_view(
             }
             resolution = Some(abbreviation);
         }
-        let mut mixed_request = mixed_english::MixedEnglishRequest::new(lexicon);
+        let mixed_lm_scorer = |history: &str, text: &str| -> Option<f32> {
+            let lm = LATTICE_LM.get()?;
+            if text.chars().count() == 1 {
+                return Some(
+                    lm.single_word_continuation_log_prob(history, text)
+                        .unwrap_or(-12.0),
+                );
+            }
+            let (lp, unknown) = lm.char_continuation_score(history, text);
+            (!unknown).then_some(lp)
+        };
+        let mut mixed_request = if sensitive_base_only {
+            mixed_english::MixedEnglishRequest::new(lexicon)
+        } else {
+            mixed_english::MixedEnglishRequest::with_context(
+                lexicon,
+                immediate_context,
+                &payload.converted_prefix,
+                has_host_language_model()
+                    .then_some(&mixed_lm_scorer as mixed_english::MixedLanguageScorer<'_>),
+            )
+        };
         let mut mixed_prefix_candidates: Vec<(Candidate, usize)> = Vec::new();
         let mut saved_partial_candidates: Vec<(Candidate, usize)> = Vec::new();
         // The tolerant reading kept beside accepted mixed rows, with its own correction.
@@ -3422,9 +3530,13 @@ pub fn decode_view(
                 || resolution.as_ref().is_some_and(|r| {
                     r.consumed_input_bytes < payload.raw_pinyin.len() && r.correction_count == 0
                 });
-            let has_complete_mixed_english = if incomplete_or_missing
+            let multi_correction = !sensitive_base_only
+                && resolution.as_ref().is_some_and(|r| {
+                    r.consumed_input_bytes == payload.raw_pinyin.len() && r.correction_count >= 2
+                });
+            let has_complete_mixed_english = if (incomplete_or_missing || multi_correction)
                 && !sensitive_base_only
-                && payload.raw_pinyin.len() >= 8
+                && payload.raw_pinyin.len() >= 2
             {
                 let mut probe = Vec::new();
                 let merge = mixed_request.merge(
@@ -3433,17 +3545,13 @@ pub fn decode_view(
                     product_limit,
                     &mut probe,
                 )?;
-                merge.inserted > 0
+                merge.blocks_mixed_abbreviation
                     && probe
                         .iter()
                         .any(|c| c.consumed_input_bytes == payload.raw_pinyin.len())
             } else {
                 false
             };
-            let multi_correction = !sensitive_base_only
-                && resolution.as_ref().is_some_and(|r| {
-                    r.consumed_input_bytes == payload.raw_pinyin.len() && r.correction_count >= 2
-                });
             let mut mixed_score_cache = std::collections::HashMap::new();
             let mut mixed_scorer = |ctx: &str, text: &str| -> (f64, bool) {
                 score_host_text(ctx, text, &mut mixed_score_cache)
@@ -3484,6 +3592,7 @@ pub fn decode_view(
                 mixed_prefix_candidates = mixed.prefix_candidates;
                 resolution = Some(mixed.resolution);
             } else if multi_correction
+                && !has_complete_mixed_english
                 && let Some(mut mixed) = mixed_abbreviation::resolve(
                     lexicon,
                     abbreviation_lexicon,
@@ -3557,6 +3666,10 @@ pub fn decode_view(
                     resolution = Some(mixed.resolution);
                 }
             }
+        }
+        if resolution.is_none() && !sensitive_base_only {
+            resolution =
+                mixed_request.synthesize_fallback_resolution(&payload.raw_pinyin, product_limit)?;
         }
         let resolution_elapsed_us = elapsed_us(resolution_started);
         match resolution {
@@ -3861,7 +3974,14 @@ pub fn decode_view(
                     }
                 }
                 selection_phase!("completion");
-                let mut decision_locked = false;
+                let mut decision_locked = primary_candidates.first().is_some_and(|choice| {
+                    choice.consumed_input_bytes == payload.raw_pinyin.len()
+                        && choice
+                            .candidate
+                            .term
+                            .chars()
+                            .any(|ch| ch.is_ascii_alphabetic())
+                });
                 if !sensitive_base_only
                     && !is_abbreviation_resolution
                     && resolution_kind != DecodeResolutionKind::Completion
@@ -3949,7 +4069,17 @@ pub fn decode_view(
                 }
                 selection_phase!("primary-language-decision");
                 let before_primary_personalization = product_candidate_top1(&primary_candidates);
-                let primary_promotion = if !sensitive_base_only && !is_abbreviation_resolution {
+                let has_mixed_ascii_complete = primary_candidates.iter().any(|choice| {
+                    choice.consumed_input_bytes == payload.raw_pinyin.len()
+                        && choice
+                            .candidate
+                            .term
+                            .chars()
+                            .any(|ch| ch.is_ascii_alphabetic())
+                });
+                let primary_promotion = if !sensitive_base_only
+                    && (!is_abbreviation_resolution || has_mixed_ascii_complete)
+                {
                     primary_personalization::apply(
                         &mut primary_candidates,
                         &payload.raw_pinyin,
@@ -4416,7 +4546,16 @@ pub fn merge_user_terms_into_resolution(
         // including alternate zero-edit segmentations of a shorter sentence.
         // Such paths remain valid base candidates; they only skip this optional lookup.
         .filter(|candidate| {
-            candidate.pinyin.len() <= ime_user_data::MAX_PINYIN_BYTES
+            !candidate.pinyin.is_empty()
+                && candidate.pinyin.len() <= ime_user_data::MAX_PINYIN_BYTES
+                && candidate
+                    .pinyin
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b' ')
+                && candidate
+                    .pinyin
+                    .split_ascii_whitespace()
+                    .all(|s| (1..=6).contains(&s.len()))
                 && candidate.pinyin.split_ascii_whitespace().count()
                     <= ime_user_data::MAX_PINYIN_SYLLABLES
         })
@@ -4537,6 +4676,7 @@ pub fn splice_own_terms_into_resolution(
         return Ok(());
     };
     if own.contains(&first.stable_id)
+        || first.pinyin.starts_with("mixed")
         || first.terms.len() < 2
         || first.terms.len() != first.term_pinyin.len()
     {

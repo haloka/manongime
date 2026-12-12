@@ -243,17 +243,12 @@ public final class SettingsStore: ObservableObject {
 
     public let client = ControlClient()
     public let previewEngine: MacImeEngine?
-    private let previewDir: URL
     private var isHydrating = false
     private var lastSyncedConfig = ConfigurationModel()
     private var cancellables = Set<AnyCancellable>()
 
     public init() {
-        let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cnime-settings-preview-\(UUID().uuidString)", isDirectory: true)
-        self.previewDir = dir
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.previewEngine = try? MacImeEngine.newInMemoryForTests(dataDir: dir.path)
+        self.previewEngine = try? MacImeEngine.newPreviewOnly()
         refreshAll()
         DistributedNotificationCenter.default()
             .publisher(for: ControlClient.hostConfigDidChangeNotification)
@@ -271,10 +266,6 @@ public final class SettingsStore: ObservableObject {
                 }
             }
             .store(in: &cancellables)
-    }
-
-    deinit {
-        try? FileManager.default.removeItem(at: previewDir)
     }
 
     public func refreshAll() {
@@ -315,6 +306,9 @@ public final class SettingsStore: ObservableObject {
             config.revision = max(config.revision, lastSyncedConfig.revision) &+ 1
             let data = try JSONEncoder().encode(config)
             guard let json = String(data: data, encoding: .utf8) else { return }
+            if !serverOnline, let previewEngine {
+                try previewEngine.updateConfigJson(json: json)
+            }
             _ = try client.saveConfigJson(json)
             lastSyncedConfig = config
             statusMessage = "已保存"

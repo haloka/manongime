@@ -290,6 +290,21 @@ impl UserDataStore {
         Ok((changed, outgoing))
     }
 
+    /// Replaces the local `UserData` snapshot (preserving this device's non-zero CRDT node ID and
+    /// learning switch) and writes the result atomically to disk.
+    pub fn replace_snapshot(&mut self, mut restored: UserData) -> io::Result<()> {
+        let local_node = self.data.node_id();
+        let learning_enabled = self.data.learning_enabled();
+        self.transact(|data| {
+            if local_node != [0_u8; 8] {
+                restored.set_node_id(local_node);
+            }
+            restored.set_learning_enabled(learning_enabled);
+            *data = restored;
+            Ok(())
+        })
+    }
+
     /// Learning changed the data since the last write.
     pub const fn has_unwritten_learning(&self) -> bool {
         self.dirty
@@ -346,6 +361,10 @@ impl ime_desktop_engine::UserDataBackend for UserDataStore {
 
     fn restore_learning_from(&mut self, checkpoint: &UserData) -> io::Result<()> {
         Self::restore_learning_from(self, checkpoint)
+    }
+
+    fn replace_snapshot(&mut self, restored: UserData) -> io::Result<()> {
+        Self::replace_snapshot(self, restored)
     }
 
     fn set_node_id(&mut self, node_id: [u8; 8]) {

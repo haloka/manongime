@@ -1605,6 +1605,17 @@ impl HybridLanguageModel {
         self.score_char_with_state(c1, c2, text)
     }
 
+    /// Word-level MKN 3-gram continuation log-probability `ln P_word(word | history)` for a single
+    /// segmented word token `word`, or `None` when `word` is absent from the word vocabulary.
+    pub fn single_word_continuation_log_prob(&self, history: &str, word: &str) -> Option<f32> {
+        let id = self.lookup_word(word)?;
+        if id == WORD_UNK_ID {
+            return None;
+        }
+        let (w1, w2) = self.word_context_state(history);
+        Some(self.word_log_prob(w1, w2, id))
+    }
+
     /// Length-neutral MKN word-collocation PMI across adjacent word transitions in
     /// `[trailing_han_slice(history), terms...]`.
     pub fn word_collocation_pmi(&self, history: &str, terms: &[String]) -> f32 {

@@ -9,6 +9,7 @@ import MaNongImeUI
 public final class MaNongImeController: IMKInputController {
     private var session: MacImeSession?
     private var lastShiftDown = false
+    private var hasMarkedText = false
     /// Last caret rectangle this client reported. Used when a later query returns nothing
     /// (some Electron/web views do so mid-composition) instead of jumping to the mouse pointer.
     private var lastCaretRect: NSRect?
@@ -38,6 +39,8 @@ public final class MaNongImeController: IMKInputController {
 
     public override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        lastShiftDown = false
+        hasMarkedText = false
         lastCaretRect = nil
         let client = activeClient(sender: sender)
         AppDelegate.shared?.activeController = self
@@ -54,10 +57,13 @@ public final class MaNongImeController: IMKInputController {
 
     public override func deactivateServer(_ sender: Any!) {
         commitComposition(sender)
+        AppDelegate.shared?.flushTypingSpeedIfDue()
+        lastShiftDown = false
+        hasMarkedText = false
         lastCaretRect = nil
-        AppDelegate.shared?.candidatePanel?.hide()
-        AppDelegate.shared?.statusBarPanel?.hide()
         if AppDelegate.shared?.activeController === self {
+            AppDelegate.shared?.candidatePanel?.hide()
+            AppDelegate.shared?.statusBarPanel?.hide()
             AppDelegate.shared?.activeController = nil
         }
         super.deactivateServer(sender)
@@ -69,12 +75,14 @@ public final class MaNongImeController: IMKInputController {
         let vm = s.candidateViewModel()
         if !vm.preeditDisplay.isEmpty {
             client?.insertText(vm.preeditDisplay, replacementRange: NSRange(location: NSNotFound, length: 0))
-        } else if vm.visible && !vm.nextWordActive {
+            hasMarkedText = false
+        } else if hasMarkedText {
             client?.setMarkedText(
                 "",
                 selectionRange: NSRange(location: 0, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
+            hasMarkedText = false
         }
         s.cancelComposition()
         lastCaretRect = nil
@@ -89,6 +97,8 @@ public final class MaNongImeController: IMKInputController {
         if IsSecureEventInputEnabled() {
             Log.input.debug("secure event input on: passing keys through")
             session?.cancelComposition()
+            lastShiftDown = false
+            hasMarkedText = false
             lastCaretRect = nil
             AppDelegate.shared?.candidatePanel?.hide()
             return false
@@ -108,8 +118,11 @@ public final class MaNongImeController: IMKInputController {
             let isRight = event.keyCode == 60
             let outcome = s.onShiftFlags(shiftDown: shiftNow, otherModifiers: others, isRight: isRight)
             applyOutcome(outcome, client: client, session: s)
-            if outcome.chineseModeToggled {
+            if outcome.chineseModeToggled || outcome.statusChanged {
                 AppDelegate.shared?.refreshStatusBar()
+            }
+            if outcome.configPersisted {
+                ControlClient.notifyHostConfigChanged()
             }
             return outcome.handled
         }
@@ -118,6 +131,7 @@ public final class MaNongImeController: IMKInputController {
 
         let flags = event.modifierFlags
         guard let keyEvent = mapKeyEvent(event, flags: flags) else {
+            s.cancelShiftTap()
             return false
         }
         let started = DispatchTime.now().uptimeNanoseconds
@@ -135,8 +149,11 @@ public final class MaNongImeController: IMKInputController {
                 "key: engine \(engineMs, format: .fixed(precision: 1), privacy: .public) ms, total \(totalMs, format: .fixed(precision: 1), privacy: .public) ms"
             )
         }
-        if outcome.chineseModeToggled {
+        if outcome.chineseModeToggled || outcome.statusChanged {
             AppDelegate.shared?.refreshStatusBar()
+        }
+        if outcome.configPersisted {
+            ControlClient.notifyHostConfigChanged()
         }
         return outcome.handled
     }
@@ -178,15 +195,8 @@ public final class MaNongImeController: IMKInputController {
         session?.reloadConfig()
     }
 
-    public func syncStatusField(field: String, value: Bool) {
-        guard let s = session else { return }
-        switch field {
-        case "chinese_mode": s.setChineseMode(enabled: value)
-        case "full_width": s.setFullWidthMode(enabled: value)
-        case "chinese_punctuation": s.setChinesePunctuation(enabled: value)
-        case "traditional": s.setTraditional(enabled: value)
-        default: break
-        }
+    public func syncStatusFieldFromHost(field: String, value: Bool) {
+        session?.applyStatusFieldSync(field: field, value: value)
     }
 
     public func currentStatusSnapshot(systemDark: Bool) -> MacStatusBarSnapshot? {
@@ -196,6 +206,7 @@ public final class MaNongImeController: IMKInputController {
     private func applyOutcome(_ outcome: MacKeyOutcome, client: (any IMKTextInput)?, session: MacImeSession) {
         if let commit = outcome.commitText {
             client?.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: 0))
+            hasMarkedText = false
             refreshLeftContext(client: client, session: session)
             AppDelegate.shared?.refreshStatusBar()
         }
@@ -206,19 +217,21 @@ public final class MaNongImeController: IMKInputController {
                 selectionRange: NSRange(location: nsPre.length, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
-        } else if outcome.handled && outcome.commitText == nil {
+            hasMarkedText = true
+        } else if outcome.handled && outcome.commitText == nil && hasMarkedText {
             client?.setMarkedText(
                 "",
                 selectionRange: NSRange(location: 0, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0)
             )
+            hasMarkedText = false
         }
 
         if outcome.showCandidates {
             updateCandidateOverlay(client: client, session: session)
         } else {
             let vm = session.candidateViewModel()
-            if vm.visible && vm.nextWordActive {
+            if vm.visible && (!outcome.handled || vm.nextWordActive) {
                 updateCandidateOverlay(client: client, session: session)
             } else {
                 lastCaretRect = nil
@@ -231,7 +244,7 @@ public final class MaNongImeController: IMKInputController {
         guard let app = AppDelegate.shared, let eng = app.engine else { return }
         let vm = session.candidateViewModel()
         let tokens = eng.skinTokens(systemDark: isSystemDarkAppearance())
-        app.candidatePanel.update(viewModel: vm, tokens: tokens, caretRect: resolveCaretRect(client: client))
+        app.candidatePanel?.update(viewModel: vm, tokens: tokens, caretRect: resolveCaretRect(client: client))
     }
 
     private func resolveCaretRect(client: (any IMKTextInput)?) -> NSRect {
@@ -249,9 +262,15 @@ public final class MaNongImeController: IMKInputController {
     }
 
     private func refreshLeftContext(client: (any IMKTextInput)?, session: MacImeSession) {
-        guard let client = client else { return }
+        guard let client = client else {
+            session.updateContext(leftContext: "", rightContext: "")
+            return
+        }
         let sel = client.selectedRange()
-        guard sel.location != NSNotFound, sel.location > 0 else { return }
+        guard sel.location != NSNotFound, sel.location > 0 else {
+            session.updateContext(leftContext: "", rightContext: "")
+            return
+        }
         let take = min(sel.location, 64)
         let range = NSRange(location: sel.location - take, length: take)
         if let attrStr = client.attributedSubstring(from: range) {
@@ -279,20 +298,34 @@ public final class MaNongImeController: IMKInputController {
         case kVK_RightArrow: kind = .right
         case kVK_PageUp: kind = .pageUp
         case kVK_PageDown: kind = .pageDown
-        default: kind = .char
+        default: kind = flags.contains(.numericPad) ? .keypadChar : .char
         }
 
-        if kind == .char {
+        if kind == .char || kind == .keypadChar {
             // Ignore macOS function / navigation PUA scalars (F1-F12, Home, End, ForwardDelete) so they never commit text.
             if let scalar = chars.unicodeScalars.first, (0xF700...0xF8FF).contains(scalar.value) {
                 return nil
             }
-            if flags.contains(.numericPad) {
-                return nil
+            if kind == .keypadChar {
+                let raw = event.characters ?? chars
+                let isPrintablePad = raw.unicodeScalars.count == 1
+                    && (0x20...0x7E).contains(raw.unicodeScalars.first!.value)
+                if !isPrintablePad {
+                    return nil
+                }
             }
         }
 
-        let charValue = (kind == .char) ? (event.characters ?? chars) : chars
+        let charValue: String
+        if kind == .char || kind == .keypadChar {
+            if control || option || command {
+                charValue = chars.isEmpty ? (event.characters ?? "") : chars
+            } else {
+                charValue = event.characters ?? chars
+            }
+        } else {
+            charValue = chars
+        }
         return MacKeyEvent(
             kind: kind,
             character: charValue,

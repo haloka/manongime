@@ -102,8 +102,9 @@ impl HostSystemProbe for MacOsSystemProbe {
         #[cfg(unix)]
         {
             let mut buf = [0 as std::ffi::c_char; 256];
-            // SAFETY: `gethostname` writes NUL-terminated host name within `buf.len()`.
+            // SAFETY: `gethostname` writes within `buf.len()`; force trailing NUL before `CStr::from_ptr`.
             let rc = unsafe { libc::gethostname(buf.as_mut_ptr(), buf.len()) };
+            buf[buf.len() - 1] = 0;
             if rc == 0 {
                 // SAFETY: `gethostname` succeeds with a valid buffer inside `buf`.
                 let raw = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }

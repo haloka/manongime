@@ -4,11 +4,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ime_ipc_protocol::{
     CandidateFeedbackRequestPayload, ContextSnapshotPayload, ContextSnapshotSource,
-    DecodeCandidatePayload, DecodeRequestPayload, DecodeResponsePayload, DecodeStatus, Frame,
-    MAX_CONTEXT_SNAPSHOT_CHARS, MAX_DECODE_CANDIDATES, MAX_DECODE_CONTEXT_CHARS,
-    MAX_DECODE_DEADLINE_MS, MAX_DECODE_DOCUMENT_RIGHT_CONTEXT_CHARS, MAX_DECODE_PINYIN_BYTES,
-    MAX_DECODE_PREFIX_CHARS, MessageKind, NEXT_WORD_FLAG_RECORD_PAIR, NextWordRequestPayload,
-    PROTOCOL_MINOR,
+    DecodeCandidatePayload, DecodeCorrectionKind, DecodeRequestPayload, DecodeResolutionKind,
+    DecodeResponsePayload, DecodeStatus, Frame, MAX_CONTEXT_SNAPSHOT_CHARS, MAX_DECODE_CANDIDATES,
+    MAX_DECODE_CONTEXT_CHARS, MAX_DECODE_DEADLINE_MS, MAX_DECODE_DOCUMENT_RIGHT_CONTEXT_CHARS,
+    MAX_DECODE_PINYIN_BYTES, MAX_DECODE_PREFIX_CHARS, MAX_DECODE_RIGHT_CONTEXT_BYTES, MessageKind,
+    NEXT_WORD_FLAG_RECORD_PAIR, NextWordRequestPayload, PROTOCOL_MINOR,
 };
 use ime_lexicon::{IncrementalDecoder, Lexicon};
 use ime_preferences::{Configuration, PagingKeyKind, ShiftSide};
@@ -47,6 +47,7 @@ const DEFAULT_TERMINAL_BUNDLE_IDS: &[&str] = &[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DesktopKey {
     Char(char),
+    KeypadChar(char),
     Space,
     Return,
     Backspace,
@@ -76,6 +77,7 @@ pub struct DesktopKeyOutcome {
     pub preedit_text: Option<String>,
     pub show_candidates: bool,
     pub chinese_mode_toggled: bool,
+    pub status_changed: bool,
     pub committed_units: u32,
 }
 
@@ -84,6 +86,7 @@ pub struct DesktopCandidateRow {
     pub stable_id: u64,
     pub display_text: String,
     pub raw_text: String,
+    pub annotation: Option<String>,
     pub consumed_input_bytes: usize,
     pub index_in_page: usize,
 }
@@ -299,8 +302,15 @@ pub struct DesktopInputSession {
     context_sessions: ContextSessionStore,
     raw_pinyin: String,
     converted_prefix: String,
-    remaining_bytes_consumed_stack: Vec<(String, String)>,
+    trailing_ascii: String,
+    remaining_bytes_consumed_stack: Vec<(String, String, String)>,
     candidates: Vec<DecodeCandidatePayload>,
+    decode_resolution: DecodeResolutionKind,
+    decode_correction: DecodeCorrectionKind,
+    decode_correction_start: u16,
+    decode_correction_end: u16,
+    decode_corrected_syllable: String,
+    decode_consumed_input_bytes: u16,
     selected_index: usize,
     page_index: usize,
     next_word_suggestions: Vec<(u64, String)>,
@@ -343,8 +353,15 @@ impl DesktopInputSession {
             context_sessions: ContextSessionStore::default(),
             raw_pinyin: String::new(),
             converted_prefix: String::new(),
+            trailing_ascii: String::new(),
             remaining_bytes_consumed_stack: Vec::new(),
             candidates: Vec::new(),
+            decode_resolution: DecodeResolutionKind::None,
+            decode_correction: DecodeCorrectionKind::None,
+            decode_correction_start: 0,
+            decode_correction_end: 0,
+            decode_corrected_syllable: String::new(),
+            decode_consumed_input_bytes: 0,
             selected_index: 0,
             page_index: 0,
             next_word_suggestions: Vec::new(),
@@ -394,6 +411,31 @@ impl DesktopInputSession {
 
     pub fn set_traditional(&mut self, enabled: bool) {
         self.traditional = enabled;
+    }
+
+    pub fn cancel_shift_tap(&mut self) {
+        self.shift_tracker.cancel();
+    }
+
+    pub fn active_bundle_id(&self) -> &str {
+        &self.active_bundle_id
+    }
+
+    pub fn set_app_mode(&mut self, bundle_id: &str, chinese: bool) {
+        let trimmed = bundle_id.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 || trimmed.chars().any(char::is_control) {
+            return;
+        }
+        if !self.config.preferences.app_modes.contains_key(trimmed)
+            && self.config.preferences.app_modes.len() >= 256
+            && let Some(evict) = self.config.preferences.app_modes.keys().next().cloned()
+        {
+            self.config.preferences.app_modes.remove(&evict);
+        }
+        self.config
+            .preferences
+            .app_modes
+            .insert(trimmed.to_owned(), chinese);
     }
 
     /// Switches focus to `bundle_id`: handles terminal auto-English mode and remembered app modes.
@@ -515,10 +557,7 @@ impl DesktopInputSession {
                     if !self.config.preferences.general.shift_raw && !self.candidates.is_empty() {
                         let out = self.commit_candidate_at(self.selected_index);
                         if self.is_composing() {
-                            let converted = ime_script_convert::display(
-                                &format!("{}{}", self.converted_prefix, self.raw_pinyin),
-                                self.traditional,
-                            );
+                            let converted = self.raw_composition_text();
                             self.clear_composition_state();
                             DesktopKeyOutcome {
                                 handled: true,
@@ -526,21 +565,14 @@ impl DesktopInputSession {
                                 preedit_text: None,
                                 show_candidates: false,
                                 chinese_mode_toggled: true,
+                                status_changed: false,
                                 committed_units: out.committed_units.max(1),
                             }
                         } else {
                             out
                         }
                     } else {
-                        let raw = if self.converted_prefix.is_empty() {
-                            self.raw_pinyin.clone()
-                        } else {
-                            format!(
-                                "{}{}",
-                                ime_script_convert::display(&self.converted_prefix, self.traditional),
-                                self.raw_pinyin
-                            )
-                        };
+                        let raw = self.raw_composition_text();
                         self.clear_composition_state();
                         self.note_committed_ascii(&raw);
                         DesktopKeyOutcome {
@@ -549,6 +581,7 @@ impl DesktopInputSession {
                             preedit_text: None,
                             show_candidates: false,
                             chinese_mode_toggled: true,
+                            status_changed: false,
                             committed_units: 1,
                         }
                     }
@@ -558,6 +591,7 @@ impl DesktopInputSession {
                 self.chinese_mode = !self.chinese_mode;
                 self.next_word_suggestions.clear();
                 outcome.chinese_mode_toggled = true;
+                outcome.status_changed = false;
                 return outcome;
             }
             DesktopKeyOutcome::default()
@@ -565,8 +599,32 @@ impl DesktopInputSession {
     }
 
     pub fn handle_key(&mut self, event: DesktopKeyEvent) -> DesktopKeyOutcome {
+        // Standard IME mode shortcuts (handled both at idle and while composing).
+        if event.control && !event.command && !event.option && !event.shift
+            && matches!(event.key, DesktopKey::Char('.'))
+        {
+            self.shift_tracker.cancel();
+            self.chinese_punctuation = !self.chinese_punctuation;
+            return self.mode_toggle_outcome();
+        }
+        if event.control && event.shift && !event.command && !event.option
+            && matches!(event.key, DesktopKey::Char('f' | 'F'))
+        {
+            self.shift_tracker.cancel();
+            self.traditional = !self.traditional;
+            return self.mode_toggle_outcome();
+        }
+        if event.shift && !event.control && !event.option && !event.command
+            && matches!(event.key, DesktopKey::Space)
+        {
+            self.shift_tracker.cancel();
+            self.full_width_mode = !self.full_width_mode;
+            return self.mode_toggle_outcome();
+        }
         if event.control || event.option || event.command {
             self.shift_tracker.cancel();
+            self.next_word_suggestions.clear();
+            self.previous_committed_word.clear();
             return DesktopKeyOutcome::default();
         }
         // Any non-Shift keydown interrupts a pending Shift-tap.
@@ -584,6 +642,7 @@ impl DesktopInputSession {
         if !self.next_word_suggestions.is_empty() {
             if matches!(event.key, DesktopKey::Escape) {
                 self.next_word_suggestions.clear();
+                self.previous_committed_word.clear();
                 return DesktopKeyOutcome {
                     handled: true,
                     ..Default::default()
@@ -599,6 +658,9 @@ impl DesktopInputSession {
                 }
             }
             self.next_word_suggestions.clear();
+            if !matches!(event.key, DesktopKey::Char(ch) if ch.is_ascii_lowercase() && !event.shift) {
+                self.previous_committed_word.clear();
+            }
         }
 
         match event.key {
@@ -629,6 +691,31 @@ impl DesktopInputSession {
                 }
             }
             DesktopKey::Char(ch) => self.handle_idle_char(ch),
+            DesktopKey::KeypadChar(ch) => {
+                if ch.is_ascii_digit() {
+                    self.last_committed_digit = true;
+                    self.push_left_context_char(ch);
+                    if self.full_width_mode {
+                        return DesktopKeyOutcome {
+                            handled: true,
+                            commit_text: Some(to_full_width(ch).to_string()),
+                            ..Default::default()
+                        };
+                    }
+                    return DesktopKeyOutcome::default();
+                }
+                self.last_committed_digit = false;
+                self.push_left_context_char(ch);
+                if self.full_width_mode && ch.is_ascii() {
+                    DesktopKeyOutcome {
+                        handled: true,
+                        commit_text: Some(to_full_width(ch).to_string()),
+                        ..Default::default()
+                    }
+                } else {
+                    DesktopKeyOutcome::default()
+                }
+            }
             DesktopKey::Space => {
                 let text = if self.full_width_mode { "\u{3000}" } else { " " };
                 self.last_committed_digit = false;
@@ -706,6 +793,7 @@ impl DesktopInputSession {
                     stable_id: *id,
                     display_text: ime_script_convert::display(text, self.traditional),
                     raw_text: text.clone(),
+                    annotation: None,
                     consumed_input_bytes: 0,
                     index_in_page: i,
                 })
@@ -746,20 +834,13 @@ impl DesktopInputSession {
                     self.traditional,
                 ),
                 raw_text: cand.text.clone(),
+                annotation: self.candidate_annotation(cand),
                 consumed_input_bytes: cand.consumed_input_bytes as usize,
                 index_in_page: i,
             })
             .collect();
 
-        let preedit_display = if self.converted_prefix.is_empty() {
-            self.raw_pinyin.clone()
-        } else {
-            format!(
-                "{}{}",
-                ime_script_convert::display(&self.converted_prefix, self.traditional),
-                self.raw_pinyin
-            )
-        };
+        let preedit_display = self.raw_composition_text();
 
         DesktopSessionView {
             composing: self.is_composing(),
@@ -785,7 +866,9 @@ impl DesktopInputSession {
     }
 
     pub const fn is_composing(&self) -> bool {
-        !self.raw_pinyin.is_empty() || !self.converted_prefix.is_empty()
+        !self.raw_pinyin.is_empty()
+            || !self.converted_prefix.is_empty()
+            || !self.trailing_ascii.is_empty()
     }
 
     fn page_size(&self) -> usize {
@@ -795,7 +878,7 @@ impl DesktopInputSession {
     fn handle_english_mode_key(&mut self, event: DesktopKeyEvent) -> DesktopKeyOutcome {
         if self.full_width_mode {
             match event.key {
-                DesktopKey::Char(ch) if ch.is_ascii() => {
+                DesktopKey::Char(ch) | DesktopKey::KeypadChar(ch) if ch.is_ascii() => {
                     let s = to_full_width(ch).to_string();
                     self.last_committed_digit = ch.is_ascii_digit();
                     return DesktopKeyOutcome {
@@ -876,27 +959,123 @@ impl DesktopInputSession {
 
     fn handle_composing_key(&mut self, event: DesktopKeyEvent) -> DesktopKeyOutcome {
         match event.key {
-            DesktopKey::Char(ch)
-                if (ch.is_ascii_alphabetic() || ch == '\'')
-                    && self.raw_pinyin.len() < MAX_DECODE_PINYIN_BYTES =>
-            {
-                if ch == '\'' && (self.raw_pinyin.is_empty() || self.raw_pinyin.ends_with('\'')) {
-                    return DesktopKeyOutcome {
-                        handled: true,
-                        preedit_text: Some(self.view_state().preedit_display),
-                        show_candidates: true,
-                        ..Default::default()
-                    };
+            DesktopKey::Char(ch) if ch.is_ascii_lowercase() && !event.shift => {
+                if !self.trailing_ascii.is_empty() {
+                    let chosen = self
+                        .candidates
+                        .get(self.selected_index)
+                        .filter(|cand| (cand.consumed_input_bytes as usize) >= self.raw_pinyin.len())
+                        .map(|cand| cand.text.as_str())
+                        .unwrap_or(self.raw_pinyin.as_str());
+                    let next_chars = self.converted_prefix.chars().count()
+                        + chosen.chars().count()
+                        + self.trailing_ascii.len();
+                    if next_chars > MAX_DECODE_PREFIX_CHARS {
+                        return DesktopKeyOutcome {
+                            handled: true,
+                            preedit_text: Some(self.view_state().preedit_display),
+                            show_candidates: !self.candidates.is_empty() || self.is_composing(),
+                            ..Default::default()
+                        };
+                    }
+                    let chosen_owned = chosen.to_owned();
+                    self.remaining_bytes_consumed_stack.push((
+                        self.converted_prefix.clone(),
+                        self.raw_pinyin.clone(),
+                        self.trailing_ascii.clone(),
+                    ));
+                    self.converted_prefix.push_str(&chosen_owned);
+                    self.converted_prefix.push_str(&self.trailing_ascii);
+                    self.raw_pinyin.clear();
+                    self.trailing_ascii.clear();
                 }
-                self.raw_pinyin.push(ch);
-                self.redecode();
+                if self.raw_pinyin.len() < MAX_DECODE_PINYIN_BYTES {
+                    self.raw_pinyin.push(ch);
+                    self.redecode();
+                }
                 let view = self.view_state();
                 DesktopKeyOutcome {
                     handled: true,
                     preedit_text: Some(view.preedit_display),
-                    show_candidates: !self.candidates.is_empty() || !self.raw_pinyin.is_empty(),
+                    show_candidates: !self.candidates.is_empty() || self.is_composing(),
                     ..Default::default()
                 }
+            }
+            DesktopKey::Char('\'')
+                if !event.shift && !self.raw_pinyin.is_empty() && self.trailing_ascii.is_empty() =>
+            {
+                if !self.raw_pinyin.ends_with('\'') && self.raw_pinyin.len() < MAX_DECODE_PINYIN_BYTES
+                {
+                    self.raw_pinyin.push('\'');
+                    self.redecode();
+                }
+                DesktopKeyOutcome {
+                    handled: true,
+                    preedit_text: Some(self.view_state().preedit_display),
+                    show_candidates: true,
+                    ..Default::default()
+                }
+            }
+            DesktopKey::Char(ch)
+                if ch.is_ascii_uppercase() || (event.shift && ch.is_ascii_alphabetic()) =>
+            {
+                let inline_ch = ch.to_ascii_uppercase();
+                if !self.raw_pinyin.is_empty() {
+                    if self.trailing_ascii.len() < MAX_DECODE_RIGHT_CONTEXT_BYTES {
+                        self.trailing_ascii.push(inline_ch);
+                        self.redecode();
+                    }
+                } else if self.converted_prefix.chars().count() < MAX_DECODE_PREFIX_CHARS {
+                    self.converted_prefix.push(inline_ch);
+                }
+                DesktopKeyOutcome {
+                    handled: true,
+                    preedit_text: Some(self.view_state().preedit_display),
+                    show_candidates: !self.candidates.is_empty() || self.is_composing(),
+                    ..Default::default()
+                }
+            }
+            DesktopKey::KeypadChar(ch) if ch.is_ascii_digit() => {
+                if !self.raw_pinyin.is_empty() {
+                    if self.trailing_ascii.len() < MAX_DECODE_RIGHT_CONTEXT_BYTES {
+                        self.trailing_ascii.push(ch);
+                        self.redecode();
+                    }
+                } else if self.converted_prefix.chars().count() < MAX_DECODE_PREFIX_CHARS {
+                    self.converted_prefix.push(ch);
+                }
+                DesktopKeyOutcome {
+                    handled: true,
+                    preedit_text: Some(self.view_state().preedit_display),
+                    show_candidates: !self.candidates.is_empty() || self.is_composing(),
+                    ..Default::default()
+                }
+            }
+            DesktopKey::KeypadChar(ch) if !ch.is_control() => {
+                let mut first = if !self.candidates.is_empty() {
+                    self.commit_candidate_at(self.selected_index)
+                } else {
+                    let raw = self.raw_composition_text();
+                    self.clear_composition_state();
+                    self.finalize_direct_commit(raw, false)
+                };
+                if first.commit_text.is_some()
+                    && self.raw_pinyin.is_empty()
+                    && self.converted_prefix.is_empty()
+                    && self.trailing_ascii.is_empty()
+                {
+                    let s = if self.full_width_mode && ch.is_ascii() {
+                        to_full_width(ch).to_string()
+                    } else {
+                        ch.to_string()
+                    };
+                    if let Some(text) = first.commit_text.as_mut() {
+                        text.push_str(&s);
+                    }
+                    self.push_left_context_str(&s);
+                    first.committed_units = first.committed_units.saturating_add(1);
+                }
+                first
             }
             DesktopKey::Char(ch @ '1'..='9') if !event.shift => {
                 let page_idx = (ch as usize) - ('1' as usize);
@@ -909,7 +1088,7 @@ impl DesktopInputSession {
                 DesktopKeyOutcome {
                     handled: true,
                     preedit_text: Some(self.view_state().preedit_display),
-                    show_candidates: !self.candidates.is_empty(),
+                    show_candidates: !self.candidates.is_empty() || self.is_composing(),
                     ..Default::default()
                 }
             }
@@ -917,12 +1096,7 @@ impl DesktopInputSession {
                 if !self.candidates.is_empty() {
                     self.commit_candidate_at(self.selected_index)
                 } else {
-                    let prefix = if self.converted_prefix.is_empty() {
-                        String::new()
-                    } else {
-                        ime_script_convert::display(&self.converted_prefix, self.traditional)
-                    };
-                    let raw = format!("{prefix}{} ", self.raw_pinyin);
+                    let raw = format!("{} ", self.raw_composition_text());
                     self.clear_composition_state();
                     DesktopKeyOutcome {
                         handled: true,
@@ -934,15 +1108,7 @@ impl DesktopInputSession {
                 }
             }
             DesktopKey::Return => {
-                let raw = if self.converted_prefix.is_empty() {
-                    self.raw_pinyin.clone()
-                } else {
-                    format!(
-                        "{}{}",
-                        ime_script_convert::display(&self.converted_prefix, self.traditional),
-                        self.raw_pinyin
-                    )
-                };
+                let raw = self.raw_composition_text();
                 self.clear_composition_state();
                 self.note_committed_ascii(&raw);
                 DesktopKeyOutcome {
@@ -964,22 +1130,26 @@ impl DesktopInputSession {
                 }
             }
             DesktopKey::Backspace => {
-                if !self.raw_pinyin.is_empty() {
+                if !self.trailing_ascii.is_empty() {
+                    self.trailing_ascii.pop();
+                } else if !self.raw_pinyin.is_empty() {
                     self.raw_pinyin.pop();
                     if self.raw_pinyin.is_empty()
-                        && let Some((prev_prefix, prev_raw)) =
+                        && let Some((prev_prefix, prev_raw, prev_trailing)) =
                             self.remaining_bytes_consumed_stack.pop()
                     {
                         self.converted_prefix = prev_prefix;
                         self.raw_pinyin = prev_raw;
+                        self.trailing_ascii = prev_trailing;
                     }
-                } else if let Some((prev_prefix, prev_raw)) =
+                } else if let Some((prev_prefix, prev_raw, prev_trailing)) =
                     self.remaining_bytes_consumed_stack.pop()
                 {
                     self.converted_prefix = prev_prefix;
                     self.raw_pinyin = prev_raw;
+                    self.trailing_ascii = prev_trailing;
                 } else {
-                    self.converted_prefix.clear();
+                    self.converted_prefix.pop();
                 }
 
                 if self.is_composing() {
@@ -988,7 +1158,7 @@ impl DesktopInputSession {
                     DesktopKeyOutcome {
                         handled: true,
                         preedit_text: Some(view.preedit_display),
-                        show_candidates: !self.candidates.is_empty() || !self.raw_pinyin.is_empty(),
+                        show_candidates: !self.candidates.is_empty() || self.is_composing(),
                         ..Default::default()
                     }
                 } else {
@@ -1090,18 +1260,14 @@ impl DesktopInputSession {
                 let mut first = if !self.candidates.is_empty() {
                     self.commit_candidate_at(self.selected_index)
                 } else {
-                    let prefix = if self.converted_prefix.is_empty() {
-                        String::new()
-                    } else {
-                        ime_script_convert::display(&self.converted_prefix, self.traditional)
-                    };
-                    let raw = format!("{prefix}{}", self.raw_pinyin);
+                    let raw = self.raw_composition_text();
                     self.clear_composition_state();
                     self.finalize_direct_commit(raw, false)
                 };
                 if first.commit_text.is_some()
                     && self.raw_pinyin.is_empty()
                     && self.converted_prefix.is_empty()
+                    && self.trailing_ascii.is_empty()
                 {
                     if self.chinese_punctuation {
                         if let Some(punct) = self.map_chinese_punctuation(ch) {
@@ -1109,6 +1275,17 @@ impl DesktopInputSession {
                                 text.push_str(punct);
                             }
                             self.push_left_context_str(punct);
+                            first.committed_units = first.committed_units.saturating_add(1);
+                        } else {
+                            let s = if self.full_width_mode && ch.is_ascii() {
+                                to_full_width(ch).to_string()
+                            } else {
+                                ch.to_string()
+                            };
+                            if let Some(text) = first.commit_text.as_mut() {
+                                text.push_str(&s);
+                            }
+                            self.push_left_context_str(&s);
                             first.committed_units = first.committed_units.saturating_add(1);
                         }
                     } else {
@@ -1147,8 +1324,11 @@ impl DesktopInputSession {
         };
 
         if !remaining.is_empty() {
-            self.remaining_bytes_consumed_stack
-                .push((self.converted_prefix.clone(), self.raw_pinyin.clone()));
+            self.remaining_bytes_consumed_stack.push((
+                self.converted_prefix.clone(),
+                self.raw_pinyin.clone(),
+                self.trailing_ascii.clone(),
+            ));
             self.converted_prefix.push_str(&cand.text);
             self.raw_pinyin = remaining;
             self.record_feedback_step(cand.stable_id);
@@ -1157,15 +1337,19 @@ impl DesktopInputSession {
             return DesktopKeyOutcome {
                 handled: true,
                 preedit_text: Some(view.preedit_display),
-                show_candidates: !self.candidates.is_empty(),
+                show_candidates: !self.candidates.is_empty() || self.is_composing(),
                 ..Default::default()
             };
         }
 
-        let simplified_full = format!("{}{}", self.converted_prefix, cand.text);
+        let had_trailing = !self.trailing_ascii.is_empty();
+        let simplified_full = format!(
+            "{}{}{}",
+            self.converted_prefix, cand.text, self.trailing_ascii
+        );
         self.record_feedback_step(cand.stable_id);
         self.clear_composition_state();
-        self.finalize_direct_commit(simplified_full, true)
+        self.finalize_direct_commit(simplified_full, !had_trailing)
     }
 
     fn finalize_direct_commit(
@@ -1257,12 +1441,19 @@ impl DesktopInputSession {
 
     fn redecode(&mut self) {
         self.candidates.clear();
+        self.decode_resolution = DecodeResolutionKind::None;
+        self.decode_correction = DecodeCorrectionKind::None;
+        self.decode_correction_start = 0;
+        self.decode_correction_end = 0;
+        self.decode_corrected_syllable.clear();
+        self.decode_consumed_input_bytes = 0;
         self.selected_index = 0;
         self.page_index = 0;
 
         if self.raw_pinyin.is_empty() {
             return;
         }
+        self.composition_generation = self.composition_generation.saturating_add(1);
         let request = DecodeRequestPayload {
             context_epoch: self.context_epoch,
             deadline_ms: MAX_DECODE_DEADLINE_MS,
@@ -1270,7 +1461,7 @@ impl DesktopInputSession {
             raw_pinyin: self.raw_pinyin.clone(),
             left_context: tail_chars(&self.left_context, MAX_DECODE_CONTEXT_CHARS),
             converted_prefix: tail_chars(&self.converted_prefix, MAX_DECODE_PREFIX_CHARS),
-            right_context: String::new(),
+            right_context: self.trailing_ascii.clone(),
             document_right_context: head_chars(
                 &self.document_right_context,
                 MAX_DECODE_DOCUMENT_RIGHT_CONTEXT_CHARS,
@@ -1310,6 +1501,12 @@ impl DesktopInputSession {
                             && resp.status == DecodeStatus::Ready
                         {
                             self.candidates = resp.candidates;
+                            self.decode_resolution = resp.resolution;
+                            self.decode_correction = resp.correction;
+                            self.decode_correction_start = resp.correction_start;
+                            self.decode_correction_end = resp.correction_end;
+                            self.decode_corrected_syllable = resp.corrected_syllable;
+                            self.decode_consumed_input_bytes = resp.consumed_input_bytes;
                             return;
                         }
                     }
@@ -1331,10 +1528,87 @@ impl DesktopInputSession {
     fn clear_composition_state(&mut self) {
         self.raw_pinyin.clear();
         self.converted_prefix.clear();
+        self.trailing_ascii.clear();
         self.remaining_bytes_consumed_stack.clear();
         self.candidates.clear();
+        self.decode_resolution = DecodeResolutionKind::None;
+        self.decode_correction = DecodeCorrectionKind::None;
+        self.decode_correction_start = 0;
+        self.decode_correction_end = 0;
+        self.decode_corrected_syllable.clear();
+        self.decode_consumed_input_bytes = 0;
         self.selected_index = 0;
         self.page_index = 0;
+    }
+
+    fn raw_composition_text(&self) -> String {
+        let prefix = if self.converted_prefix.is_empty() {
+            String::new()
+        } else {
+            ime_script_convert::display(&self.converted_prefix, self.traditional)
+        };
+        format!("{prefix}{}{}", self.raw_pinyin, self.trailing_ascii)
+    }
+
+    fn mode_toggle_outcome(&self) -> DesktopKeyOutcome {
+        if self.is_composing() {
+            DesktopKeyOutcome {
+                handled: true,
+                preedit_text: Some(self.view_state().preedit_display),
+                show_candidates: !self.candidates.is_empty() || self.is_composing(),
+                status_changed: true,
+                ..Default::default()
+            }
+        } else {
+            DesktopKeyOutcome {
+                handled: true,
+                show_candidates: !self.next_word_suggestions.is_empty(),
+                status_changed: true,
+                ..Default::default()
+            }
+        }
+    }
+
+    fn candidate_annotation(&self, cand: &DecodeCandidatePayload) -> Option<String> {
+        let candidate_consumed = usize::from(cand.consumed_input_bytes);
+        let whole_consumed = usize::from(self.decode_consumed_input_bytes);
+        let rank = usize::from(cand.base_rank).saturating_add(1);
+        let weight = format!("{:.2}", f64::from(cand.score));
+        if whole_consumed > 0 && candidate_consumed < whole_consumed {
+            let route = if cand.text.chars().count() == 1 {
+                "单字"
+            } else {
+                "前缀"
+            };
+            return Some(format!("{route} {candidate_consumed}/{whole_consumed} #{rank} w{weight}"));
+        }
+        if self.decode_correction != DecodeCorrectionKind::None {
+            let start = usize::from(self.decode_correction_start);
+            let end = usize::from(self.decode_correction_end);
+            let typed = self
+                .raw_pinyin
+                .get(start..end)
+                .filter(|v| !v.is_empty())
+                .unwrap_or("?");
+            let corrected = self.decode_corrected_syllable.as_str();
+            let route = match self.decode_correction {
+                DecodeCorrectionKind::KeyboardNeighbor => "键位",
+                DecodeCorrectionKind::MissingLetter if corrected.len() > typed.len() => "漏键",
+                DecodeCorrectionKind::MissingLetter if corrected.len() < typed.len() => "多键",
+                DecodeCorrectionKind::MissingLetter => "增删",
+                DecodeCorrectionKind::FuzzyInitial => "模糊声",
+                DecodeCorrectionKind::FuzzyFinal => "模糊韵",
+                DecodeCorrectionKind::None => "纠错",
+            };
+            return Some(format!("{route} {typed}→{corrected} #{rank} w{weight}"));
+        }
+        let route = match self.decode_resolution {
+            DecodeResolutionKind::Exact => "精确",
+            DecodeResolutionKind::Decoded => "组合",
+            DecodeResolutionKind::Completion => "补全",
+            DecodeResolutionKind::None => "候选",
+        };
+        Some(format!("{route} #{rank} w{weight}"))
     }
 
     fn clamp_selection(&mut self) {
@@ -1670,5 +1944,319 @@ mod tests {
         let click = session.select_candidate_at_page_index(1);
         assert_eq!(click.commit_text.as_deref(), Some("世界"));
         assert!(!session.view_state().next_word_active);
+    }
+
+    #[test]
+    fn unmapped_symbol_while_composing_commits_candidate_and_symbol() {
+        let mut session = test_session_with_phrases();
+        for ch in ['c', 'n', 'p', 'm'] {
+            assert!(
+                session
+                    .handle_key(DesktopKeyEvent {
+                        key: DesktopKey::Char(ch),
+                        shift: false,
+                        control: false,
+                        option: false,
+                        command: false,
+                    })
+                    .handled
+            );
+        }
+        let res = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Char('@'),
+            shift: true,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(res.handled);
+        assert_eq!(res.commit_text.as_deref(), Some("码农输入法@"));
+        assert!(!session.is_composing());
+    }
+
+    #[test]
+    fn shortcuts_toggle_punctuation_full_width_traditional_and_cancel_shift_tap() {
+        let mut session = test_session_with_phrases();
+        let ctrl_dot = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Char('.'),
+            shift: false,
+            control: true,
+            option: false,
+            command: false,
+        });
+        assert!(ctrl_dot.handled && ctrl_dot.status_changed);
+        assert!(!session.view_state().chinese_punctuation);
+
+        let shift_space = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Space,
+            shift: true,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(shift_space.handled && shift_space.status_changed);
+        assert!(session.view_state().full_width_mode);
+
+        let ctrl_shift_f = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Char('F'),
+            shift: true,
+            control: true,
+            option: false,
+            command: false,
+        });
+        assert!(ctrl_shift_f.handled && ctrl_shift_f.status_changed);
+        assert!(session.view_state().traditional);
+
+        let t0 = Instant::now();
+        let _ = session.on_shift_flags(true, false, ShiftSide::Left, t0);
+        session.cancel_shift_tap();
+        let rel = session.on_shift_flags(
+            false,
+            false,
+            ShiftSide::Left,
+            t0 + Duration::from_millis(50),
+        );
+        assert!(!rel.chinese_mode_toggled);
+        assert!(session.view_state().chinese_mode);
+    }
+
+    #[test]
+    fn uppercase_trailing_ascii_and_keypad_digits_compose_without_dropping_candidates() {
+        let bytes = ime_lexicon::encode(&[
+            ime_lexicon::SourceEntry {
+                term: "你".to_owned(),
+                pinyin: "ni".to_owned(),
+                weight: 90.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "码农输入法".to_owned(),
+                pinyin: "ma nong".to_owned(),
+                weight: 100.0,
+            },
+        ])
+        .expect("encode lexicon");
+        let lex = Arc::new(Lexicon::from_bytes(bytes).expect("open lexicon"));
+        let engine = DesktopRuntimeEngine::new_for_tests(Some(lex), None, None);
+        let mut session = DesktopInputSession::new(engine, Configuration::default());
+
+        for ch in ['m', 'a', 'n', 'o', 'n', 'g'] {
+            assert!(
+                session
+                    .handle_key(DesktopKeyEvent {
+                        key: DesktopKey::Char(ch),
+                        shift: false,
+                        control: false,
+                        option: false,
+                        command: false,
+                    })
+                    .handled
+            );
+        }
+        assert_eq!(session.view_state().page_rows[0].display_text, "码农输入法");
+
+        // Shift+A, Shift+I appends to trailing_ascii without failing DecodeRequestPayload validation.
+        for ch in ['A', 'I'] {
+            let out = session.handle_key(DesktopKeyEvent {
+                key: DesktopKey::Char(ch),
+                shift: true,
+                control: false,
+                option: false,
+                command: false,
+            });
+            assert!(out.handled);
+        }
+        let vm = session.view_state();
+        assert_eq!(vm.preedit_display, "manongAI");
+        assert!(
+            !vm.page_rows.is_empty(),
+            "candidates must stay populated with trailing_ascii"
+        );
+        assert_eq!(vm.page_rows[0].display_text, "码农输入法");
+
+        // Backspace removes 'I' then 'A', then Return commits cleanly; test full mixed commit on Space.
+        let space = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Space,
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert_eq!(space.commit_text.as_deref(), Some("码农输入法AI"));
+        assert!(!session.is_composing());
+
+        // Typing lowercase pinyin after trailing_ascii locks the previous island and starts next.
+        for (ch, shift) in [('m', false), ('a', false), ('n', false), ('o', false), ('n', false), ('g', false), ('A', true), ('I', true), ('n', false), ('i', false)] {
+            let _ = session.handle_key(DesktopKeyEvent {
+                key: DesktopKey::Char(ch),
+                shift,
+                control: false,
+                option: false,
+                command: false,
+            });
+        }
+        assert_eq!(session.view_state().preedit_display, "码农输入法AIni");
+        let commit2 = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Space,
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert_eq!(commit2.commit_text.as_deref(), Some("码农输入法AI你"));
+
+        // Backspace across trailing_ascii -> raw_pinyin without breaking state.
+        for (ch, shift) in [('n', false), ('i', false), ('X', true)] {
+            let _ = session.handle_key(DesktopKeyEvent {
+                key: DesktopKey::Char(ch),
+                shift,
+                control: false,
+                option: false,
+                command: false,
+            });
+        }
+        assert_eq!(session.view_state().preedit_display, "niX");
+        let _ = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Backspace,
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert_eq!(session.view_state().preedit_display, "ni");
+        assert!(!session.view_state().page_rows.is_empty());
+        let _ = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Escape,
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+
+        // Keypad '1' during next-word predictions must dismiss popup and pass through rather than commit suggestion #1.
+        session.next_word_suggestions = vec![(1, "程序员".to_owned()), (2, "世界".to_owned())];
+        let keypad_one = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::KeypadChar('1'),
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(!keypad_one.handled);
+        assert!(keypad_one.commit_text.is_none());
+        assert!(!session.view_state().next_word_active);
+
+        // Keypad '/' at idle must pass through without mapping to Chinese '、'.
+        let keypad_slash = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::KeypadChar('/'),
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(!keypad_slash.handled);
+
+        // Command/Control shortcut while next-word popup is active clears suggestions cleanly.
+        session.next_word_suggestions = vec![(1, "程序员".to_owned())];
+        let cmd_v = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Char('v'),
+            shift: false,
+            control: false,
+            option: false,
+            command: true,
+        });
+        assert!(!cmd_v.handled);
+        assert!(!session.view_state().next_word_active);
+    }
+
+    #[test]
+    fn redecode_assigns_unique_generations_and_learns_selected_candidates() {
+        let entries = vec![
+            ime_lexicon::SourceEntry {
+                term: "割".to_owned(),
+                pinyin: "ge".to_owned(),
+                weight: 90.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "歌".to_owned(),
+                pinyin: "ge".to_owned(),
+                weight: 100.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "引".to_owned(),
+                pinyin: "yin".to_owned(),
+                weight: 100.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "音".to_owned(),
+                pinyin: "yin".to_owned(),
+                weight: 90.0,
+            },
+        ];
+        let bytes = ime_lexicon::encode(&entries).expect("encode test lexicon");
+        let lex = Arc::new(Lexicon::from_bytes(bytes).expect("open test lexicon"));
+        let personalization = Arc::new(
+            crate::pipeline::PersonalizationState::open_in_memory(true)
+                .expect("open in-memory personalization"),
+        );
+        let engine =
+            DesktopRuntimeEngine::new_for_tests(Some(lex), None, Some(Arc::clone(&personalization)));
+        let mut session = DesktopInputSession::new(engine, Configuration::default());
+
+        // Type "ge", select rank-2 "割" -> updates choice counts against its unique decode generation.
+        for ch in ['g', 'e'] {
+            let out = session.handle_key(DesktopKeyEvent {
+                key: DesktopKey::Char(ch),
+                shift: false,
+                control: false,
+                option: false,
+                command: false,
+            });
+            assert!(out.handled);
+        }
+        let gen_after_ge = session.composition_generation;
+        assert!(gen_after_ge >= 3);
+        let pick = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Char('2'),
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert_eq!(pick.commit_text.as_deref(), Some("割"));
+        assert!(personalization.full_snapshot().learned_candidate_count() >= 1);
+
+        // Two-part partial selection ("geyin": pick partial "割", then "引") learns composed word "割引".
+        for ch in ['g', 'e', 'y', 'i', 'n'] {
+            let _ = session.handle_key(DesktopKeyEvent {
+                key: DesktopKey::Char(ch),
+                shift: false,
+                control: false,
+                option: false,
+                command: false,
+            });
+        }
+        let ge_idx = session
+            .candidates
+            .iter()
+            .position(|c| c.text == "割")
+            .expect("partial candidate 割 present");
+        let step1 = session.commit_candidate_at(ge_idx);
+        assert!(step1.commit_text.is_none());
+        assert!(session.is_composing());
+        let yin_idx = session
+            .candidates
+            .iter()
+            .position(|c| c.text == "引")
+            .expect("remaining candidate 引 present");
+        let step2 = session.commit_candidate_at(yin_idx);
+        assert_eq!(step2.commit_text.as_deref(), Some("割引"));
+        let learned = personalization
+            .full_snapshot()
+            .query("ge yin", 8, false)
+            .expect("query learned ge yin");
+        assert!(
+            learned.iter().any(|term| term.entry.text == "割引"),
+            "expected multi-step DesktopInputSession selection to learn 割引, got {learned:?}"
+        );
     }
 }

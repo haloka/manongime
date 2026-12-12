@@ -39,14 +39,25 @@ public struct PairingQrSheet: View {
                         .foregroundColor(.secondary)
                     HStack(spacing: 12) {
                         Button("拒绝", role: .destructive) {
-                            _ = try? store.client.p2pAction(["action": "respond_pairing", "request_id": sasRequestId, "accept": false])
-                            closeAndStop()
+                            do {
+                                _ = try store.client.p2pAction(["action": "respond_pairing", "request_id": sasRequestId, "accept": false])
+                                didComplete = true
+                                closeAndStop()
+                            } catch {
+                                phaseLabel = "操作失败：\(error.localizedDescription)"
+                                sasCode = nil
+                            }
                         }
                         Button("确认信任此手机") {
-                            _ = try? store.client.p2pAction(["action": "respond_pairing", "request_id": sasRequestId, "accept": true])
-                            didComplete = true
-                            store.refreshP2pState()
-                            closeAndStop()
+                            do {
+                                _ = try store.client.p2pAction(["action": "respond_pairing", "request_id": sasRequestId, "accept": true])
+                                sasCode = nil
+                                phaseLabel = "正在完成配对确认..."
+                                pollOnce()
+                            } catch {
+                                sasCode = nil
+                                phaseLabel = "确认失败：\(error.localizedDescription)"
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                     }

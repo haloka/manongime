@@ -354,4 +354,37 @@ final class SnapshotGalleryTests: XCTestCase {
         XCTAssertEqual(restoredTopLeft.x, 16, accuracy: 0.5)
         XCTAssertEqual(restoredTopLeft.y, 875 - size.height - 20, accuracy: 0.5)
     }
+
+    func testPreviewOnlyEngineAndMaxScaleCandidateRender() throws {
+        let preview = try MacImeEngine.newPreviewOnly()
+        let tok200 = preview.skinTokensFor(
+            skinId: 0,
+            themeMode: 1,
+            orientation: 1,
+            uiScale: 200,
+            showHeaderDiagnostics: false,
+            systemDark: false
+        )
+        XCTAssertEqual(tok200.uiScalePct, 200)
+        let view = CandidateCanvasView(frame: .zero)
+        view.tokens = tok200
+        view.viewModel = MacCandidateViewModel(
+            visible: true,
+            nextWordActive: false,
+            preeditDisplay: "manongshurufaceshichangdu",
+            rawPinyin: "manongshurufaceshichangdu",
+            pageIndex: 0,
+            totalPages: 2,
+            selectedInPage: 0,
+            hasPrevPage: false,
+            hasNextPage: true,
+            rows: [
+                MacCandidateRow(stableId: 1, displayText: "码农输入法", rawText: "码农输入法", annotation: "组合 #1", indexInPage: 0),
+                MacCandidateRow(stableId: 2, displayText: "测试", rawText: "测试", annotation: nil, indexInPage: 1),
+            ]
+        )
+        let size = view.preferredPanelSize()
+        XCTAssertGreaterThan(size.width, 300)
+        XCTAssertGreaterThan(size.height, 80)
+    }
 }

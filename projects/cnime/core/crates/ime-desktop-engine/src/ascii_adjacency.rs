@@ -253,6 +253,24 @@ fn product_table() -> &'static AsciiAdjacency {
         .expect("ASCII adjacency table must be initialized from engine-current.json")
 }
 
+/// Pointwise mutual information between `left_char` and an immediately following ASCII `token_key`
+/// (`before_token` / `L` table), or `None` when the table is not loaded, the token has no entry,
+/// or `left_char` is not a Han character.
+pub fn before_token_score(token_key: &str, left_char: char) -> Option<f32> {
+    let table = PRODUCT_TABLE.get()?;
+    let neighbors = table.before_token.get(token_key)?;
+    Some(neighbors.score(boundary(Some(left_char))?))
+}
+
+/// Pointwise mutual information between an ASCII `token_key` and an immediately following
+/// `right_char` (`after_token` / `R` table), or `None` when the table is not loaded, the token has
+/// no entry, or `right_char` is not a Han character.
+pub fn after_token_score(token_key: &str, right_char: char) -> Option<f32> {
+    let table = PRODUCT_TABLE.get()?;
+    let neighbors = table.after_token.get(token_key)?;
+    Some(neighbors.score(boundary(Some(right_char))?))
+}
+
 /// Moves the best-associated first-page candidate to the top when the composition has explicit
 /// ASCII right after the pinyin or right before it. Returns whether the first candidate changed.
 /// `language` gives the natural-log probability of a candidate text after the editor context

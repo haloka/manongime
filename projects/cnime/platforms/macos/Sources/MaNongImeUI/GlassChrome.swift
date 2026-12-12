@@ -143,8 +143,8 @@ public final class GlassPreviewHost: NSView {
                 content.removeFromSuperview()
                 addSubview(content)
             }
-            content.frame = bounds
-            content.autoresizingMask = [.width, .height]
+            content.autoresizingMask = []
+            content.frame = NSRect(origin: .zero, size: contentSize)
         }
         content.needsDisplay = true
     }

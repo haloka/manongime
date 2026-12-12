@@ -409,8 +409,23 @@ fn write_atomic_sealed(path: &Path, sealed: &[u8]) -> io::Result<()> {
     }
     if path.exists() {
         let bak = backup_path(path);
-        let _ = fs::copy(path, &bak);
-        set_private_file_perms(&bak);
+        if let Ok(existing) = fs::read(path) {
+            let bak_seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let bak_tmp = path.with_extension(format!("bak-tmp-{}-{bak_seq}", std::process::id()));
+            let bak_ok = (|| -> io::Result<()> {
+                let mut f = open_private_new(&bak_tmp)?;
+                f.write_all(&existing)?;
+                f.sync_all()?;
+                set_private_file_perms(&bak_tmp);
+                Ok(())
+            })();
+            if bak_ok.is_ok() {
+                let _ = fs::rename(&bak_tmp, &bak);
+                set_private_file_perms(&bak);
+            } else {
+                let _ = fs::remove_file(&bak_tmp);
+            }
+        }
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -467,12 +482,23 @@ impl WriterFileLock {
         use std::os::fd::AsRawFd;
         let file = open_private_rw(lock_path)?;
         set_private_file_perms(lock_path);
-        // SAFETY: `file.as_raw_fd()` is an open descriptor owned by this struct for its lifetime.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        for attempt in 0..20 {
+            // SAFETY: `file.as_raw_fd()` is an open descriptor owned by this struct for its lifetime.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::WouldBlock && attempt + 1 < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
+            return Err(err);
         }
-        Ok(Self { _file: file })
+        Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "user-data writer lock is held by another process",
+        ))
     }
 }
 
@@ -595,6 +621,18 @@ impl UserDataBackend for KeychainUserDataStore {
     fn restore_learning_from(&mut self, checkpoint: &UserData) -> io::Result<()> {
         self.data.restore_learning_from(checkpoint);
         self.dirty = true;
+        Ok(())
+    }
+
+    fn replace_snapshot(&mut self, mut restored: UserData) -> io::Result<()> {
+        let local_node = self.data.node_id();
+        if local_node != [0_u8; 8] {
+            restored.set_node_id(local_node);
+        }
+        restored.set_learning_enabled(self.data.learning_enabled());
+        self.data = restored;
+        self.persist_current()?;
+        self.dirty = false;
         Ok(())
     }
 

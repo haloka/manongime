@@ -12,6 +12,17 @@ public struct PhrasesTabView: View {
         self.store = store
     }
 
+    public static func isValidPhrase(code: String, text: String) -> Bool {
+        guard !code.isEmpty, code.utf8.count <= 64,
+              code.utf8.contains(where: { $0 >= 0x61 && $0 <= 0x7A }),
+              code.utf8.allSatisfy({ ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x27 || $0 == 0x20 }),
+              !text.isEmpty, text.count <= 64,
+              !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return false
+        }
+        return true
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("词库与短语")
@@ -27,11 +38,23 @@ public struct PhrasesTabView: View {
                     Button("添加") {
                         let code = newCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                         let text = newText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !code.isEmpty, !text.isEmpty else { return }
+                        guard Self.isValidPhrase(code: code, text: text) else {
+                            store.statusMessage = "短语输入码须为小写字母（1–64字节），文字须为1–64字"
+                            return
+                        }
+                        if store.config.preferences.phrases.count >= 1000 {
+                            store.statusMessage = "自定义短语最多 1000 条"
+                            return
+                        }
+                        let candidate = PhraseModel(code: code, text: text)
+                        if store.config.preferences.phrases.contains(candidate) {
+                            store.statusMessage = "该短语已存在"
+                            return
+                        }
                         if store.serverOnline {
                             store.applyDataAction(["action": "add_phrase", "code": code, "text": text])
                         } else {
-                            store.config.preferences.phrases.append(PhraseModel(code: code, text: text))
+                            store.config.preferences.phrases.append(candidate)
                             store.saveConfig()
                         }
                         newCode = ""
@@ -92,19 +115,32 @@ public struct PhrasesTabView: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url,
-              let data = try? Data(contentsOf: url),
-              let parsed = try? JSONDecoder().decode([PhraseModel].self, from: data) else {
+        guard panel.runModal() == .OK, let url = panel.url else {
             return
         }
-        let dicts = parsed.map { ["code": $0.code, "text": $0.text] }
-        if store.serverOnline {
-            store.applyDataAction(["action": "import_phrases_json", "phrases": dicts])
-        } else {
-            for p in parsed where !store.config.preferences.phrases.contains(p) {
-                store.config.preferences.phrases.append(p)
+        do {
+            let data = try Data(contentsOf: url)
+            let parsed = try JSONDecoder().decode([PhraseModel].self, from: data)
+            let normalized = parsed.compactMap { item -> PhraseModel? in
+                let code = item.code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard Self.isValidPhrase(code: code, text: text) else { return nil }
+                return PhraseModel(code: code, text: text)
             }
-            store.saveConfig()
+            if store.serverOnline {
+                let dicts = normalized.prefix(1000).map { ["code": $0.code, "text": $0.text] }
+                store.applyDataAction(["action": "import_phrases_json", "phrases": dicts])
+            } else {
+                for p in normalized where !store.config.preferences.phrases.contains(p) {
+                    if store.config.preferences.phrases.count >= 1000 {
+                        break
+                    }
+                    store.config.preferences.phrases.append(p)
+                }
+                store.saveConfig()
+            }
+        } catch {
+            store.statusMessage = "导入短语失败：\(error.localizedDescription)"
         }
     }
 
@@ -112,10 +148,17 @@ public struct PhrasesTabView: View {
     private func exportPhrasesToJson() {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "manongime-phrases.json"
-        guard panel.runModal() == .OK, let url = panel.url,
-              let data = try? JSONEncoder().encode(store.config.preferences.phrases) else {
+        guard panel.runModal() == .OK, let url = panel.url else {
             return
         }
-        try? data.write(to: url)
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(store.config.preferences.phrases)
+            try data.write(to: url, options: .atomic)
+            store.statusMessage = "已导出短语到 \(url.lastPathComponent)"
+        } catch {
+            store.statusMessage = "导出短语失败：\(error.localizedDescription)"
+        }
     }
 }

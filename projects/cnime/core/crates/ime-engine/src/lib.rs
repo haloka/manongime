@@ -1637,6 +1637,17 @@ fn stage3_format_window(
         }
     }
 
+    for (orig_idx, (cand, consumed)) in req.baseline_rows.iter().enumerate() {
+        if *consumed == full
+            && !cand.term.chars().all(han)
+            && seen_terms.insert(cand.term.clone())
+            && seen_ids.insert(cand.stable_id)
+        {
+            let pos = orig_idx.min(out.len());
+            out.insert(pos, (cand.clone(), *consumed));
+        }
+    }
+
     out.truncate(req.limit);
     Ok(out)
 }
@@ -2191,5 +2202,29 @@ mod tests {
         req_strong.context = "他";
         let out_strong = rank_and_format(req_strong).unwrap();
         assert_eq!(out_strong[0].0.term, "不进去", "strong negation context: {out_strong:?}");
+
+        // Non-Han complete mixed-English rows in baseline_rows are preserved at their slot.
+        let mut rows_with_mixed = baseline_rows.clone();
+        let mixed_cand = Candidate {
+            stable_id: ime_lexicon::stable_candidate_id("补进GUI去", "mixed:bujinqu"),
+            term: "补进GUI去".into(),
+            pinyin: "mixed:bujinqu".into(),
+            weight: 20.0,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: ime_lexicon::LexiconLayerRole::RecallOnly,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 2,
+                total_syllables: 3,
+            },
+            terms: vec!["补进".into(), "GUI".into(), "去".into()],
+            term_pinyin: vec!["bu jin".into(), "<ascii:gui>".into(), "qu".into()],
+        };
+        rows_with_mixed.insert(1, (mixed_cand, "bujinqu".len()));
+        let req_mixed = base_request(&lexicon, &lm, &personal, "bujinqu", &baseline, &rows_with_mixed);
+        let out_mixed = rank_and_format(req_mixed).unwrap();
+        assert!(
+            out_mixed.iter().any(|(c, cons)| c.term == "补进GUI去" && *cons == "bujinqu".len()),
+            "mixed complete candidate must survive Han ranker formatting: {out_mixed:?}"
+        );
     }
 }

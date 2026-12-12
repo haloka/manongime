@@ -19,6 +19,7 @@
 
 use ime_lexicon::StandaloneCharacter;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StandaloneTerms {
@@ -496,6 +497,49 @@ pub fn characters(rule: &StandaloneTerms) -> HashMap<char, StandaloneCharacter> 
             })
         })
         .collect()
+}
+
+/// Natural-log standalone word bonus for a one-character entry whose lexicon log-weight matches
+/// its measured primary reading, excluding clause-final modal particles (`吧/吗/呢/啦/呀…`) that
+/// should not displace transitive verbs/prepositions next to an English noun.
+pub fn standalone_non_particle_bonus(character: char, entry_weight_ln: f32) -> f32 {
+    const MODAL_PARTICLES: &str = "吧吗呢啦呀啊哦呗嘛喽哇哟哩嘞咯了";
+    if MODAL_PARTICLES.contains(character) {
+        return 0.0;
+    }
+    static TABLE: OnceLock<HashMap<char, (StandaloneCharacter, usize)>> = OnceLock::new();
+    let map = TABLE.get_or_init(|| {
+        CHARACTERS
+            .chars()
+            .zip(&CHANGE)
+            .zip(&WEIGHT)
+            .enumerate()
+            .filter_map(|(rank, ((character, change), weight))| {
+                let measured = f64::from(*change) / 100.0;
+                (measured > 0.0).then(|| {
+                    (
+                        character,
+                        (
+                            StandaloneCharacter {
+                                change: measured.min(2.5) as f32,
+                                weight_ln: f32::from(*weight) / 100.0,
+                            },
+                            rank,
+                        ),
+                    )
+                })
+            })
+            .collect()
+    });
+    let Some((entry, rank)) = map.get(&character) else {
+        return 0.0;
+    };
+    if entry_weight_ln >= 8.0 {
+        let core_verb_floor = if *rank < 250 { 0.6 } else { 0.0 };
+        entry.change + core_verb_floor
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]

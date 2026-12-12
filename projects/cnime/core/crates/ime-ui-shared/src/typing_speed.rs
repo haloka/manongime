@@ -551,12 +551,16 @@ fn write_store(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let temporary = path.with_extension(format!("new-{}.tmp", std::process::id()));
     let written = (|| {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temporary)?;
         file.write_all(bytes)?;
+        file.sync_all()?;
         drop(file);
         fs::rename(&temporary, path)
     })();

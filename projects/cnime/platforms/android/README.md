@@ -1,5 +1,7 @@
 # MaNongIme Android 软键盘客户端
 
+> **第二级支持（实验性）**：和第一级支持（Windows 11 / macOS 26）不同，Android 端目前还不稳定、Bug 修得慢，也**不自动打包发版**，只能自己拉源码编 APK。本输入法只做全拼（不做双拼、五笔）；手机端为了省体积和省电没带 ONNX 神经重排模型，脱机只能用基础词库，**想达到电脑端的准确度需要和电脑配对借用算力**。
+
 ## 设计要点
 - **纯 CE 存储（无 Direct Boot）**：`AndroidManifest.xml` 里输入法服务和设置页都声明 `android:directBootAware="false"`，并关掉了 `allowBackup`。
   - 会变的数据都在默认的凭据加密（CE）区：P2P 设备凭据用 Android Keystore 里不可导出的 `AES-256-GCM` 密钥加密后存在 `filesDir/p2p_credentials_pqc.bin`，对端地址也在那里；个人词频与自造词学习（`ime-user-data`）同样经 Keystore 硬件主密钥加密存于 `filesDir/user-data.enc`（`KeystoreUserDataStore`，支持设置页开关与一键清空）；键盘偏好（皮肤、最近使用、收藏、肤色、个性化学习开关等）在 SharedPreferences `cnime_prefs`。

@@ -58,8 +58,17 @@ public final class StatusBarPanelController: NSObject {
             self?.moveBy(delta: delta)
         }
         self.statusView.onDragEnded = { [weak self] in
-            self?.isDragging = false
-            self?.persistCurrentOrigin()
+            guard let self else { return }
+            self.isDragging = false
+            let mouse = NSEvent.mouseLocation
+            let targetScreen = NSScreen.screens.first(where: { NSPointInRect(mouse, $0.frame) })
+            let clamped = self.clampOrigin(
+                self.panel.frame.origin,
+                size: self.panel.frame.size,
+                preferredScreen: targetScreen
+            )
+            self.panel.setFrameOrigin(clamped)
+            self.persistCurrentOrigin()
         }
 
         NotificationCenter.default.addObserver(
@@ -425,8 +434,7 @@ public final class StatusBarPanelController: NSObject {
     }
 
     private func moveBy(delta: NSPoint) {
-        var origin = NSPoint(x: panel.frame.origin.x + delta.x, y: panel.frame.origin.y + delta.y)
-        origin = clampOrigin(origin, size: panel.frame.size)
+        let origin = NSPoint(x: panel.frame.origin.x + delta.x, y: panel.frame.origin.y + delta.y)
         panel.setFrameOrigin(origin)
     }
 
@@ -539,9 +547,11 @@ public final class StatusBarPanelController: NSObject {
         return NSPoint(x: keepRight ? frame.maxX - size.width : frame.minX, y: frame.maxY - size.height)
     }
 
-    private func clampOrigin(_ pt: NSPoint, size: NSSize) -> NSPoint {
+    private func clampOrigin(_ pt: NSPoint, size: NSSize, preferredScreen: NSScreen? = nil) -> NSPoint {
         let center = NSPoint(x: pt.x + size.width / 2, y: pt.y + size.height / 2)
-        let screen = NSScreen.screens.first(where: { NSPointInRect(center, $0.frame) }) ?? NSScreen.main ?? NSScreen.screens.first
+        let screen = preferredScreen
+            ?? NSScreen.screens.first(where: { NSPointInRect(center, $0.frame) })
+            ?? NSScreen.main ?? NSScreen.screens.first
         guard let vis = screen?.visibleFrame else { return pt }
         let x = min(max(pt.x, vis.minX + 4), max(vis.minX + 4, vis.maxX - size.width - 4))
         let y = min(max(pt.y, vis.minY + 4), max(vis.minY + 4, vis.maxY - size.height - 4))

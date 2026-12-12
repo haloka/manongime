@@ -148,7 +148,16 @@ public struct AppearanceTabView: View {
                         )
                     }
 
+                    Toggle("显示候选调试信息（强制竖排）", isOn: $store.config.preferences.appearance.diagnostics)
+                        .onChange(of: store.config.preferences.appearance.diagnostics) {
+                            if store.config.preferences.appearance.diagnostics {
+                                store.config.preferences.appearance.orientation = 0
+                            }
+                            store.saveConfig()
+                        }
+
                     Toggle("候选注解", isOn: $store.config.preferences.appearance.annotations)
+                        .disabled(!store.config.preferences.appearance.diagnostics)
                         .onChange(of: store.config.preferences.appearance.annotations) { store.saveConfig() }
                 }
                 .padding(8)
@@ -211,11 +220,11 @@ private struct CandidatePreviewRepresentable: NSViewRepresentable {
             hasPrevPage: false,
             hasNextPage: true,
             rows: [
-                MacCandidateRow(stableId: 1, displayText: "码农", rawText: "码农", indexInPage: 0),
-                MacCandidateRow(stableId: 2, displayText: "马龙", rawText: "马龙", indexInPage: 1),
-                MacCandidateRow(stableId: 3, displayText: "玛瑙", rawText: "玛瑙", indexInPage: 2),
-                MacCandidateRow(stableId: 4, displayText: "麻绳", rawText: "麻绳", indexInPage: 3),
-                MacCandidateRow(stableId: 5, displayText: "码", rawText: "码", indexInPage: 4),
+                MacCandidateRow(stableId: 1, displayText: "码农", rawText: "码农", annotation: (app.diagnostics && app.annotations) ? "组合 #1 w9.20" : nil, indexInPage: 0),
+                MacCandidateRow(stableId: 2, displayText: "马龙", rawText: "马龙", annotation: nil, indexInPage: 1),
+                MacCandidateRow(stableId: 3, displayText: "玛瑙", rawText: "玛瑙", annotation: nil, indexInPage: 2),
+                MacCandidateRow(stableId: 4, displayText: "麻绳", rawText: "麻绳", annotation: nil, indexInPage: 3),
+                MacCandidateRow(stableId: 5, displayText: "码", rawText: "码", annotation: nil, indexInPage: 4),
             ]
         )
         nsView.glassMode = glass

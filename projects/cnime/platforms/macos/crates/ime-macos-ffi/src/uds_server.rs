@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::Weak;
 
 use serde::{Deserialize, Serialize};
 
@@ -65,9 +65,50 @@ pub fn dispatch_control_line(dispatcher: &dyn ControlDispatcher, line: &str) -> 
 }
 
 #[cfg(unix)]
+struct OwnedFd(std::os::fd::RawFd);
+
+#[cfg(unix)]
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: `OwnedFd` exclusively owns this open file descriptor.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn create_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1_i32; 2];
+    // SAFETY: `fds` is a valid 2-int array passed to POSIX `pipe`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let read_fd = OwnedFd(fds[0]);
+    let write_fd = OwnedFd(fds[1]);
+    for fd in [read_fd.0, write_fd.0] {
+        // SAFETY: `fd` is a valid open descriptor from `pipe`.
+        unsafe {
+            let cur_fd = libc::fcntl(fd, libc::F_GETFD);
+            if cur_fd >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, cur_fd | libc::FD_CLOEXEC);
+            }
+            let cur_fl = libc::fcntl(fd, libc::F_GETFL);
+            if cur_fl >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, cur_fl | libc::O_NONBLOCK);
+            }
+        }
+    }
+    Ok((read_fd, write_fd))
+}
+
+#[cfg(unix)]
 pub struct UdsControlServer {
     socket_path: std::path::PathBuf,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake_write: OwnedFd,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -123,11 +164,13 @@ fn peer_uid_matches(stream: &std::os::unix::net::UnixStream, self_uid: libc::uid
 impl UdsControlServer {
     pub fn start(
         socket_path: std::path::PathBuf,
-        dispatcher: Arc<dyn ControlDispatcher>,
+        dispatcher: Weak<dyn ControlDispatcher>,
     ) -> std::io::Result<Self> {
         use std::io::{BufRead, BufReader, Read, Write};
+        use std::os::fd::AsRawFd;
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
+        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
@@ -140,6 +183,7 @@ impl UdsControlServer {
         let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
         listener.set_nonblocking(true)?;
 
+        let (wake_read, wake_write) = create_wake_pipe()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let sock_bg = socket_path.clone();
@@ -149,34 +193,70 @@ impl UdsControlServer {
             .spawn(move || {
                 // SAFETY: `libc::geteuid()` is always safe to call.
                 let self_uid = unsafe { libc::geteuid() };
-                while !stop_bg.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            if !peer_uid_matches(&stream, self_uid) {
-                                continue;
-                            }
-                            // BSD/macOS inherits O_NONBLOCK from the listening socket; restore blocking I/O.
-                            let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                            let reader_stream = match stream.try_clone() {
-                                Ok(s) => s,
-                                Err(_) => continue,
-                            };
-                            let mut reader = BufReader::new(reader_stream.take(4 * 1024 * 1024));
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).is_ok() && !line.is_empty() {
-                                let reply = dispatch_control_line(dispatcher.as_ref(), &line);
-                                let _ = stream.write_all(reply.as_bytes());
-                                let _ = stream.write_all(b"\n");
-                                let _ = stream.flush();
-                            }
+                'outer: while !stop_bg.load(Ordering::Acquire) {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: listener.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_read.0,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: `pfds` contains two valid open fds (`listener` and `wake_read`) for this call.
+                    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                            continue;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(40));
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    if (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+                        || stop_bg.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    if (pfds[0].revents & libc::POLLIN) == 0 {
+                        continue;
+                    }
+                    loop {
+                        if stop_bg.load(Ordering::Acquire) {
+                            break 'outer;
                         }
-                        Err(_) => {
-                            std::thread::sleep(Duration::from_millis(100));
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let Some(disp) = dispatcher.upgrade() else {
+                                    break 'outer;
+                                };
+                                if !peer_uid_matches(&stream, self_uid) {
+                                    continue;
+                                }
+                                // BSD/macOS inherits O_NONBLOCK from the listening socket; restore blocking I/O.
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                                let reader_stream = match stream.try_clone() {
+                                    Ok(s) => s,
+                                    Err(_) => continue,
+                                };
+                                let mut reader = BufReader::new(reader_stream.take(4 * 1024 * 1024));
+                                let mut line = String::new();
+                                if reader.read_line(&mut line).is_ok() && !line.is_empty() {
+                                    let reply = dispatch_control_line(disp.as_ref(), &line);
+                                    let _ = stream.write_all(reply.as_bytes());
+                                    let _ = stream.write_all(b"\n");
+                                    let _ = stream.flush();
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(_) => {
+                                std::thread::sleep(Duration::from_millis(50));
+                                break;
+                            }
                         }
                     }
                 }
@@ -186,6 +266,7 @@ impl UdsControlServer {
         Ok(Self {
             socket_path,
             stop,
+            wake_write,
             join: Some(join),
         })
     }
@@ -199,6 +280,11 @@ impl UdsControlServer {
 impl Drop for UdsControlServer {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let byte: u8 = 1;
+        // SAFETY: `wake_write.0` is an open non-blocking pipe write fd owned by `self`.
+        unsafe {
+            libc::write(self.wake_write.0, (&raw const byte).cast(), 1);
+        }
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -213,7 +299,7 @@ pub struct UdsControlServer;
 impl UdsControlServer {
     pub fn start(
         _socket_path: std::path::PathBuf,
-        _dispatcher: Arc<dyn ControlDispatcher>,
+        _dispatcher: Weak<dyn ControlDispatcher>,
     ) -> std::io::Result<Self> {
         Ok(Self)
     }

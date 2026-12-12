@@ -593,6 +593,26 @@ fn baseline_product_candidates_base(
     include_mixed_english: bool,
     mixed: &mut super::mixed_english::MixedEnglishRequest<'_>,
 ) -> io::Result<Vec<ProductDecodeCandidate>> {
+    if resolution
+        .candidates
+        .first()
+        .is_some_and(|c| c.pinyin.starts_with("mixed"))
+    {
+        let mut candidates = Vec::new();
+        if include_mixed_english {
+            mixed.merge_for_resolution(raw_pinyin, resolution, limit, &mut candidates)?;
+        }
+        if candidates.is_empty() {
+            for cand in resolution.candidates.iter().take(limit) {
+                candidates.push(ProductDecodeCandidate {
+                    candidate: cand.clone(),
+                    consumed_input_bytes: resolution.consumed_input_bytes,
+                });
+            }
+        }
+        append_product_leading_homophones(lexicon, raw_pinyin, resolution, limit, &mut candidates)?;
+        return Ok(candidates);
+    }
     if let Some((reading, removed_at, canonical)) =
         repeated_key_product_projection(raw_pinyin, resolution)
     {
@@ -738,8 +758,7 @@ fn baseline_product_candidates_base(
         )?;
     }
     if include_mixed_english {
-        // Keep dictionary-backed mixed-token recall, without document-context promotion.
-        mixed.merge(raw_pinyin, "", limit, &mut candidates)?;
+        mixed.merge_for_resolution(raw_pinyin, resolution, limit, &mut candidates)?;
     }
     append_product_leading_homophones(lexicon, raw_pinyin, resolution, limit, &mut candidates)?;
     Ok(candidates)

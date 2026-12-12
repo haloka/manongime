@@ -1,6 +1,6 @@
 # 码农输入法 macOS 客户端 (MaNongIme for macOS)
 
-> macOS 14+ (Sonoma 及以上，Apple Silicon 与 Intel 通用构建) 原生 `InputMethodKit` 输入法宿主与独立 SwiftUI 设置中心，核心拼音解码、混输词库、神经语言模型（Apple Silicon 附带官方 `libonnxruntime.1.24.4.dylib`，Intel 自动优雅降级至 MKN `lattice-lm.bin`）、CRDT 个人学习、Keychain AES-256-GCM 加密存储（`~/Library/Application Support/MaNongIme/input-config.json` / `user-data.cnimemc2`）与 P2P 手机协同均复用工作区纯 Rust Core。
+> **第一级支持（目标系统 macOS 26）**：自动打包发版，发现 Bug 及时修；只做全拼（不做双拼、五笔），电脑端脱机就能直接用。通用包底层兼容到 macOS 14+（Apple Silicon 与 Intel），原生玻璃效果需要 macOS 26。拼音解码、混输词库、神经语言模型（Apple Silicon 带官方 `libonnxruntime.1.24.4.dylib`，Intel 自动回退到 MKN `lattice-lm.bin`）、CRDT 个人学习、钥匙串 AES-256-GCM 加密存储（`~/Library/Application Support/MaNongIme/input-config.json` / `user-data.cnimemc2`）和手机配对协同都复用工作区里的纯 Rust Core。
 
 ---
 

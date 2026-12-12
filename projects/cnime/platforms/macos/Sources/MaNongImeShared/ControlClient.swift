@@ -33,8 +33,16 @@ public final class ControlClient {
 
     public init(dataDir: URL = ControlClient.defaultDataDirectory()) {
         self.dataDir = dataDir
-        self.socketPath = dataDir.appendingPathComponent("run/control.sock").path
+        self.socketPath = Self.resolveSocketPath(dataDir: dataDir)
         self.prefsPath = dataDir.appendingPathComponent("input-config.json")
+    }
+
+    public static func resolveSocketPath(dataDir: URL) -> String {
+        let defaultPath = dataDir.appendingPathComponent("run/control.sock").path
+        if defaultPath.utf8.count >= 100 {
+            return "/tmp/cnime-\(geteuid())/c.sock"
+        }
+        return defaultPath
     }
 
     public static func defaultDataDirectory() -> URL {
@@ -82,11 +90,28 @@ public final class ControlClient {
             notifyConfigChanged()
             return res
         } catch ControlClientError.socketUnavailable {
-            try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: dataDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
             guard let data = configJson.data(using: .utf8) else {
                 throw ControlClientError.invalidResponse
             }
-            try data.write(to: prefsPath, options: .atomic)
+            let tmpURL = prefsPath.appendingPathExtension("tmp-\(getpid())-\(UUID().uuidString)")
+            guard FileManager.default.createFile(
+                atPath: tmpURL.path,
+                contents: data,
+                attributes: [.posixPermissions: 0o600]
+            ) else {
+                throw ControlClientError.socketUnavailable("无法创建本地配置文件")
+            }
+            _ = chmod(tmpURL.path, mode_t(0o600))
+            if Darwin.rename(tmpURL.path, prefsPath.path) != 0 {
+                let err = errno
+                _ = Darwin.unlink(tmpURL.path)
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
             notifyConfigChanged()
             return configJson
         }
@@ -97,7 +122,9 @@ public final class ControlClient {
         guard let actionJson = String(data: data, encoding: .utf8) else {
             throw ControlClientError.invalidResponse
         }
-        return try request(op: "apply_data_action", body: ["action_json": actionJson])
+        let res = try request(op: "apply_data_action", body: ["action_json": actionJson])
+        notifyConfigChanged()
+        return res
     }
 
     public func getP2pState() throws -> String {

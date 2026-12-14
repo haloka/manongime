@@ -1,0 +1,2535 @@
+{
+  "schemaVersion": "1.1",
+  "name": "当码农想要个输入法 · MaNongIme 官网重构 (Paper \u0026 Ink)",
+  "theme": {
+    "preset": "paper-ink",
+    "mode": "light",
+    "density": "normal",
+    "tokens": {
+      "accent": "#D14722",
+      "bgCanvas": "#ECEAE4",
+      "bgElevated": "#FFFFFF",
+      "bgSunken": "#F3F1EC",
+      "bgSurface": "#FAF9F6",
+      "border": "#E5E2DA",
+      "radius": "8px",
+      "textMuted": "#6E6C65",
+      "textPrimary": "#161614"
+    }
+  },
+  "states": {
+    "heroMode": "sentence",
+    "openFaqId": "faq_offline",
+    "pqcEnabled": false,
+    "selectedSkin": "cream",
+    "simPhase": 1
+  },
+  "artboards": [
+    {
+      "id": "drawer_cheatsheet",
+      "title": "常用按键与 / 符号速查抽屉",
+      "kind": "drawer-sheet",
+      "frame": {
+        "x": 1480,
+        "y": 60,
+        "width": 480,
+        "height": 760,
+        "osChrome": "none",
+        "drawerSide": "right"
+      },
+      "root": {
+        "id": "cs_root",
+        "type": "DrawerPanel",
+        "props": {
+          "side": "right",
+          "subtitle": "Windows 11 / macOS 26 通用 · / 快捷符号与单字母常用字",
+          "title": "常用按键与 / 符号速查"
+        },
+        "slots": {
+          "footer": {
+            "id": "cs_footer",
+            "type": "Flex",
+            "props": {
+              "direction": "row",
+              "gap": 8
+            },
+            "children": [
+              {
+                "id": "cs_spacer",
+                "type": "Spacer"
+              },
+              {
+                "id": "cs_close_btn",
+                "type": "Button",
+                "props": {
+                  "label": "关闭速查",
+                  "variant": "primary"
+                },
+                "on": {
+                  "click": [
+                    {
+                      "action": "closeOverlay"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "children": [
+          {
+            "id": "cs_scroll",
+            "type": "ScrollArea",
+            "props": {
+              "axis": "y",
+              "gap": 12,
+              "padding": 14
+            },
+            "children": [
+              {
+                "id": "cs_intro",
+                "type": "Text",
+                "props": {
+                  "text": "以下按键与 `/` 助记码适用于 Windows 11 与 macOS 26 桌面端（均支持在设置中自定义翻页与 Shift 习惯）。",
+                  "tone": "muted",
+                  "variant": "caption"
+                }
+              },
+              {
+                "id": "cs_grid_keys",
+                "type": "DataGrid",
+                "props": {
+                  "columns": [
+                    {
+                      "key": "action",
+                      "title": "高频操作",
+                      "width": 140
+                    },
+                    {
+                      "key": "shortcut",
+                      "title": "按键 / 助记码",
+                      "type": "mono",
+                      "width": 130
+                    },
+                    {
+                      "key": "note",
+                      "title": "行为说明"
+                    }
+                  ],
+                  "compact": true,
+                  "rows": [
+                    {
+                      "action": "切换中 / 英文",
+                      "note": "只认 ≤300ms 单独短按，防误触",
+                      "shortcut": "短按 Shift"
+                    },
+                    {
+                      "action": "选词上屏",
+                      "note": "首选或指定候选位上屏",
+                      "shortcut": "Space / 1–5"
+                    },
+                    {
+                      "action": "候选翻页",
+                      "note": "默认减号等号与翻页键",
+                      "shortcut": "- = / PgUp Dn"
+                    },
+                    {
+                      "action": "手动音节切分",
+                      "note": "如 xi'an → 西安",
+                      "shortcut": "' 撇号"
+                    },
+                    {
+                      "action": "单字母出常用字",
+                      "note": "d+空格→的，Tab 展开候选",
+                      "shortcut": "d..w + Space/Tab"
+                    },
+                    {
+                      "action": "下一词联想",
+                      "note": "按数字续写，空格回车照常用",
+                      "shortcut": "上屏后按 1–5"
+                    },
+                    {
+                      "action": "顿号快捷输出",
+                      "note": "连按双斜杠或反斜杠直出顿号",
+                      "shortcut": "// 或 \\ → 、"
+                    }
+                  ],
+                  "title": "常用按键与单字母出字"
+                }
+              },
+              {
+                "id": "cs_grid_slash",
+                "type": "DataGrid",
+                "props": {
+                  "columns": [
+                    {
+                      "key": "code",
+                      "title": "斜杠指令",
+                      "type": "mono",
+                      "width": 115
+                    },
+                    {
+                      "key": "out",
+                      "title": "输出示例",
+                      "width": 110
+                    },
+                    {
+                      "key": "desc",
+                      "title": "类别 / 说明"
+                    }
+                  ],
+                  "compact": true,
+                  "rows": [
+                    {
+                      "code": "/alpha /Delta",
+                      "desc": "希腊字母（区分大小写）",
+                      "out": "α · Δ · π"
+                    },
+                    {
+                      "code": "/sum /in /R",
+                      "desc": "微积分、集合与数域符号",
+                      "out": "∑ · ∈ · ℝ"
+                    },
+                    {
+                      "code": "/xl /sx /lj",
+                      "desc": "9 类分组速查（理科/单位/箭头）",
+                      "out": "分类面板"
+                    },
+                    {
+                      "code": "/bq /ywz",
+                      "desc": "Emoji 与单行颜文字直出",
+                      "out": "😂 · (╯°□°)╯"
+                    },
+                    {
+                      "code": "/u221a /u1f680",
+                      "desc": "任意 Unicode 十六进制码点",
+                      "out": "√ · 🚀"
+                    },
+                    {
+                      "code": "/var/ /target/",
+                      "desc": "未选词遇第二斜杠原样直通代码路径",
+                      "out": "原样上屏"
+                    }
+                  ],
+                  "title": "/ 斜杠理科符号与表情（799 条）"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "modal_sha256",
+      "title": "SHA-256 校验说明弹窗",
+      "kind": "modal-dialog",
+      "frame": {
+        "x": 1480,
+        "y": 892,
+        "width": 580,
+        "height": 470,
+        "osChrome": "none"
+      },
+      "root": {
+        "id": "sha_root",
+        "type": "ModalCard",
+        "props": {
+          "icon": "shield",
+          "subtitle": "GitHub Actions 透明构建 · 开源可复现 · GPL-3.0",
+          "title": "安装包 SHA-256 校验与安全放行指引"
+        },
+        "slots": {
+          "footer": {
+            "id": "sha_footer",
+            "type": "Flex",
+            "props": {
+              "direction": "row",
+              "gap": 8
+            },
+            "children": [
+              {
+                "id": "sha_spacer",
+                "type": "Spacer"
+              },
+              {
+                "id": "sha_copy_btn",
+                "type": "Button",
+                "props": {
+                  "icon": "copy",
+                  "label": "复制命令",
+                  "variant": "secondary"
+                },
+                "on": {
+                  "click": [
+                    {
+                      "action": "showToast",
+                      "message": "已复制 SHA-256 校验命令到剪贴板",
+                      "tone": "success"
+                    }
+                  ]
+                }
+              },
+              {
+                "id": "sha_ok_btn",
+                "type": "Button",
+                "props": {
+                  "label": "我知道了",
+                  "variant": "primary"
+                },
+                "on": {
+                  "click": [
+                    {
+                      "action": "closeOverlay"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "children": [
+          {
+            "id": "sha_body",
+            "type": "Flex",
+            "props": {
+              "direction": "column",
+              "gap": 12,
+              "padding": 14
+            },
+            "children": [
+              {
+                "id": "sha_alert",
+                "type": "AlertBanner",
+                "props": {
+                  "description": "个人开源项目未购买商业 EV 签名证书，首次安装可能弹出 SmartScreen 或 macOS 未验证开发者提示。所有安装包均由 GitHub Actions 从公开源码自动编译并附带 SHA256SUMS 校验文件。",
+                  "severity": "info",
+                  "title": "为什么系统会提示「未知发布者」？"
+                }
+              },
+              {
+                "id": "sha_cmd",
+                "type": "CodeEditorMock",
+                "props": {
+                  "code": "# Windows 11 (PowerShell)\nGet-FileHash .\\MaNongIme-Setup.exe -Algorithm SHA256\n# 核对 Release 页面附带的 SHA256SUMS.txt 后点「更多信息 → 仍要运行」\n\n# macOS 26 (Terminal)\nshasum -a 256 ./MaNongIme-*-macOS.pkg\n# 核对 SHA256SUMS-macos.txt 后在「隐私与安全性」点「仍要打开」",
+                  "language": "bash",
+                  "readOnlyBadge": true,
+                  "rightMeta": "SHA-256 本地校验命令",
+                  "title": "核对安装包哈希值",
+                  "variant": "terminal"
+                }
+              },
+              {
+                "id": "sha_note",
+                "type": "Text",
+                "props": {
+                  "text": "不放心也可直接克隆 haloka/manongime 仓库本地编译；安装包内词库与 ONNX 模型同样由 build-assets.lock.json 锁定 SHA-256。",
+                  "tone": "muted",
+                  "variant": "caption"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "band_hero_stage",
+      "title": "当码农想要个输入法 · 官网首屏与 4 模式舞台",
+      "kind": "web-page",
+      "frame": {
+        "x": 60,
+        "y": 60,
+        "width": 1280,
+        "height": 820,
+        "osChrome": "browser",
+        "chromeBadge": "零 JS · 纯静态 · GPL-3.0",
+        "chromeUrl": "https://ime.socie.link"
+      },
+      "root": {
+        "id": "hero_root",
+        "type": "Flex",
+        "props": {
+          "direction": "column",
+          "gap": 18,
+          "padding": 22
+        },
+        "children": [
+          {
+            "id": "hero_topbar",
+            "type": "Flex",
+            "props": {
+              "align": "center",
+              "direction": "row",
+              "gap": 16,
+              "justify": "space-between"
+            },
+            "children": [
+              {
+                "id": "nav_brand",
+                "type": "Flex",
+                "props": {
+                  "align": "center",
+                  "direction": "row",
+                  "gap": 10
+                },
+                "children": [
+                  {
+                    "id": "nav_panda",
+                    "type": "Image",
+                    "props": {
+                      "alt": "当码农想要个输入法图标",
+                      "bordered": false,
+                      "fit": "contain",
+                      "height": 30,
+                      "radius": 6,
+                      "src": "../site/assets/panda-large.png",
+                      "width": 30
+                    },
+                    "layout": {
+                      "width": 30,
+                      "height": 30
+                    }
+                  },
+                  {
+                    "id": "nav_zh",
+                    "type": "Text",
+                    "props": {
+                      "size": 15,
+                      "text": "当码农想要个输入法",
+                      "weight": 700
+                    }
+                  },
+                  {
+                    "id": "nav_en",
+                    "type": "Text",
+                    "props": {
+                      "mono": true,
+                      "size": 12,
+                      "text": "MaNongIme",
+                      "tone": "muted"
+                    }
+                  },
+                  {
+                    "id": "nav_ver",
+                    "type": "Badge",
+                    "props": {
+                      "label": "v0.10 开源",
+                      "tone": "accent"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "nav_links",
+                "type": "Flex",
+                "props": {
+                  "align": "center",
+                  "direction": "row",
+                  "gap": 18
+                },
+                "children": [
+                  {
+                    "id": "nl_1",
+                    "type": "Text",
+                    "props": {
+                      "size": 13,
+                      "text": "打字体验",
+                      "tone": "muted"
+                    }
+                  },
+                  {
+                    "id": "nl_2",
+                    "type": "Text",
+                    "props": {
+                      "size": 13,
+                      "text": "架构隐私",
+                      "tone": "muted"
+                    }
+                  },
+                  {
+                    "id": "nl_3",
+                    "type": "Text",
+                    "props": {
+                      "size": 13,
+                      "text": "实测数据",
+                      "tone": "muted"
+                    }
+                  },
+                  {
+                    "id": "nl_4",
+                    "type": "Text",
+                    "props": {
+                      "size": 13,
+                      "text": "皮肤细节",
+                      "tone": "muted"
+                    }
+                  },
+                  {
+                    "id": "nl_5",
+                    "type": "Text",
+                    "props": {
+                      "size": 13,
+                      "text": "下载答疑",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "nav_actions",
+                "type": "Flex",
+                "props": {
+                  "align": "center",
+                  "direction": "row",
+                  "gap": 8
+                },
+                "children": [
+                  {
+                    "id": "nav_keys_btn",
+                    "type": "Button",
+                    "props": {
+                      "icon": "terminal",
+                      "label": "按键速查",
+                      "size": "sm",
+                      "variant": "ghost"
+                    },
+                    "on": {
+                      "click": [
+                        {
+                          "action": "openModalArtboard",
+                          "targetArtboardId": "drawer_cheatsheet"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "nav_gh_btn",
+                    "type": "Button",
+                    "props": {
+                      "icon": "external-link",
+                      "label": "GitHub",
+                      "size": "sm",
+                      "variant": "secondary"
+                    },
+                    "on": {
+                      "click": [
+                        {
+                          "action": "showToast",
+                          "message": "访问 haloka/manongime 开源仓库",
+                          "tone": "info"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "nav_dl_btn",
+                    "type": "Button",
+                    "props": {
+                      "icon": "download",
+                      "label": "立即下载",
+                      "size": "sm",
+                      "variant": "primary"
+                    },
+                    "on": {
+                      "click": [
+                        {
+                          "action": "showToast",
+                          "message": "跳转到 Windows 11 / macOS 26 下载区",
+                          "tone": "success"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "hero_div_top",
+            "type": "Divider",
+            "props": {
+              "orientation": "horizontal",
+              "tone": "subtle"
+            }
+          },
+          {
+            "id": "hero_copy",
+            "type": "Flex",
+            "props": {
+              "align": "center",
+              "direction": "column",
+              "gap": 10
+            },
+            "children": [
+              {
+                "id": "hero_pill",
+                "type": "Badge",
+                "props": {
+                  "dot": true,
+                  "label": "默认不联网 · 只做全拼 · Windows 11 / macOS 26 第一级支持",
+                  "tone": "success"
+                }
+              },
+              {
+                "id": "hero_h1",
+                "type": "Text",
+                "props": {
+                  "align": "center",
+                  "size": 28,
+                  "text": "纯本地、无广告的全拼输入法 — 不联网，照样打得准",
+                  "variant": "display"
+                }
+              },
+              {
+                "id": "hero_sub",
+                "type": "Text",
+                "props": {
+                  "align": "center",
+                  "size": 14,
+                  "text": "Rust 写的开源全拼输入法，自带词库、智能选词和 4 套皮肤，装上就能打字，不用折腾配置。支持中英混输、敲 / 输数学符号和表情，电脑端完全脱机也顺手。",
+                  "tone": "muted"
+                }
+              },
+              {
+                "id": "hero_cta_row",
+                "type": "Flex",
+                "props": {
+                  "align": "center",
+                  "direction": "row",
+                  "gap": 10,
+                  "justify": "center"
+                },
+                "children": [
+                  {
+                    "id": "cta_win",
+                    "type": "Button",
+                    "props": {
+                      "icon": "download",
+                      "label": "下载 Windows 11 版 · Setup.exe (47.4 MiB)",
+                      "variant": "primary"
+                    },
+                    "on": {
+                      "click": [
+                        {
+                          "action": "showToast",
+                          "message": "准备下载 Windows 11 Setup.exe",
+                          "tone": "success"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "cta_mac",
+                    "type": "Button",
+                    "props": {
+                      "icon": "cpu",
+                      "label": "下载 macOS 26 版 · .pkg Universal2",
+                      "variant": "secondary"
+                    },
+                    "on": {
+                      "click": [
+                        {
+                          "action": "showToast",
+                          "message": "准备下载 macOS 26 Universal2 .pkg",
+                          "tone": "info"
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "cta_sha",
+                    "type": "Button",
+                    "props": {
+                      "icon": "shield",
+                      "label": "SHA-256 校验指引",
+                      "variant": "ghost"
+                    },
+                    "on": {
+                      "click": [
+                        {
+                          "action": "openModalArtboard",
+                          "targetArtboardId": "modal_sha256"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "hero_stage_panel",
+            "type": "Panel",
+            "props": {
+              "bordered": true,
+              "padding": 14
+            },
+            "layout": {
+              "height": 420,
+              "minHeight": 420
+            },
+            "children": [
+              {
+                "id": "hero_stage_col",
+                "type": "Flex",
+                "props": {
+                  "direction": "column",
+                  "gap": 12
+                },
+                "children": [
+                  {
+                    "id": "hero_mode_seg",
+                    "type": "SegmentedControl",
+                    "props": {
+                      "bindState": "heroMode",
+                      "options": [
+                        {
+                          "icon": "sparkles",
+                          "label": "整句输入",
+                          "shortcut": "1",
+                          "value": "sentence"
+                        },
+                        {
+                          "icon": "code",
+                          "label": "中英混输",
+                          "shortcut": "2",
+                          "value": "mixed"
+                        },
+                        {
+                          "icon": "terminal",
+                          "label": "符号与表情",
+                          "shortcut": "3",
+                          "value": "symbols"
+                        },
+                        {
+                          "icon": "arrow-right",
+                          "label": "下一词联想",
+                          "shortcut": "4",
+                          "value": "nextword"
+                        }
+                      ],
+                      "variant": "workspace"
+                    }
+                  },
+                  {
+                    "id": "stage_pane_sentence",
+                    "type": "Grid",
+                    "props": {
+                      "columns": "1.35fr 1fr",
+                      "gap": 16
+                    },
+                    "layout": {
+                      "height": 336,
+                      "minHeight": 336
+                    },
+                    "visibleWhen": "states.heroMode == 'sentence'",
+                    "children": [
+                      {
+                        "id": "shot_sentence",
+                        "type": "Image",
+                        "props": {
+                          "alt": "整句输入与悬浮测速条（奶油宇宙 · 霞鹜文楷）",
+                          "bordered": false,
+                          "fit": "contain",
+                          "height": 324,
+                          "radius": 8,
+                          "shadow": "sm",
+                          "src": "../site/assets/screenshots/typing-sentence.png"
+                        }
+                      },
+                      {
+                        "id": "info_sentence",
+                        "type": "Panel",
+                        "props": {
+                          "bordered": false,
+                          "icon": "sparkles",
+                          "padding": 14,
+                          "sunken": true,
+                          "title": "整句输入 · 单字母快捷出字"
+                        },
+                        "children": [
+                          {
+                            "id": "pg_sentence",
+                            "type": "PropertyGrid",
+                            "props": {
+                              "groups": [
+                                {
+                                  "label": "单敲声母出常用字，不影响写代码",
+                                  "rows": [
+                                    {
+                                      "key": "d + 空格",
+                                      "mono": true,
+                                      "tone": "success",
+                                      "value": "直接出「的」（20 个声母都支持）"
+                                    },
+                                    {
+                                      "key": "Tab 或 '",
+                                      "mono": true,
+                                      "value": "展开完整候选，按 1–5 选字"
+                                    },
+                                    {
+                                      "key": "p20 / gRPC / c+",
+                                      "mono": true,
+                                      "tone": "accent",
+                                      "value": "自动识别为代码，原样输出不打扰"
+                                    },
+                                    {
+                                      "key": "独立记习惯",
+                                      "mono": true,
+                                      "value": "单字母习惯单独记，不乱改整句排序"
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "id": "stage_pane_mixed",
+                    "type": "Grid",
+                    "props": {
+                      "columns": "1.35fr 1fr",
+                      "gap": 16
+                    },
+                    "layout": {
+                      "height": 336,
+                      "minHeight": 336
+                    },
+                    "visibleWhen": "states.heroMode == 'mixed'",
+                    "children": [
+                      {
+                        "id": "shot_mixed",
+                        "type": "Image",
+                        "props": {
+                          "alt": "代码编辑器中英混输（霜蓝深色）",
+                          "bordered": false,
+                          "fit": "contain",
+                          "height": 324,
+                          "radius": 8,
+                          "shadow": "sm",
+                          "src": "../site/assets/screenshots/typing-dark-horizontal.png"
+                        }
+                      },
+                      {
+                        "id": "code_mixed",
+                        "type": "CodeEditorMock",
+                        "props": {
+                          "code": "// 全小写整句连打\nbagithubshangdedongxixiazaixialai\n// -\u003e 把GitHub上的东西下载下来\n\n// 单句多个英文词 + 句首/句尾英文\nconggithubxiazaiapi -\u003e 从GitHub下载API\ngithubshangdedongxi -\u003e GitHub上的东西\n\n// 按 Shift 敲大写也能顺畅接中文\nbaGitHub... -\u003e 把GitHub / 把OpenAI",
+                          "language": "ts",
+                          "readOnlyBadge": true,
+                          "rightMeta": "纯中文不误拆 · 支持驼峰续接",
+                          "title": "中英混输 · 写代码顺手",
+                          "variant": "listing"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "id": "stage_pane_symbols",
+                    "type": "Grid",
+                    "props": {
+                      "columns": "1.35fr 1fr",
+                      "gap": 16
+                    },
+                    "layout": {
+                      "height": 336,
+                      "minHeight": 336
+                    },
+                    "visibleWhen": "states.heroMode == 'symbols'",
+                    "children": [
+                      {
+                        "id": "code_symbols",
+                        "type": "CodeEditorMock",
+                        "props": {
+                          "code": "/alpha  -\u003e α      /Delta -\u003e Δ      /R -\u003e ℝ\n/sum    -\u003e ∑      /in    -\u003e ∈      /x2 -\u003e ²\n/u221a  -\u003e √      /u1f680 -\u003e 🚀    /100 -\u003e 💯\n# 9 类分组速查：/xl /sx /lj /dw /jt /sup /sub /xh /bq /ywz\n# 零误触护栏：// -\u003e 、  |  1/2 半角  |  /var/target/ 原样直通",
+                          "language": "bash",
+                          "readOnlyBadge": true,
+                          "rightMeta": "内置 799 条 · 彩色 Emoji",
+                          "title": "中文按 / 直接输公式、表情和颜文字",
+                          "variant": "terminal"
+                        }
+                      },
+                      {
+                        "id": "pg_symbols",
+                        "type": "PropertyGrid",
+                        "props": {
+                          "groups": [
+                            {
+                              "label": "敲 / 或直接打拼音",
+                              "rows": [
+                                {
+                                  "key": "xiaoku -\u003e 😂",
+                                  "mono": true,
+                                  "value": "放第 4–5 位，不挤占前 3 个汉字"
+                                },
+                                {
+                                  "key": "sheshidu -\u003e ℃",
+                                  "mono": true,
+                                  "value": "常见单位打拼音直接带出"
+                                },
+                                {
+                                  "key": "/var/ /target/",
+                                  "mono": true,
+                                  "tone": "success",
+                                  "value": "代码路径自动原样输出不误触"
+                                },
+                                {
+                                  "key": "密码框 / 繁体",
+                                  "mono": true,
+                                  "value": "输密码自动关闭 · 繁体下符号不变形"
+                                }
+                              ]
+                            }
+                          ],
+                          "title": "两种方式 · 不抢常用汉字"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "id": "stage_pane_nextword",
+                    "type": "Grid",
+                    "props": {
+                      "columns": "1.35fr 1fr",
+                      "gap": 16
+                    },
+                    "layout": {
+                      "height": 336,
+                      "minHeight": 336
+                    },
+                    "visibleWhen": "states.heroMode == 'nextword'",
+                    "children": [
+                      {
+                        "id": "shot_nextword",
+                        "type": "Image",
+                        "props": {
+                          "alt": "不抢空格的下一词联想（素色浅色）",
+                          "bordered": false,
+                          "fit": "contain",
+                          "height": 324,
+                          "radius": 8,
+                          "shadow": "sm",
+                          "src": "../site/assets/screenshots/typing-next-word.png"
+                        }
+                      },
+                      {
+                        "id": "info_nextword",
+                        "type": "Panel",
+                        "props": {
+                          "bordered": false,
+                          "icon": "arrow-right",
+                          "padding": 14,
+                          "sunken": true,
+                          "title": "下一词联想 · 不误触"
+                        },
+                        "children": [
+                          {
+                            "id": "pg_nextword",
+                            "type": "PropertyGrid",
+                            "props": {
+                              "groups": [
+                                {
+                                  "label": "需要时按数字续写，空格回车照常用",
+                                  "rows": [
+                                    {
+                                      "key": "空格 / 回车",
+                                      "mono": true,
+                                      "tone": "success",
+                                      "value": "照常打空格和换行，绝不误上屏"
+                                    },
+                                    {
+                                      "key": "数字键 1–5",
+                                      "mono": true,
+                                      "value": "按主键盘数字或鼠标点击续写"
+                                    },
+                                    {
+                                      "key": "PgUp / PgDn",
+                                      "mono": true,
+                                      "value": "翻页查看更多联想词"
+                                    },
+                                    {
+                                      "key": "Esc",
+                                      "mono": true,
+                                      "value": "一键收起联想条"
+                                    }
+                                  ]
+                                }
+                              ]
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "hero_metrics_grid",
+            "type": "Grid",
+            "props": {
+              "columns": "repeat(4, minmax(0, 1fr))",
+              "gap": 12
+            },
+            "children": [
+              {
+                "id": "hm_1",
+                "type": "StatCard",
+                "props": {
+                  "icon": "zap",
+                  "label": "按键响应速度",
+                  "status": "success",
+                  "trend": "P95 9.21ms · 100% ≤ 45ms",
+                  "value": "1.84 ms"
+                }
+              },
+              {
+                "id": "hm_2",
+                "type": "StatCard",
+                "props": {
+                  "icon": "check-circle",
+                  "label": "技术文档首选率",
+                  "trend": "前三 96.77% · 4,860 句实测",
+                  "value": "89.42%"
+                }
+              },
+              {
+                "id": "hm_3",
+                "type": "StatCard",
+                "props": {
+                  "icon": "cpu",
+                  "label": "空闲内存占用",
+                  "trend": "纯 CPU · 含词库与选词模型",
+                  "value": "60.76 MiB"
+                }
+              },
+              {
+                "id": "hm_4",
+                "type": "StatCard",
+                "props": {
+                  "icon": "shield",
+                  "label": "默认联网请求",
+                  "status": "success",
+                  "trend": "GPL-3.0 开源 · 随时抓包",
+                  "value": "0 次"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "band_arch_privacy",
+      "title": "架构与隐私边界（默认零联网 vs 可选后量子协同）",
+      "kind": "web-section",
+      "frame": {
+        "x": 2200,
+        "y": 60,
+        "width": 1280,
+        "height": 770,
+        "osChrome": "none"
+      },
+      "root": {
+        "id": "ap_root",
+        "type": "Flex",
+        "props": {
+          "direction": "column",
+          "gap": 16,
+          "padding": 22
+        },
+        "children": [
+          {
+            "id": "ap_header",
+            "type": "Flex",
+            "props": {
+              "align": "center",
+              "direction": "row",
+              "gap": 16,
+              "justify": "space-between"
+            },
+            "children": [
+              {
+                "id": "ap_head_left",
+                "type": "Flex",
+                "props": {
+                  "align": "flex-start",
+                  "direction": "column",
+                  "gap": 4
+                },
+                "children": [
+                  {
+                    "id": "ap_pill",
+                    "type": "Badge",
+                    "props": {
+                      "label": "架构与隐私边界",
+                      "tone": "accent"
+                    }
+                  },
+                  {
+                    "id": "ap_title",
+                    "type": "Text",
+                    "props": {
+                      "size": 22,
+                      "text": "界面与引擎分开跑，不卡软件；默认不联网，协同随你开关",
+                      "weight": 700
+                    }
+                  },
+                  {
+                    "id": "ap_sub",
+                    "type": "Text",
+                    "props": {
+                      "size": 13,
+                      "text": "换皮肤、更新词库不用关 VS Code 或浏览器；电脑端默认完全脱机，只有主动配对手机借算力时才启用加密直连。",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "ap_pqc_switch",
+                "type": "Switch",
+                "props": {
+                  "bindState": "pqcEnabled",
+                  "description": "切换对比完全脱机与端到端加密直连",
+                  "label": "看看开启「手机配对电脑」后的连接方式"
+                }
+              }
+            ]
+          },
+          {
+            "id": "ap_flow_canvas",
+            "type": "FlowCanvas",
+            "props": {
+              "activeWhen": "states.simPhase \u003e= 1",
+              "approxWidth": 1220,
+              "bordered": true,
+              "edges": [
+                {
+                  "arrow": true,
+                  "color": "#D14722",
+                  "comet": true,
+                  "cometColor": "#D14722",
+                  "cometWhen": "states.simPhase \u003e= 1",
+                  "from": "n_editor",
+                  "fromAnchor": "right",
+                  "packet": {
+                    "color": "#D14722",
+                    "endMs": 880,
+                    "label": "按键流",
+                    "settleAfterEnd": true,
+                    "startMs": 120
+                  },
+                  "to": "n_shell",
+                  "toAnchor": "left"
+                },
+                {
+                  "arrow": true,
+                  "color": "#2563EB",
+                  "comet": true,
+                  "cometColor": "#2563EB",
+                  "cometWhen": "states.simPhase \u003e= 1",
+                  "from": "n_shell",
+                  "fromAnchor": "right",
+                  "label": "Named Pipe",
+                  "packet": {
+                    "color": "#2563EB",
+                    "endMs": 1650,
+                    "label": "1.84 ms",
+                    "settleAfterEnd": true,
+                    "startMs": 720
+                  },
+                  "to": "n_engine",
+                  "toAnchor": "left"
+                },
+                {
+                  "arrow": true,
+                  "color": "#15803D",
+                  "from": "n_engine",
+                  "fromAnchor": "bottom",
+                  "label": "AES / DPAPI",
+                  "to": "n_localdb",
+                  "toAnchor": "top"
+                },
+                {
+                  "arrow": true,
+                  "color": "#15803D",
+                  "comet": true,
+                  "cometColor": "#15803D",
+                  "cometWhen": "states.pqcEnabled == true",
+                  "dashed": true,
+                  "from": "n_engine",
+                  "fromAnchor": "right",
+                  "label": "QUIC · ML-KEM-1024",
+                  "packet": {
+                    "color": "#15803D",
+                    "endMs": 1750,
+                    "label": "后量子密文",
+                    "settleAfterEnd": true,
+                    "startMs": 450
+                  },
+                  "to": "n_mobile",
+                  "toAnchor": "left",
+                  "visibleWhen": "states.pqcEnabled == true"
+                },
+                {
+                  "arrow": false,
+                  "color": "#686763",
+                  "dashed": true,
+                  "from": "n_mobile",
+                  "fromAnchor": "bottom",
+                  "label": "STUN 握手",
+                  "to": "n_hub",
+                  "toAnchor": "top",
+                  "visibleWhen": "states.pqcEnabled == true"
+                }
+              ],
+              "height": 310,
+              "nodes": [
+                {
+                  "dotColor": "#D14722",
+                  "id": "n_editor",
+                  "kind": "card",
+                  "label": "正在用的软件",
+                  "sublabel": "VS Code / 浏览器 / 密码框停学",
+                  "width": 165,
+                  "x": 11,
+                  "y": 34
+                },
+                {
+                  "dotColor": "#2563EB",
+                  "id": "n_shell",
+                  "kind": "card",
+                  "label": "输入法外壳",
+                  "sublabel": "轻量界面层 · TSF / IMK",
+                  "width": 165,
+                  "x": 31,
+                  "y": 34
+                },
+                {
+                  "activeWhen": "states.simPhase \u003e= 1",
+                  "dotColor": "#15803D",
+                  "id": "n_engine",
+                  "kind": "card",
+                  "label": "独立后台引擎",
+                  "pulseWhen": "states.simPhase \u003e= 2",
+                  "sublabel": "本地词库与选词模型 · 1.84ms",
+                  "width": 190,
+                  "x": 54,
+                  "y": 34
+                },
+                {
+                  "dotColor": "#15803D",
+                  "id": "n_localdb",
+                  "kind": "card",
+                  "label": "个人词库",
+                  "sublabel": "本机加密保存 · 随时撤回清空",
+                  "width": 190,
+                  "x": 54,
+                  "y": 76
+                },
+                {
+                  "activeWhen": "states.pqcEnabled == true",
+                  "dotColor": "#2563EB",
+                  "id": "n_mobile",
+                  "kind": "card",
+                  "label": "Android 手机端",
+                  "mutedWhen": "!states.pqcEnabled",
+                  "pulseWhen": "states.pqcEnabled == true",
+                  "sublabel": "默认断开 / 配对借电脑算力",
+                  "width": 175,
+                  "x": 85,
+                  "y": 34
+                },
+                {
+                  "id": "n_hub",
+                  "kind": "pill",
+                  "label": "imehub.socie.link",
+                  "mutedWhen": "!states.pqcEnabled",
+                  "sublabel": "只管交换地址 · 不存任何文字",
+                  "width": 185,
+                  "x": 85,
+                  "y": 76
+                }
+              ],
+              "phaseDurationMs": 2200,
+              "rightMeta": "异常自动恢复 · 密码框停学",
+              "title": "输入法与隐私架构流向图"
+            },
+            "layout": {
+              "height": 310,
+              "minHeight": 310
+            }
+          },
+          {
+            "id": "ap_dual_grid",
+            "type": "Grid",
+            "props": {
+              "columns": "1fr 1fr",
+              "gap": 16
+            },
+            "children": [
+              {
+                "id": "ap_offline_card",
+                "type": "Card",
+                "props": {
+                  "icon": "lock",
+                  "padding": 14,
+                  "subtitle": "连自动检查更新都没有，随时可抓包验证",
+                  "title": "默认状态：电脑端完全脱机 · 0 端口 / 0 上报"
+                },
+                "children": [
+                  {
+                    "id": "ap_offline_row",
+                    "type": "Grid",
+                    "props": {
+                      "columns": "1.1fr 1fr",
+                      "gap": 12
+                    },
+                    "children": [
+                      {
+                        "id": "ap_offline_pg",
+                        "type": "PropertyGrid",
+                        "props": {
+                          "groups": [
+                            {
+                              "label": "本机存储与保护",
+                              "rows": [
+                                {
+                                  "key": "Windows",
+                                  "mono": true,
+                                  "value": "%LOCALAPPDATA%\\MaNongIme (DPAPI)"
+                                },
+                                {
+                                  "key": "macOS 26",
+                                  "mono": true,
+                                  "value": "钥匙串 AES-256-GCM 加密"
+                                },
+                                {
+                                  "key": "密码 / PIN 框",
+                                  "tone": "success",
+                                  "value": "自动停止学习，不留痕迹"
+                                },
+                                {
+                                  "key": "词频撤回",
+                                  "value": "设置页支持单条撤回 / 一键清空"
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "id": "ap_privacy_img",
+                        "type": "Image",
+                        "props": {
+                          "alt": "学习与记录隐私设置截图",
+                          "bordered": false,
+                          "fit": "contain",
+                          "height": 210,
+                          "radius": 6,
+                          "src": "../site/assets/screenshots/settings-privacy.png"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "id": "ap_pqc_card",
+                "type": "Card",
+                "props": {
+                  "icon": "shield",
+                  "padding": 14,
+                  "subtitle": "后量子加密 P2P QUIC 直连 · 仅配对后激活",
+                  "title": "可选协同（默认关闭）：手机配对借用电脑算力"
+                },
+                "children": [
+                  {
+                    "id": "ap_pqc_pg",
+                    "type": "PropertyGrid",
+                    "props": {
+                      "groups": [
+                        {
+                          "label": "后量子直连安全边界",
+                          "rows": [
+                            {
+                              "key": "密钥协商与签名",
+                              "mono": true,
+                              "tone": "accent",
+                              "value": "ML-KEM-1024 + ML-DSA-87"
+                            },
+                            {
+                              "key": "传输加密通道",
+                              "mono": true,
+                              "value": "QUIC + AES-256-GCM 端到端"
+                            },
+                            {
+                              "key": "中转服务端边界",
+                              "value": "imehub.socie.link 只管握手，不保存文字"
+                            },
+                            {
+                              "key": "词频与剪贴板",
+                              "value": "CRDT 合并个人词频 · 剪贴板默认关闭"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "id": "ap_hub_banner",
+                    "type": "AlertBanner",
+                    "props": {
+                      "description": "手机端不塞大模型以省电省空间；与电脑配对后即可获得同等整句准确度，不需要时在设置或 imehub.socie.link 一键解绑。",
+                      "severity": "info",
+                      "title": "随时可关闭或解绑"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "band_benchmark_lab",
+      "title": "7,536 句离线实测实验台（release-baseline-v1）",
+      "kind": "web-section",
+      "frame": {
+        "x": 3620,
+        "y": 60,
+        "width": 1280,
+        "height": 525,
+        "osChrome": "none"
+      },
+      "root": {
+        "id": "lab_root",
+        "type": "Flex",
+        "props": {
+          "direction": "column",
+          "gap": 16,
+          "padding": 22
+        },
+        "children": [
+          {
+            "id": "lab_head",
+            "type": "Flex",
+            "props": {
+              "align": "center",
+              "direction": "row",
+              "gap": 16,
+              "justify": "space-between"
+            },
+            "children": [
+              {
+                "id": "lab_head_text",
+                "type": "Flex",
+                "props": {
+                  "align": "flex-start",
+                  "direction": "column",
+                  "gap": 4
+                },
+                "children": [
+                  {
+                    "id": "lab_tag",
+                    "type": "Badge",
+                    "props": {
+                      "label": "RELEASE-BASELINE-V1 · 7,536 句 + 5,249 次逐键按键",
+                      "tone": "accent"
+                    }
+                  },
+                  {
+                    "id": "lab_h2",
+                    "type": "Text",
+                    "props": {
+                      "size": 22,
+                      "text": "不吹玄学，拿纯 CPU 离线实测说话",
+                      "weight": 700
+                    }
+                  },
+                  {
+                    "id": "lab_env",
+                    "type": "Text",
+                    "props": {
+                      "mono": true,
+                      "size": 12.5,
+                      "text": "i7-12700F · Windows 11 Build 26200 · 关掉个人词频学习 · 实机端到端实测",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "lab_reg_badge",
+                "type": "Badge",
+                "props": {
+                  "dot": true,
+                  "label": "纯 CPU 离线 · 零云端依赖",
+                  "tone": "success"
+                }
+              }
+            ]
+          },
+          {
+            "id": "lab_kpi_grid",
+            "type": "Grid",
+            "props": {
+              "columns": "repeat(4, minmax(0, 1fr))",
+              "gap": 12
+            },
+            "children": [
+              {
+                "id": "lk_1",
+                "type": "StatCard",
+                "props": {
+                  "icon": "zap",
+                  "label": "按键响应速度",
+                  "status": "success",
+                  "trend": "P95 9.21ms · 100.00% ≤ 45ms",
+                  "value": "1.84 ms"
+                }
+              },
+              {
+                "id": "lk_2",
+                "type": "StatCard",
+                "props": {
+                  "icon": "code",
+                  "label": "技术文档首选 Top-1",
+                  "trend": "前三 Top-3 96.77% · 4,860 句",
+                  "value": "89.42%"
+                }
+              },
+              {
+                "id": "lk_3",
+                "type": "StatCard",
+                "props": {
+                  "icon": "bar-chart",
+                  "label": "全部样本加权 Top-1",
+                  "trend": "6 场景等权均分 74.24% · Top-3 85.89%",
+                  "value": "82.31%"
+                }
+              },
+              {
+                "id": "lk_4",
+                "type": "StatCard",
+                "props": {
+                  "icon": "cpu",
+                  "label": "空闲内存占用",
+                  "trend": "安装包词库与模型共 47.37 MiB",
+                  "value": "60.76 MiB"
+                }
+              }
+            ]
+          },
+          {
+            "id": "lab_charts_grid",
+            "type": "Grid",
+            "props": {
+              "columns": "1.15fr 1fr",
+              "gap": 16
+            },
+            "children": [
+              {
+                "id": "lab_bars_panel",
+                "type": "Panel",
+                "props": {
+                  "bordered": true,
+                  "icon": "bar-chart",
+                  "padding": 14,
+                  "title": "6 类测试场景首选 Top-1 / 前三 Top-3 准确率"
+                },
+                "children": [
+                  {
+                    "id": "lab_scene_bars",
+                    "type": "ProgressBar",
+                    "props": {
+                      "bordered": false,
+                      "labelWidth": 135,
+                      "rows": [
+                        {
+                          "label": "技术文档留出集",
+                          "percent": 89.42,
+                          "rightBold": true,
+                          "rightValue": "89.42% / 96.77%",
+                          "subLeft": "4,860 句 · IPC P50 2.13 ms",
+                          "subRight": "P95 4.79 ms",
+                          "tone": "accent"
+                        },
+                        {
+                          "label": "日常口语与研发短语",
+                          "percent": 81.36,
+                          "rightValue": "81.36% / 94.92%",
+                          "subLeft": "118 句 · IPC P50 2.40 ms",
+                          "subRight": "P95 6.82 ms",
+                          "tone": "success"
+                        },
+                        {
+                          "label": "通用精确输入",
+                          "percent": 77.9,
+                          "rightValue": "77.90% / 87.12%",
+                          "subLeft": "846 句 · IPC P50 3.83 ms",
+                          "subRight": "P95 12.43 ms",
+                          "tone": "accent"
+                        },
+                        {
+                          "label": "用户反馈回归集",
+                          "percent": 73.12,
+                          "rightValue": "73.12% / 88.75%",
+                          "subLeft": "160 句 · IPC P50 4.17 ms",
+                          "subRight": "P95 15.93 ms",
+                          "tone": "accent"
+                        },
+                        {
+                          "label": "互联网实时长句",
+                          "percent": 64.83,
+                          "rightValue": "64.83% / 80.75%",
+                          "subLeft": "1,200 句 · IPC P50 8.25 ms",
+                          "subRight": "P95 20.23 ms",
+                          "tone": "warn"
+                        },
+                        {
+                          "label": "重复键容错",
+                          "percent": 58.81,
+                          "rightValue": "58.81% / 67.05%",
+                          "subLeft": "352 句 · IPC P50 7.13 ms",
+                          "subRight": "P95 18.46 ms",
+                          "tone": "warn"
+                        }
+                      ],
+                      "variant": "editorial"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "lab_latency_grid",
+                "type": "DataGrid",
+                "props": {
+                  "columns": [
+                    {
+                      "key": "metric",
+                      "title": "测试维度",
+                      "width": 165
+                    },
+                    {
+                      "align": "right",
+                      "key": "p50",
+                      "title": "P50",
+                      "type": "mono",
+                      "width": 72
+                    },
+                    {
+                      "align": "right",
+                      "key": "p95",
+                      "title": "P95",
+                      "type": "mono",
+                      "width": 76
+                    },
+                    {
+                      "align": "right",
+                      "key": "p99",
+                      "title": "P99",
+                      "type": "mono",
+                      "width": 76
+                    },
+                    {
+                      "align": "right",
+                      "key": "passRate",
+                      "title": "达标 / 说明",
+                      "type": "mono"
+                    }
+                  ],
+                  "compact": true,
+                  "rows": [
+                    {
+                      "metric": "逐键响应（IPC 往返）",
+                      "p50": "1.84 ms",
+                      "p95": "9.21 ms",
+                      "p99": "15.37 ms",
+                      "passRate": "100.00% ≤45ms"
+                    },
+                    {
+                      "metric": "整句解码（纯引擎）",
+                      "p50": "2.62 ms",
+                      "p95": "13.23 ms",
+                      "p99": "20.19 ms",
+                      "passRate": "99.97% ≤45ms"
+                    },
+                    {
+                      "metric": "整句解码（IPC 往返）",
+                      "p50": "2.68 ms",
+                      "p95": "13.31 ms",
+                      "p99": "20.40 ms",
+                      "passRate": "99.97% ≤45ms"
+                    },
+                    {
+                      "metric": "空闲私有提交 / 峰值",
+                      "p50": "60.76 MiB",
+                      "p95": "167.3 MiB",
+                      "p99": "196.5 MiB",
+                      "passRate": "含 ONNX 重排"
+                    },
+                    {
+                      "metric": "词库模型包（压缩/展开）",
+                      "p50": "47.37 MiB",
+                      "p95": "99.41 MiB",
+                      "p99": "799 符号",
+                      "passRate": "0.00% 回归"
+                    }
+                  ],
+                  "title": "延迟分位与资源占用明细（≤ 45 ms 不卡手红线）"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "band_skins_dev",
+      "title": "4 套深浅皮肤 · 原生设置窗与 6 个写代码细节",
+      "kind": "web-section",
+      "frame": {
+        "x": 5040,
+        "y": 60,
+        "width": 1280,
+        "height": 950,
+        "osChrome": "none"
+      },
+      "root": {
+        "id": "sk_root",
+        "type": "Flex",
+        "props": {
+          "direction": "column",
+          "gap": 18,
+          "padding": 22
+        },
+        "children": [
+          {
+            "id": "sk_head",
+            "type": "Flex",
+            "props": {
+              "align": "flex-start",
+              "direction": "column",
+              "gap": 4
+            },
+            "children": [
+              {
+                "id": "sk_pill",
+                "type": "Badge",
+                "props": {
+                  "label": "皮肤外观 · 原生设置 · 写代码细节",
+                  "tone": "accent"
+                }
+              },
+              {
+                "id": "sk_title",
+                "type": "Text",
+                "props": {
+                  "size": 22,
+                  "text": "自带 4 套深浅双色皮肤，补齐写代码常碰到的 6 个顺手细节",
+                  "weight": 700
+                }
+              },
+              {
+                "id": "sk_sub",
+                "type": "Text",
+                "props": {
+                  "size": 13,
+                  "text": "候选框与悬浮状态栏配色统一；Windows 11 与 macOS 26 原生设置页均可实时调字体、缩放与符号开关。",
+                  "tone": "muted"
+                }
+              }
+            ]
+          },
+          {
+            "id": "sk_skins_grid",
+            "type": "Grid",
+            "props": {
+              "columns": "1fr 1.45fr",
+              "gap": 16
+            },
+            "children": [
+              {
+                "id": "sk_selector_panel",
+                "type": "Panel",
+                "props": {
+                  "bordered": true,
+                  "icon": "layout",
+                  "padding": 14,
+                  "title": "4 套内置皮肤（浅色 / 深色自动跟随系统）"
+                },
+                "children": [
+                  {
+                    "id": "sk_radio",
+                    "type": "RadioGroup",
+                    "props": {
+                      "bindState": "selectedSkin",
+                      "direction": "column",
+                      "options": [
+                        {
+                          "description": "暖黄纸底配深蓝高亮，长时间码字耐看不刺眼",
+                          "label": "奶油宇宙（默认）",
+                          "value": "cream"
+                        },
+                        {
+                          "description": "干净白灰底配柔蓝选中，贴近原生系统质感",
+                          "label": "素色",
+                          "value": "plain"
+                        },
+                        {
+                          "description": "冷白配高对比亮蓝，搭配深色编辑器非常清爽",
+                          "label": "霜蓝",
+                          "value": "frost"
+                        },
+                        {
+                          "description": "高对比白底黑字与利落直角边框，极简分明",
+                          "label": "墨白",
+                          "value": "ink"
+                        }
+                      ],
+                      "variant": "cards"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "sk_showcase_img",
+                "type": "Image",
+                "props": {
+                  "alt": "4 套内置皮肤浅色与深色模式实机截图",
+                  "bordered": false,
+                  "caption": "4 套皮肤 × 浅色 / 深色实机对比（支持霞鹜文楷、思源黑体或任意本机字体）",
+                  "fit": "contain",
+                  "height": 300,
+                  "radius": 8,
+                  "shadow": "sm",
+                  "src": "../site/assets/screenshots/skins-showcase.png"
+                }
+              }
+            ]
+          },
+          {
+            "id": "sk_settings_grid",
+            "type": "Grid",
+            "props": {
+              "columns": "repeat(4, minmax(0, 1fr))",
+              "gap": 12
+            },
+            "children": [
+              {
+                "id": "set_img_gen",
+                "type": "Image",
+                "props": {
+                  "alt": "常规设置",
+                  "bordered": false,
+                  "caption": "常规设置 · Shift 防误触与模糊音",
+                  "fit": "contain",
+                  "height": 170,
+                  "radius": 6,
+                  "shadow": "sm",
+                  "src": "../site/assets/screenshots/settings-general.png"
+                }
+              },
+              {
+                "id": "set_img_app",
+                "type": "Image",
+                "props": {
+                  "alt": "外观与候选",
+                  "bordered": false,
+                  "caption": "外观与候选 · 边调边看与 75%–200% 缩放",
+                  "fit": "contain",
+                  "height": 170,
+                  "radius": 6,
+                  "shadow": "sm",
+                  "src": "../site/assets/screenshots/settings-appearance.png"
+                }
+              },
+              {
+                "id": "set_img_bar",
+                "type": "Image",
+                "props": {
+                  "alt": "工具条与测速",
+                  "bordered": false,
+                  "caption": "工具条与测速 · 悬浮状态栏与打字统计",
+                  "fit": "contain",
+                  "height": 170,
+                  "radius": 6,
+                  "shadow": "sm",
+                  "src": "../site/assets/screenshots/settings-toolbar.png"
+                }
+              },
+              {
+                "id": "set_img_priv",
+                "type": "Image",
+                "props": {
+                  "alt": "学习与记录",
+                  "bordered": false,
+                  "caption": "学习与记录 · 本地加密词频撤回/清空",
+                  "fit": "contain",
+                  "height": 170,
+                  "radius": 6,
+                  "shadow": "sm",
+                  "src": "../site/assets/screenshots/settings-privacy.png"
+                }
+              }
+            ]
+          },
+          {
+            "id": "sk_div",
+            "type": "Divider",
+            "props": {
+              "orientation": "horizontal",
+              "tone": "subtle"
+            }
+          },
+          {
+            "id": "dev_grid_6",
+            "type": "Grid",
+            "props": {
+              "columns": "repeat(3, minmax(0, 1fr))",
+              "gap": 12
+            },
+            "children": [
+              {
+                "id": "dev_c1",
+                "type": "Card",
+                "props": {
+                  "icon": "sliders",
+                  "padding": 12,
+                  "subtitle": "Shift + 点击/滚轮不误切",
+                  "title": "防误触 Shift ≤ 300ms"
+                },
+                "children": [
+                  {
+                    "id": "dev_t1",
+                    "type": "Text",
+                    "props": {
+                      "size": 12.5,
+                      "text": "只认 300ms 内的单独短按，长按或组合操作稳稳留在原模式，也可限定左/右 Shift。",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "dev_c2",
+                "type": "Card",
+                "props": {
+                  "icon": "terminal",
+                  "padding": 12,
+                  "subtitle": "标准状态读写 · 按应用记忆",
+                  "title": "兼容 im-select 与 Vim"
+                },
+                "children": [
+                  {
+                    "id": "dev_t2",
+                    "type": "Text",
+                    "props": {
+                      "size": 12.5,
+                      "text": "按系统标准读写中英开关，切回 Vim / VS Code Normal 模式即刻回到英文，不卡输入流。",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "dev_c3",
+                "type": "Card",
+                "props": {
+                  "icon": "code",
+                  "padding": 12,
+                  "subtitle": "3.14 · 127.0.0.1:8080 · 1/2",
+                  "title": "数字后自动半角标点"
+                },
+                "children": [
+                  {
+                    "id": "dev_t3",
+                    "type": "Text",
+                    "props": {
+                      "size": 12.5,
+                      "text": "中文状态下敲完数字紧接 . : / 自动出半角，小数、版本号、IP 与分数不用切英文。",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "dev_c4",
+                "type": "Card",
+                "props": {
+                  "icon": "sparkles",
+                  "padding": 12,
+                  "subtitle": "内置 799 条快捷符号 · 彩色 Emoji",
+                  "title": "敲 / 输符号、单字母出常用字"
+                },
+                "children": [
+                  {
+                    "id": "dev_t4",
+                    "type": "Text",
+                    "props": {
+                      "size": 12.5,
+                      "text": "内置 799 条数学、单位和表情快捷词，单敲声母也能直出高频字；写 /var/ 路径或 p20、gRPC 时自动直通不误触。",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "dev_c5",
+                "type": "Card",
+                "props": {
+                  "icon": "layers",
+                  "padding": 12,
+                  "subtitle": "撇号分词 · 纠错与模糊音",
+                  "title": "专注全拼，支持简繁转换"
+                },
+                "children": [
+                  {
+                    "id": "dev_t5",
+                    "type": "Text",
+                    "props": {
+                      "size": 12.5,
+                      "text": "不做双拼五笔，专心把全拼整句打准；支持撇号手动分词（xi'an）、打错字纠错、模糊音和词级简繁切换。",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "dev_c6",
+                "type": "Card",
+                "props": {
+                  "icon": "lock",
+                  "padding": 12,
+                  "subtitle": "DPAPI / 钥匙串 · 随时撤回清空",
+                  "title": "本地加密，密码框自动停学"
+                },
+                "children": [
+                  {
+                    "id": "dev_t6",
+                    "type": "Text",
+                    "props": {
+                      "size": 12.5,
+                      "text": "个人词库加密保存在自己电脑上，异常断电也不丢词；碰到密码框和 PIN 框自动停止学习，隐私不外泄。",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "band_download_faq",
+      "title": "分级下载矩阵 · 按键速查与常见问题",
+      "kind": "web-section",
+      "frame": {
+        "x": 6460,
+        "y": 60,
+        "width": 1280,
+        "height": 1060,
+        "osChrome": "none"
+      },
+      "root": {
+        "id": "dl_root",
+        "type": "Flex",
+        "props": {
+          "direction": "column",
+          "gap": 16,
+          "padding": 22
+        },
+        "children": [
+          {
+            "id": "dl_head",
+            "type": "Flex",
+            "props": {
+              "align": "flex-start",
+              "direction": "column",
+              "gap": 4
+            },
+            "children": [
+              {
+                "id": "dl_pill",
+                "type": "Badge",
+                "props": {
+                  "label": "下载安装 · 支持分级 · 答疑",
+                  "tone": "accent"
+                }
+              },
+              {
+                "id": "dl_title",
+                "type": "Text",
+                "props": {
+                  "size": 22,
+                  "text": "免费开源（GPL-3.0），双端桌面装上就能打字",
+                  "weight": 700
+                }
+              },
+              {
+                "id": "dl_sub",
+                "type": "Text",
+                "props": {
+                  "size": 13,
+                  "text": "Windows 11 x64 与 macOS 26 由 GitHub Actions 自动打包发版并附 SHA256SUMS 校验；Android 端列为第二级支持。",
+                  "tone": "muted"
+                }
+              }
+            ]
+          },
+          {
+            "id": "dl_tier1_grid",
+            "type": "Grid",
+            "props": {
+              "columns": "1fr 1fr",
+              "gap": 16
+            },
+            "children": [
+              {
+                "id": "dl_win_card",
+                "type": "Card",
+                "props": {
+                  "icon": "download",
+                  "padding": 14,
+                  "subtitle": "第一级支持 · 自动发版 · 及时修 Bug",
+                  "title": "Windows 11 x64"
+                },
+                "slots": {
+                  "footer": {
+                    "id": "dl_win_foot",
+                    "type": "Flex",
+                    "props": {
+                      "align": "center",
+                      "direction": "row",
+                      "gap": 10,
+                      "justify": "space-between"
+                    },
+                    "children": [
+                      {
+                        "id": "dl_win_meta",
+                        "type": "Badge",
+                        "props": {
+                          "label": "Setup.exe · 47.4 MiB",
+                          "tone": "accent"
+                        }
+                      },
+                      {
+                        "id": "dl_win_btn",
+                        "type": "Button",
+                        "props": {
+                          "icon": "download",
+                          "label": "下载 Windows 11 版",
+                          "variant": "primary"
+                        },
+                        "on": {
+                          "click": [
+                            {
+                              "action": "showToast",
+                              "message": "前往 GitHub Releases 下载 Setup.exe",
+                              "tone": "success"
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "id": "dl_win_desc",
+                    "type": "Text",
+                    "props": {
+                      "size": 13,
+                      "text": "Setup.exe 单文件自带完整词库、ONNX 重排模型与 4 套皮肤，支持 DirectWrite 彩色 Emoji，完全脱机可用。",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "dl_mac_card",
+                "type": "Card",
+                "props": {
+                  "icon": "cpu",
+                  "padding": 14,
+                  "subtitle": "第一级支持 · 自动发版 · Universal2",
+                  "title": "macOS 26"
+                },
+                "slots": {
+                  "footer": {
+                    "id": "dl_mac_foot",
+                    "type": "Flex",
+                    "props": {
+                      "align": "center",
+                      "direction": "row",
+                      "gap": 10,
+                      "justify": "space-between"
+                    },
+                    "children": [
+                      {
+                        "id": "dl_mac_meta",
+                        "type": "Badge",
+                        "props": {
+                          "label": ".pkg · Universal2",
+                          "tone": "neutral"
+                        }
+                      },
+                      {
+                        "id": "dl_mac_btn",
+                        "type": "Button",
+                        "props": {
+                          "icon": "download",
+                          "label": "下载 macOS .pkg",
+                          "variant": "secondary"
+                        },
+                        "on": {
+                          "click": [
+                            {
+                              "action": "showToast",
+                              "message": "前往 GitHub Releases 下载 macOS .pkg",
+                              "tone": "info"
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                },
+                "children": [
+                  {
+                    "id": "dl_mac_desc",
+                    "type": "Text",
+                    "props": {
+                      "size": 13,
+                      "text": "原生 InputMethodKit + SwiftUI 7 页设置窗口，Apple Silicon 内置 ONNX Runtime 重排与钥匙串加密（最低兼容 macOS 14）。",
+                      "tone": "muted"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "dl_tier2_panel",
+            "type": "Panel",
+            "props": {
+              "bordered": true,
+              "padding": 12,
+              "sunken": true
+            },
+            "children": [
+              {
+                "id": "dl_tier2_row",
+                "type": "Flex",
+                "props": {
+                  "align": "center",
+                  "direction": "row",
+                  "gap": 14,
+                  "justify": "space-between"
+                },
+                "children": [
+                  {
+                    "id": "dl_tier2_copy",
+                    "type": "Flex",
+                    "props": {
+                      "direction": "column",
+                      "gap": 3
+                    },
+                    "children": [
+                      {
+                        "id": "dl_tier2_t",
+                        "type": "Text",
+                        "props": {
+                          "size": 14,
+                          "text": "Android 软键盘（第二级支持 · 实验性 · 不自动发包）",
+                          "weight": 700
+                        }
+                      },
+                      {
+                        "id": "dl_tier2_d",
+                        "type": "Text",
+                        "props": {
+                          "size": 12.5,
+                          "text": "目前还不稳定且需自行拉源码编 APK；手机端脱机仅带基础词库，配对电脑借算力后可达电脑端准确度。",
+                          "tone": "muted"
+                        }
+                      }
+                    ]
+                  },
+                  {
+                    "id": "dl_tier2_btn",
+                    "type": "Button",
+                    "props": {
+                      "icon": "external-link",
+                      "label": "查看 Android 源码",
+                      "variant": "ghost"
+                    },
+                    "on": {
+                      "click": [
+                        {
+                          "action": "showToast",
+                          "message": "打开 projects/cnime/platforms/android",
+                          "tone": "info"
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "dl_sha_banner",
+            "type": "AlertBanner",
+            "props": {
+              "actionLabel": "查看 SHA-256 校验指引",
+              "description": "个人开源项目未购买商业 EV 签名证书，可核对 Release 旁附带的 SHA256SUMS 哈希后放行，或自行拉源码编译。",
+              "severity": "info",
+              "title": "首次安装如遇 Windows SmartScreen 或 macOS「无法验证开发者」属正常现象"
+            },
+            "on": {
+              "click": [
+                {
+                  "action": "openModalArtboard",
+                  "targetArtboardId": "modal_sha256"
+                }
+              ]
+            }
+          },
+          {
+            "id": "faq_acc",
+            "type": "Accordion",
+            "props": {
+              "bindState": "openFaqId",
+              "gap": 8,
+              "items": [
+                {
+                  "badge": "默认不联网",
+                  "content": "电脑端默认真的一点网都不联——不开端口、不传统计，连自动检查更新都没有，脱机就能直接用。「多端协同」默认关闭，只有拿手机配对电脑借用算力时才会开启，imehub.socie.link 只管交换连接地址，不转发也不保存你打的任何字。",
+                  "id": "faq_offline",
+                  "title": "真的完全不联网吗？那页面上的「多端协同」是干嘛的？",
+                  "tone": "success"
+                },
+                {
+                  "badge": "只做全拼",
+                  "content": "不支持，以后也不打算加。只做全拼（带常用简拼、中英混输、简繁转换和纠错），省下精力把全拼的准确度和低内存做好。",
+                  "id": "faq_scheme",
+                  "title": "支持双拼、五笔吗？",
+                  "tone": "accent"
+                },
+                {
+                  "badge": "不误触",
+                  "content": "不会。输入 /var/、/usr/、/target/ 这类路径会自动原样输出；连按两次 // 直接出顿号「、」；数字后打 1/2 保持半角；敲 p20、gRPC、c+、c* 等英文代码也会自动避开单字母中文，不影响正常写代码。",
+                  "id": "faq_symbols",
+                  "title": "按 / 输符号或单字母出常用字，写代码时会误触路径或英文吗？",
+                  "tone": "success"
+                },
+                {
+                  "content": "Windows 11 与 macOS 26 是主力支持：自动打包发版、有 Bug 及时修，电脑端自带完整词库与选词模型。Android 为第二级支持：目前还不稳定、不自动发包、需自己编译 APK，脱机只有基础词库，配对电脑借算力后才能达到电脑端准确度。",
+                  "id": "faq_tiers",
+                  "title": "Windows 11、macOS 26 和 Android 的支持力度有什么区别？"
+                },
+                {
+                  "content": "比 Rime 省心：自带词库、选词模型与 4 套皮肤，装上即用不用写 YAML；比微软拼音更懂写代码：支持中英混输、短按 Shift 防误触、im-select 兼容、数字后自动半角标点，下一词联想也不抢空格回车。",
+                  "id": "faq_compare",
+                  "title": "和 Rime（小狼毫）、微软拼音比有什么不一样？"
+                },
+                {
+                  "content": "安全。个人开源项目没买商业签名证书才会有常规提醒，所有安装包均由 GitHub Actions 从公开源码自动编译并附 SHA256SUMS，核对哈希后放行即可。",
+                  "id": "faq_sign",
+                  "title": "安装时弹出 SmartScreen 或 macOS「无法验证开发者」安全吗？"
+                },
+                {
+                  "content": "全存在你本机（Win 用 DPAPI 存在 %LOCALAPPDATA%\\MaNongIme，macOS 用钥匙串加密存在 ~/Library/Application Support/MaNongIme）。碰到密码框、PIN 框会自动停学，设置里随时可撤回或一键清空。",
+                  "id": "faq_privacy",
+                  "title": "个人词库存在哪？输密码会被记下来吗？"
+                }
+              ],
+              "title": "常见问题（FAQ）",
+              "variant": "cards"
+            }
+          },
+          {
+            "id": "dl_closing_panel",
+            "type": "Panel",
+            "props": {
+              "bordered": true,
+              "padding": 14,
+              "sunken": true
+            },
+            "children": [
+              {
+                "id": "dl_closing_row",
+                "type": "Flex",
+                "props": {
+                  "align": "center",
+                  "direction": "row",
+                  "gap": 14,
+                  "justify": "space-between"
+                },
+                "children": [
+                  {
+                    "id": "dl_closing_copy",
+                    "type": "Flex",
+                    "props": {
+                      "align": "center",
+                      "direction": "row",
+                      "gap": 12
+                    },
+                    "children": [
+                      {
+                        "id": "dl_panda",
+                        "type": "Image",
+                        "props": {
+                          "alt": "熊猫图标",
+                          "bordered": false,
+                          "fit": "contain",
+                          "height": 38,
+                          "src": "../site/assets/panda-large.png",
+                          "width": 38
+                        },
+                        "layout": {
+                          "width": 38,
+                          "height": 38
+                        }
+                      },
+                      {
+                        "id": "dl_closing_txt",
+                        "type": "Flex",
+                        "props": {
+                          "direction": "column",
+                          "gap": 2
+                        },
+                        "children": [
+                          {
+                            "id": "dl_cl_h",
+                            "type": "Text",
+                            "props": {
+                              "size": 15,
+                              "text": "换个安静、顺手的全拼输入法",
+                              "weight": 700
+                            }
+                          },
+                          {
+                            "id": "dl_cl_p",
+                            "type": "Text",
+                            "props": {
+                              "size": 12.5,
+                              "text": "单机默认一点网都不联，不会催你更新——记得隔段时间回 ime.socie.link 看一眼～",
+                              "tone": "muted"
+                            }
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "id": "dl_closing_btns",
+                    "type": "Flex",
+                    "props": {
+                      "align": "center",
+                      "direction": "row",
+                      "gap": 8
+                    },
+                    "children": [
+                      {
+                        "id": "dl_cl_keys",
+                        "type": "Button",
+                        "props": {
+                          "icon": "terminal",
+                          "label": "常用按键与 / 符号速查",
+                          "variant": "secondary"
+                        },
+                        "on": {
+                          "click": [
+                            {
+                              "action": "openModalArtboard",
+                              "targetArtboardId": "drawer_cheatsheet"
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "id": "dl_cl_win",
+                        "type": "Button",
+                        "props": {
+                          "icon": "download",
+                          "label": "前往 Releases 下载",
+                          "variant": "primary"
+                        },
+                        "on": {
+                          "click": [
+                            {
+                              "action": "showToast",
+                              "message": "打开 GitHub Releases 下载最新安装包",
+                              "tone": "success"
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "simulation": {
+    "autoPlay": true,
+    "intervalMs": 2300,
+    "loop": true,
+    "frames": [
+      {
+        "id": "f1_sentence",
+        "label": "整句输入 · 默认脱机",
+        "durationMs": 2200,
+        "states": {
+          "heroMode": "sentence",
+          "pqcEnabled": false,
+          "simPhase": 1
+        }
+      },
+      {
+        "id": "f2_mixed",
+        "label": "中英混输 · 默认脱机",
+        "durationMs": 2200,
+        "states": {
+          "heroMode": "mixed",
+          "pqcEnabled": false,
+          "simPhase": 2
+        }
+      },
+      {
+        "id": "f3_symbols",
+        "label": "符号与表情 · 默认脱机",
+        "durationMs": 2200,
+        "states": {
+          "heroMode": "symbols",
+          "pqcEnabled": false,
+          "simPhase": 3
+        }
+      },
+      {
+        "id": "f4_nextword_pqc",
+        "label": "下一词联想 + 可选手机配对",
+        "durationMs": 2400,
+        "states": {
+          "heroMode": "nextword",
+          "pqcEnabled": true,
+          "simPhase": 4
+        }
+      }
+    ]
+  }
+}

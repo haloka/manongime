@@ -277,7 +277,7 @@ jobs:
         with:
           tag_name: ${{ needs.build-binaries.outputs.release_tag }}
           prerelease: ${{ inputs.prerelease == true }}
-          generate_release_notes: true
+          generate_release_notes: false
           body: |
             - **官网首页**：https://ime.socie.link
             - **隐私说明**：[PRIVACY.md](https://github.com/haloka/manongime/blob/main/PRIVACY.md)（默认 100% 本机离线、零遥测，可选开启后量子多端协同）

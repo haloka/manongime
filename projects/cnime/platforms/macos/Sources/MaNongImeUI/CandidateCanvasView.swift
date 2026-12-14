@@ -101,10 +101,13 @@ public final class CandidateCanvasView: NSView {
             let edge = pad + 4 * uiScale
             var rowW: CGFloat = edge * 2
             for (idx, row) in vm.rows.enumerated() {
-                let numText = "\(row.indexInPage + 1)."
-                rowW += measureTextWidth(numText, font: numFont)
-                    + measureTextWidth(row.displayText, font: candFont)
-                    + 20 * uiScale
+                let textW = measureTextWidth(row.displayText, font: candFont)
+                if vm.nextWordActive {
+                    rowW += textW + 20 * uiScale
+                } else {
+                    let numText = "\(row.indexInPage + 1)."
+                    rowW += measureTextWidth(numText, font: numFont) + textW + 20 * uiScale
+                }
                 if idx + 1 < vm.rows.count {
                     rowW += 4 * uiScale
                 }
@@ -122,12 +125,15 @@ public final class CandidateCanvasView: NSView {
             // Vertical list (default)
             var maxRowW: CGFloat = 0
             for row in vm.rows {
-                let numText = "\(row.indexInPage + 1)."
-                let itemW = measureTextWidth(numText, font: numFont)
+                let numW = vm.nextWordActive
+                    ? 0
+                    : measureTextWidth("\(row.indexInPage + 1).", font: numFont)
+                let itemW = numW
                     + measureTextWidth(row.displayText, font: candFont)
                     + CGFloat(tok.textLeftPt)
                     + 20 * uiScale
-                let showBadge = row.indexInPage == vm.selectedInPage
+                let showBadge = !vm.nextWordActive
+                    && row.indexInPage == vm.selectedInPage
                     && (tok.skinId == 0 || tok.skinId == 3)
                     && vm.pageIndex == 0
                     && row.indexInPage == 0
@@ -218,7 +224,7 @@ public final class CandidateCanvasView: NSView {
             let preFont = FontCatalog.resolveFont(family: tok.fontFamily, size: CGFloat(tok.preeditFontPt), weight: .medium)
             let preAttrs: [NSAttributedString.Key: Any] = [
                 .font: preFont,
-                .foregroundColor: tok.preeditText.nsColor,
+                .foregroundColor: vm.nextWordActive ? tok.mutedText.nsColor : tok.preeditText.nsColor,
             ]
             let preStr = NSAttributedString(string: vm.preeditDisplay.isEmpty ? " " : vm.preeditDisplay, attributes: preAttrs)
             let preSize = preStr.size()
@@ -252,12 +258,14 @@ public final class CandidateCanvasView: NSView {
             let availableRight = vm.totalPages > 1 ? rect.maxX - pad - 50 * uiScale : rect.maxX - pad - 4 * uiScale
 
             for row in vm.rows {
-                let isSelected = row.indexInPage == vm.selectedInPage
+                let isSelected = !vm.nextWordActive && row.indexInPage == vm.selectedInPage
                 let isHovered = hoveredRowIndex == row.indexInPage
-                let numText = "\(row.indexInPage + 1)."
                 let wordText = row.displayText
-                let numSize = (numText as NSString).size(withAttributes: [.font: numFont])
                 let wordSize = (wordText as NSString).size(withAttributes: [.font: candFont])
+                let numText = "\(row.indexInPage + 1)."
+                let numSize = vm.nextWordActive
+                    ? .zero
+                    : (numText as NSString).size(withAttributes: [.font: numFont])
                 let pillW = numSize.width + wordSize.width + 20 * uiScale
                 if x + pillW > availableRight + 2 && x > rect.minX + pad + 12 * uiScale {
                     break
@@ -272,13 +280,19 @@ public final class CandidateCanvasView: NSView {
                 }
 
                 let textColor = isSelected ? tok.selectedText.nsColor : tok.text.nsColor
-                let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.88) : tok.mutedText.nsColor
-                (numText as NSString).draw(
-                    at: NSPoint(x: pillRect.minX + 7 * uiScale, y: pillRect.midY - numSize.height / 2.0),
-                    withAttributes: [.font: numFont, .foregroundColor: numColor]
-                )
+                let wordX: CGFloat
+                if vm.nextWordActive {
+                    wordX = pillRect.minX + 10 * uiScale
+                } else {
+                    let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.88) : tok.mutedText.nsColor
+                    (numText as NSString).draw(
+                        at: NSPoint(x: pillRect.minX + 7 * uiScale, y: pillRect.midY - numSize.height / 2.0),
+                        withAttributes: [.font: numFont, .foregroundColor: numColor]
+                    )
+                    wordX = pillRect.minX + 11 * uiScale + numSize.width
+                }
                 (wordText as NSString).draw(
-                    at: NSPoint(x: pillRect.minX + 11 * uiScale + numSize.width, y: pillRect.midY - wordSize.height / 2.0),
+                    at: NSPoint(x: wordX, y: pillRect.midY - wordSize.height / 2.0),
                     withAttributes: [.font: candFont, .foregroundColor: textColor]
                 )
                 x += pillW + 4 * uiScale
@@ -294,7 +308,7 @@ public final class CandidateCanvasView: NSView {
                 let rowRect = NSRect(x: rect.minX + inset, y: cursorY, width: rect.width - inset * 2, height: rowH - 2 * uiScale)
                 rowHitRects.append((index: row.indexInPage, rect: rowRect))
 
-                let isSelected = row.indexInPage == vm.selectedInPage
+                let isSelected = !vm.nextWordActive && row.indexInPage == vm.selectedInPage
                 let isHovered = hoveredRowIndex == row.indexInPage
 
                 if isSelected {
@@ -307,16 +321,21 @@ public final class CandidateCanvasView: NSView {
                 }
 
                 let textColor = isSelected ? tok.selectedText.nsColor : tok.text.nsColor
-                let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.90) : tok.mutedText.nsColor
-                let numText = "\(row.indexInPage + 1)."
-                let numSize = (numText as NSString).size(withAttributes: [.font: numFont])
                 let wordSize = (row.displayText as NSString).size(withAttributes: [.font: candFont])
-
-                (numText as NSString).draw(
-                    at: NSPoint(x: rect.minX + CGFloat(tok.textLeftPt), y: rowRect.midY - numSize.height / 2.0),
-                    withAttributes: [.font: numFont, .foregroundColor: numColor]
-                )
-                let showBadge = isSelected && (tok.skinId == 0 || tok.skinId == 3) && vm.pageIndex == 0 && row.indexInPage == 0
+                let numOffset: CGFloat
+                if vm.nextWordActive {
+                    numOffset = 0
+                } else {
+                    let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.90) : tok.mutedText.nsColor
+                    let numText = "\(row.indexInPage + 1)."
+                    let numSize = (numText as NSString).size(withAttributes: [.font: numFont])
+                    (numText as NSString).draw(
+                        at: NSPoint(x: rect.minX + CGFloat(tok.textLeftPt), y: rowRect.midY - numSize.height / 2.0),
+                        withAttributes: [.font: numFont, .foregroundColor: numColor]
+                    )
+                    numOffset = numSize.width + 8 * uiScale
+                }
+                let showBadge = !vm.nextWordActive && isSelected && (tok.skinId == 0 || tok.skinId == 3) && vm.pageIndex == 0 && row.indexInPage == 0
                 let bFont = NSFont.systemFont(ofSize: 9.5 * uiScale, weight: .semibold)
                 let badgeStr = "首选"
                 let bSize = showBadge ? (badgeStr as NSString).size(withAttributes: [.font: bFont]) : .zero
@@ -341,7 +360,7 @@ public final class CandidateCanvasView: NSView {
                     rightEdge = annRect.minX - 6 * uiScale
                 }
 
-                let wordX = rect.minX + CGFloat(tok.textLeftPt) + numSize.width + 8 * uiScale
+                let wordX = rect.minX + CGFloat(tok.textLeftPt) + numOffset
                 let maxWordW = max(12, rightEdge - wordX)
                 let wordRect = NSRect(x: wordX, y: rowRect.midY - wordSize.height / 2.0, width: maxWordW, height: wordSize.height)
                 (row.displayText as NSString).draw(

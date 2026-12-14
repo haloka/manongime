@@ -122,7 +122,7 @@ impl LayoutRefreshGate {
 
 const PREDICTION_HEADER_LABEL: &str = "联想 · Tab";
 const PREDICTION_DEADLINE_MS: u16 = 45;
-const PREDICTION_MAX_CANDIDATES: u8 = 3;
+const PREDICTION_MAX_CANDIDATES: u8 = 1;
 
 pub(crate) fn is_han_char(c: char) -> bool {
     ('\u{3400}'..='\u{4dbf}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)
@@ -187,17 +187,7 @@ fn classify_prediction_key(
             _ => {}
         }
     }
-    if event.modifiers.alt
-        && !event.modifiers.control
-        && !event.modifiers.windows
-        && !event.modifiers.shift
-        && let Key::Digit(d) = event.key
-        && (1..=3).contains(&d)
-        && usize::from(d) <= page_len
-    {
-        return PredictionKeyDecision::CommitPageSlot(usize::from(d - 1));
-    }
-    // Bare digits 0-9, Space, Enter, paging keys, and punctuation always pass through cleanly.
+    // Bare digits 0-9, Alt+digits, Space, Enter, paging keys, and punctuation always pass through cleanly.
     // Lowercase pinyin letter starting the next word keeps `(prev2, prev1)` chain alive so
     // contiguous desktop typing still teaches personal bigrams without clicking predictions.
     let keep_chain = !has_sys
@@ -6172,7 +6162,7 @@ mod tests {
 
         // Unmodified Tab commits Top-1 (`slot 0`), whereas Shift+Tab dismisses and passes through.
         assert_eq!(
-            classify_prediction_key(3, key(Key::Other, VK_TAB.0)),
+            classify_prediction_key(1, key(Key::Other, VK_TAB.0)),
             PredictionKeyDecision::CommitPageSlot(0)
         );
         assert_eq!(
@@ -6180,31 +6170,31 @@ mod tests {
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
         );
         assert_eq!(
-            classify_prediction_key(3, with_mods(Key::Other, VK_TAB.0, true, false, false)),
+            classify_prediction_key(1, with_mods(Key::Other, VK_TAB.0, true, false, false)),
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
         );
 
-        // Lone modifier keys (e.g. Alt before Alt+2) do not dismiss the popup prematurely.
+        // Lone modifier keys do not dismiss the popup prematurely.
         assert_eq!(
-            classify_prediction_key(3, with_mods(Key::Other, VK_MENU.0, false, true, false)),
+            classify_prediction_key(1, with_mods(Key::Other, VK_MENU.0, false, true, false)),
             PredictionKeyDecision::IgnoreModifier
         );
         assert_eq!(
-            classify_prediction_key(3, with_mods(Key::Other, VK_LMENU.0, false, true, false)),
+            classify_prediction_key(1, with_mods(Key::Other, VK_LMENU.0, false, true, false)),
             PredictionKeyDecision::IgnoreModifier
         );
 
-        // Alt + 1..=3 (within page_len) commits slots 0..=2; out-of-range or Ctrl+Alt passes through.
+        // Alt + digits now dismiss and pass through (single-candidate Tab-only UX).
         assert_eq!(
-            classify_prediction_key(3, with_mods(Key::Digit(2), 0x32, false, true, false)),
-            PredictionKeyDecision::CommitPageSlot(1)
-        );
-        assert_eq!(
-            classify_prediction_key(2, with_mods(Key::Digit(3), 0x33, false, true, false)),
+            classify_prediction_key(1, with_mods(Key::Digit(1), 0x31, false, true, false)),
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
         );
         assert_eq!(
-            classify_prediction_key(3, with_mods(Key::Digit(2), 0x32, false, true, true)),
+            classify_prediction_key(1, with_mods(Key::Digit(2), 0x32, false, true, false)),
+            PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
+        );
+        assert_eq!(
+            classify_prediction_key(1, with_mods(Key::Digit(2), 0x32, false, true, true)),
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
         );
 

@@ -1351,6 +1351,7 @@ pub(crate) fn layout_horizontal(
     preedit: &str,
     waiting_hint: Option<&str>,
     has_pager: bool,
+    prediction_mode: bool,
     eff_dpi: u32,
     max_width: Option<i32>,
     skin: &CandidateSkin,
@@ -1386,9 +1387,14 @@ pub(crate) fn layout_horizontal(
 
     let mut idx_widths = Vec::with_capacity(rows.len());
     let mut widths = Vec::with_capacity(rows.len());
+    let effective_idx_gap = if prediction_mode { 0 } else { idx_gap };
     for row in rows {
-        let idx_label = row.number.to_string();
-        let idx_w = measure.measure(&fonts.index, &idx_label).max(1);
+        let idx_w = if prediction_mode {
+            0
+        } else {
+            let idx_label = row.number.to_string();
+            measure.measure(&fonts.index, &idx_label).max(1)
+        };
         let word_w = measure
             .measure(&fonts.selected, &row.text)
             .max(measure.measure(&fonts.candidate, &row.text));
@@ -1398,7 +1404,7 @@ pub(crate) fn layout_horizontal(
             0
         };
         idx_widths.push(idx_w);
-        widths.push(pad_left + idx_w + idx_gap + word_w + partial_w + pad_right);
+        widths.push(pad_left + idx_w + effective_idx_gap + word_w + partial_w + pad_right);
     }
 
     if let Some(cap) = max_width
@@ -1454,8 +1460,16 @@ pub(crate) fn layout_horizontal(
             bottom: content_top + row_height,
         };
         let index_left = pill.left + pad_left;
-        let index_right = (index_left + idx_w).min(pill.right - 2);
-        let text_left = (index_right + idx_gap).min(pill.right - 2);
+        let index_right = if prediction_mode {
+            index_left
+        } else {
+            (index_left + idx_w).min(pill.right - 2)
+        };
+        let text_left = if prediction_mode {
+            index_left
+        } else {
+            (index_right + effective_idx_gap).min(pill.right - 2)
+        };
         let text_right = (pill.right - pad_right).max(text_left);
         slots.push(HorizontalSlot {
             pill,
@@ -1479,7 +1493,7 @@ pub(crate) fn layout_horizontal(
     let mut header_needed = header_left + measure.measure(&fonts.preedit, preedit);
     if let Some(hint) = waiting_hint.filter(|h| !h.is_empty()) {
         header_needed += scale_metric(16, eff_dpi) + measure.measure(&fonts.annotation, hint);
-    } else if skin.show_segmented_preview {
+    } else if skin.show_segmented_preview && !prediction_mode {
         header_needed +=
             scale_metric(12, eff_dpi) + measure.measure(&fonts.preview, &preedit_preview(preedit));
     }
@@ -1548,6 +1562,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             view.preedit,
             view.waiting_hint,
             view.has_prev_page || view.has_next_page,
+            view.prediction_mode,
             eff_dpi,
             Some(client.right - client.left),
             skin,
@@ -1798,22 +1813,24 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             let baseline = slot.pill.top + (row_height - face.height) / 2 + face.ascent;
             let text_top = baseline - face.ascent;
             let text_bottom = text_top + face.height;
-            canvas.text(
-                &fonts.index,
-                if selected {
-                    palette.selected_index
-                } else {
-                    palette.muted
-                },
-                &row.number.to_string(),
-                RECT {
-                    left: slot.index_left,
-                    top: baseline - fonts.index.ascent,
-                    right: slot.index_right,
-                    bottom: baseline - fonts.index.ascent + fonts.index.height,
-                },
-                DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_TOP.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0),
-            );
+            if !view.prediction_mode {
+                canvas.text(
+                    &fonts.index,
+                    if selected {
+                        palette.selected_index
+                    } else {
+                        palette.muted
+                    },
+                    &row.number.to_string(),
+                    RECT {
+                        left: slot.index_left,
+                        top: baseline - fonts.index.ascent,
+                        right: slot.index_right,
+                        bottom: baseline - fonts.index.ascent + fonts.index.height,
+                    },
+                    DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_TOP.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0),
+                );
+            }
             canvas.text(
                 face,
                 if selected {
@@ -1901,22 +1918,24 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             &fonts.candidate
         };
         let baseline = top + (row_height - face.height) / 2 + face.ascent;
-        canvas.text(
-            &fonts.index,
-            if selected {
-                palette.selected_index
-            } else {
-                palette.muted
-            },
-            &row.number.to_string(),
-            RECT {
-                left: px(INDEX_LEFT) as i32,
-                top: baseline - fonts.index.ascent,
-                right: px(index_right_logical) as i32,
-                bottom: baseline - fonts.index.ascent + fonts.index.height,
-            },
-            DRAW_TEXT_FORMAT(DT_RIGHT.0 | DT_TOP.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0),
-        );
+        if !view.prediction_mode {
+            canvas.text(
+                &fonts.index,
+                if selected {
+                    palette.selected_index
+                } else {
+                    palette.muted
+                },
+                &row.number.to_string(),
+                RECT {
+                    left: px(INDEX_LEFT) as i32,
+                    top: baseline - fonts.index.ascent,
+                    right: px(index_right_logical) as i32,
+                    bottom: baseline - fonts.index.ascent + fonts.index.height,
+                },
+                DRAW_TEXT_FORMAT(DT_RIGHT.0 | DT_TOP.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0),
+            );
+        }
         let text_top = baseline - face.ascent;
         let text_bottom = text_top + face.height;
         canvas.text(

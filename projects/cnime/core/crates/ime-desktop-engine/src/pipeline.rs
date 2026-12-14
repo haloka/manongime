@@ -2217,6 +2217,20 @@ pub fn process_next_word_request(
     .map_err(Into::into)
 }
 
+fn is_open_desktop_next_word_prefix(prev1: &str) -> bool {
+    matches!(
+        prev1,
+        "一个" | "这个" | "那个" | "哪个" | "每个" | "两个" | "几个"
+            | "一些" | "这些" | "那些" | "一种" | "这种" | "那种"
+            | "都是" | "就是" | "不是" | "也是" | "还是" | "只是" | "而是"
+            | "但是" | "可是" | "而且" | "并且" | "或者" | "以及"
+            | "如果" | "因为" | "所以" | "虽然"
+            | "我们" | "你们" | "他们" | "她们" | "它们" | "自己"
+            | "什么" | "怎么" | "没有" | "可以" | "能够" | "应该"
+            | "已经" | "正在" | "可能" | "其实" | "然后"
+    )
+}
+
 /// Shared dual-mode next-word prediction & neural reranking kernel serving both Windows local TIP
 /// Named Pipe (`candidates.is_empty()` -> full recall + neural rerank) and Android P2P QUIC
 /// datagrams (`!candidates.is_empty()` -> pure neural rerank + PC personal bigram boost).
@@ -2224,7 +2238,7 @@ pub fn compute_next_word_response(
     req: &NextWordRequestPayload,
     personalization: Option<&PersonalizationState>,
 ) -> NextWordResponsePayload {
-    const DESKTOP_MAX_PREDICTIONS: usize = 3;
+    const DESKTOP_MAX_PREDICTIONS: usize = 1;
     const DESKTOP_PERSONAL_HABIT_MIN_BOOST: f32 = 0.85;
 
     let started = Instant::now();
@@ -2280,7 +2294,8 @@ pub fn compute_next_word_response(
             }
         }
         let suppress_public_lm = prev1.chars().count() < 2
-            || ime_lexicon::hybrid_lm::is_sentence_final_modal_tail(prev1);
+            || ime_lexicon::hybrid_lm::is_sentence_final_modal_tail(prev1)
+            || is_open_desktop_next_word_prefix(prev1);
         if suppress_public_lm && merged.is_empty() {
             return NextWordResponsePayload {
                 context_epoch: req.context_epoch,
@@ -2383,23 +2398,13 @@ pub fn compute_next_word_response(
             })
         });
 
-        // Apply desktop confidence gate & tight margin pruning (`1..=3` high-confidence items).
+        // Apply desktop confidence gate (`0..=1` high-confidence item).
         if used_neural {
             pool.retain(|(_, score, from_personal, first_edge)| {
-                *from_personal || (*score >= -4.75 && *first_edge >= -3.85)
+                *from_personal || (*score >= -1.80 && *first_edge >= -2.50)
             });
-            if let Some(top_score) = pool.first().map(|entry| entry.1) {
-                pool.retain(|(_, score, from_personal, _)| {
-                    *from_personal || *score >= top_score - 1.50
-                });
-            }
         } else {
             pool.retain(|(_, score, from_personal, _)| *from_personal || *score >= -1.60);
-            if let Some(top_score) = pool.first().map(|entry| entry.1) {
-                pool.retain(|(_, score, from_personal, _)| {
-                    *from_personal || *score >= top_score - 1.20
-                });
-            }
         }
 
         let max_out = usize::from(req.max_candidates).min(DESKTOP_MAX_PREDICTIONS);

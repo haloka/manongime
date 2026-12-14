@@ -7318,7 +7318,7 @@ fn live_installed_assets_desktop_next_word_smoke() {
                 context_epoch: 1,
                 pool_revision: 1,
                 deadline_ms: 45,
-                max_candidates: 3,
+                max_candidates: 1,
                 flags: 0,
                 prev2: prev2.to_owned(),
                 prev1: prev1.to_owned(),
@@ -7339,6 +7339,8 @@ fn live_installed_assets_desktop_next_word_smoke() {
         ("", "方案", "方案"),
         ("", "版本", "版本"),
         ("", "张三", "张三"),
+        ("都是", "一个", "我们都是一个"),
+        ("", "一个", "一个"),
     ] {
         let resp = query(p2, p1, ctx);
         println!("SILENT CHECK {ctx:?} -> {:?}", resp.entries.iter().map(|e| &e.text).collect::<Vec<_>>());
@@ -7364,9 +7366,10 @@ fn live_installed_assets_desktop_next_word_smoke() {
             .map(|e| format!("{}({:.2})", e.text, e.score))
             .collect();
         println!("POSITIVE CHECK {ctx:?} -> {summary:?}");
-        assert!(
-            (1..=3).contains(&resp.entries.len()),
-            "expected 1..=3 entries for {ctx:?}, got {:?}",
+        assert_eq!(
+            resp.entries.len(),
+            1,
+            "expected 1 entry for {ctx:?}, got {:?}",
             resp.entries
         );
         assert_eq!(

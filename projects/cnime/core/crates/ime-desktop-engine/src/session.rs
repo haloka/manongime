@@ -640,9 +640,9 @@ impl DesktopInputSession {
             return self.handle_composing_key(event);
         }
 
-        // Next-word predictions active: main-row digits 1..=N commit directly; Escape consumes; anything else clears.
+        // Next-word predictions active: unmodified Tab commits Top-1; Escape consumes; everything else clears and passes through.
         if !self.next_word_suggestions.is_empty() {
-            if matches!(event.key, DesktopKey::Escape) {
+            if !event.shift && matches!(event.key, DesktopKey::Escape) {
                 self.next_word_suggestions.clear();
                 self.previous_committed_word.clear();
                 return DesktopKeyOutcome {
@@ -650,14 +650,12 @@ impl DesktopInputSession {
                     ..Default::default()
                 };
             }
-            if let DesktopKey::Char(ch @ '1'..='9') = event.key
-                && !event.shift
+            if !event.shift
+                && matches!(event.key, DesktopKey::Tab)
+                && let Some((_id, text)) = self.next_word_suggestions.first().cloned()
             {
-                let idx = (ch as usize) - ('1' as usize);
-                if let Some((_id, text)) = self.next_word_suggestions.get(idx).cloned() {
-                    self.next_word_suggestions.clear();
-                    return self.finalize_direct_commit(text, true);
-                }
+                self.next_word_suggestions.clear();
+                return self.finalize_direct_commit(text, true);
             }
             self.next_word_suggestions.clear();
             if !matches!(event.key, DesktopKey::Char(ch) if ch.is_ascii_lowercase() && !event.shift) {
@@ -743,7 +741,9 @@ impl DesktopInputSession {
 
     pub fn select_candidate_at_page_index(&mut self, index_in_page: usize) -> DesktopKeyOutcome {
         if self.candidates.is_empty() && !self.next_word_suggestions.is_empty() {
-            if let Some((_id, text)) = self.next_word_suggestions.get(index_in_page).cloned() {
+            if index_in_page == 0
+                && let Some((_id, text)) = self.next_word_suggestions.first().cloned()
+            {
                 self.next_word_suggestions.clear();
                 return self.finalize_direct_commit(text, true);
             }
@@ -790,7 +790,7 @@ impl DesktopInputSession {
             let page_rows = self
                 .next_word_suggestions
                 .iter()
-                .take(page_size)
+                .take(1)
                 .enumerate()
                 .map(|(i, (id, text))| DesktopCandidateRow {
                     stable_id: *id,
@@ -806,7 +806,7 @@ impl DesktopInputSession {
                 next_word_active: !page_rows.is_empty(),
                 raw_pinyin: String::new(),
                 converted_prefix: String::new(),
-                preedit_display: String::new(),
+                preedit_display: "联想 · Tab".to_owned(),
                 total_candidates: page_rows.len(),
                 page_index: 0,
                 total_pages: 1,
@@ -1581,7 +1581,7 @@ impl DesktopInputSession {
             context_epoch: self.context_epoch,
             pool_revision: 1,
             deadline_ms: 40,
-            max_candidates: self.page_size().min(16) as u8,
+            max_candidates: 1,
             flags: NEXT_WORD_FLAG_RECORD_PAIR,
             prev2: self.previous_committed_word.clone(),
             prev1: committed_word.to_owned(),
@@ -2177,8 +2177,51 @@ mod tests {
         let engine = DesktopRuntimeEngine::new_for_tests(None, None, Some(Arc::new(state)));
         let mut session = DesktopInputSession::new(engine, Configuration::default());
         session.next_word_suggestions = vec![(1, "程序员".to_owned()), (2, "世界".to_owned())];
-        assert!(session.view_state().next_word_active);
+        let view = session.view_state();
+        assert!(view.next_word_active);
+        assert_eq!(view.preedit_display, "联想 · Tab");
+        assert_eq!(view.page_rows.len(), 1);
 
+        // Unmodified Tab commits Top-1.
+        let tab = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Tab,
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(tab.handled);
+        assert_eq!(tab.commit_text.as_deref(), Some("程序员"));
+        assert!(!session.view_state().next_word_active);
+
+        // Shift+Tab dismisses and passes through.
+        session.next_word_suggestions = vec![(1, "程序员".to_owned())];
+        let shift_tab = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Tab,
+            shift: true,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(!shift_tab.handled);
+        assert!(shift_tab.commit_text.is_none());
+        assert!(!session.view_state().next_word_active);
+
+        // Bare '1' dismisses and passes through so "做3D" / numbers are never hijacked.
+        session.next_word_suggestions = vec![(1, "程序员".to_owned())];
+        let bare_one = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Char('1'),
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(!bare_one.handled);
+        assert!(bare_one.commit_text.is_none());
+        assert!(!session.view_state().next_word_active);
+
+        // Escape dismisses and consumes.
+        session.next_word_suggestions = vec![(1, "程序员".to_owned())];
         let esc = session.handle_key(DesktopKeyEvent {
             key: DesktopKey::Escape,
             shift: false,
@@ -2189,9 +2232,15 @@ mod tests {
         assert!(esc.handled);
         assert!(!session.view_state().next_word_active);
 
+        // Mouse click only commits index 0; out-of-range index 1 does not commit.
         session.next_word_suggestions = vec![(1, "程序员".to_owned()), (2, "世界".to_owned())];
-        let click = session.select_candidate_at_page_index(1);
-        assert_eq!(click.commit_text.as_deref(), Some("世界"));
+        let bad_click = session.select_candidate_at_page_index(1);
+        assert!(!bad_click.handled);
+        assert!(bad_click.commit_text.is_none());
+        assert!(session.view_state().next_word_active);
+
+        let click = session.select_candidate_at_page_index(0);
+        assert_eq!(click.commit_text.as_deref(), Some("程序员"));
         assert!(!session.view_state().next_word_active);
     }
 

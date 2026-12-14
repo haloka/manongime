@@ -549,6 +549,7 @@ fn candidate_window_offscreen_gallery() -> Result<()> {
                 preedit,
                 None,
                 true,
+                false,
                 eff_dpi,
                 Some(900),
                 &skin,

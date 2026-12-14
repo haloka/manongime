@@ -288,7 +288,6 @@ jobs:
             ${{ runner.temp }}\release-out\*.exe
             ${{ runner.temp }}\release-out\SHA256SUMS.txt
             ${{ runner.temp }}\release-out-macos\*.pkg
-            ${{ runner.temp }}\release-out-macos\*.tar.gz
             ${{ runner.temp }}\release-out-macos\*.command
             ${{ runner.temp }}\release-out-macos\SHA256SUMS-macos.txt
         env:

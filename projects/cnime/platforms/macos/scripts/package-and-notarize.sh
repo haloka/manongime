@@ -148,13 +148,11 @@ if [ "$NOTARY_READY" -eq 1 ] && [ -n "$INSTALLER_SIGN_ID" ]; then
     spctl --assess --type install -v "$FINAL_PKG"
 fi
 
-TAR_OUT="$OUT_DIR/MaNongIme-${RELEASE_TAG}-macOS-app.tar.gz"
-COPYFILE_DISABLE=1 tar -C "$STAGE_ROOT/Library/Input Methods" -czf "$TAR_OUT" "MaNongIme.app"
 cp -f "$MACOS_DIR/Packaging/Uninstall MaNongIme.command" "$OUT_DIR/"
 chmod 755 "$OUT_DIR/Uninstall MaNongIme.command"
 
 (
     cd "$OUT_DIR"
-    shasum -a 256 "MaNongIme-${RELEASE_TAG}-macOS.pkg" "MaNongIme-${RELEASE_TAG}-macOS-app.tar.gz" "Uninstall MaNongIme.command" > "SHA256SUMS-macos.txt"
+    shasum -a 256 "MaNongIme-${RELEASE_TAG}-macOS.pkg" "Uninstall MaNongIme.command" > "SHA256SUMS-macos.txt"
 )
 echo "macOS release artifacts written to $OUT_DIR"

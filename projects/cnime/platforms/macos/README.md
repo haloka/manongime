@@ -70,7 +70,7 @@ platforms/macos/
   cd platforms/macos
   CNIME_MACOS_EPHEMERAL_KEY=1 swift test
   ```
-- 构建发布 `.pkg` 与 `.app` 压缩包（默认未配置证书时生成 Ad-Hoc 签名产物；配置 `MACOS_APP_SIGN_IDENTITY`、`MACOS_INSTALLER_SIGN_IDENTITY`、`NOTARY_KEY_PATH`、`NOTARY_KEY_ID`、`NOTARY_ISSUER_ID` 后自动执行 Developer ID 签名与 Apple Notarization 公证）：
+- 构建发布 `.pkg` 安装包（默认未配置证书时生成 Ad-Hoc 签名产物；配置 `MACOS_APP_SIGN_IDENTITY`、`MACOS_INSTALLER_SIGN_IDENTITY`、`NOTARY_KEY_PATH`、`NOTARY_KEY_ID`、`NOTARY_ISSUER_ID` 后自动执行 Developer ID 签名与 Apple Notarization 公证）：
   ```bash
   ./platforms/macos/scripts/package-and-notarize.sh
   ```

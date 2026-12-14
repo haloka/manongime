@@ -2380,13 +2380,12 @@ pub fn product_decode_candidates_with_semantic_winner(
                 .cloned(),
         );
     } else if resolution.kind == CandidateResolutionKind::Completion || is_abbreviation_input {
-        whole.extend(
-            resolution
-                .candidates
-                .iter()
-                .take(MAX_PRODUCT_WHOLE_CANDIDATES)
-                .cloned(),
-        );
+        let cap = if ime_types::is_single_consonant_initial_query(raw_pinyin) {
+            MAX_PRODUCT_SINGLE_SYLLABLE_CANDIDATES.min(limit)
+        } else {
+            MAX_PRODUCT_WHOLE_CANDIDATES
+        };
+        whole.extend(resolution.candidates.iter().take(cap).cloned());
     } else {
         let protected_decoder_candidate = protected_decoder_winner.and_then(|stable_id| {
             resolution

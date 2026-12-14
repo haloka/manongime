@@ -1616,6 +1616,16 @@ impl HybridLanguageModel {
         Some(self.word_log_prob(w1, w2, id))
     }
 
+    /// Word-level unigram log-probability `ln P_word(word)` for a standalone token, or `None`
+    /// when `word` is absent from the word vocabulary.
+    pub fn single_word_unigram_log_prob(&self, word: &str) -> Option<f32> {
+        let id = self.lookup_word(word)?;
+        if id == WORD_UNK_ID {
+            return None;
+        }
+        self.word_uni_ln(id)
+    }
+
     /// Length-neutral MKN word-collocation PMI across adjacent word transitions in
     /// `[trailing_han_slice(history), terms...]`.
     pub fn word_collocation_pmi(&self, history: &str, terms: &[String]) -> f32 {

@@ -110,6 +110,10 @@ pub struct General {
     /// Show non-intrusive next-word predictions after committing a Chinese word (direct main-row
     /// digit `1`–`N` or mouse click to commit; `Space`/`Enter`/`Tab`/arrows/numpad pass through).
     pub next_word_prediction: bool,
+    /// Append curated STEM symbols, Emoji, and kaomoji as companion candidates for exact pinyin matches.
+    pub symbol_candidates: bool,
+    /// Enter `/` slash symbol & LaTeX mode on main-keyboard `/` at idle in Chinese mode.
+    pub slash_symbols: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -424,6 +428,8 @@ impl Default for General {
             fuzzy_finals: false,
             enhanced_model: true,
             next_word_prediction: true,
+            symbol_candidates: true,
+            slash_symbols: true,
         }
     }
 }
@@ -552,6 +558,22 @@ impl Default for Configuration {
         }
     }
 }
+pub fn is_valid_phrase_code(code: &str) -> bool {
+    if code.is_empty() || code.len() > 64 {
+        return false;
+    }
+    if code.starts_with('/') {
+        return code.len() >= 2
+            && code.as_bytes()[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
+    }
+    code.bytes().any(|b| b.is_ascii_lowercase())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'\'' || b == b' ')
+}
+
 impl Configuration {
     pub fn validate(&self) -> io::Result<()> {
         let p = &self.preferences;
@@ -589,13 +611,7 @@ impl Configuration {
             return Err(invalid("设置值超出允许范围"));
         }
         for (index, phrase) in p.phrases.iter().enumerate() {
-            if phrase.code.is_empty()
-                || phrase.code.len() > 64
-                || !phrase.code.bytes().any(|b| b.is_ascii_lowercase())
-                || !phrase
-                    .code
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b == b'\'' || b == b' ')
+            if !is_valid_phrase_code(&phrase.code)
                 || phrase.text.is_empty()
                 || phrase.text.chars().count() > 64
                 || phrase.text.chars().any(char::is_control)
@@ -604,7 +620,7 @@ impl Configuration {
                     .any(|other| other.code == phrase.code && other.text == phrase.text)
             {
                 return Err(invalid(
-                    "短语输入码须为小写字母，文字须为1至64字，且不能重复",
+                    "短语输入码须为小写字母或以 / 开头的字母数字编码，文字须为1至64字，且不能重复",
                 ));
             }
         }
@@ -1256,5 +1272,37 @@ mod tests {
         );
         assert_eq!(loaded.preferences.toolbar.position_dpi, Some(192));
         std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn symbol_settings_default_true_and_slash_phrases_validate() {
+        let legacy = r#"{"schema_version":1,"revision":2,"chinese_mode":true,"full_width_punctuation":true,"shift_toggle":true,"preferences":{"general":{"correction":true}}}"#;
+        let parsed: Configuration = serde_json::from_str(legacy).unwrap();
+        parsed.validate().unwrap();
+        assert!(parsed.preferences.general.symbol_candidates);
+        assert!(parsed.preferences.general.slash_symbols);
+
+        let toggled = parsed
+            .changed("preferences.general.symbol_candidates", false.into())
+            .unwrap()
+            .changed("preferences.general.slash_symbols", false.into())
+            .unwrap();
+        assert!(!toggled.preferences.general.symbol_candidates);
+        assert!(!toggled.preferences.general.slash_symbols);
+
+        assert!(is_valid_phrase_code("cnpm"));
+        assert!(is_valid_phrase_code("xi'an"));
+        assert!(is_valid_phrase_code("/myeq"));
+        assert!(is_valid_phrase_code("/My_Eq-2"));
+        assert!(!is_valid_phrase_code("/"));
+        assert!(!is_valid_phrase_code("/bad code"));
+        assert!(!is_valid_phrase_code("BAD"));
+
+        let mut with_slash = Configuration::default();
+        with_slash.preferences.phrases.push(Phrase {
+            code: "/myeq".to_owned(),
+            text: "E=mc²".to_owned(),
+        });
+        with_slash.validate().unwrap();
     }
 }

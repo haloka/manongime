@@ -36,6 +36,8 @@ pub mod session;
 #[cfg(feature = "full-engine")]
 pub mod standalone_characters;
 #[cfg(feature = "full-engine")]
+pub mod symbols;
+#[cfg(feature = "full-engine")]
 pub mod telemetry;
 #[cfg(feature = "full-engine")]
 pub mod typo_repair;

@@ -1,6 +1,6 @@
 # 码农输入法 macOS 客户端 (MaNongIme for macOS)
 
-> **第一级支持（目标系统 macOS 26）**：自动打包发版，发现 Bug 及时修；只做全拼（不做双拼、五笔），电脑端脱机就能直接用。通用包底层兼容到 macOS 14+（Apple Silicon 与 Intel），原生玻璃效果需要 macOS 26。拼音解码、混输词库、神经语言模型（Apple Silicon 带官方 `libonnxruntime.1.24.4.dylib`，Intel 自动回退到 MKN `lattice-lm.bin`）、CRDT 个人学习、钥匙串 AES-256-GCM 加密存储（`~/Library/Application Support/MaNongIme/input-config.json` / `user-data.cnimemc2`）和手机配对协同都复用工作区里的纯 Rust Core。
+> **第一级支持（目标系统 macOS 26）**：自动打包发版，发现 Bug 及时修；只做全拼（不做双拼、五笔），电脑端脱机就能直接用。通用包底层兼容到 macOS 14+（Apple Silicon 与 Intel），原生玻璃效果需要 macOS 26。拼音解码、混输词库、`/` 斜杠与拼音伴随理科符号/Emoji/颜文字输入、神经语言模型（Apple Silicon 带官方 `libonnxruntime.1.24.4.dylib`，Intel 自动回退到 MKN `lattice-lm.bin`）、CRDT 个人学习、钥匙串 AES-256-GCM 加密存储（`~/Library/Application Support/MaNongIme/input-config.json` / `user-data.cnimemc2`）和手机配对协同都复用工作区里的纯 Rust Core。
 
 ---
 
@@ -92,5 +92,6 @@ platforms/macos/
 - macOS 支持路线图：`cnime-research/docs/166-macos-support-roadmap-20261211.md`
 - macOS 架构与 UI 设计：`cnime-research/docs/167-macos-architecture-and-ui-design-20261211.md`
 - macOS 实施手册：`cnime-research/docs/168-macos-implementation-playbook-20261211.md`
+- 理科符号、Emoji 与颜文字双通道设计：`cnime-research/docs/169-stem-symbols-emoji-kaomoji-20261214.md`
 - [macOS 锁定运行时清单](../../config/macos-runtime.lock.tsv)
 - [Windows / 共享资产清单](../../config/build-assets.lock.json)

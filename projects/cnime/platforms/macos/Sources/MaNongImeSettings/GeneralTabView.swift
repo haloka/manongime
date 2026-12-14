@@ -70,6 +70,10 @@ public struct GeneralTabView: View {
                         .onChange(of: store.config.preferences.general.enhanced_model) { store.saveConfig() }
                     Toggle("下一词联想", isOn: $store.config.preferences.general.next_word_prediction)
                         .onChange(of: store.config.preferences.general.next_word_prediction) { store.saveConfig() }
+                    Toggle("拼音候选附带符号与表情", isOn: $store.config.preferences.general.symbol_candidates)
+                        .onChange(of: store.config.preferences.general.symbol_candidates) { store.saveConfig() }
+                    Toggle("斜杠 / 快捷输入理科符号与表情", isOn: $store.config.preferences.general.slash_symbols)
+                        .onChange(of: store.config.preferences.general.slash_symbols) { store.saveConfig() }
                 }
                 .padding(8)
             }

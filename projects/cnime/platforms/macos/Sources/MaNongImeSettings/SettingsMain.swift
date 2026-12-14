@@ -33,6 +33,8 @@ public struct GeneralModel: Codable, Equatable {
     public var fuzzy_finals: Bool = false
     public var enhanced_model: Bool = true
     public var next_word_prediction: Bool = true
+    public var symbol_candidates: Bool = true
+    public var slash_symbols: Bool = true
     public init() {}
 
     public init(from decoder: Decoder) throws {
@@ -46,6 +48,8 @@ public struct GeneralModel: Codable, Equatable {
         self.fuzzy_finals = try c.decodeIfPresent(Bool.self, forKey: .fuzzy_finals) ?? false
         self.enhanced_model = try c.decodeIfPresent(Bool.self, forKey: .enhanced_model) ?? true
         self.next_word_prediction = try c.decodeIfPresent(Bool.self, forKey: .next_word_prediction) ?? true
+        self.symbol_candidates = try c.decodeIfPresent(Bool.self, forKey: .symbol_candidates) ?? true
+        self.slash_symbols = try c.decodeIfPresent(Bool.self, forKey: .slash_symbols) ?? true
     }
 }
 

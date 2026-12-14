@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::io;
 use std::sync::{
-    Arc, Mutex, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
     atomic::{AtomicU64, Ordering},
     mpsc,
 };
@@ -549,6 +549,7 @@ pub struct PersonalizationState {
     pub recent_decodes: Arc<Mutex<VecDeque<ObservedDecode>>>,
     composition_chains: Mutex<VecDeque<CompositionChain>>,
     recent_commits: Mutex<VecDeque<CommitTrace>>,
+    recent_symbol_decodes: Mutex<VecDeque<(u64, u64, u64, Vec<u64>)>>,
 }
 
 /// One decode of one composition, as feedback names it.
@@ -1253,6 +1254,7 @@ impl PersonalizationState {
             recent_decodes,
             composition_chains: Mutex::new(VecDeque::with_capacity(MAX_COMPOSITION_CHAINS)),
             recent_commits: Mutex::new(VecDeque::new()),
+            recent_symbol_decodes: Mutex::new(VecDeque::with_capacity(32)),
         })
     }
 
@@ -1377,8 +1379,55 @@ impl PersonalizationState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            self.recent_symbol_decodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         }
         res
+    }
+
+    pub(crate) fn observe_symbol_candidates(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        composition_generation: u64,
+        learnable_ids: Vec<u64>,
+    ) {
+        if !self.learning_enabled() || learnable_ids.is_empty() {
+            return;
+        }
+        let mut recent = self
+            .recent_symbol_decodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if recent.len() >= 32 {
+            recent.pop_front();
+        }
+        recent.push_back((session_nonce, context_id, composition_generation, learnable_ids));
+    }
+
+    fn take_observed_symbol_selection(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        composition_generation: u64,
+        stable_id: u64,
+    ) -> bool {
+        let mut recent = self
+            .recent_symbol_decodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pos) = recent.iter().rposition(|(n, c, g, ids)| {
+            *n == session_nonce
+                && *c == context_id
+                && *g == composition_generation
+                && ids.contains(&stable_id)
+        }) else {
+            return false;
+        };
+        recent.remove(pos);
+        true
     }
 
     pub fn set_node_id(&self, node_id: [u8; 8]) {
@@ -1456,6 +1505,25 @@ impl PersonalizationState {
                 ),
                 // A part is no ranking evidence of its own; the word the parts built still is.
                 Err(_) if !chain.is_empty() => (false, None, None),
+                Err(_)
+                    if chain.is_empty()
+                        && self.take_observed_symbol_selection(
+                            session_nonce,
+                            context_id,
+                            composition_generation,
+                            stable_id,
+                        ) =>
+                {
+                    (
+                        true,
+                        None,
+                        Some(ChoiceFeedback {
+                            with_context: false,
+                            rivals: Vec::new(),
+                            correction: true,
+                        }),
+                    )
+                }
                 Err(outcome) => return outcome,
             };
         if writer
@@ -1549,6 +1617,9 @@ impl PersonalizationState {
                     && decode.context_id == context_id
                     && decode.composition_generation == composition_generation
             })?;
+            if ime_types::is_single_consonant_initial_query(&decode.raw_pinyin) {
+                return None;
+            }
             let selected = decode
                 .candidates
                 .iter()
@@ -2546,6 +2617,174 @@ pub fn abbreviation_resolution(
     }
 }
 
+pub(crate) fn parse_single_consonant_initial(
+    raw_pinyin: &str,
+    converted_prefix: &str,
+    right_context: &str,
+) -> Option<u8> {
+    if !right_context.is_empty() {
+        return None;
+    }
+    match raw_pinyin.as_bytes() {
+        [b] if ime_types::is_pinyin_consonant_initial(*b)
+            && !converted_prefix
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric()) =>
+        {
+            Some(*b)
+        }
+        [b, b'\''] if ime_types::is_pinyin_consonant_initial(*b) => Some(*b),
+        _ => None,
+    }
+}
+
+pub(crate) fn resolve_single_consonant_initial(
+    lexicon: &Lexicon,
+    initial: u8,
+    raw_pinyin: &str,
+    context: &str,
+    sensitive_base_only: bool,
+    limit: usize,
+) -> io::Result<Option<CandidateResolution>> {
+    static STANDALONE_ALL: OnceLock<HashMap<char, ime_lexicon::StandaloneCharacter>> =
+        OnceLock::new();
+    let standalone = STANDALONE_ALL.get_or_init(|| {
+        standalone_characters::characters(&standalone_characters::StandaloneTerms {
+            minimum_change: 0.0,
+            increase_cap: 4.0,
+            edges: 8,
+            results: 4,
+        })
+    });
+    let max_candidates = limit.clamp(1, MAX_PRODUCT_SINGLE_SYLLABLE_CANDIDATES);
+
+    let mut trusted_by_char: HashMap<char, (String, f32)> = HashMap::new();
+    let mut all_by_char: HashMap<char, (String, f32)> = HashMap::new();
+    for &syl in mixed_abbreviation::MANDARIN_SYLLABLES {
+        if syl.as_bytes().first() != Some(&initial) {
+            continue;
+        }
+        for entry in lexicon.query_dictionary_key(syl, 32)? {
+            let mut chars = entry.term.chars();
+            let (Some(ch), None) = (chars.next(), chars.next()) else {
+                continue;
+            };
+            if !standalone_characters::han(ch) {
+                continue;
+            }
+            let lex_ln = entry.weight.max(0.0001).ln();
+            let update_map = |map: &mut HashMap<char, (String, f32)>| {
+                map.entry(ch)
+                    .and_modify(|(best_py, best_ln)| {
+                        if lex_ln > *best_ln {
+                            *best_ln = lex_ln;
+                            *best_py = entry.pinyin.clone();
+                        }
+                    })
+                    .or_insert_with(|| (entry.pinyin.clone(), lex_ln));
+            };
+            if entry.source_role.is_trusted() {
+                update_map(&mut trusted_by_char);
+            }
+            update_map(&mut all_by_char);
+        }
+    }
+
+    let pool = if trusted_by_char.is_empty() {
+        all_by_char
+    } else {
+        trusted_by_char
+    };
+    if pool.is_empty() {
+        return Ok(None);
+    }
+
+    let lm = LATTICE_LM.get();
+    let use_context = !sensitive_base_only
+        && lm.is_some()
+        && standalone_characters::context_has_han_tail(context);
+    let init_tag = format!("init:{}", char::from(initial));
+
+    const CLAUSE_FINAL_PARTICLES: &str = "吧吗呢嘛啦呀呗喽哇咯哟哩嘞";
+    let mut scored: Vec<(f64, f32, char, String)> = Vec::with_capacity(pool.len());
+    for (ch, (pinyin, lex_ln)) in pool {
+        let mut buf = [0_u8; 4];
+        let term = ch.encode_utf8(&mut buf);
+        let standalone_ln = standalone
+            .get(&ch)
+            .filter(|st| (lex_ln - st.weight_ln).abs() <= 0.75)
+            .map_or(lex_ln, |st| lex_ln + st.change.min(2.2));
+        let particle_empty_ctx_penalty = if !use_context && CLAUSE_FINAL_PARTICLES.contains(ch) {
+            1.2
+        } else {
+            0.0
+        };
+        let prior = if let Some(lm) = lm {
+            let uni = f64::from(lm.single_word_unigram_log_prob(term).unwrap_or(-14.5));
+            0.60 * uni + 0.40 * (f64::from(standalone_ln) - 19.0) - particle_empty_ctx_penalty
+        } else {
+            f64::from(standalone_ln) - particle_empty_ctx_penalty
+        };
+        let score = if use_context && let Some(lm) = lm {
+            let word_lp = lm.single_word_continuation_log_prob(context, term);
+            let (char_lp, char_unk) = lm.char_continuation_score(context, term);
+            let char_opt = (!char_unk).then_some(char_lp);
+            let ctx_lp = match (word_lp, char_opt) {
+                (Some(w), Some(c)) => Some(w.max(c)),
+                (Some(w), None) => Some(w),
+                (None, Some(c)) => Some(c),
+                (None, None) => None,
+            };
+            if let Some(ctx_lp) = ctx_lp {
+                0.75 * f64::from(ctx_lp) + 0.25 * prior
+            } else {
+                prior - 2.0
+            }
+        } else {
+            prior
+        };
+        scored.push((score, lex_ln, ch, pinyin));
+    }
+
+    scored.sort_by(|a, b| {
+        b.0.total_cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored.truncate(max_candidates);
+
+    let candidates = scored
+        .into_iter()
+        .map(|(score, _lex_ln, ch, pinyin)| {
+            let term = ch.to_string();
+            Candidate {
+                stable_id: stable_candidate_id(&term, &init_tag).max(1),
+                term: term.clone(),
+                pinyin: pinyin.clone(),
+                weight: score as f32,
+                score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: 1,
+                    total_syllables: 1,
+                },
+                terms: vec![term],
+                term_pinyin: vec![pinyin],
+            }
+        })
+        .collect();
+
+    Ok(Some(CandidateResolution {
+        consumed_input_bytes: raw_pinyin.len(),
+        candidates,
+        kind: CandidateResolutionKind::Completion,
+        correction: None,
+        correction_cost: 0,
+        correction_count: 0,
+    }))
+}
+
 #[derive(Clone, Copy)]
 pub struct DecodeModels<'a> {
     pub engine_generation_id: [u8; 32],
@@ -2668,6 +2907,148 @@ pub fn process_decode_request(
     let sensitive_base_only = models
         .context_session
         .is_some_and(|session| session.source == ContextSnapshotSource::SensitiveBaseOnly);
+    if payload.raw_pinyin.starts_with('/') {
+        let (slash_enabled, full_punct, phrases) = if ime_preferences::active() {
+            let cfg = ime_preferences::current();
+            (
+                cfg.preferences.general.slash_symbols,
+                cfg.full_width_punctuation,
+                if sensitive_base_only {
+                    Vec::new()
+                } else {
+                    cfg.preferences.phrases.clone()
+                },
+            )
+        } else {
+            (true, true, Vec::new())
+        };
+        let response = if payload
+            .expected_engine_generation_id
+            .is_some_and(|expected| expected != models.engine_generation_id)
+        {
+            DecodeResponsePayload {
+                rerank_preview: None,
+                context_rank_ticket: 0,
+                status: DecodeStatus::GenerationUnavailable,
+                resolution: DecodeResolutionKind::None,
+                correction: DecodeCorrectionKind::None,
+                correction_start: 0,
+                correction_end: 0,
+                corrected_syllable: String::new(),
+                context_epoch: payload.context_epoch,
+                elapsed_us: elapsed_us(started),
+                engine_generation_id: models.engine_generation_id,
+                lexicon_schema: LEXICON_SCHEMA_VERSION,
+                decoder_schema: DECODER_SCHEMA_VERSION,
+                consumed_input_bytes: 0,
+                candidates: Vec::new(),
+            }
+        } else if !slash_enabled {
+            DecodeResponsePayload {
+                rerank_preview: None,
+                context_rank_ticket: 0,
+                status: DecodeStatus::NoCandidates,
+                resolution: DecodeResolutionKind::None,
+                correction: DecodeCorrectionKind::None,
+                correction_start: 0,
+                correction_end: 0,
+                corrected_syllable: String::new(),
+                context_epoch: payload.context_epoch,
+                elapsed_us: elapsed_us(started),
+                engine_generation_id: models.engine_generation_id,
+                lexicon_schema: LEXICON_SCHEMA_VERSION,
+                decoder_schema: DECODER_SCHEMA_VERSION,
+                consumed_input_bytes: 0,
+                candidates: Vec::new(),
+            }
+        } else {
+            let user_snapshot = if sensitive_base_only {
+                None
+            } else {
+                models.personalization.map(PersonalizationState::snapshot)
+            };
+            let candidates = crate::symbols::query_slash_candidates(
+                &payload.raw_pinyin,
+                usize::from(payload.max_candidates),
+                full_punct,
+                &phrases,
+                user_snapshot.as_deref(),
+                current_learning_time_bucket(),
+            );
+            if !sensitive_base_only
+                && candidates.len() > 1
+                && let Some(personalization) = models.personalization
+            {
+                let ids: Vec<u64> = candidates
+                    .iter()
+                    .skip(1)
+                    .map(|c| c.stable_id)
+                    .filter(|&id| crate::symbols::is_known_builtin_symbol_id(id))
+                    .collect();
+                personalization.observe_symbol_candidates(
+                    nonce,
+                    frame.header.context_id,
+                    frame.header.generation,
+                    ids,
+                );
+            }
+            if candidates.is_empty() {
+                DecodeResponsePayload {
+                    rerank_preview: None,
+                    context_rank_ticket: 0,
+                    status: DecodeStatus::NoCandidates,
+                    resolution: DecodeResolutionKind::None,
+                    correction: DecodeCorrectionKind::None,
+                    correction_start: 0,
+                    correction_end: 0,
+                    corrected_syllable: String::new(),
+                    context_epoch: payload.context_epoch,
+                    elapsed_us: elapsed_us(started),
+                    engine_generation_id: models.engine_generation_id,
+                    lexicon_schema: LEXICON_SCHEMA_VERSION,
+                    decoder_schema: DECODER_SCHEMA_VERSION,
+                    consumed_input_bytes: 0,
+                    candidates,
+                }
+            } else {
+                let resolution = if crate::symbols::slash_query_has_digit_continuation(
+                    &payload.raw_pinyin,
+                    &phrases,
+                ) {
+                    DecodeResolutionKind::Completion
+                } else {
+                    DecodeResolutionKind::Exact
+                };
+                DecodeResponsePayload {
+                    rerank_preview: None,
+                    context_rank_ticket: 0,
+                    status: DecodeStatus::Ready,
+                    resolution,
+                    correction: DecodeCorrectionKind::None,
+                    correction_start: 0,
+                    correction_end: 0,
+                    corrected_syllable: String::new(),
+                    context_epoch: payload.context_epoch,
+                    elapsed_us: elapsed_us(started),
+                    engine_generation_id: models.engine_generation_id,
+                    lexicon_schema: LEXICON_SCHEMA_VERSION,
+                    decoder_schema: DECODER_SCHEMA_VERSION,
+                    consumed_input_bytes: payload.raw_pinyin.len() as u16,
+                    candidates,
+                }
+            }
+        };
+        return Frame::new_with_minor(
+            protocol_minor,
+            MessageKind::DecodeResponse,
+            response.encode_for_minor(protocol_minor)?,
+            nonce,
+            frame.header.request_id,
+            frame.header.context_id,
+            frame.header.generation,
+        )
+        .map_err(Into::into);
+    }
     // One accidentally repeated key (docs/132): the whole decode runs on the repaired input, so it
     // is ranked like clean typing, and the consumed bytes are mapped back to what was typed.
     let rewriting = !REPEATED_KEY_OFF.load(std::sync::atomic::Ordering::Relaxed)
@@ -2871,6 +3252,38 @@ pub fn process_decode_request(
     }
     let mut response = view.response;
     if !sensitive_base_only {
+        let sym_enabled = !ime_preferences::active()
+            || ime_preferences::current()
+                .preferences
+                .general
+                .symbol_candidates;
+        if sym_enabled && payload.right_context.is_empty() {
+            let user_snapshot = models.personalization.map(PersonalizationState::snapshot);
+            crate::symbols::inject_pinyin_symbol_companions(
+                &payload.raw_pinyin,
+                usize::from(payload.max_candidates),
+                &mut response,
+                user_snapshot.as_deref(),
+                current_learning_time_bucket(),
+            );
+            if response.candidates.len() > 1
+                && let Some(personalization) = models.personalization
+            {
+                let ids: Vec<u64> = response
+                    .candidates
+                    .iter()
+                    .skip(1)
+                    .map(|c| c.stable_id)
+                    .filter(|&id| crate::symbols::is_known_builtin_symbol_id(id))
+                    .collect();
+                personalization.observe_symbol_candidates(
+                    nonce,
+                    frame.header.context_id,
+                    frame.header.generation,
+                    ids,
+                );
+            }
+        }
         let lua_ext = HOST_LUA_EXTENSION
             .read()
             .ok()
@@ -3461,14 +3874,33 @@ pub fn decode_view(
     } else {
         let resolution_started = Instant::now();
         let product_limit = usize::from(payload.max_candidates);
-        let mut resolution = decoder.resolve_with_policy(
-            lexicon,
+        let single_initial = parse_single_consonant_initial(
             &payload.raw_pinyin,
-            product_limit,
-            DEFAULT_BEAM_WIDTH,
-            runtime_tolerance_policy(),
-        )?;
-        if resolution.is_none()
+            &payload.converted_prefix,
+            &payload.right_context,
+        );
+        let mut resolution = if let Some(initial) = single_initial {
+            decoder.reset();
+            let context = format!("{immediate_context}{}", payload.converted_prefix);
+            resolve_single_consonant_initial(
+                lexicon,
+                initial,
+                &payload.raw_pinyin,
+                &context,
+                sensitive_base_only,
+                product_limit,
+            )?
+        } else {
+            decoder.resolve_with_policy(
+                lexicon,
+                &payload.raw_pinyin,
+                product_limit,
+                DEFAULT_BEAM_WIDTH,
+                runtime_tolerance_policy(),
+            )?
+        };
+        if single_initial.is_none()
+            && resolution.is_none()
             && let Some(abbreviation_lexicon) = abbreviation_lexicon
             && let Some(mut abbreviation) =
                 resolve_abbreviation(abbreviation_lexicon, &payload.raw_pinyin)?
@@ -3521,8 +3953,9 @@ pub fn decode_view(
         let mut saved_partial_candidates: Vec<(Candidate, usize)> = Vec::new();
         // The tolerant reading kept beside accepted mixed rows, with its own correction.
         let mut mixed_corrected_row: Option<(u64, CandidateCorrectionPath)> = None;
-        if !mixed_abbreviation::MIXED_ABBREVIATION_OFF
-            .load(std::sync::atomic::Ordering::Relaxed)
+        if single_initial.is_none()
+            && !mixed_abbreviation::MIXED_ABBREVIATION_OFF
+                .load(std::sync::atomic::Ordering::Relaxed)
             && !mixed_english::is_english_word(&payload.raw_pinyin)
         {
             let mixed_context = format!("{immediate_context}{}", payload.converted_prefix);
@@ -3695,7 +4128,7 @@ pub fn decode_view(
                     });
                 }
                 let personal_term_ids = match user_data.as_ref() {
-                    Some(user) if !sensitive_base_only => {
+                    Some(user) if !sensitive_base_only && single_initial.is_none() => {
                         let mut own = merge_user_terms_into_resolution(user, &mut resolution)?;
                         let context = format!("{immediate_context}{}", payload.converted_prefix);
                         let mut cache = std::collections::HashMap::new();
@@ -4476,16 +4909,27 @@ pub fn configured_phrase_candidates(
         return candidates;
     }
     for phrase in &config.preferences.phrases {
-        let code: String = phrase
-            .code
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '\'')
-            .collect();
-        if code != raw || candidates.iter().any(|c| c.text == phrase.text) {
+        if raw.starts_with('/') {
+            if !phrase.code.starts_with('/') || phrase.code != raw {
+                continue;
+            }
+        } else if phrase.code.starts_with('/') {
+            continue;
+        } else {
+            let code: String = phrase
+                .code
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '\'')
+                .collect();
+            if code != raw {
+                continue;
+            }
+        }
+        if candidates.iter().any(|c| c.text == phrase.text) {
             continue;
         }
         let mut id = 0xcbf29ce484222325_u64;
-        for byte in code.bytes().chain([0]).chain(phrase.text.bytes()) {
+        for byte in raw.bytes().chain([0]).chain(phrase.text.bytes()) {
             id = (id ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
         candidates.push(DecodeCandidatePayload {

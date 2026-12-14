@@ -150,6 +150,8 @@ pub struct CandidateSnapshot {
     page_size: usize,
     interaction_locked: bool,
     carried_prefix: bool,
+    single_initial_preview: bool,
+    slash_digit_continuation: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +240,8 @@ impl CandidateSnapshot {
             page_size,
             interaction_locked,
             carried_prefix: false,
+            single_initial_preview: false,
+            slash_digit_continuation: false,
         })
     }
 
@@ -313,6 +317,28 @@ impl CandidateSnapshot {
     #[must_use]
     pub const fn carried_prefix(&self) -> bool {
         self.carried_prefix
+    }
+
+    #[must_use]
+    pub const fn single_initial_preview(&self) -> bool {
+        self.single_initial_preview
+    }
+
+    #[must_use]
+    pub fn as_single_initial_preview(mut self) -> Self {
+        self.single_initial_preview = true;
+        self
+    }
+
+    #[must_use]
+    pub const fn slash_digit_continuation(&self) -> bool {
+        self.slash_digit_continuation
+    }
+
+    #[must_use]
+    pub fn as_slash_digit_continuation(mut self) -> Self {
+        self.slash_digit_continuation = true;
+        self
     }
 
     #[must_use]
@@ -424,6 +450,7 @@ pub enum Key {
     Escape,
     Space,
     Enter,
+    Tab,
     ArrowUp,
     ArrowDown,
     ArrowLeft,
@@ -433,8 +460,89 @@ pub enum Key {
     Digit(u8),
     /// A numeric keypad digit. It is always typed as a number, never a candidate pick.
     KeypadDigit(u8),
+    /// Main-keyboard unshifted `/` used to open or continue `/` slash symbol mode.
+    SlashLeader,
     Literal(&'static str),
     Other,
+}
+
+#[must_use]
+pub const fn is_pinyin_consonant_initial(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'b' | b'p'
+            | b'm'
+            | b'f'
+            | b'd'
+            | b't'
+            | b'n'
+            | b'l'
+            | b'g'
+            | b'k'
+            | b'h'
+            | b'j'
+            | b'q'
+            | b'x'
+            | b'z'
+            | b'c'
+            | b's'
+            | b'r'
+            | b'y'
+            | b'w'
+    )
+}
+
+#[must_use]
+pub fn is_single_consonant_initial_query(raw: &str) -> bool {
+    match raw.as_bytes() {
+        [b] => is_pinyin_consonant_initial(*b),
+        [b, b'\''] => is_pinyin_consonant_initial(*b),
+        _ => false,
+    }
+}
+
+#[must_use]
+pub const fn is_ascii_code_operator_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '#' | '@' | '+' | '*' | '&' | '%' | '|' | '_' | '-' | '~' | '^'
+    )
+}
+
+#[must_use]
+pub fn is_ascii_code_operator_literal(lit: &str) -> bool {
+    lit.len() == 1 && is_ascii_code_operator_char(lit.as_bytes()[0] as char)
+}
+
+#[must_use]
+pub fn is_valid_slash_query(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw.as_bytes()[0] == b'/'
+        && raw.as_bytes()[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+}
+
+#[must_use]
+pub fn is_unicode_hex_slash_query(raw: &str) -> bool {
+    if raw == "/u" || raw == "/U" {
+        return true;
+    }
+    if !(3..=8).contains(&raw.len()) {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[0] != b'/' {
+        return false;
+    }
+    if bytes[1] == b'u' {
+        bytes[2].is_ascii_digit() && bytes[2..].iter().all(u8::is_ascii_hexdigit)
+    } else if bytes[1] == b'U' {
+        bytes[2..].iter().all(u8::is_ascii_hexdigit)
+    } else {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -656,5 +764,28 @@ mod tests {
         assert_eq!(snapshot.selected_id(), CandidateId(20));
         assert!(snapshot.interaction_locked());
         assert_eq!(snapshot.revision(), 9);
+    }
+
+    #[test]
+    fn slash_query_and_unicode_hex_helpers_work() {
+        assert!(is_valid_slash_query("/"));
+        assert!(is_valid_slash_query("/alpha"));
+        assert!(is_valid_slash_query("/Omega"));
+        assert!(is_valid_slash_query("/R"));
+        assert!(is_valid_slash_query("/x2"));
+        assert!(is_valid_slash_query("/a_b-1"));
+        assert!(!is_valid_slash_query(""));
+        assert!(!is_valid_slash_query("alpha"));
+        assert!(!is_valid_slash_query("/a b"));
+
+        assert!(is_unicode_hex_slash_query("/u"));
+        assert!(is_unicode_hex_slash_query("/U"));
+        assert!(is_unicode_hex_slash_query("/u2"));
+        assert!(is_unicode_hex_slash_query("/u221a"));
+        assert!(is_unicode_hex_slash_query("/u1f680"));
+        assert!(is_unicode_hex_slash_query("/Uff0c"));
+        assert!(!is_unicode_hex_slash_query("/ua"));
+        assert!(!is_unicode_hex_slash_query("/unit"));
+        assert!(!is_unicode_hex_slash_query("/u1234567"));
     }
 }

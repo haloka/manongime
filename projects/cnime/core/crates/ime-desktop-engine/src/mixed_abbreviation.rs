@@ -45,7 +45,7 @@ const ALTERNATIVE_SCORE_MARGIN: f64 = 6.0;
 
 /// All standard toneless Hanyu Pinyin full syllables (sorted ASCII, matching `system.lexicon`
 /// plus single-letter zero-initial syllables `a`, `e`, `o`).
-const MANDARIN_SYLLABLES: &[&str] = &[
+pub(crate) const MANDARIN_SYLLABLES: &[&str] = &[
     "a", "ai", "an", "ang", "ao", "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi",
     "bian", "biang", "biao", "bie", "bin", "bing", "bo", "bu", "ca", "cai", "can", "cang", "cao",
     "ce", "cei", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng",

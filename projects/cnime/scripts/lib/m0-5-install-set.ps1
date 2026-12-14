@@ -21,6 +21,8 @@ $script:CnimeM05OptionalInstallSetFiles = @(
     'cnime-settings.exe',
     'licenses/opencc/LICENSE.txt',
     'licenses/opencc/NOTICE.txt',
+    'licenses/cldr/LICENSE.txt',
+    'licenses/pinyin-data/LICENSE.txt',
     'model-runtime/lattice-lm.bin',
     'model-runtime/primary-neural.onnx',
     'model-runtime/primary-neural-vocab.json',

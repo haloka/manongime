@@ -50,6 +50,12 @@ cp -f "$MACOS_DIR/Resources/MaNongIme.icns" "$APP_BUNDLE/Contents/Resources/MaNo
 cp -f "$MACOS_DIR/Resources/MaNongImeMenu.pdf" "$APP_BUNDLE/Contents/Resources/MaNongImeMenu.pdf"
 cp -R "$MACOS_DIR/build/assets/Engine/." "$APP_BUNDLE/Contents/Resources/Engine/"
 cp -R "$MACOS_DIR/build/assets/Licenses/." "$APP_BUNDLE/Contents/Resources/Licenses/"
+if [ -f "$CNIME_DIR/platforms/android/app/src/main/assets/licenses/cldr-LICENSE.txt" ]; then
+    cp -f "$CNIME_DIR/platforms/android/app/src/main/assets/licenses/cldr-LICENSE.txt" "$APP_BUNDLE/Contents/Resources/Licenses/cldr-LICENSE.txt"
+fi
+if [ -f "$CNIME_DIR/platforms/android/app/src/main/assets/licenses/pinyin-data-LICENSE.txt" ]; then
+    cp -f "$CNIME_DIR/platforms/android/app/src/main/assets/licenses/pinyin-data-LICENSE.txt" "$APP_BUNDLE/Contents/Resources/Licenses/pinyin-data-LICENSE.txt"
+fi
 cp -R "$MACOS_DIR/build/assets/Frameworks/." "$APP_BUNDLE/Contents/Frameworks/"
 
 cp -f "$BIN_DIR/MaNongImeSettings" "$SETTINGS_BUNDLE/Contents/MacOS/MaNongImeSettings"

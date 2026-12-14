@@ -14,6 +14,6 @@
 | **霞鹜文楷（LXGW WenKai）** | SIL Open Font License 1.1 | <https://github.com/lxgw/LxgwWenKai> — Windows 客户端默认候选窗与悬浮状态栏可选字体（`LXGWWenKai-Regular.ttf`；若用户安装时选择且系统未安装，由安装器按锁定 SHA-256 自动下载并部署许可全文至 `licenses/lxgw-wenkai/OFL.txt`） |
 | **思源黑体（Source Han Sans SC）** | SIL Open Font License 1.1 | <https://github.com/adobe-fonts/source-han-sans> — Windows 客户端候选窗与悬浮状态栏可选字体（`SourceHanSansSC-Regular.otf`；若用户安装时选择且系统未安装，由安装器按锁定 SHA-256 自动下载并部署许可全文至 `licenses/source-han-sans/OFL.txt`） |
 | **OpenCC 繁简转换词表** | Apache-2.0 | <https://github.com/BYVoid/OpenCC> — 简体/繁体词级转换表 |
-| **Unicode Emoji 15.1 & CLDR 45** | Unicode License v3 | Android 客户端表情分组、中文关键词与字符名称数据（许可全文见 `projects/cnime/platforms/android/app/src/main/assets/licenses/cldr-LICENSE.txt`） |
-| **mozillazg/pinyin-data** | MIT | <https://github.com/mozillazg/pinyin-data> — Android 客户端候选注音单字带调读音数据（许可全文见 `projects/cnime/platforms/android/app/src/main/assets/licenses/pinyin-data-LICENSE.txt`） |
+| **Unicode Emoji 15.1 & CLDR 45** | Unicode License v3 | 桌面端符号词表（`projects/cnime/assets/lexicon/cnime-symbols.tsv`）与 Android 客户端表情分组、中文关键词与字符名称数据（许可全文见 `projects/cnime/platforms/android/app/src/main/assets/licenses/cldr-LICENSE.txt`） |
+| **mozillazg/pinyin-data** | MIT | <https://github.com/mozillazg/pinyin-data> — 桌面端符号读音生成与 Android 客户端候选注音单字带调读音数据（许可全文见 `projects/cnime/platforms/android/app/src/main/assets/licenses/pinyin-data-LICENSE.txt`） |
 | **Rust 依赖包（Crates）** | MIT / Apache-2.0 / Unicode-3.0 / BSD | 完整依赖清单见 `projects/cnime/Cargo.lock` |

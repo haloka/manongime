@@ -16,9 +16,10 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_RENDERING_MODE_CLEARTYPE_NATURAL_SYMMETRIC, DWRITE_STRIKETHROUGH,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
     DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_UNDERLINE,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteBitmapRenderTarget, IDWriteFactory,
-    IDWriteFontCollection, IDWriteGdiInterop, IDWriteInlineObject, IDWritePixelSnapping_Impl,
-    IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteBitmapRenderTarget,
+    IDWriteBitmapRenderTarget3, IDWriteFactory, IDWriteFactory2, IDWriteFontCollection,
+    IDWriteGdiInterop, IDWriteInlineObject, IDWritePixelSnapping_Impl, IDWriteRenderingParams,
+    IDWriteTextFormat, IDWriteTextRenderer, IDWriteTextRenderer_Impl,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
@@ -29,7 +30,7 @@ use windows::Win32::Graphics::Gdi::{
     HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
     SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
-use windows::core::{BOOL, IUnknown, PCWSTR, Ref, Result as WindowsResult, implement, w};
+use windows::core::{BOOL, IUnknown, Interface, PCWSTR, Ref, Result as WindowsResult, implement, w};
 
 use ime_preferences_windows::skins::WindowCorner;
 
@@ -554,6 +555,8 @@ impl Canvas {
                     }
                     let ctx = DrawCallContext {
                         target: &rt,
+                        target3: rt.cast::<IDWriteBitmapRenderTarget3>().ok(),
+                        factory2: dwrite.factory2.as_ref(),
                         params: &dwrite.rendering_params,
                         renderer: &dwrite.renderer,
                         color: color.colorref(),
@@ -643,6 +646,8 @@ fn to_wide_z(text: &str) -> Vec<u16> {
 
 struct DrawCallContext<'a> {
     target: &'a IDWriteBitmapRenderTarget,
+    target3: Option<IDWriteBitmapRenderTarget3>,
+    factory2: Option<&'a IDWriteFactory2>,
     params: &'a IDWriteRenderingParams,
     renderer: &'a IDWriteTextRenderer,
     color: COLORREF,
@@ -693,7 +698,7 @@ impl IDWriteTextRenderer_Impl for BitmapTextRenderer_Impl {
         baselineoriginy: f32,
         measuringmode: DWRITE_MEASURING_MODE,
         glyphrun: *const DWRITE_GLYPH_RUN,
-        _glyphrundescription: *const DWRITE_GLYPH_RUN_DESCRIPTION,
+        glyphrundescription: *const DWRITE_GLYPH_RUN_DESCRIPTION,
         _clientdrawingeffect: Ref<'_, IUnknown>,
     ) -> WindowsResult<()> {
         if clientdrawingcontext.is_null() || glyphrun.is_null() {
@@ -701,6 +706,68 @@ impl IDWriteTextRenderer_Impl for BitmapTextRenderer_Impl {
         }
         // SAFETY: DrawCallContext is pinned on the stack for the synchronous IDWriteTextLayout::Draw call.
         let ctx = unsafe { &*(clientdrawingcontext as *const DrawCallContext<'_>) };
+        if let Some(rt3) = ctx.target3.as_ref()
+            && unsafe {
+                rt3.DrawGlyphRunWithColorSupport(
+                    baselineoriginx,
+                    baselineoriginy,
+                    measuringmode,
+                    glyphrun,
+                    ctx.params,
+                    ctx.color,
+                    0,
+                    None,
+                )
+            }
+            .is_ok()
+        {
+            return Ok(());
+        }
+        if let Some(factory2) = ctx.factory2
+            && let Ok(enumerator) = unsafe {
+                factory2.TranslateColorGlyphRun(
+                    baselineoriginx,
+                    baselineoriginy,
+                    glyphrun,
+                    (!glyphrundescription.is_null()).then_some(glyphrundescription),
+                    measuringmode,
+                    None,
+                    0,
+                )
+            }
+        {
+            while unsafe { enumerator.MoveNext() }?.as_bool() {
+                let run_ptr = unsafe { enumerator.GetCurrentRun() }?;
+                if run_ptr.is_null() {
+                    continue;
+                }
+                let run = unsafe { &*run_ptr };
+                let layer_color = if run.paletteIndex == 0xFFFF {
+                    ctx.color
+                } else if run.runColor.a <= 0.05 {
+                    continue;
+                } else {
+                    Rgb([
+                        run.runColor.r * 255.0,
+                        run.runColor.g * 255.0,
+                        run.runColor.b * 255.0,
+                    ])
+                    .colorref()
+                };
+                let _ = unsafe {
+                    ctx.target.DrawGlyphRun(
+                        run.baselineOriginX,
+                        run.baselineOriginY,
+                        measuringmode,
+                        &run.glyphRun,
+                        ctx.params,
+                        layer_color,
+                        None,
+                    )
+                };
+            }
+            return Ok(());
+        }
         unsafe {
             ctx.target.DrawGlyphRun(
                 baselineoriginx,
@@ -770,6 +837,7 @@ impl IDWriteTextRenderer_Impl for BitmapTextRenderer_Impl {
 
 pub(crate) struct DWriteContext {
     factory: IDWriteFactory,
+    factory2: Option<IDWriteFactory2>,
     gdi_interop: IDWriteGdiInterop,
     rendering_params: IDWriteRenderingParams,
     renderer: IDWriteTextRenderer,
@@ -784,6 +852,7 @@ impl DWriteContext {
         // SAFETY: DWriteCreateFactory initializes a shared per-process factory handle.
         let factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.ok()?;
+        let factory2 = factory.cast::<IDWriteFactory2>().ok();
         let gdi_interop = unsafe { factory.GetGdiInterop() }.ok()?;
         let base_params = unsafe { factory.CreateRenderingParams() }.ok()?;
         let rendering_params = unsafe {
@@ -799,6 +868,7 @@ impl DWriteContext {
         let renderer: IDWriteTextRenderer = BitmapTextRenderer.into();
         Some(Self {
             factory,
+            factory2,
             gdi_interop,
             rendering_params,
             renderer,
@@ -2315,5 +2385,72 @@ mod tests {
             assert!(resolved_face_matches(FALLBACK_FAMILY, face.resolved_family()));
         }
         assert_eq!(dwrite.refresh_calls.get(), 1);
+    }
+
+    #[test]
+    fn directwrite_canvas_renders_color_emoji_and_stem_symbols() {
+        let dwrite = Rc::new(DWriteContext::new().expect("dwrite"));
+        let face = Face::new_with_engine(
+            Some(&dwrite),
+            "Segoe UI",
+            22,
+            96,
+            FW_NORMAL.0 as i32,
+        )
+        .expect("DirectWrite face");
+        unsafe {
+            let screen = GetDC(None);
+            let bg_rgb = Rgb([40.0, 40.0, 40.0]);
+            let bg = bg_rgb.pixel();
+
+            let mut emoji_canvas = Canvas::create(screen, 160, 56).expect("emoji canvas");
+            emoji_canvas.fill(bg_rgb);
+            emoji_canvas.text(
+                &face,
+                Rgb([240.0, 240.0, 240.0]),
+                "😂 🚀",
+                RECT {
+                    left: 8,
+                    top: 6,
+                    right: 152,
+                    bottom: 50,
+                },
+                ROW_TEXT,
+            );
+            let emoji_pixels = emoji_canvas.pixels();
+            let emoji_painted = emoji_pixels.iter().filter(|&&p| p != bg).count();
+            let chromatic = emoji_pixels
+                .iter()
+                .filter(|&&p| {
+                    let r = (p >> 16) & 0xFF;
+                    let g = (p >> 8) & 0xFF;
+                    let b = p & 0xFF;
+                    r.abs_diff(g) >= 24 || g.abs_diff(b) >= 24 || r.abs_diff(b) >= 24
+                })
+                .count();
+            assert!(emoji_painted > 0, "expected emoji pixels on canvas");
+            assert!(
+                chromatic > 0,
+                "expected color emoji pixels beyond monochrome grayscale"
+            );
+
+            let mut stem_canvas = Canvas::create(screen, 200, 56).expect("stem canvas");
+            stem_canvas.fill(bg_rgb);
+            stem_canvas.text(
+                &face,
+                Rgb([240.0, 240.0, 240.0]),
+                "∑ ∫ ℝ ∀",
+                RECT {
+                    left: 8,
+                    top: 6,
+                    right: 192,
+                    bottom: 50,
+                },
+                ROW_TEXT,
+            );
+            let stem_painted = stem_canvas.pixels().iter().filter(|&&p| p != bg).count();
+            ReleaseDC(None, screen);
+            assert!(stem_painted > 0, "expected STEM symbol glyph pixels");
+        }
     }
 }

@@ -81,6 +81,7 @@ pub struct ImeCore {
     /// A half-width separator typed right after a digit and still open as the whole composition,
     /// with the full-width mark the same key gives again (docs/157).
     pending_separator: Option<(&'static str, &'static str)>,
+    full_width_punctuation: bool,
     system_lexicon: Option<Arc<Lexicon>>,
     incremental_decoder: IncrementalDecoder,
     tolerance_policy: TolerancePolicy,
@@ -125,6 +126,7 @@ impl Default for ImeCore {
             single_quote_open: true,
             quote_just_typed: None,
             pending_separator: None,
+            full_width_punctuation: true,
             system_lexicon: None,
             incremental_decoder: IncrementalDecoder::default(),
             tolerance_policy: TolerancePolicy::default(),
@@ -153,6 +155,15 @@ impl ImeCore {
     pub fn candidate_page_size(&self) -> usize {
         self.candidate_page_size
     }
+    pub fn set_full_width_punctuation(&mut self, enabled: bool) {
+        self.full_width_punctuation = enabled;
+    }
+
+    #[must_use]
+    pub fn is_slash_composition(&self) -> bool {
+        self.converted.is_empty() && self.raw.starts_with('/')
+    }
+
     pub fn set_candidate_orientation(&mut self, horizontal: bool) {
         if matches!(
             self.state,
@@ -785,7 +796,10 @@ impl ImeCore {
 
         match self.state {
             ImeState::Direct => false,
-            ImeState::Idle => is_ascii_letter(event.key) || matches!(event.key, Key::Literal(_)),
+            ImeState::Idle => {
+                is_ascii_letter(event.key)
+                    || matches!(event.key, Key::SlashLeader | Key::Literal(_))
+            }
             // A digit never leaves an open composition: it either picks a candidate or joins the
             // composition as typed. Passed through, the application would insert it after the
             // composition and the commit would put the caret back in front of it.
@@ -799,6 +813,7 @@ impl ImeCore {
                 | Key::PageDown
                 | Key::Digit(_)
                 | Key::KeypadDigit(_)
+                | Key::SlashLeader
                 | Key::Literal(_) => true,
                 _ => false,
             },
@@ -808,12 +823,14 @@ impl ImeCore {
                 | Key::Escape
                 | Key::Space
                 | Key::Enter
+                | Key::Tab
                 | Key::ArrowUp
                 | Key::ArrowDown
                 | Key::PageUp
                 | Key::PageDown
                 | Key::Digit(_)
                 | Key::KeypadDigit(_)
+                | Key::SlashLeader
                 | Key::Literal(_) => true,
                 Key::ArrowLeft | Key::ArrowRight => self.horizontal_candidates,
                 Key::Other => false,
@@ -870,7 +887,8 @@ impl ImeCore {
                     self.queued_keys.clear();
                     return None;
                 }
-                Key::ArrowUp
+                Key::Tab
+                | Key::ArrowUp
                 | Key::ArrowDown
                 | Key::ArrowLeft
                 | Key::ArrowRight
@@ -884,7 +902,12 @@ impl ImeCore {
         }
         if !matches!(
             key,
-            Key::Letter(_) | Key::Space | Key::Literal(_) | Key::Digit(_) | Key::KeypadDigit(_)
+            Key::Letter(_)
+                | Key::Space
+                | Key::SlashLeader
+                | Key::Literal(_)
+                | Key::Digit(_)
+                | Key::KeypadDigit(_)
         ) {
             return None;
         }
@@ -897,6 +920,18 @@ impl ImeCore {
 
     /// Space, punctuation and a digit that names a slot pick from the host's candidates.
     fn key_picks_candidate(&self, key: Key) -> bool {
+        if self.is_slash_composition() {
+            return match key {
+                Key::Space => true,
+                Key::SlashLeader => self.raw != "/" && self.state == ImeState::Selecting,
+                Key::Literal("_" | "-") => false,
+                Key::Literal(_) => true,
+                Key::Digit(digit) => {
+                    !self.slash_digit_extends_query() && self.digit_selects_candidate(digit)
+                }
+                _ => false,
+            };
+        }
         match key {
             Key::Literal("'") if self.accepts_syllable_separator() => false,
             Key::Space | Key::Literal(_) => true,
@@ -985,7 +1020,31 @@ impl ImeCore {
                 break;
             }
             self.queued_keys.pop_front();
-            if let Key::Letter(letter) = key
+            if self.is_slash_composition() {
+                let slash_append = match key {
+                    Key::Letter(letter) if letter.is_ascii_alphabetic() => Some(letter),
+                    Key::Literal("_") => Some('_'),
+                    Key::Literal("-") => Some('-'),
+                    Key::Digit(digit) | Key::KeypadDigit(digit)
+                        if ime_types::is_unicode_hex_slash_query(&self.raw) =>
+                    {
+                        char::from_digit(u32::from(digit), 10)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = slash_append
+                    && self.raw.len() < MAX_RAW_KEYS
+                {
+                    letters.get_or_insert(false);
+                    self.original_composition.push(ch);
+                    self.raw.push(ch);
+                    self.bump_generation();
+                    self.rebuild_candidates();
+                    continue;
+                }
+            }
+            if !self.is_slash_composition()
+                && let Key::Letter(letter) = key
                 && letter.is_ascii_lowercase()
                 && self.trailing_ascii.is_empty()
                 && self.raw.len() < MAX_RAW_KEYS
@@ -997,7 +1056,11 @@ impl ImeCore {
                 self.rebuild_candidates();
                 continue;
             }
-            if key == Key::Literal("'") && !self.raw.is_empty() && self.trailing_ascii.is_empty() {
+            if !self.is_slash_composition()
+                && key == Key::Literal("'")
+                && !self.raw.is_empty()
+                && self.trailing_ascii.is_empty()
+            {
                 if !self.raw.ends_with('\'') && self.raw.len() < MAX_RAW_KEYS {
                     letters.get_or_insert(false);
                     self.original_composition.push('\'');
@@ -1101,6 +1164,14 @@ impl ImeCore {
                 let preedit = self.preedit_text();
                 self.action(DocumentActionKind::Start { preedit })
             }
+            (ImeState::Idle, Key::SlashLeader) => {
+                self.original_composition.push('/');
+                self.raw.push('/');
+                self.bump_generation();
+                self.rebuild_candidates();
+                let preedit = self.preedit_text();
+                self.action(DocumentActionKind::Start { preedit })
+            }
             (ImeState::Idle, Key::Literal(literal)) => {
                 if let Some(separator) = digit_separator(literal) {
                     return self.hold_separator(separator);
@@ -1111,6 +1182,130 @@ impl ImeCore {
                     text: text.to_owned(),
                 });
                 self.typed_quote(outcome, quote)
+            }
+            (
+                ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
+                Key::SlashLeader,
+            ) if self.is_slash_composition() => {
+                let text = if self.raw == "/" {
+                    if self.full_width_punctuation {
+                        "、".to_owned()
+                    } else {
+                        "/".to_owned()
+                    }
+                } else {
+                    let has_real_candidate = self.state == ImeState::Selecting
+                        && self
+                            .candidates
+                            .as_ref()
+                            .filter(|snapshot| !snapshot.carried_prefix())
+                            .is_some_and(|snapshot| {
+                                let selected = snapshot.selected();
+                                selected.source() != CandidateSource::Fallback
+                                    && selected.consumed_input_bytes() == self.raw.len()
+                            });
+                    if has_real_candidate {
+                        let mut text = self.selected_or_preedit_text();
+                        text.push_str(if self.full_width_punctuation { "、" } else { "/" });
+                        text
+                    } else {
+                        format!("{}/", self.preedit_text())
+                    }
+                };
+                self.converted.clear();
+                self.raw.clear();
+                self.trailing_ascii.clear();
+                self.original_composition.clear();
+                self.clear_candidates();
+                self.state = self.resting_state();
+                self.bump_generation();
+                self.action(DocumentActionKind::Commit { text })
+            }
+            (
+                ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
+                Key::Letter(letter),
+            ) if self.is_slash_composition() && letter.is_ascii_alphabetic() => {
+                if ime_types::is_unicode_hex_slash_query(&self.raw)
+                    && self.raw.len() >= 8
+                    && letter.is_ascii_hexdigit()
+                {
+                    return KeyOutcome::Consumed { action: None };
+                }
+                if self.raw.len() >= MAX_RAW_KEYS {
+                    return KeyOutcome::Consumed { action: None };
+                }
+                self.original_composition.push(letter);
+                self.raw.push(letter);
+                self.bump_generation();
+                self.rebuild_candidates();
+                let preedit = self.preedit_text();
+                self.action(DocumentActionKind::Update { preedit })
+            }
+            (
+                ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
+                Key::Literal(lit @ ("_" | "-")),
+            ) if self.is_slash_composition() => {
+                if self.raw.len() >= MAX_RAW_KEYS {
+                    return KeyOutcome::Consumed { action: None };
+                }
+                let ch = lit.as_bytes()[0] as char;
+                self.original_composition.push(ch);
+                self.raw.push(ch);
+                self.bump_generation();
+                self.rebuild_candidates();
+                let preedit = self.preedit_text();
+                self.action(DocumentActionKind::Update { preedit })
+            }
+            (
+                ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
+                Key::KeypadDigit(digit),
+            ) if self.is_slash_composition() => {
+                if ime_types::is_unicode_hex_slash_query(&self.raw) && self.raw.len() >= 8 {
+                    return KeyOutcome::Consumed { action: None };
+                }
+                let Some(ch) = char::from_digit(u32::from(digit), 10) else {
+                    return KeyOutcome::Consumed { action: None };
+                };
+                if self.raw.len() >= MAX_RAW_KEYS {
+                    return KeyOutcome::Consumed { action: None };
+                }
+                self.original_composition.push(ch);
+                self.raw.push(ch);
+                self.bump_generation();
+                self.rebuild_candidates();
+                let preedit = self.preedit_text();
+                self.action(DocumentActionKind::Update { preedit })
+            }
+            (
+                ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
+                Key::Digit(digit),
+            ) if self.is_slash_composition() => {
+                if !self.slash_digit_extends_query()
+                    && self.digit_selects_candidate(digit)
+                    && self
+                        .candidates
+                        .as_mut()
+                        .is_some_and(|snapshot| snapshot.select_page_slot(usize::from(digit - 1)))
+                {
+                    return self
+                        .apply_selected_candidate()
+                        .unwrap_or(KeyOutcome::Consumed { action: None });
+                }
+                if ime_types::is_unicode_hex_slash_query(&self.raw) && self.raw.len() >= 8 {
+                    return KeyOutcome::Consumed { action: None };
+                }
+                let Some(ch) = char::from_digit(u32::from(digit), 10) else {
+                    return KeyOutcome::Consumed { action: None };
+                };
+                if self.raw.len() >= MAX_RAW_KEYS {
+                    return KeyOutcome::Consumed { action: None };
+                }
+                self.original_composition.push(ch);
+                self.raw.push(ch);
+                self.bump_generation();
+                self.rebuild_candidates();
+                let preedit = self.preedit_text();
+                self.action(DocumentActionKind::Update { preedit })
             }
             (
                 ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
@@ -1145,7 +1340,14 @@ impl ImeCore {
                 self.trailing_ascii.pop();
                 self.original_composition.pop();
                 self.bump_generation();
-                self.reissue_candidates();
+                if self.trailing_ascii.is_empty()
+                    && self.raw.len() == 1
+                    && ime_types::is_pinyin_consonant_initial(self.raw.as_bytes()[0])
+                {
+                    self.rebuild_candidates();
+                } else {
+                    self.reissue_candidates();
+                }
                 let preedit = self.preedit_text();
                 self.action(DocumentActionKind::Update { preedit })
             }
@@ -1250,7 +1452,14 @@ impl ImeCore {
                 ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
                 Key::Literal(literal),
             ) => {
-                let mut text = self.selected_or_preedit_text();
+                let mut text = if (self.is_lone_consonant_preview()
+                    || (self.awaiting_host_candidates && self.is_lone_consonant_unselected_input()))
+                    && ime_types::is_ascii_code_operator_literal(literal)
+                {
+                    self.preedit_text()
+                } else {
+                    self.selected_or_preedit_text()
+                };
                 let (resolved, quote) = self.resolve_literal(literal);
                 text.push_str(resolved);
                 self.converted.clear();
@@ -1263,55 +1472,76 @@ impl ImeCore {
                 let outcome = self.action(DocumentActionKind::Commit { text });
                 self.typed_quote(outcome, quote)
             }
+            (ImeState::Candidates | ImeState::Selecting, Key::Tab) => {
+                if !self.awaiting_host_candidates
+                    && let Some(snapshot) = self.candidates.as_mut()
+                {
+                    snapshot.move_selection(1);
+                    self.state = ImeState::Selecting;
+                }
+                KeyOutcome::Consumed { action: None }
+            }
             (ImeState::Candidates | ImeState::Selecting, Key::ArrowUp) => {
-                if let Some(snapshot) = self.candidates.as_mut() {
+                if !self.awaiting_host_candidates
+                    && let Some(snapshot) = self.candidates.as_mut()
+                {
                     if self.horizontal_candidates {
                         snapshot.move_page(-1);
                     } else {
                         snapshot.move_selection(-1);
                     }
+                    self.state = ImeState::Selecting;
                 }
-                self.state = ImeState::Selecting;
                 KeyOutcome::Consumed { action: None }
             }
             (ImeState::Candidates | ImeState::Selecting, Key::ArrowDown) => {
-                if let Some(snapshot) = self.candidates.as_mut() {
+                if !self.awaiting_host_candidates
+                    && let Some(snapshot) = self.candidates.as_mut()
+                {
                     if self.horizontal_candidates {
                         snapshot.move_page(1);
                     } else {
                         snapshot.move_selection(1);
                     }
+                    self.state = ImeState::Selecting;
                 }
-                self.state = ImeState::Selecting;
                 KeyOutcome::Consumed { action: None }
             }
             (ImeState::Candidates | ImeState::Selecting, Key::ArrowLeft)
                 if self.horizontal_candidates =>
             {
-                if let Some(snapshot) = self.candidates.as_mut() {
+                if !self.awaiting_host_candidates
+                    && let Some(snapshot) = self.candidates.as_mut()
+                {
                     snapshot.move_selection(-1);
+                    self.state = ImeState::Selecting;
                 }
-                self.state = ImeState::Selecting;
                 KeyOutcome::Consumed { action: None }
             }
             (ImeState::Candidates | ImeState::Selecting, Key::ArrowRight)
                 if self.horizontal_candidates =>
             {
-                if let Some(snapshot) = self.candidates.as_mut() {
+                if !self.awaiting_host_candidates
+                    && let Some(snapshot) = self.candidates.as_mut()
+                {
                     snapshot.move_selection(1);
+                    self.state = ImeState::Selecting;
                 }
-                self.state = ImeState::Selecting;
                 KeyOutcome::Consumed { action: None }
             }
             (ImeState::Composing | ImeState::Candidates | ImeState::Selecting, Key::PageUp) => {
-                if let Some(snapshot) = self.candidates.as_mut() {
+                if !self.awaiting_host_candidates
+                    && let Some(snapshot) = self.candidates.as_mut()
+                {
                     snapshot.move_page(-1);
                     self.state = ImeState::Selecting;
                 }
                 KeyOutcome::Consumed { action: None }
             }
             (ImeState::Composing | ImeState::Candidates | ImeState::Selecting, Key::PageDown) => {
-                if let Some(snapshot) = self.candidates.as_mut() {
+                if !self.awaiting_host_candidates
+                    && let Some(snapshot) = self.candidates.as_mut()
+                {
                     snapshot.move_page(1);
                     self.state = ImeState::Selecting;
                 }
@@ -1590,12 +1820,67 @@ impl ImeCore {
     /// raw-pinyin placeholder is what Enter already commits, so over it, past the last row, or
     /// right after another typed digit, the digit is text. While the host has not answered, any
     /// slot may still fill.
+    #[must_use]
+    pub fn is_lone_consonant_preview(&self) -> bool {
+        self.raw.len() == 1
+            && ime_types::is_pinyin_consonant_initial(self.raw.as_bytes()[0])
+            && self.trailing_ascii.is_empty()
+            && self.state != ImeState::Selecting
+            && self
+                .candidates
+                .as_ref()
+                .is_some_and(CandidateSnapshot::single_initial_preview)
+    }
+
+    #[must_use]
+    pub fn is_lone_consonant_unselected_input(&self) -> bool {
+        self.raw.len() == 1
+            && ime_types::is_pinyin_consonant_initial(self.raw.as_bytes()[0])
+            && self.trailing_ascii.is_empty()
+            && self.state != ImeState::Selecting
+            && !self.candidates.as_ref().is_some_and(|snapshot| {
+                !snapshot.single_initial_preview()
+                    && snapshot
+                        .entries()
+                        .first()
+                        .is_some_and(|entry| entry.source() != CandidateSource::Fallback)
+            })
+    }
+
+    fn slash_digit_extends_query(&self) -> bool {
+        if !self.is_slash_composition() {
+            return false;
+        }
+        if ime_types::is_unicode_hex_slash_query(&self.raw) {
+            return self.raw.len() < 8;
+        }
+        if self.state == ImeState::Selecting
+            || self
+                .candidates
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.page_start() > 0)
+        {
+            return false;
+        }
+        self.raw == "/"
+            || self
+                .candidates
+                .as_ref()
+                .is_some_and(CandidateSnapshot::slash_digit_continuation)
+    }
+
     fn digit_selects_candidate(&self, digit: u8) -> bool {
-        if !(1..=9).contains(&digit) || self.composition_ends_with_digit() {
+        let allow_after_digit = self.is_slash_composition()
+            && (self.state == ImeState::Selecting
+                || (ime_types::is_unicode_hex_slash_query(&self.raw) && self.raw.len() == 8));
+        if !(1..=9).contains(&digit) || (!allow_after_digit && self.composition_ends_with_digit()) {
             return false;
         }
         if self.awaiting_host_candidates {
             return true;
+        }
+        if self.is_lone_consonant_preview() {
+            return false;
         }
         self.candidates
             .as_ref()
@@ -1637,10 +1922,16 @@ impl ImeCore {
             if self.trailing_ascii.len() >= MAX_RAW_KEYS {
                 return KeyOutcome::Consumed { action: None };
             }
+            let drop_preview = self.is_lone_consonant_preview()
+                || (self.awaiting_host_candidates && self.is_lone_consonant_unselected_input());
             self.original_composition.push(literal);
             self.trailing_ascii.push(literal);
             self.bump_generation();
-            self.reissue_candidates();
+            if drop_preview {
+                self.reset_lone_consonant_to_raw_fallback();
+            } else {
+                self.reissue_candidates();
+            }
             let preedit = self.preedit_text();
             return self.action(DocumentActionKind::Update { preedit });
         }
@@ -1822,22 +2113,30 @@ impl ImeCore {
     }
 
     fn bridge_fallback_snapshot(&self, context_id: ContextId) -> Option<CandidateSnapshot> {
-        let mut entries = self
-            .candidates
-            .as_ref()
-            .into_iter()
-            .flat_map(CandidateSnapshot::entries)
-            .filter(|entry| {
-                entry.source() != CandidateSource::Fallback
-                    && entry.annotation().is_none()
-                    && entry.consumed_input_bytes() > 0
-                    && entry.consumed_input_bytes() <= self.raw.len()
-                    && entry
-                        .reading()
-                        .is_some_and(|reading| ime_lexicon::pinyin_is_raw_prefix(reading, &self.raw))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let mut entries = if self.raw.starts_with('/')
+            || self
+                .candidates
+                .as_ref()
+                .is_some_and(CandidateSnapshot::single_initial_preview)
+        {
+            Vec::new()
+        } else {
+            self.candidates
+                .as_ref()
+                .into_iter()
+                .flat_map(CandidateSnapshot::entries)
+                .filter(|entry| {
+                    entry.source() != CandidateSource::Fallback
+                        && entry.annotation().is_none()
+                        && entry.consumed_input_bytes() > 0
+                        && entry.consumed_input_bytes() <= self.raw.len()
+                        && entry
+                            .reading()
+                            .is_some_and(|reading| ime_lexicon::pinyin_is_raw_prefix(reading, &self.raw))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         let carried_prefix = !entries.is_empty();
         if entries.is_empty() {
             entries.push(
@@ -1884,7 +2183,7 @@ impl ImeCore {
             .next_candidate_revision
             .max(current.revision())
             .saturating_add(1);
-        let Ok(snapshot) = CandidateSnapshot::new(
+        let Ok(mut snapshot) = CandidateSnapshot::new(
             current.context_id(),
             current.context_epoch(),
             self.generation,
@@ -1897,11 +2196,61 @@ impl ImeCore {
         ) else {
             return;
         };
+        if current.single_initial_preview() {
+            snapshot = snapshot.as_single_initial_preview();
+        }
         self.candidates = Some(if current.carried_prefix() {
             snapshot.as_carried_prefix()
         } else {
             snapshot
         });
+    }
+
+    fn reset_lone_consonant_to_raw_fallback(&mut self) {
+        self.awaiting_host_candidates = false;
+        let Some(context_id) = self.context_id else {
+            self.candidates = None;
+            self.state = ImeState::Composing;
+            return;
+        };
+        let current_revision = self
+            .candidates
+            .as_ref()
+            .map_or(0, CandidateSnapshot::revision);
+        self.next_candidate_revision = self
+            .next_candidate_revision
+            .max(current_revision)
+            .saturating_add(1);
+        let Ok(entry) = CandidateEntry::new(
+            RAW_FALLBACK_CANDIDATE_ID,
+            self.raw.clone(),
+            Some(self.raw.clone()),
+            self.raw.len(),
+            CandidateSource::Fallback,
+            -1_000_000.0,
+            Some("原始拼音".to_owned()),
+        ) else {
+            self.candidates = None;
+            self.state = ImeState::Composing;
+            return;
+        };
+        self.candidates = CandidateSnapshot::new(
+            context_id,
+            self.context_epoch,
+            self.generation,
+            self.next_candidate_revision,
+            vec![entry],
+            RAW_FALLBACK_CANDIDATE_ID,
+            0,
+            self.candidate_page_size,
+            false,
+        )
+        .ok();
+        self.state = if self.candidates.is_some() {
+            ImeState::Candidates
+        } else {
+            ImeState::Composing
+        };
     }
 
     fn clear_candidates(&mut self) {
@@ -1967,6 +2316,10 @@ fn queued_text(
             }
             Key::Space => {
                 text.push(' ');
+                tail = QueuedPinyinTail::None;
+            }
+            Key::SlashLeader => {
+                text.push('/');
                 tail = QueuedPinyinTail::None;
             }
             Key::Digit(digit) | Key::KeypadDigit(digit) => {
@@ -4925,5 +5278,399 @@ mod tests {
         let start2 = action(core.handle_key_down(letter('n')));
         core.acknowledge_action(&start2);
         assert!(core.test_key_down(key(Key::ArrowRight, 0x27)));
+    }
+
+    #[test]
+    fn slash_composition_preserves_case_unicode_hex_digits_and_path_commit() {
+        let mut core = ImeCore::new();
+        core.activate(ContextId(93));
+
+        // `/` starts slash composition; pressing `/` again commits `、` cleanly.
+        let s1 = action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        core.acknowledge_action(&s1);
+        assert!(core.is_slash_composition());
+        assert_eq!(core.raw(), "/");
+        let c1 = action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        core.acknowledge_action(&c1);
+        assert_eq!(c1.kind, DocumentActionKind::Commit { text: "、".to_owned() });
+        assert!(!core.is_slash_composition());
+
+        // Inside `/u`, digits `2`, `2`, `1`, `a` are NOT candidate picks even while awaiting host.
+        let s2 = action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        core.acknowledge_action(&s2);
+        let u = action(core.handle_key_down(letter('u')));
+        core.acknowledge_action(&u);
+        for d in [2_u8, 2, 1] {
+            let act = action(core.handle_key_down(key(Key::Digit(d), 0x30 + u16::from(d))));
+            core.acknowledge_action(&act);
+        }
+        let a = action(core.handle_key_down(letter('a')));
+        core.acknowledge_action(&a);
+        assert_eq!(core.raw(), "/u221a");
+        assert!(core.trailing_ascii().is_empty());
+
+        // Simulate host settling an unmatched path; pressing `/` passes `/u221a/` through literally.
+        core.settle_host_candidates(core.context_epoch(), core.generation());
+        let commit_path = action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        core.acknowledge_action(&commit_path);
+        assert_eq!(
+            commit_path.kind,
+            DocumentActionKind::Commit {
+                text: "/u221a/".to_owned()
+            }
+        );
+
+        // Uppercase letters inside slash composition stay in `raw` (not `trailing_ascii`).
+        let s3 = action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        core.acknowledge_action(&s3);
+        let cap_d = action(core.handle_key_down(KeyEvent {
+            key: Key::Letter('D'),
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+            identity: KeyIdentity {
+                virtual_key: 0x44,
+                scan_code: 0,
+            },
+        }));
+        core.acknowledge_action(&cap_d);
+        assert_eq!(core.raw(), "/D");
+        assert!(core.trailing_ascii().is_empty());
+
+        // Hyphen `-` stays inside slash queries (e.g. `/utf-8/`).
+        let cancel_s3 = action(core.handle_key_down(key(Key::Escape, 0x1B)));
+        core.acknowledge_action(&cancel_s3);
+        let s4 = action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        core.acknowledge_action(&s4);
+        for ch in ['u', 't', 'f'] {
+            let a = action(core.handle_key_down(letter(ch)));
+            core.acknowledge_action(&a);
+        }
+        let hyphen = action(core.handle_key_down(key(Key::Literal("-"), 0xBD)));
+        core.acknowledge_action(&hyphen);
+        let d8 = action(core.handle_key_down(key(Key::Digit(8), 0x38)));
+        core.acknowledge_action(&d8);
+        assert!(core.has_queued_keys());
+        assert!(core.settle_host_candidates(core.context_epoch(), core.generation()));
+        for act in core.replay_queued_keys() {
+            core.acknowledge_action(&act);
+        }
+        assert_eq!(core.raw(), "/utf-8");
+        core.settle_host_candidates(core.context_epoch(), core.generation());
+        let commit_utf8 = action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        assert_eq!(
+            commit_utf8.kind,
+            DocumentActionKind::Commit {
+                text: "/utf-8/".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn single_initial_preview_routes_digits_and_code_ops_while_space_and_tab_select_han() {
+        let make_preview = |core: &ImeCore, raw: &str, terms: &[(&str, &str)]| {
+            let entries = terms
+                .iter()
+                .enumerate()
+                .map(|(i, (text, py))| {
+                    CandidateEntry::new(
+                        CandidateId((i as u64) + 100),
+                        *text,
+                        Some((*py).to_owned()),
+                        raw.len(),
+                        CandidateSource::Model,
+                        10.0 - (i as f32),
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+            let selected = entries[0].id();
+            CandidateSnapshot::new(
+                core.context_id().unwrap(),
+                core.context_epoch(),
+                core.generation(),
+                core.next_candidate_revision + 1,
+                entries,
+                selected,
+                0,
+                CANDIDATE_PAGE_SIZE,
+                false,
+            )
+            .unwrap()
+            .as_single_initial_preview()
+        };
+
+        // 1. Space, Chinese punctuation, and Enter on `d` preview.
+        let mut core = ImeCore::new();
+        core.activate(ContextId(920));
+        type_raw(&mut core, "d");
+        let snap = make_preview(&core, "d", &[("的", "de"), ("到", "dao"), ("大", "da")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        assert!(core.is_lone_consonant_preview());
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Space, 0x20))).as_deref(),
+            Some("的")
+        );
+
+        type_raw(&mut core, "d");
+        let snap = make_preview(&core, "d", &[("的", "de"), ("到", "dao"), ("大", "da")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Literal("，"), 0xBC))).as_deref(),
+            Some("的，")
+        );
+
+        type_raw(&mut core, "d");
+        let snap = make_preview(&core, "d", &[("的", "de"), ("到", "dao"), ("大", "da")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Enter, 0x0D))).as_deref(),
+            Some("d")
+        );
+
+        // 2. Digits in preview pass into trailing_ascii (`p20`, `p2x`, `p2` + Backspace).
+        type_raw(&mut core, "p");
+        let snap = make_preview(&core, "p", &[("怕", "pa"), ("平", "ping"), ("跑", "pao")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        assert_eq!(
+            updated(core.handle_key_down(key(Key::Digit(2), 0x32))).as_deref(),
+            Some("p2")
+        );
+        assert!(!core.awaiting_host_candidates());
+        assert_eq!(
+            updated(core.handle_key_down(key(Key::Digit(0), 0x30))).as_deref(),
+            Some("p20")
+        );
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Enter, 0x0D))).as_deref(),
+            Some("p20")
+        );
+
+        type_raw(&mut core, "p");
+        let snap = make_preview(&core, "p", &[("怕", "pa"), ("平", "ping")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        assert_eq!(
+            updated(core.handle_key_down(key(Key::Digit(2), 0x32))).as_deref(),
+            Some("p2")
+        );
+        assert_eq!(
+            updated(core.handle_key_down(letter('x'))).as_deref(),
+            Some("p2x")
+        );
+        assert_eq!(core.mixed_ascii_prefix(), Some("p2"));
+        assert_eq!(core.raw(), "x");
+        assert!(core.settle_host_candidates(core.context_epoch(), core.generation()));
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Space, 0x20))).as_deref(),
+            Some("p2x")
+        );
+
+        type_raw(&mut core, "p");
+        let snap = make_preview(&core, "p", &[("怕", "pa"), ("平", "ping")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        assert_eq!(
+            updated(core.handle_key_down(key(Key::Digit(2), 0x32))).as_deref(),
+            Some("p2")
+        );
+        assert_eq!(
+            updated(core.handle_key_down(key(Key::Backspace, 0x08))).as_deref(),
+            Some("p")
+        );
+        assert!(core.awaiting_host_candidates());
+        let _ = core.handle_key_down(key(Key::Escape, 0x1B));
+
+        // 3. Uppercase letters (`gRPC`) and ASCII code operators (`c+`, `c#`, `x@`) stay ASCII.
+        type_raw(&mut core, "g");
+        let snap = make_preview(&core, "g", &[("个", "ge"), ("过", "guo")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        for ch in ['R', 'P', 'C'] {
+            let _ = core.handle_key_down(letter(ch));
+        }
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Space, 0x20))).as_deref(),
+            Some("gRPC")
+        );
+
+        for (init, op, expected) in [('c', "+", "c+"), ('c', "#", "c#"), ('x', "@", "x@")] {
+            type_raw(&mut core, &init.to_string());
+            let snap = make_preview(&core, &init.to_string(), &[("次", "ci"), ("从", "cong")]);
+            assert!(core.accept_candidate_snapshot(snap));
+            assert_eq!(
+                committed(core.handle_key_down(key(Key::Literal(op), 0))).as_deref(),
+                Some(expected)
+            );
+        }
+
+        // 4. Tab enters Selecting (`d + Tab + Space` -> 2nd; `d + Tab + 3` -> 3rd), and `d' + 2` -> 2nd.
+        type_raw(&mut core, "d");
+        let snap = make_preview(&core, "d", &[("的", "de"), ("到", "dao"), ("大", "da")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        assert!(core.handle_key_down(key(Key::Tab, 0x09)).is_consumed());
+        assert_eq!(core.state(), ImeState::Selecting);
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Space, 0x20))).as_deref(),
+            Some("到")
+        );
+
+        type_raw(&mut core, "d");
+        let snap = make_preview(&core, "d", &[("的", "de"), ("到", "dao"), ("大", "da")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        assert!(core.handle_key_down(key(Key::Tab, 0x09)).is_consumed());
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Digit(3), 0x33))).as_deref(),
+            Some("大")
+        );
+
+        type_raw(&mut core, "d");
+        action(core.handle_key_down(key(Key::Literal("'"), 0xDE)));
+        let snap = make_preview(&core, "d'", &[("的", "de"), ("到", "dao"), ("大", "da")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Digit(2), 0x32))).as_deref(),
+            Some("到")
+        );
+
+        // 5. Typing a second letter does not carry single-initial preview as carried_prefix.
+        type_raw(&mut core, "d");
+        let snap = make_preview(&core, "d", &[("的", "de")]);
+        assert!(core.accept_candidate_snapshot(snap));
+        type_raw(&mut core, "a");
+        let fallback = core.candidate_snapshot().expect("da fallback");
+        assert!(!fallback.carried_prefix());
+        assert_eq!(fallback.entries()[0].source(), CandidateSource::Fallback);
+    }
+
+    #[test]
+    fn slash_digit_continuation_and_unselected_path_passthrough_work() {
+        let mut core = ImeCore::new();
+        core.activate(ContextId(94));
+
+        // 1. Bare `/` has candidates ["、", "/"] but `1` extends to `/1` instead of picking `、`!
+        action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        let bare_snap = CandidateSnapshot::new(
+            ContextId(94),
+            core.context_epoch(),
+            core.generation(),
+            core.next_candidate_revision + 1,
+            vec![
+                CandidateEntry::new(CandidateId(1), "、", None, 1, CandidateSource::Model, 2.0, None).unwrap(),
+                CandidateEntry::new(CandidateId(2), "/", None, 1, CandidateSource::Model, 1.0, None).unwrap(),
+            ],
+            CandidateId(1),
+            0,
+            5,
+            false,
+        )
+        .unwrap()
+        .as_slash_digit_continuation();
+        assert!(core.accept_candidate_snapshot(bare_snap));
+        action(core.handle_key_down(key(Key::Digit(1), 0x31)));
+        assert_eq!(core.raw(), "/1");
+
+        // 2. `/sup` marked with `slash_digit_continuation` lets `1` extend to `/sup1`, whereas `/omega` without flag picks `2`.
+        action(core.handle_key_down(key(Key::Escape, 0x1B)));
+        action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        type_raw(&mut core, "sup");
+        let sup_snap = CandidateSnapshot::new(
+            ContextId(94),
+            core.context_epoch(),
+            core.generation(),
+            core.next_candidate_revision + 1,
+            vec![
+                CandidateEntry::new(CandidateId(10), "²", None, 4, CandidateSource::Model, 9.0, None).unwrap(),
+                CandidateEntry::new(CandidateId(11), "³", None, 4, CandidateSource::Model, 8.0, None).unwrap(),
+            ],
+            CandidateId(10),
+            0,
+            5,
+            false,
+        )
+        .unwrap()
+        .as_slash_digit_continuation();
+        assert!(core.accept_candidate_snapshot(sup_snap));
+        action(core.handle_key_down(key(Key::Digit(1), 0x31)));
+        assert_eq!(core.raw(), "/sup1");
+
+        action(core.handle_key_down(key(Key::Escape, 0x1B)));
+        action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        type_raw(&mut core, "omega");
+        let omega_snap = CandidateSnapshot::new(
+            ContextId(94),
+            core.context_epoch(),
+            core.generation(),
+            core.next_candidate_revision + 1,
+            vec![
+                CandidateEntry::new(CandidateId(20), "ω", None, 6, CandidateSource::Model, 9.0, None).unwrap(),
+                CandidateEntry::new(CandidateId(21), "Ω", None, 6, CandidateSource::Model, 8.0, None).unwrap(),
+            ],
+            CandidateId(20),
+            0,
+            5,
+            false,
+        )
+        .unwrap();
+        assert!(core.accept_candidate_snapshot(omega_snap));
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Digit(2), 0x32))).as_deref(),
+            Some("Ω")
+        );
+
+        // 3. Unselected `/var` + `/` passes through literally as `/var/` even when candidates exist!
+        action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        type_raw(&mut core, "var");
+        let var_snap = CandidateSnapshot::new(
+            ContextId(94),
+            core.context_epoch(),
+            core.generation(),
+            core.next_candidate_revision + 1,
+            vec![
+                CandidateEntry::new(CandidateId(30), "ϕ", None, 4, CandidateSource::Model, 9.0, None).unwrap(),
+            ],
+            CandidateId(30),
+            0,
+            5,
+            false,
+        )
+        .unwrap();
+        assert!(core.accept_candidate_snapshot(var_snap));
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::SlashLeader, 0xBF))).as_deref(),
+            Some("/var/")
+        );
+
+        // 4. 6-digit Unicode hex `/u01f680` ignores `a`/`0` and selects slot 1 on `1`.
+        action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        action(core.handle_key_down(letter('u')));
+        for d in [0_u8, 1] {
+            action(core.handle_key_down(key(Key::Digit(d), 0x30 + u16::from(d))));
+        }
+        action(core.handle_key_down(letter('f')));
+        for d in [6_u8, 8, 0] {
+            action(core.handle_key_down(key(Key::Digit(d), 0x30 + u16::from(d))));
+        }
+        let hex_snap = CandidateSnapshot::new(
+            ContextId(94),
+            core.context_epoch(),
+            core.generation(),
+            core.next_candidate_revision + 1,
+            vec![
+                CandidateEntry::new(CandidateId(40), "🚀", None, 8, CandidateSource::Model, 9.0, None).unwrap(),
+            ],
+            CandidateId(40),
+            0,
+            5,
+            false,
+        )
+        .unwrap();
+        assert!(core.accept_candidate_snapshot(hex_snap));
+        let _ = core.handle_key_down(letter('a'));
+        let _ = core.handle_key_down(key(Key::Digit(0), 0x30));
+        assert_eq!(core.raw(), "/u01f680");
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Digit(1), 0x31))).as_deref(),
+            Some("🚀")
+        );
     }
 }

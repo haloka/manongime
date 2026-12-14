@@ -1645,7 +1645,39 @@ pub struct DecodeRequestPayload {
     pub expected_engine_generation_id: Option<[u8; 32]>,
 }
 
+pub fn is_valid_slash_query(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_DECODE_PINYIN_BYTES
+        && raw.as_bytes()[0] == b'/'
+        && raw.as_bytes()[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+}
+
+pub fn is_unicode_hex_slash_query(raw: &str) -> bool {
+    if raw == "/u" || raw == "/U" {
+        return true;
+    }
+    if !(3..=8).contains(&raw.len()) {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[0] != b'/' {
+        return false;
+    }
+    if bytes[1] == b'u' {
+        bytes[2].is_ascii_digit() && bytes[2..].iter().all(u8::is_ascii_hexdigit)
+    } else if bytes[1] == b'U' {
+        bytes[2..].iter().all(u8::is_ascii_hexdigit)
+    } else {
+        false
+    }
+}
+
 pub fn is_valid_raw_pinyin(raw: &str) -> bool {
+    if is_valid_slash_query(raw) {
+        return true;
+    }
     !raw.is_empty()
         && raw.len() <= MAX_DECODE_PINYIN_BYTES
         && !raw.starts_with('\'')
@@ -2903,12 +2935,29 @@ mod tests {
                 Err(ProtocolError::InvalidDecodeRequest("raw pinyin"))
             );
         }
-        for good in ["xian'", "xian'gaizhege", "xi'an"] {
+        for good in [
+            "xian'",
+            "xian'gaizhege",
+            "xi'an",
+            "/",
+            "/alpha",
+            "/Omega",
+            "/R",
+            "/x2",
+            "/u221a",
+            "/a_b-1",
+        ] {
             let mut valid_sep = decode_request();
             valid_sep.raw_pinyin = good.to_owned();
-            let wire = valid_sep.encode().expect("apostrophe separator encodes");
+            let wire = valid_sep.encode().expect("valid raw_pinyin encodes");
             assert_eq!(DecodeRequestPayload::decode(&wire).unwrap(), valid_sep);
         }
+        let mut too_long_slash = decode_request();
+        too_long_slash.raw_pinyin = format!("/{}", "a".repeat(MAX_DECODE_PINYIN_BYTES));
+        assert_eq!(
+            too_long_slash.encode(),
+            Err(ProtocolError::InvalidDecodeRequest("raw pinyin"))
+        );
 
         let mut encoded = decode_request().encode().expect("valid request");
         encoded[12] = 0;

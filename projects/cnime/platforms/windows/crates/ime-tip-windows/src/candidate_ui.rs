@@ -1050,6 +1050,7 @@ impl ITfIntegratableCandidateListUIElement_Impl for CandidateUiElement_Impl {
                 Key::Escape
                     | Key::Space
                     | Key::Enter
+                    | Key::Tab
                     | Key::ArrowUp
                     | Key::ArrowDown
                     | Key::ArrowLeft

@@ -461,6 +461,32 @@ pub struct TextService {
     prediction_eaten_vk: Cell<Option<u16>>,
 }
 
+fn lone_consonant_operator_key(
+    virtual_key: u16,
+    shift: bool,
+    unshifted_minus_as_char: bool,
+) -> Option<Key> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_ADD, VK_MULTIPLY, VK_OEM_3, VK_OEM_5, VK_OEM_MINUS, VK_OEM_PLUS,
+    };
+    match (virtual_key, shift) {
+        (0x32, true) => Some(Key::Literal("@")),
+        (0x33, true) => Some(Key::Literal("#")),
+        (0x35, true) => Some(Key::Literal("%")),
+        (0x36, true) => Some(Key::Literal("^")),
+        (0x37, true) => Some(Key::Literal("&")),
+        (0x38, true) => Some(Key::Literal("*")),
+        (vk, false) if vk == VK_MULTIPLY.0 => Some(Key::Literal("*")),
+        (vk, true) if vk == VK_OEM_PLUS.0 => Some(Key::Literal("+")),
+        (vk, false) if vk == VK_ADD.0 => Some(Key::Literal("+")),
+        (vk, true) if vk == VK_OEM_5.0 => Some(Key::Literal("|")),
+        (vk, true) if vk == VK_OEM_3.0 => Some(Key::Literal("~")),
+        (vk, true) if vk == VK_OEM_MINUS.0 => Some(Key::Literal("_")),
+        (vk, false) if vk == VK_OEM_MINUS.0 && unshifted_minus_as_char => Some(Key::Literal("-")),
+        _ => None,
+    }
+}
+
 impl TextService {
     pub fn new() -> Self {
         if !cfg!(test) {
@@ -516,12 +542,79 @@ impl TextService {
         {
             event.key = Key::Literal("'");
         }
+        let mut is_digit_sep = false;
         if matches!(event.key, Key::Literal(_))
             && !event.modifiers.has_system_modifier()
             && let Some(half) = digit_separator(event.identity.virtual_key, event.modifiers.shift)
             && self.key_follows_digit(lparam, event, from_test)
         {
             event.key = Key::Literal(half);
+            is_digit_sep = true;
+        }
+        if !event.modifiers.has_system_modifier() && !is_digit_sep {
+            let slash_allowed_from_idle = !ime_preferences_windows::active()
+                || ime_preferences_windows::current()
+                    .preferences
+                    .general
+                    .slash_symbols;
+            if !event.modifiers.shift
+                && event.identity.virtual_key
+                    == windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_2.0
+                && !self.key_follows_digit(lparam, event, from_test)
+                && self.state.try_borrow().is_ok_and(|state| {
+                    state.core.is_slash_composition()
+                        || (slash_allowed_from_idle && state.core.state() == ImeState::Idle)
+                })
+            {
+                event.key = Key::SlashLeader;
+            } else if event.modifiers.shift
+                && event.identity.virtual_key
+                    == windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_MINUS.0
+                && self
+                    .state
+                    .try_borrow()
+                    .is_ok_and(|state| state.core.is_slash_composition())
+            {
+                event.key = Key::Literal("_");
+            } else if !event.modifiers.shift
+                && event.identity.virtual_key
+                    == windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_MINUS.0
+                && self.state.try_borrow().is_ok_and(|state| {
+                    state.core.is_slash_composition()
+                        && (event.key == Key::Other
+                            || state
+                                .core
+                                .candidate_snapshot()
+                                .is_none_or(|snap| snap.page_start() == 0))
+                })
+            {
+                event.key = Key::Literal("-");
+            }
+        }
+        if !event.modifiers.has_system_modifier()
+            && !is_digit_sep
+            && self
+                .state
+                .try_borrow()
+                .is_ok_and(|state| state.core.is_lone_consonant_unselected_input())
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_MINUS;
+            let unshifted_minus_as_char = event.identity.virtual_key == VK_OEM_MINUS.0
+                && !event.modifiers.shift
+                && (event.key == Key::Other
+                    || self.state.try_borrow().is_ok_and(|state| {
+                        state
+                            .core
+                            .candidate_snapshot()
+                            .is_none_or(|snap| snap.page_start() == 0)
+                    }));
+            if let Some(op_key) = lone_consonant_operator_key(
+                event.identity.virtual_key,
+                event.modifiers.shift,
+                unshifted_minus_as_char,
+            ) {
+                event.key = op_key;
+            }
         }
         event
     }
@@ -1281,13 +1374,16 @@ impl TextService {
             .unwrap_or_default();
         let old_script = self.input_settings.traditional();
         let mut input_config_changed = self.input_settings.refresh_preferences();
-        if let Ok(mut state) = self.state.try_borrow_mut() {
-            sync_core_appearance(&mut state.core);
-        }
         for config in completed.input_configs {
             input_config_changed |= self
                 .input_settings
                 .apply_host_snapshot(config.snapshot, config.command);
+        }
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            sync_core_appearance(&mut state.core);
+            state
+                .core
+                .set_full_width_punctuation(self.input_settings.full_width_punctuation());
         }
         if input_config_changed {
             self.synchronize_input_mode_without_action();
@@ -1873,7 +1969,10 @@ impl TextService {
                 }
             }
             FrontendCommandKind::TogglePunctuation => {
-                self.input_settings.toggle_full_width_punctuation();
+                let enabled = self.input_settings.toggle_full_width_punctuation();
+                if let Ok(mut state) = self.state.try_borrow_mut() {
+                    state.core.set_full_width_punctuation(enabled);
+                }
             }
             FrontendCommandKind::ToggleShift => {
                 self.input_settings.toggle_shift_toggle();
@@ -3447,7 +3546,24 @@ impl TextService {
                 .state
                 .try_borrow()
                 .is_ok_and(|state| state.core.incoming_key_accepts_syllable_separator());
-        if queued_before == 0 && !is_separator && key_acts_on_candidates(event.key) {
+        let should_await_host = queued_before == 0
+            && !is_separator
+            && self.state.try_borrow().is_ok_and(|state| {
+                if state.core.is_slash_composition() {
+                    match event.key {
+                        Key::Space => true,
+                        Key::SlashLeader => state.core.raw() != "/",
+                        Key::Digit(1..=9) => {
+                            !ime_types::is_unicode_hex_slash_query(state.core.raw())
+                        }
+                        Key::Literal(text) => !matches!(text, "_" | "-"),
+                        _ => false,
+                    }
+                } else {
+                    key_acts_on_candidates(event.key)
+                }
+            });
+        if should_await_host {
             self.await_host_candidates(owner);
         }
         let outcome = self.state.borrow_mut().core.handle_key_down(event);
@@ -3556,7 +3672,7 @@ fn candidate_ui_needs_pending_reset(
 
 /// Keys that act on the host's candidates rather than on the pinyin itself.
 fn key_acts_on_candidates(key: Key) -> bool {
-    matches!(key, Key::Space | Key::Literal(_) | Key::Digit(1..=9))
+    matches!(key, Key::Space | Key::Tab | Key::Literal(_) | Key::Digit(1..=9))
 }
 
 /// The candidate window's hint for a host answer outstanding this long (docs/134).
@@ -3774,8 +3890,13 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
         self.boundary(|| {
             if let Ok(mut state) = self.state.try_borrow_mut() {
                 state.frontend_focused = fforeground.as_bool();
-                if fforeground.as_bool() && ime_preferences_windows::active() {
-                    sync_core_appearance(&mut state.core);
+                if fforeground.as_bool() {
+                    if ime_preferences_windows::active() {
+                        sync_core_appearance(&mut state.core);
+                    }
+                    state
+                        .core
+                        .set_full_width_punctuation(self.input_settings.full_width_punctuation());
                 }
             }
             if fforeground.as_bool() {
@@ -4464,6 +4585,17 @@ fn apply_engine_decode_response_to_core(
     ) else {
         return DecodeApplyOutcome::Rejected(DecodeRejectReason::InvalidPayload);
     };
+    if request.raw_pinyin().len() == 1
+        && ime_types::is_pinyin_consonant_initial(request.raw_pinyin().as_bytes()[0])
+        && response.resolution == DecodeResolutionKind::Completion
+    {
+        snapshot = snapshot.as_single_initial_preview();
+    }
+    if request.raw_pinyin().starts_with('/')
+        && response.resolution == DecodeResolutionKind::Completion
+    {
+        snapshot = snapshot.as_slash_digit_continuation();
+    }
     if let Some(preview) = &response.rerank_preview {
         if !snapshot.set_rerank_preview(ime_types::ContextPreview {
             state: if preview.candidates.is_empty() {
@@ -5790,15 +5922,17 @@ mod tests {
         let service = TextService::new();
         const PERIOD: u16 = 0xbe;
         const SLASH: u16 = 0xbf;
+        const BACKSLASH: u16 = 0xdc;
         const COMMA: u16 = 0xbc;
         {
             let mut state = service.state.borrow_mut();
             state.core = ImeCore::with_test_fixture();
             state.core.activate(ContextId(7));
         }
-        // Nothing typed yet: the usual Chinese marks.
+        // Nothing typed yet: `.` and `\` give Chinese marks, while `/` opens slash symbol mode.
         assert_eq!(decoded(&service, PERIOD, 1), Key::Literal("。"));
-        assert_eq!(decoded(&service, SLASH, 2), Key::Literal("、"));
+        assert_eq!(decoded(&service, BACKSLASH, 2), Key::Literal("、"));
+        assert_eq!(decoded(&service, SLASH, 3), Key::SlashLeader);
 
         // A composition that ends with a typed digit: A1.
         {
@@ -5816,20 +5950,89 @@ mod tests {
                     .is_consumed()
             );
         }
-        assert_eq!(decoded(&service, PERIOD, 3), Key::Literal("."));
-        assert_eq!(decoded(&service, SLASH, 4), Key::Literal("/"));
+        assert_eq!(decoded(&service, PERIOD, 4), Key::Literal("."));
+        assert_eq!(decoded(&service, SLASH, 5), Key::Literal("/"));
         assert_eq!(
-            decoded(&service, COMMA, 5),
+            decoded(&service, COMMA, 6),
             Key::Literal("，"),
             "commas stay Chinese"
         );
 
-        // Pinyin at the end: the composition no longer ends with a digit.
+        // Pinyin at the end: the composition no longer ends with a digit, and `/` is normal `、`.
         {
             let mut state = service.state.borrow_mut();
             type_raw(&mut state.core, "ni");
         }
-        assert_eq!(decoded(&service, PERIOD, 6), Key::Literal("。"));
+        assert_eq!(decoded(&service, PERIOD, 7), Key::Literal("。"));
+        assert_eq!(decoded(&service, SLASH, 8), Key::Literal("、"));
+    }
+
+    #[test]
+    fn slash_composition_maps_hyphen_on_page_one_and_preserves_paging_on_page_two() {
+        let _counter_guard = crate::counter::test_counter_guard();
+        let service = TextService::new();
+        const SLASH: u16 = 0xbf;
+        const MINUS: u16 = 0xbd;
+        {
+            let mut state = service.state.borrow_mut();
+            state.core = ImeCore::with_test_fixture();
+            state.core.activate(ContextId(8));
+            assert!(
+                state
+                    .core
+                    .handle_key_down(key(Key::SlashLeader, SLASH))
+                    .is_consumed()
+            );
+            assert!(state.core.handle_key_down(key(Key::Letter('x'), 0x58)).is_consumed());
+        }
+        assert_eq!(
+            decoded(&service, MINUS, 1),
+            Key::Literal("-"),
+            "page 1 hyphen extends custom slash code instead of paging"
+        );
+        {
+            let mut state = service.state.borrow_mut();
+            let entries: Vec<_> = ["α", "β", "γ", "δ", "ε", "ζ"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    CandidateEntry::new(
+                        CandidateId(u64::try_from(i + 1).unwrap()),
+                        s,
+                        None,
+                        2,
+                        CandidateSource::Model,
+                        10.0 - i as f32,
+                        None,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let next_revision = state
+                .core
+                .candidate_snapshot()
+                .map_or(1, |s| s.revision().saturating_add(1));
+            let mut snap = CandidateSnapshot::new(
+                ContextId(8),
+                state.core.context_epoch(),
+                state.core.generation(),
+                next_revision,
+                entries,
+                CandidateId(1),
+                0,
+                5,
+                false,
+            )
+            .unwrap();
+            assert!(snap.move_page(1));
+            assert!(snap.page_start() > 0);
+            assert!(state.core.accept_candidate_snapshot(snap));
+        }
+        assert_eq!(
+            decoded(&service, MINUS, 2),
+            Key::PageUp,
+            "page 2+ hyphen pages back up inside slash category lists"
+        );
     }
 
     #[test]
@@ -6059,5 +6262,153 @@ mod tests {
             }
         );
         assert_eq!(core.state(), ImeState::Idle);
+    }
+
+    #[test]
+    fn lone_consonant_tip_decode_marks_preview_and_maps_code_operators() {
+        let _counter_guard = crate::counter::test_counter_guard();
+        let mut core = ImeCore::new();
+        core.activate(ContextId(88));
+        type_raw(&mut core, "c");
+        let request = current_decode_request(&core, None);
+        let mut response = ready_response(&request, [7; 32]);
+        response.resolution = DecodeResolutionKind::Completion;
+        response.candidates = vec![
+            DecodeCandidatePayload {
+                stable_id: 11,
+                text: "次".to_owned(),
+                score: -4.0,
+                base_rank: 0,
+                consumed_input_bytes: 1,
+            },
+            DecodeCandidatePayload {
+                stable_id: 12,
+                text: "从".to_owned(),
+                score: -5.0,
+                base_rank: 1,
+                consumed_input_bytes: 1,
+            },
+        ];
+        response.consumed_input_bytes = 1;
+
+        let mut pinned = None;
+        assert_eq!(
+            apply_engine_decode_response_detailed(
+                &mut core,
+                &mut pinned,
+                &request,
+                &response,
+                std::time::Duration::from_millis(1),
+            ),
+            DecodeApplyOutcome::Accepted
+        );
+        assert!(core.is_lone_consonant_preview());
+
+        // Exact (custom phrase) response on single initial does NOT enter preview mode.
+        let mut custom_core = ImeCore::new();
+        custom_core.activate(ContextId(89));
+        type_raw(&mut custom_core, "c");
+        let custom_req = current_decode_request(&custom_core, None);
+        let mut custom_resp = ready_response(&custom_req, [7; 32]);
+        custom_resp.resolution = DecodeResolutionKind::Exact;
+        custom_resp.candidates = vec![DecodeCandidatePayload {
+            stable_id: 21,
+            text: "const".to_owned(),
+            score: 1.0,
+            base_rank: 0,
+            consumed_input_bytes: 1,
+        }];
+        custom_resp.consumed_input_bytes = 1;
+        let mut custom_pinned = None;
+        assert_eq!(
+            apply_engine_decode_response_detailed(
+                &mut custom_core,
+                &mut custom_pinned,
+                &custom_req,
+                &custom_resp,
+                std::time::Duration::from_millis(1),
+            ),
+            DecodeApplyOutcome::Accepted
+        );
+        assert!(!custom_core.is_lone_consonant_preview());
+
+        // TextService::decode_key_down maps code operators on lone consonant unselected input, and Tab -> Key::Tab.
+        let service = TextService::new();
+        {
+            let mut st = service.state.borrow_mut();
+            st.core.activate(ContextId(90));
+            type_raw(&mut st.core, "c");
+            assert!(st.core.is_lone_consonant_unselected_input());
+        }
+        assert_eq!(
+            crate::key::decode_key_event(
+                WPARAM(usize::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB.0)),
+                LPARAM(0),
+                true,
+            )
+            .key,
+            Key::Tab
+        );
+        assert!(key_acts_on_candidates(Key::Tab));
+
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_ADD, VK_MULTIPLY, VK_OEM_3, VK_OEM_5, VK_OEM_MINUS, VK_OEM_PLUS,
+        };
+        assert_eq!(decoded(&service, VK_OEM_MINUS.0, 10), Key::Literal("-"));
+        assert_eq!(decoded(&service, VK_ADD.0, 11), Key::Literal("+"));
+        assert_eq!(decoded(&service, VK_MULTIPLY.0, 12), Key::Literal("*"));
+        for (vk, shift, expected) in [
+            (0x32_u16, true, "@"),
+            (0x33, true, "#"),
+            (0x35, true, "%"),
+            (0x36, true, "^"),
+            (0x37, true, "&"),
+            (0x38, true, "*"),
+            (VK_MULTIPLY.0, false, "*"),
+            (VK_OEM_PLUS.0, true, "+"),
+            (VK_ADD.0, false, "+"),
+            (VK_OEM_5.0, true, "|"),
+            (VK_OEM_3.0, true, "~"),
+            (VK_OEM_MINUS.0, true, "_"),
+            (VK_OEM_MINUS.0, false, "-"),
+        ] {
+            assert_eq!(
+                lone_consonant_operator_key(vk, shift, true),
+                Some(Key::Literal(expected))
+            );
+        }
+
+        // Slash Completion marks snapshot with slash_digit_continuation().
+        let mut slash_core = ImeCore::new();
+        slash_core.activate(ContextId(91));
+        assert!(slash_core.handle_key_down(key(Key::SlashLeader, 0xBF)).is_consumed());
+        type_raw(&mut slash_core, "sup");
+        let slash_req = current_decode_request(&slash_core, None);
+        let mut slash_resp = ready_response(&slash_req, [7; 32]);
+        slash_resp.resolution = DecodeResolutionKind::Completion;
+        slash_resp.candidates = vec![DecodeCandidatePayload {
+            stable_id: 31,
+            text: "²".to_owned(),
+            score: 100.0,
+            base_rank: 0,
+            consumed_input_bytes: 4,
+        }];
+        slash_resp.consumed_input_bytes = 4;
+        let mut slash_pinned = None;
+        assert_eq!(
+            apply_engine_decode_response_detailed(
+                &mut slash_core,
+                &mut slash_pinned,
+                &slash_req,
+                &slash_resp,
+                std::time::Duration::from_millis(1),
+            ),
+            DecodeApplyOutcome::Accepted
+        );
+        assert!(
+            slash_core
+                .candidate_snapshot()
+                .is_some_and(CandidateSnapshot::slash_digit_continuation)
+        );
     }
 }

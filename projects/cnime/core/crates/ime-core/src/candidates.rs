@@ -88,6 +88,9 @@ pub(crate) fn system_snapshot(
     raw: &str,
     context: SnapshotContext,
 ) -> Option<SystemCandidates> {
+    if raw.starts_with('/') {
+        return None;
+    }
     let resolution = decoder
         .resolve_with_policy(
             lexicon,

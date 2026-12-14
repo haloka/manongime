@@ -971,10 +971,17 @@ impl Model {
                 let col_w = (inner_w - col_gap) / 2;
                 let col2_x = left + col_w + col_gap;
 
-                self.card(rect(left, 80, right_edge, 246), 10, CardTone::Surface);
+                self.card(rect(left, 80, right_edge, 282), 10, CardTone::Surface);
                 self.label("输入模式与简繁输出", rect(left + 18, 92, right_edge - 18, 114), 14, true);
                 self.toggle_row("默认中文输入", "chinese_mode", left + 18, 120, col_w - 18);
                 self.toggle_row("中文全角标点", "full_width_punctuation", left + 18, 156, col_w - 18);
+                self.toggle_row(
+                    "符号与表情候选",
+                    "preferences.general.symbol_candidates",
+                    left + 18,
+                    192,
+                    col_w - 18,
+                );
                 self.toggle_row(
                     "按应用记忆中英文",
                     "preferences.general.remember_app_mode",
@@ -989,28 +996,35 @@ impl Model {
                     156,
                     col_w - 18,
                 );
-                self.label("输出文字", rect(left + 18, 202, left + 90, 232), 14, false);
+                self.toggle_row(
+                    "斜杠 / 快捷符号",
+                    "preferences.general.slash_symbols",
+                    col2_x,
+                    192,
+                    col_w - 18,
+                );
+                self.label("输出文字", rect(left + 18, 238, left + 90, 268), 14, false);
                 self.button(
                     "简体中文",
-                    rect(left + 96, 202, left + 206, 234),
+                    rect(left + 96, 238, left + 206, 270),
                     BindingKind::Radio(false),
                 );
                 self.button(
                     "繁體中文",
-                    rect(left + 214, 202, left + 324, 234),
+                    rect(left + 214, 238, left + 324, 270),
                     BindingKind::Radio(true),
                 );
-                let sample_box = rect(right_edge - 216, 204, right_edge - 18, 232);
+                let sample_box = rect(right_edge - 216, 240, right_edge - 18, 268);
                 self.card(sample_box, 6, CardTone::Recessed);
 
-                self.card(rect(left, 260, right_edge, 370), 10, CardTone::Surface);
-                self.label("快捷键与翻页习惯", rect(left + 18, 272, right_edge - 18, 294), 14, true);
+                self.card(rect(left, 296, right_edge, 406), 10, CardTone::Surface);
+                self.label("快捷键与翻页习惯", rect(left + 18, 308, right_edge - 18, 330), 14, true);
                 let key_w = (inner_w - 36 - 24) / 3;
                 self.labeled_choice(
                     "Shift 切换",
                     "shift_choice",
                     left + 18,
-                    302,
+                    338,
                     key_w,
                     Self::choices(&[
                         ("左右 Shift", 0),
@@ -1023,7 +1037,7 @@ impl Model {
                     "翻页方式",
                     "preferences.general.page_keys",
                     left + 18 + key_w + 12,
-                    302,
+                    338,
                     key_w,
                     Self::choices(&[
                         ("- / = 与 PageUp / PageDown", 0),
@@ -1035,7 +1049,7 @@ impl Model {
                     "输入中按 Shift",
                     "preferences.general.shift_raw",
                     left + 18 + (key_w + 12) * 2,
-                    302,
+                    338,
                     key_w,
                     vec![
                         ("原样提交拼音", json!(true)),
@@ -1043,36 +1057,36 @@ impl Model {
                     ],
                 );
 
-                let adv_bottom = if self.advanced { 576 } else { 476 };
-                self.card(rect(left, 384, right_edge, adv_bottom), 10, CardTone::Surface);
+                let adv_bottom = if self.advanced { 612 } else { 512 };
+                self.card(rect(left, 420, right_edge, adv_bottom), 10, CardTone::Surface);
                 self.label(
                     "高级输入选项：拼写纠错、模糊音、增强语言模型",
-                    rect(left + 18, 396, right_edge - 150, 422),
+                    rect(left + 18, 432, right_edge - 150, 458),
                     14,
                     true,
                 );
                 self.action(
                     if self.advanced { "收起选项 ▲" } else { "展开选项 ▼" },
                     right_edge - 134,
-                    395,
+                    431,
                     116,
                     28,
                     1,
                 );
                 if self.advanced {
-                    self.toggle_row("错拼纠正", "preferences.general.correction", left + 18, 440, col_w - 18);
-                    self.toggle_row("模糊声母", "preferences.general.fuzzy_initials", col2_x, 440, col_w - 18);
+                    self.toggle_row("错拼纠正", "preferences.general.correction", left + 18, 476, col_w - 18);
+                    self.toggle_row("模糊声母", "preferences.general.fuzzy_initials", col2_x, 476, col_w - 18);
                     self.toggle_row(
                         "增强语言模型",
                         "preferences.general.enhanced_model",
                         left + 18,
-                        482,
+                        518,
                         col_w - 18,
                     );
-                    self.toggle_row("模糊韵母", "preferences.general.fuzzy_finals", col2_x, 482, col_w - 18);
+                    self.toggle_row("模糊韵母", "preferences.general.fuzzy_finals", col2_x, 518, col_w - 18);
                     self.label_toned(
                         "增强语言模型：整句候选更准确，会稍增内存与首次启动耗时，可随时关闭。",
-                        rect(left + 18, 530, right_edge - 18, 560),
+                        rect(left + 18, 566, right_edge - 18, 596),
                         12,
                         false,
                         LabelTone::Secondary,
@@ -1080,7 +1094,7 @@ impl Model {
                 } else {
                     self.label_toned(
                         "当前配置包含拼音纠错、模糊音容错与整句增强模型，点击右上角即可展开调整。",
-                        rect(left + 18, 434, right_edge - 18, 460),
+                        rect(left + 18, 470, right_edge - 18, 496),
                         12,
                         false,
                         LabelTone::Secondary,
@@ -1434,8 +1448,8 @@ impl Model {
                 self.card(rect(left, 80, right_edge, 180), 10, CardTone::Surface);
                 self.label("新增或编辑自定义短语", rect(left + 18, 92, right_edge - 18, 114), 14, true);
                 self.label_toned(
-                    "输入码（拼音或英文缩写）",
-                    rect(left + 18, 116, left + 172, 134),
+                    "输入码（拼音或 /斜杠码）",
+                    rect(left + 18, 116, left + 180, 134),
                     11,
                     false,
                     LabelTone::Secondary,
@@ -3116,7 +3130,7 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
         text(
             dc,
             sample_text,
-            physical(rect(right_edge - 206, 204, right_edge - 28, 232), state.dpi),
+            physical(rect(right_edge - 206, 240, right_edge - 28, 268), state.dpi),
             state.secondary(),
             12,
             false,
@@ -3125,12 +3139,12 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
         let divider_x = SIDEBAR_W + 26 + (right_edge - (SIDEBAR_W + 26)) / 2;
         fill(
             dc,
-            physical(rect(divider_x, 118, divider_x + 1, 188), state.dpi),
+            physical(rect(divider_x, 118, divider_x + 1, 224), state.dpi),
             state.border(),
         );
         fill(
             dc,
-            physical(rect(SIDEBAR_W + 44, 194, state.width - 44, 195), state.dpi),
+            physical(rect(SIDEBAR_W + 44, 230, state.width - 44, 231), state.dpi),
             state.border(),
         );
     } else if state.page == 1 {
@@ -4253,6 +4267,15 @@ fn command_with_input(
     }
     Ok(())
 }
+fn normalize_phrase_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
 fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::Result<()> {
     match action {
         1 => {
@@ -4283,7 +4306,7 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
                 .collect();
             if edits.len() == 2 {
                 let phrase = Phrase {
-                    code: control_text(edits[0].hwnd).trim().to_lowercase(),
+                    code: normalize_phrase_code(&control_text(edits[0].hwnd)),
                     text: control_text(edits[1].hwnd).trim().into(),
                 };
                 let mut config = state.service.snapshot();
@@ -4327,8 +4350,12 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
                     serde_json::from_slice(&bytes).map_err(io::Error::other)?;
                 let mut config = state.service.snapshot();
                 for p in phrases {
-                    if !config.preferences.phrases.contains(&p) {
-                        config.preferences.phrases.push(p);
+                    let normalized = Phrase {
+                        code: normalize_phrase_code(&p.code),
+                        text: p.text.trim().to_owned(),
+                    };
+                    if !config.preferences.phrases.contains(&normalized) {
+                        config.preferences.phrases.push(normalized);
                     }
                 }
                 state.service.save(config)?;

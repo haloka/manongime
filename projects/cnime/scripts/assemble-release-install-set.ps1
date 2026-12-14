@@ -179,6 +179,14 @@ try {
     Add-StagedFile 'model-runtime/onnxruntime.dll' $onnxDll
     Add-StagedFile 'model-runtime/licenses/onnxruntime/LICENSE' $onnxLicense
     Add-StagedFile 'model-runtime/licenses/onnxruntime/ThirdPartyNotices.txt' $onnxNotices
+    $cldrLicense = Join-Path $ProjectRoot 'platforms/android/app/src/main/assets/licenses/cldr-LICENSE.txt'
+    if (Test-Path -LiteralPath $cldrLicense) {
+        Add-StagedFile 'licenses/cldr/LICENSE.txt' $cldrLicense
+    }
+    $pinyinDataLicense = Join-Path $ProjectRoot 'platforms/android/app/src/main/assets/licenses/pinyin-data-LICENSE.txt'
+    if (Test-Path -LiteralPath $pinyinDataLicense) {
+        Add-StagedFile 'licenses/pinyin-data/LICENSE.txt' $pinyinDataLicense
+    }
     Add-StagedFile 'vcruntime140.dll' (Join-Path $VcRuntimeDirectory 'vcruntime140.dll')
     foreach ($name in $vcNames) {
         Add-StagedFile "model-runtime/$name" (Join-Path $VcRuntimeDirectory $name)

@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_ESCAPE, VK_LBUTTON, VK_LEFT, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_NEXT, VK_OEM_1,
     VK_OEM_2, VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
     VK_OEM_PLUS, VK_PACKET, VK_PRIOR, VK_PROCESSKEY, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_RSHIFT,
-    VK_RWIN, VK_SHIFT, VK_SPACE, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
+    VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1, VK_XBUTTON2,
 };
 
 pub(crate) trait WinHeldKeysExt {
@@ -167,6 +167,7 @@ fn classify_virtual_key(
         value if value == VK_ESCAPE.0 => Key::Escape,
         value if value == VK_SPACE.0 => Key::Space,
         value if value == VK_RETURN.0 => Key::Enter,
+        value if value == VK_TAB.0 && !modifiers.shift => Key::Tab,
         value if value == VK_UP.0 => Key::ArrowUp,
         value if value == VK_DOWN.0 => Key::ArrowDown,
         value if value == VK_LEFT.0 => Key::ArrowLeft,

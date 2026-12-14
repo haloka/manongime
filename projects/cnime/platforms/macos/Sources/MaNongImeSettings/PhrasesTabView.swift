@@ -12,15 +12,33 @@ public struct PhrasesTabView: View {
         self.store = store
     }
 
+    public static func normalizePhraseCode(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/") {
+            return trimmed
+        }
+        return trimmed.lowercased()
+    }
+
     public static func isValidPhrase(code: String, text: String) -> Bool {
-        guard !code.isEmpty, code.utf8.count <= 64,
-              code.utf8.contains(where: { $0 >= 0x61 && $0 <= 0x7A }),
-              code.utf8.allSatisfy({ ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x27 || $0 == 0x20 }),
+        let bytes = Array(code.utf8)
+        guard !bytes.isEmpty, bytes.count <= 64,
               !text.isEmpty, text.count <= 64,
               !text.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             return false
         }
-        return true
+        if bytes[0] == 0x2F {
+            return bytes.count >= 2
+                && bytes.dropFirst().allSatisfy {
+                    ($0 >= 0x30 && $0 <= 0x39)
+                        || ($0 >= 0x41 && $0 <= 0x5A)
+                        || ($0 >= 0x61 && $0 <= 0x7A)
+                        || $0 == 0x5F
+                        || $0 == 0x2D
+                }
+        }
+        return bytes.contains(where: { $0 >= 0x61 && $0 <= 0x7A })
+            && bytes.allSatisfy { ($0 >= 0x61 && $0 <= 0x7A) || $0 == 0x27 || $0 == 0x20 }
     }
 
     public var body: some View {
@@ -30,16 +48,16 @@ public struct PhrasesTabView: View {
 
             GroupBox("添加自定义短语") {
                 HStack(spacing: 10) {
-                    TextField("拼音编码（如 cnpm）", text: $newCode)
+                    TextField("输入码（如 cnpm 或 /myeq）", text: $newCode)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 170)
+                        .frame(width: 185)
                     TextField("上屏词句", text: $newText)
                         .textFieldStyle(.roundedBorder)
                     Button("添加") {
-                        let code = newCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let code = Self.normalizePhraseCode(newCode)
                         let text = newText.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard Self.isValidPhrase(code: code, text: text) else {
-                            store.statusMessage = "短语输入码须为小写字母（1–64字节），文字须为1–64字"
+                            store.statusMessage = "短语输入码须为小写拼音或 /斜杠码（1–64字节），文字须为1–64字"
                             return
                         }
                         if store.config.preferences.phrases.count >= 1000 {
@@ -122,7 +140,7 @@ public struct PhrasesTabView: View {
             let data = try Data(contentsOf: url)
             let parsed = try JSONDecoder().decode([PhraseModel].self, from: data)
             let normalized = parsed.compactMap { item -> PhraseModel? in
-                let code = item.code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let code = Self.normalizePhraseCode(item.code)
                 let text = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard Self.isValidPhrase(code: code, text: text) else { return nil }
                 return PhraseModel(code: code, text: text)

@@ -17,6 +17,10 @@ public final class MaNongImeController: IMKInputController {
     /// Key handling slower than this is logged at notice level (always at debug level).
     private static let slowKeyThresholdMs: Double = 30
 
+    /// A next-word suggestion closes by itself after this long without a key press.
+    private static let nextWordIdleTimeout: TimeInterval = 3
+    private var nextWordTimer: Timer?
+
     private func ensureSession() -> MacImeSession? {
         if let existing = session {
             return existing
@@ -56,6 +60,7 @@ public final class MaNongImeController: IMKInputController {
     }
 
     public override func deactivateServer(_ sender: Any!) {
+        cancelNextWordTimer()
         commitComposition(sender)
         AppDelegate.shared?.flushTypingSpeedIfDue()
         lastShiftDown = false
@@ -73,7 +78,8 @@ public final class MaNongImeController: IMKInputController {
         guard let s = ensureSession() else { return }
         let client = activeClient(sender: sender)
         let vm = s.candidateViewModel()
-        if !vm.preeditDisplay.isEmpty {
+        // A next-word suggestion's preedit is the "联想 · Tab" hint, not typed text: never insert it.
+        if !vm.preeditDisplay.isEmpty && !vm.nextWordActive {
             client?.insertText(vm.preeditDisplay, replacementRange: NSRange(location: NSNotFound, length: 0))
             hasMarkedText = false
         } else if hasMarkedText {
@@ -92,6 +98,7 @@ public final class MaNongImeController: IMKInputController {
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event else { return false }
         let client = activeClient(sender: sender)
+        cancelNextWordTimer()
 
         // Pass keys untouched while macOS SecureEventInput (password/terminal secure prompt) is active.
         if IsSecureEventInputEnabled() {
@@ -245,6 +252,38 @@ public final class MaNongImeController: IMKInputController {
         let vm = session.candidateViewModel()
         let tokens = eng.skinTokens(systemDark: isSystemDarkAppearance())
         app.candidatePanel?.update(viewModel: vm, tokens: tokens, caretRect: resolveCaretRect(client: client))
+        // Every path that puts a next-word suggestion on screen (a commit by key or by mouse)
+        // passes here: start its idle timeout.
+        if vm.visible && vm.nextWordActive {
+            scheduleNextWordTimer()
+        } else {
+            cancelNextWordTimer()
+        }
+    }
+
+    /// Closes a next-word suggestion left on screen: after a click elsewhere or a few idle
+    /// seconds; the engine would otherwise keep it until the next key.
+    func dismissNextWordSuggestions() {
+        cancelNextWordTimer()
+        guard let s = session else { return }
+        let vm = s.candidateViewModel()
+        guard vm.nextWordActive, vm.rawPinyin.isEmpty else { return }
+        s.cancelComposition()
+        AppDelegate.shared?.candidatePanel?.hide()
+    }
+
+    private func scheduleNextWordTimer() {
+        cancelNextWordTimer()
+        let timer = Timer(timeInterval: Self.nextWordIdleTimeout, repeats: false) { [weak self] _ in
+            self?.dismissNextWordSuggestions()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        nextWordTimer = timer
+    }
+
+    private func cancelNextWordTimer() {
+        nextWordTimer?.invalidate()
+        nextWordTimer = nil
     }
 
     private func resolveCaretRect(client: (any IMKTextInput)?) -> NSRect {

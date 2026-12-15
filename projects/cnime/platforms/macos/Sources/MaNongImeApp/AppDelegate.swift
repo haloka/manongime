@@ -17,6 +17,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var clipboardTimer: Timer?
     private var speedDecayTimer: Timer?
+    private var mouseDownMonitor: Any?
     private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
     private var lastWrittenRemoteText: String?
     private var clipboardSyncWasActive = false
@@ -151,6 +152,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSWorkspace.didActivateApplicationNotification,
             object: nil
         )
+        // A click in another app's window (a send button, another field, moving the caret)
+        // closes a leftover next-word suggestion; clicks on our own panels are local events and
+        // never reach this monitor, so picking the suggestion with the mouse still works.
+        mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            self?.activeController?.dismissNextWordSuggestions()
+        }
         themeObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
             object: nil,

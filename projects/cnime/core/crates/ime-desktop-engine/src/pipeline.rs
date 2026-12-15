@@ -3262,7 +3262,9 @@ pub fn process_decode_request(
                 .preferences
                 .general
                 .symbol_candidates;
-        if sym_enabled && payload.right_context.is_empty() {
+        let allow_symbol_companions = protocol_minor >= PARTIAL_DECODE_CANDIDATES_PROTOCOL_MINOR
+            || usize::from(response.consumed_input_bytes) == payload.raw_pinyin.len();
+        if sym_enabled && payload.right_context.is_empty() && allow_symbol_companions {
             let user_snapshot = models.personalization.map(PersonalizationState::snapshot);
             crate::symbols::inject_pinyin_symbol_companions(
                 &payload.raw_pinyin,

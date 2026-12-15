@@ -3133,4 +3133,108 @@ mod tests {
             "expected '吧' in top-3 for '好'+b, got {ctx_b_top3:?}"
         );
     }
+
+    #[test]
+    fn process_decode_request_handles_non_pinyin_symbol_companions_without_protocol_error() {
+        let entries = vec![
+            ime_lexicon::SourceEntry {
+                term: "哦".to_owned(),
+                pinyin: "o".to_owned(),
+                weight: 100.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "也".to_owned(),
+                pinyin: "ye".to_owned(),
+                weight: 100.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "不".to_owned(),
+                pinyin: "bu".to_owned(),
+                weight: 100.0,
+            },
+        ];
+        let bytes = ime_lexicon::encode(&entries).expect("encode test lexicon");
+        let lexicon = Lexicon::from_bytes(bytes).expect("open test lexicon");
+        let engine_generation_id = [7_u8; 32];
+        let mut decoder = IncrementalDecoder::default();
+        let models = DecodeModels {
+            engine_generation_id,
+            personalization: None,
+            context_session: None,
+            dialogue_memory: None,
+        };
+
+        for (raw, expected_symbol) in [("ok", "👌"), ("yes", "✌️"), ("bug", "🐛")] {
+            let req = DecodeRequestPayload {
+                context_epoch: 1,
+                deadline_ms: MAX_DECODE_DEADLINE_MS,
+                max_candidates: 8,
+                raw_pinyin: raw.to_owned(),
+                left_context: String::new(),
+                converted_prefix: String::new(),
+                right_context: String::new(),
+                document_right_context: String::new(),
+                expected_engine_generation_id: None,
+            };
+            let req_bytes = req.encode().expect("encode decode request");
+
+            let frame_current = Frame::new_with_minor(
+                PROTOCOL_MINOR,
+                MessageKind::DecodeRequest,
+                req_bytes.clone(),
+                1,
+                1,
+                1,
+                1,
+            )
+            .expect("build current-minor frame");
+            let reply_current = process_decode_request(
+                &frame_current,
+                1,
+                PROTOCOL_MINOR,
+                &lexicon,
+                None,
+                &mut decoder,
+                models,
+            )
+            .expect("process_decode_request on PROTOCOL_MINOR succeeds");
+            let decoded_current =
+                DecodeResponsePayload::decode_for_minor(&reply_current.payload, PROTOCOL_MINOR)
+                    .expect("decode current-minor response");
+            assert_eq!(decoded_current.status, DecodeStatus::Ready);
+            assert_eq!(decoded_current.consumed_input_bytes, raw.len() as u16);
+            assert!(
+                decoded_current
+                    .candidates
+                    .iter()
+                    .any(|c| c.text == expected_symbol && c.consumed_input_bytes == raw.len() as u16),
+                "expected {expected_symbol} for {raw} in {:?}",
+                decoded_current.candidates
+            );
+
+            let frame_v1 = Frame::new_with_minor(
+                1,
+                MessageKind::DecodeRequest,
+                req_bytes,
+                1,
+                2,
+                1,
+                1,
+            )
+            .expect("build minor-1 frame");
+            let reply_v1 = process_decode_request(
+                &frame_v1,
+                1,
+                1,
+                &lexicon,
+                None,
+                &mut decoder,
+                models,
+            )
+            .expect("process_decode_request on minor 1 succeeds");
+            let decoded_v1 = DecodeResponsePayload::decode_for_minor(&reply_v1.payload, 1)
+                .expect("decode minor-1 response");
+            assert_eq!(decoded_v1.status, DecodeStatus::Ready);
+        }
+    }
 }

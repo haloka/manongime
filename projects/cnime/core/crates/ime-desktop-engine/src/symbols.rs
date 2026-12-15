@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use ime_ipc_protocol::{
     DecodeCandidatePayload, DecodeCorrectionKind, DecodeResponsePayload, DecodeStatus,
     MAX_DECODE_CANDIDATE_CHARS, MAX_DECODE_CANDIDATE_UTF8_BYTES, MAX_DECODE_CANDIDATES,
+    MAX_DECODE_PINYIN_BYTES,
 };
 use ime_preferences::Phrase;
 use ime_user_data::UserData;
@@ -533,11 +534,16 @@ pub fn inject_pinyin_symbol_companions(
     if response.status != DecodeStatus::Ready
         || response.correction != DecodeCorrectionKind::None
         || response.candidates.is_empty()
+        || raw_pinyin.is_empty()
+        || raw_pinyin.len() > MAX_DECODE_PINYIN_BYTES
         || raw_pinyin.starts_with('/')
         || ime_types::is_single_consonant_initial_query(raw_pinyin)
     {
         return;
     }
+    let Ok(raw_consumed) = u16::try_from(raw_pinyin.len()) else {
+        return;
+    };
     let cap = limit.clamp(1, MAX_DECODE_CANDIDATES);
     let normalized: String = raw_pinyin.chars().filter(|&c| c != '\'').collect();
     if normalized.is_empty() {
@@ -588,7 +594,7 @@ pub fn inject_pinyin_symbol_companions(
             text: entry.symbol.clone(),
             score: -10.0 + f32::from(entry.priority) * 0.001,
             base_rank: insert_idx as u8,
-            consumed_input_bytes: raw_pinyin.len() as u16,
+            consumed_input_bytes: raw_consumed,
         };
         response.candidates.insert(insert_idx, payload);
         inserted += 1;
@@ -598,6 +604,7 @@ pub fn inject_pinyin_symbol_companions(
         return;
     }
 
+    response.consumed_input_bytes = response.consumed_input_bytes.max(raw_consumed);
     response.candidates.truncate(cap);
     for (idx, cand) in response.candidates.iter_mut().enumerate() {
         cand.base_rank = idx as u8;
@@ -827,5 +834,82 @@ mod tests {
             decoded.rerank_preview.unwrap().primary_ranks,
             vec![2, 1, 0]
         );
+    }
+
+    #[test]
+    fn channel_a_partial_prefix_raises_response_consumed_input_bytes_and_encodes() {
+        for (raw, prefix_bytes, hanzi, expected_symbol) in [
+            ("ok", 1_u16, "哦", "👌"),
+            ("yes", 2_u16, "也", "✌️"),
+            ("bug", 2_u16, "不", "🐛"),
+            ("fai", 2_u16, "发", "φ"),
+            ("dadelta", 4_u16, "大的", "Δ"),
+        ] {
+            let primary = vec![
+                DecodeCandidatePayload {
+                    stable_id: 201,
+                    text: hanzi.to_owned(),
+                    score: 5.0,
+                    base_rank: 0,
+                    consumed_input_bytes: prefix_bytes,
+                },
+                DecodeCandidatePayload {
+                    stable_id: 202,
+                    text: format!("{hanzi}一"),
+                    score: 4.0,
+                    base_rank: 1,
+                    consumed_input_bytes: prefix_bytes,
+                },
+            ];
+            let preview_candidates = vec![
+                DecodeCandidatePayload {
+                    base_rank: 0,
+                    ..primary[1].clone()
+                },
+                DecodeCandidatePayload {
+                    base_rank: 1,
+                    ..primary[0].clone()
+                },
+            ];
+            let mut resp = DecodeResponsePayload {
+                rerank_preview: Some(RerankPreviewPayload {
+                    candidates: preview_candidates,
+                    primary_ranks: vec![2, 1],
+                }),
+                context_rank_ticket: 0,
+                status: DecodeStatus::Ready,
+                resolution: DecodeResolutionKind::Completion,
+                correction: DecodeCorrectionKind::None,
+                correction_start: 0,
+                correction_end: 0,
+                corrected_syllable: String::new(),
+                context_epoch: 1,
+                elapsed_us: 100,
+                engine_generation_id: [1; 32],
+                lexicon_schema: LEXICON_SCHEMA_VERSION,
+                decoder_schema: DECODER_SCHEMA_VERSION,
+                consumed_input_bytes: prefix_bytes,
+                candidates: primary,
+            };
+
+            inject_pinyin_symbol_companions(raw, 8, &mut resp, None, 0);
+
+            let expected_consumed = raw.len() as u16;
+            assert_eq!(resp.consumed_input_bytes, expected_consumed, "raw={raw}");
+            let injected = resp
+                .candidates
+                .iter()
+                .find(|c| c.text == expected_symbol)
+                .unwrap_or_else(|| panic!("missing symbol {expected_symbol} for {raw}"));
+            assert_eq!(injected.consumed_input_bytes, expected_consumed);
+
+            let encoded = resp
+                .encode()
+                .unwrap_or_else(|e| panic!("encode failed for {raw}: {e:?}"));
+            let decoded = DecodeResponsePayload::decode(&encoded)
+                .unwrap_or_else(|e| panic!("decode failed for {raw}: {e:?}"));
+            assert_eq!(decoded.consumed_input_bytes, expected_consumed);
+            assert!(decoded.candidates.iter().any(|c| c.text == expected_symbol));
+        }
     }
 }

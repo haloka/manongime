@@ -1518,6 +1518,7 @@ impl TextService {
         // Keys typed while the host was late go through now that it answered (docs/134).
         self.replay_queued_keys(owner);
         self.refresh_waiting_hint();
+        self.retry_hosted_candidate_ui_if_emergency();
     }
 
     /// Applies the keys the core held back while the host had not answered (docs/134), now
@@ -1621,6 +1622,34 @@ impl TextService {
             (waiting_hint_for(waited), lifecycle)
         };
         lifecycle.set_waiting_hint(hint);
+        if let Ok(mut state) = self.state.try_borrow_mut()
+            && state.candidate_ui.is_none()
+        {
+            state.candidate_ui = Some(lifecycle);
+            return;
+        }
+        let mut lifecycle = lifecycle;
+        let _ = lifecycle.end();
+    }
+
+    fn retry_hosted_candidate_ui_if_emergency(&self) {
+        let lifecycle = {
+            let Ok(mut state) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if !state
+                .candidate_ui
+                .as_ref()
+                .is_some_and(CandidateUiLifecycle::is_using_emergency_strip)
+            {
+                return;
+            }
+            let Some(lifecycle) = state.candidate_ui.take() else {
+                return;
+            };
+            lifecycle
+        };
+        lifecycle.retry_hosted_presentation();
         if let Ok(mut state) = self.state.try_borrow_mut()
             && state.candidate_ui.is_none()
         {

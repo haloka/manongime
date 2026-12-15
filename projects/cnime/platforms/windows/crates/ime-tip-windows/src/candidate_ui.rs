@@ -487,6 +487,27 @@ impl CandidateUiShared {
                 .is_some_and(EmergencyCandidateStrip::is_shown)
     }
 
+    fn is_using_emergency_strip(&self) -> bool {
+        self.service_draws.get()
+            && !self.hosted_active.get()
+            && self.emergency_window.borrow().is_some()
+    }
+
+    fn retry_hosted_presentation(&self) {
+        if !self.is_using_emergency_strip() {
+            return;
+        }
+        let Some(owner) = self.owner.borrow().clone() else {
+            return;
+        };
+        let Some((_, _, host_window)) = self.anchor.get() else {
+            return;
+        };
+        if owner.get().can_use_hosted_candidate_ui(host_window) {
+            self.sync_presentation();
+        }
+    }
+
     fn close_window(&self) {
         self.service_draws.set(false);
         self.anchor.set(None);
@@ -757,6 +778,15 @@ impl CandidateUiLifecycle {
         // SAFETY: id came from BeginUIElement on this manager and remains active.
         unsafe { self.manager.UpdateUIElement(element_id)? };
         Ok(true)
+    }
+
+    #[must_use]
+    pub fn is_using_emergency_strip(&self) -> bool {
+        self.shared.is_using_emergency_strip()
+    }
+
+    pub fn retry_hosted_presentation(&self) {
+        self.shared.retry_hosted_presentation();
     }
 
     pub fn end(&mut self) -> Result<()> {

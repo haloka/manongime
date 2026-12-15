@@ -267,3 +267,83 @@ pub(crate) fn start_decode_fixture(scope: &str) -> thread::JoinHandle<()> {
         }
     })
 }
+
+#[test]
+fn second_worker_inherits_hosted_candidate_ui_from_shared_connection_and_tracks_disconnect() {
+    let scope = format!("shared-hosted-ui-{}", std::process::id());
+    let mut data = PipeServer::create_scoped_current_user(&scope).unwrap();
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let data_thread = thread::spawn(move || {
+        let (minor, nonce) = hello(
+            &mut data,
+            CAPABILITY_HEALTH | CAPABILITY_HOSTED_CANDIDATE_UI,
+        );
+        let frame = data.read_frame(WAIT).unwrap();
+        assert_eq!(frame.header.kind, MessageKind::Health);
+        let reply = Frame::new_with_minor(
+            minor,
+            MessageKind::HealthAck,
+            frame.payload,
+            nonce,
+            frame.header.request_id,
+            frame.header.context_id,
+            frame.header.generation,
+        )
+        .unwrap();
+        data.write_frame(&reply, WAIT).unwrap();
+        let _ = release_rx.recv_timeout(WAIT);
+        drop(data);
+    });
+
+    let config = WorkerConfig {
+        endpoint_scope: Some(scope),
+        ..WorkerConfig::default()
+    };
+    let mut worker1 =
+        TipIpcWorker::start_with_config(Arc::new(NoopNotifier), Arc::new(NoopObserver), config.clone())
+            .unwrap();
+    worker1.try_send_health(1).unwrap();
+    let until = Instant::now() + WAIT;
+    loop {
+        if let Some(result) = worker1.take_results().pop() {
+            assert!(matches!(result.status, WorkerResultStatus::HealthAck { .. }));
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    assert!(worker1.supports_hosted_candidate_ui());
+    assert!(worker1.snapshot().connected);
+
+    let mut worker2 =
+        TipIpcWorker::start_with_config(Arc::new(NoopNotifier), Arc::new(NoopObserver), config)
+            .unwrap();
+    assert!(worker2.supports_hosted_candidate_ui());
+    assert!(worker2.snapshot().connected);
+
+    let stop1 = worker1.stop();
+    assert_eq!(stop1.disposition, StopDisposition::Joined);
+    assert!(!worker1.supports_hosted_candidate_ui());
+    assert!(!worker1.snapshot().connected);
+    assert!(worker2.supports_hosted_candidate_ui());
+    assert!(worker2.snapshot().connected);
+
+    let _ = release_tx.send(());
+    data_thread.join().unwrap();
+
+    worker2.try_send_health(2).unwrap();
+    let until = Instant::now() + WAIT;
+    loop {
+        if let Some(result) = worker2.take_results().pop() {
+            assert!(matches!(result.status, WorkerResultStatus::Failed(_)));
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    assert!(!worker2.supports_hosted_candidate_ui());
+    assert!(!worker2.snapshot().connected);
+
+    let stop2 = worker2.stop();
+    assert_eq!(stop2.disposition, StopDisposition::Joined);
+}

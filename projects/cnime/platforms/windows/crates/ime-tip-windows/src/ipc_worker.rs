@@ -555,6 +555,7 @@ pub struct TipIpcWorker {
     frontend_status_tokens: Arc<AtomicU64>,
     foreground_decode_tokens: AtomicU64,
     candidate_ui_waiter: CandidateUiWaiter,
+    shared_connection: SharedConnectionState,
 }
 
 impl TipIpcWorker {
@@ -583,6 +584,18 @@ impl TipIpcWorker {
         let thread_stats = Arc::clone(&stats);
         let thread_observer = Arc::clone(&observer);
         let shared_connection = shared_connection_state(config.endpoint_scope.as_ref());
+        stats.connected.store(
+            shared_connection.flags.connected.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        stats.hosted_candidate_ui.store(
+            shared_connection
+                .flags
+                .hosted_candidate_ui
+                .load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        let thread_shared_connection = Arc::clone(&shared_connection);
         // Settings and status-bar IO can wait for disk or a busy control listener. Neither may
         // occupy the only Decode executor, even when the data pipe and decoder are healthy.
         let mut control =
@@ -614,7 +627,7 @@ impl TipIpcWorker {
                         notifier.as_ref(),
                         _exit.observer.as_ref(),
                         &config,
-                        &shared_connection,
+                        &thread_shared_connection,
                     );
                 }));
                 if outcome.is_err() {
@@ -646,6 +659,7 @@ impl TipIpcWorker {
             frontend_status_tokens,
             foreground_decode_tokens: AtomicU64::new(1),
             candidate_ui_waiter,
+            shared_connection,
         })
     }
 
@@ -800,7 +814,14 @@ impl TipIpcWorker {
 
     #[must_use]
     pub fn supports_hosted_candidate_ui(&self) -> bool {
-        self.stats.hosted_candidate_ui.load(Ordering::Acquire)
+        !self.stopped
+            && !self.queue.is_stopping()
+            && !self.stats.panicked.load(Ordering::Acquire)
+            && self
+                .shared_connection
+                .flags
+                .hosted_candidate_ui
+                .load(Ordering::Acquire)
     }
 
     pub fn try_send_candidate_ui_update(
@@ -870,7 +891,10 @@ impl TipIpcWorker {
         WorkerSnapshot {
             running: self.stats.running.load(Ordering::Acquire)
                 || self.control.stats.running.load(Ordering::Acquire),
-            connected: self.stats.connected.load(Ordering::Acquire),
+            connected: !self.stopped
+                && !self.queue.is_stopping()
+                && !self.stats.panicked.load(Ordering::Acquire)
+                && self.shared_connection.flags.connected.load(Ordering::Acquire),
             queue_depth: self.queue.len() + self.control.queue.len(),
             result_depth: self.results.len() + self.control.results.len(),
             active_requests: self.stats.active_requests.load(Ordering::Acquire)
@@ -1554,8 +1578,48 @@ struct ConnectionState {
     circuit_server_process_id: Option<u32>,
 }
 
-type SharedConnectionState = Arc<Mutex<ConnectionState>>;
-type ProcessConnectionRegistry = Mutex<BTreeMap<Option<String>, Weak<Mutex<ConnectionState>>>>;
+#[derive(Default)]
+struct SharedSessionFlags {
+    connected: AtomicBool,
+    hosted_candidate_ui: AtomicBool,
+}
+
+impl SharedSessionFlags {
+    fn sync_from(&self, connection: &ConnectionState) {
+        self.connected
+            .store(connection.session.is_some(), Ordering::Release);
+        self.hosted_candidate_ui.store(
+            connection
+                .session
+                .as_ref()
+                .is_some_and(session_supports_hosted_candidate_ui),
+            Ordering::Release,
+        );
+    }
+
+    fn mark_connected(&self, hosted_candidate_ui: bool) {
+        self.connected.store(true, Ordering::Release);
+        self.hosted_candidate_ui
+            .store(hosted_candidate_ui, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+struct SharedConnection {
+    state: Mutex<ConnectionState>,
+    flags: SharedSessionFlags,
+}
+
+impl SharedConnection {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ConnectionState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+type SharedConnectionState = Arc<SharedConnection>;
+type ProcessConnectionRegistry = Mutex<BTreeMap<Option<String>, Weak<SharedConnection>>>;
 
 static PROCESS_CONNECTIONS: OnceLock<ProcessConnectionRegistry> = OnceLock::new();
 
@@ -1569,7 +1633,7 @@ fn shared_connection_state(endpoint_scope: Option<&String>) -> SharedConnectionS
     if let Some(connection) = registry.get(&key).and_then(Weak::upgrade) {
         return connection;
     }
-    let connection = Arc::new(Mutex::new(ConnectionState::default()));
+    let connection = Arc::new(SharedConnection::default());
     registry.insert(key, Arc::downgrade(&connection));
     connection
 }
@@ -1804,19 +1868,18 @@ fn worker_loop(
                 let _request = RequestGuard::new(stats, observer);
                 let started_at = Instant::now();
                 let result = {
-                    let mut connection = shared_connection
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut connection = shared_connection.lock_state();
                     let result = process_decode(
                         queue,
                         stats,
+                        &shared_connection.flags,
                         &mut connection,
                         token,
                         deadline,
                         &request,
                         config,
                     );
-                    sync_session_stats(stats, &connection);
+                    sync_session_stats(stats, &shared_connection.flags, &connection);
                     result
                 };
                 stats.completed_requests.fetch_add(1, Ordering::AcqRel);
@@ -1832,12 +1895,17 @@ fn worker_loop(
             WorkerCommand::Health { token, deadline } => {
                 let _request = RequestGuard::new(stats, observer);
                 let result = {
-                    let mut connection = shared_connection
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let result =
-                        process_health(queue, stats, &mut connection, token, deadline, config);
-                    sync_session_stats(stats, &connection);
+                    let mut connection = shared_connection.lock_state();
+                    let result = process_health(
+                        queue,
+                        stats,
+                        &shared_connection.flags,
+                        &mut connection,
+                        token,
+                        deadline,
+                        config,
+                    );
+                    sync_session_stats(stats, &shared_connection.flags, &connection);
                     result
                 };
                 stats.completed_requests.fetch_add(1, Ordering::AcqRel);
@@ -1855,19 +1923,18 @@ fn worker_loop(
             } => {
                 let _request = RequestGuard::new(stats, observer);
                 let result = {
-                    let mut connection = shared_connection
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut connection = shared_connection.lock_state();
                     let result = process_rank(
                         queue,
                         stats,
+                        &shared_connection.flags,
                         &mut connection,
                         token,
                         deadline,
                         &request,
                         config,
                     );
-                    sync_session_stats(stats, &connection);
+                    sync_session_stats(stats, &shared_connection.flags, &connection);
                     result
                 };
                 stats.completed_requests.fetch_add(1, Ordering::AcqRel);
@@ -1885,19 +1952,18 @@ fn worker_loop(
             } => {
                 let _request = RequestGuard::new(stats, observer);
                 let result = {
-                    let mut connection = shared_connection
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut connection = shared_connection.lock_state();
                     let result = process_decode(
                         queue,
                         stats,
+                        &shared_connection.flags,
                         &mut connection,
                         token,
                         deadline,
                         &request,
                         config,
                     );
-                    sync_session_stats(stats, &connection);
+                    sync_session_stats(stats, &shared_connection.flags, &connection);
                     result
                 };
                 stats.completed_requests.fetch_add(1, Ordering::AcqRel);
@@ -1917,12 +1983,11 @@ fn worker_loop(
             } => {
                 let _request = RequestGuard::new(stats, observer);
                 let result = {
-                    let mut connection = shared_connection
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut connection = shared_connection.lock_state();
                     let result = process_next_word(
                         queue,
                         stats,
+                        &shared_connection.flags,
                         &mut connection,
                         token,
                         deadline,
@@ -1931,7 +1996,7 @@ fn worker_loop(
                         &request,
                         config,
                     );
-                    sync_session_stats(stats, &connection);
+                    sync_session_stats(stats, &shared_connection.flags, &connection);
                     result
                 };
                 stats.completed_requests.fetch_add(1, Ordering::AcqRel);
@@ -1950,12 +2015,11 @@ fn worker_loop(
             } => {
                 let _request = RequestGuard::new(stats, observer);
                 {
-                    let mut connection = shared_connection
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut connection = shared_connection.lock_state();
                     process_candidate_feedback(
                         queue,
                         stats,
+                        &shared_connection.flags,
                         &mut connection,
                         deadline,
                         context_id,
@@ -1963,26 +2027,25 @@ fn worker_loop(
                         stable_id,
                         config,
                     );
-                    sync_session_stats(stats, &connection);
+                    sync_session_stats(stats, &shared_connection.flags, &connection);
                 }
                 stats.completed_requests.fetch_add(1, Ordering::AcqRel);
             }
             WorkerCommand::CandidateUiUpdate { deadline, payload } => {
                 let _request = RequestGuard::new(stats, observer);
                 {
-                    let mut connection = shared_connection
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut connection = shared_connection.lock_state();
                     process_candidate_ui_update(
                         queue,
                         stats,
+                        &shared_connection.flags,
                         &mut connection,
                         deadline,
                         &payload,
                         config,
                         false,
                     );
-                    sync_session_stats(stats, &connection);
+                    sync_session_stats(stats, &shared_connection.flags, &connection);
                 }
                 stats.completed_requests.fetch_add(1, Ordering::AcqRel);
             }
@@ -1993,18 +2056,18 @@ fn worker_loop(
     }
 
     for hide_payload in queue.take_shutdown_candidate_hides() {
-        let mut connection = shared_connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut connection = shared_connection.lock_state();
         process_candidate_ui_update(
             queue,
             stats,
+            &shared_connection.flags,
             &mut connection,
             Instant::now() + Duration::from_millis(40),
             &hide_payload,
             config,
             true,
         );
+        sync_session_stats(stats, &shared_connection.flags, &connection);
     }
 
     // PROCESS_CONNECTIONS stores only Weak references. The final worker for this endpoint drops
@@ -2309,6 +2372,7 @@ fn process_frontend_status(
 fn process_candidate_feedback(
     queue: &CommandQueue,
     stats: &WorkerStats,
+    shared_flags: &SharedSessionFlags,
     connection: &mut ConnectionState,
     deadline: Instant,
     context_id: ContextId,
@@ -2326,7 +2390,7 @@ fn process_candidate_feedback(
         return;
     }
     if connection.session.is_none() {
-        match connect_and_handshake(queue, stats, connection, deadline, config) {
+        match connect_and_handshake(queue, stats, shared_flags, connection, deadline, config) {
             Ok(session) => {
                 stats
                     .last_negotiated_protocol_minor
@@ -2426,22 +2490,28 @@ fn session_supports_hosted_candidate_ui(session: &ConnectedSession) -> bool {
         && (session.capabilities & CAPABILITY_HOSTED_CANDIDATE_UI != 0)
 }
 
-fn sync_session_stats(stats: &WorkerStats, connection: &ConnectionState) {
+fn sync_session_stats(
+    stats: &WorkerStats,
+    shared_flags: &SharedSessionFlags,
+    connection: &ConnectionState,
+) {
+    let connected = connection.session.is_some();
+    let hosted_candidate_ui = connection
+        .session
+        .as_ref()
+        .is_some_and(session_supports_hosted_candidate_ui);
+    stats.connected.store(connected, Ordering::Release);
     stats
-        .connected
-        .store(connection.session.is_some(), Ordering::Release);
-    stats.hosted_candidate_ui.store(
-        connection
-            .session
-            .as_ref()
-            .is_some_and(session_supports_hosted_candidate_ui),
-        Ordering::Release,
-    );
+        .hosted_candidate_ui
+        .store(hosted_candidate_ui, Ordering::Release);
+    shared_flags.sync_from(connection);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_candidate_ui_update(
     queue: &CommandQueue,
     stats: &WorkerStats,
+    shared_flags: &SharedSessionFlags,
     connection: &mut ConnectionState,
     deadline: Instant,
     payload: &CandidateUiUpdatePayload,
@@ -2461,7 +2531,7 @@ fn process_candidate_ui_update(
         if allow_stopping {
             return;
         }
-        match connect_and_handshake(queue, stats, connection, deadline, config) {
+        match connect_and_handshake(queue, stats, shared_flags, connection, deadline, config) {
             Ok(session) => {
                 stats
                     .last_negotiated_protocol_minor
@@ -2469,7 +2539,7 @@ fn process_candidate_ui_update(
                 stats.negotiated_minor_valid.store(true, Ordering::Release);
                 connection.session = Some(session);
                 connection.retry_at = None;
-                sync_session_stats(stats, connection);
+                sync_session_stats(stats, shared_flags, connection);
             }
             Err(error) => {
                 register_failure(
@@ -2913,6 +2983,7 @@ fn connect_candidate_ui_session(config: &WorkerConfig) -> Result<(PipeClient, u6
 fn process_health(
     queue: &CommandQueue,
     stats: &WorkerStats,
+    shared_flags: &SharedSessionFlags,
     connection: &mut ConnectionState,
     token: u64,
     deadline: Instant,
@@ -2943,7 +3014,7 @@ fn process_health(
     }
 
     if connection.session.is_none() {
-        match connect_and_handshake(queue, stats, connection, deadline, config) {
+        match connect_and_handshake(queue, stats, shared_flags, connection, deadline, config) {
             Ok(session) => {
                 stats
                     .last_negotiated_protocol_minor
@@ -3052,9 +3123,11 @@ fn process_health(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_decode(
     queue: &CommandQueue,
     stats: &WorkerStats,
+    shared_flags: &SharedSessionFlags,
     connection: &mut ConnectionState,
     token: u64,
     deadline: Instant,
@@ -3085,7 +3158,7 @@ fn process_decode(
         return failed_result(token, deadline, WorkerFailure::Backoff);
     }
     if connection.session.is_none() {
-        match connect_and_handshake(queue, stats, connection, deadline, config) {
+        match connect_and_handshake(queue, stats, shared_flags, connection, deadline, config) {
             Ok(session) => {
                 stats
                     .last_negotiated_protocol_minor
@@ -3315,9 +3388,11 @@ fn process_decode(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_next_word(
     queue: &CommandQueue,
     stats: &WorkerStats,
+    shared_flags: &SharedSessionFlags,
     connection: &mut ConnectionState,
     token: u64,
     deadline: Instant,
@@ -3350,7 +3425,7 @@ fn process_next_word(
         return failed_result(token, deadline, WorkerFailure::Backoff);
     }
     if connection.session.is_none() {
-        match connect_and_handshake(queue, stats, connection, deadline, config) {
+        match connect_and_handshake(queue, stats, shared_flags, connection, deadline, config) {
             Ok(session) => {
                 stats
                     .last_negotiated_protocol_minor
@@ -3480,9 +3555,7 @@ fn process_context_preview(
             break;
         }
         let operation = {
-            let mut connection = shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut connection = shared.lock_state();
             let Some(session) = connection.session.as_mut() else {
                 break;
             };
@@ -3585,9 +3658,11 @@ fn process_context_preview(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_rank(
     queue: &CommandQueue,
     stats: &WorkerStats,
+    shared_flags: &SharedSessionFlags,
     connection: &mut ConnectionState,
     token: u64,
     deadline: Instant,
@@ -3618,7 +3693,7 @@ fn process_rank(
         return failed_result(token, deadline, WorkerFailure::Backoff);
     }
     if connection.session.is_none() {
-        match connect_and_handshake(queue, stats, connection, deadline, config) {
+        match connect_and_handshake(queue, stats, shared_flags, connection, deadline, config) {
             Ok(session) => {
                 stats
                     .last_negotiated_protocol_minor
@@ -3815,6 +3890,7 @@ fn process_rank(
 fn connect_and_handshake(
     queue: &CommandQueue,
     stats: &WorkerStats,
+    shared_flags: &SharedSessionFlags,
     connection: &mut ConnectionState,
     deadline: Instant,
     config: &WorkerConfig,
@@ -3823,10 +3899,9 @@ fn connect_and_handshake(
     for protocol_minor in (MIN_COMPATIBLE_PROTOCOL_MINOR..=PROTOCOL_MINOR).rev() {
         match connect_and_handshake_at_minor(queue, connection, deadline, config, protocol_minor) {
             Ok(session) => {
-                stats.hosted_candidate_ui.store(
-                    session_supports_hosted_candidate_ui(&session),
-                    Ordering::Release,
-                );
+                let hosted = session_supports_hosted_candidate_ui(&session);
+                stats.hosted_candidate_ui.store(hosted, Ordering::Release);
+                shared_flags.mark_connected(hosted);
                 return Ok(session);
             }
             Err(failure) => {

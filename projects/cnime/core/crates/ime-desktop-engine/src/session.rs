@@ -592,6 +592,7 @@ impl DesktopInputSession {
                 };
                 self.chinese_mode = !self.chinese_mode;
                 self.next_word_suggestions.clear();
+                self.previous_committed_word.clear();
                 outcome.chinese_mode_toggled = true;
                 outcome.status_changed = false;
                 return outcome;
@@ -658,9 +659,9 @@ impl DesktopInputSession {
                 return self.finalize_direct_commit(text, true);
             }
             self.next_word_suggestions.clear();
-            if !matches!(event.key, DesktopKey::Char(ch) if ch.is_ascii_lowercase() && !event.shift) {
-                self.previous_committed_word.clear();
-            }
+        }
+        if !matches!(event.key, DesktopKey::Char(ch) if ch.is_ascii_lowercase() && !event.shift) {
+            self.previous_committed_word.clear();
         }
 
         match event.key {
@@ -781,6 +782,7 @@ impl DesktopInputSession {
     pub fn cancel_composition(&mut self) {
         self.clear_composition_state();
         self.next_word_suggestions.clear();
+        self.previous_committed_word.clear();
     }
 
     pub fn view_state(&self) -> DesktopSessionView {
@@ -1011,6 +1013,8 @@ impl DesktopInputSession {
                             text.push_str(sep);
                         }
                         self.push_left_context_str(sep);
+                        self.next_word_suggestions.clear();
+                        self.previous_committed_word.clear();
                         first.committed_units = first.committed_units.saturating_add(1);
                         return first;
                     }
@@ -1230,6 +1234,8 @@ impl DesktopInputSession {
                         text.push_str(&s);
                     }
                     self.push_left_context_str(&s);
+                    self.next_word_suggestions.clear();
+                    self.previous_committed_word.clear();
                     first.committed_units = first.committed_units.saturating_add(1);
                 }
                 first
@@ -1490,6 +1496,8 @@ impl DesktopInputSession {
                         self.push_left_context_str(&s);
                         first.committed_units = first.committed_units.saturating_add(1);
                     }
+                    self.next_word_suggestions.clear();
+                    self.previous_committed_word.clear();
                 }
                 first
             }
@@ -3236,5 +3244,126 @@ mod tests {
                 .expect("decode minor-1 response");
             assert_eq!(decoded_v1.status, DecodeStatus::Ready);
         }
+    }
+
+    #[test]
+    fn next_word_chain_breaks_on_cancel_app_switch_and_idle_non_letter_keys() {
+        let entries = vec![
+            ime_lexicon::SourceEntry {
+                term: "码农".to_owned(),
+                pinyin: "manong".to_owned(),
+                weight: 100.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "输入法".to_owned(),
+                pinyin: "shurufa".to_owned(),
+                weight: 100.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "早上".to_owned(),
+                pinyin: "zaoshang".to_owned(),
+                weight: 100.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "晚上".to_owned(),
+                pinyin: "wanshang".to_owned(),
+                weight: 100.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "清晨".to_owned(),
+                pinyin: "qingchen".to_owned(),
+                weight: 100.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "傍晚".to_owned(),
+                pinyin: "bangwan".to_owned(),
+                weight: 100.0,
+            },
+        ];
+        let bytes = ime_lexicon::encode(&entries).expect("encode test lexicon");
+        let lex = Arc::new(Lexicon::from_bytes(bytes).expect("open test lexicon"));
+        let personalization =
+            Arc::new(PersonalizationState::open_in_memory(true).expect("in-memory store"));
+        let engine =
+            DesktopRuntimeEngine::new_for_tests(Some(lex), None, Some(Arc::clone(&personalization)));
+        let mut session = DesktopInputSession::new(engine, Configuration::default());
+
+        let commit_pinyin = |session: &mut DesktopInputSession, pinyin: &str| {
+            for ch in pinyin.chars() {
+                let out = session.handle_key(DesktopKeyEvent {
+                    key: DesktopKey::Char(ch),
+                    shift: false,
+                    control: false,
+                    option: false,
+                    command: false,
+                });
+                assert!(out.handled);
+            }
+            let space = session.handle_key(DesktopKeyEvent {
+                key: DesktopKey::Space,
+                shift: false,
+                control: false,
+                option: false,
+                command: false,
+            });
+            assert!(space.handled);
+            assert!(space.commit_text.is_some());
+        };
+
+        // 1. Contiguous Chinese commits record one bigram pair.
+        commit_pinyin(&mut session, "manong");
+        commit_pinyin(&mut session, "shurufa");
+        let _ = personalization.flush();
+        assert_eq!(personalization.full_snapshot().next_word_pair_count(), 1);
+
+        // 2. cancel_composition() (3s timeout / click elsewhere / commitComposition) breaks chain.
+        session.cancel_composition();
+        commit_pinyin(&mut session, "zaoshang");
+        session.cancel_composition();
+        commit_pinyin(&mut session, "wanshang");
+        let _ = personalization.flush();
+        assert_eq!(personalization.full_snapshot().next_word_pair_count(), 1);
+
+        // 3. Idle Return even when no next-word popup is visible breaks chain.
+        session.cancel_composition();
+        commit_pinyin(&mut session, "zaoshang");
+        session.next_word_suggestions.clear();
+        let ret = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Return,
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(!ret.handled);
+        commit_pinyin(&mut session, "qingchen");
+        let _ = personalization.flush();
+        assert_eq!(personalization.full_snapshot().next_word_pair_count(), 1);
+
+        // 4. Trailing punctuation commit while composing breaks chain and clears predictions.
+        session.cancel_composition();
+        for ch in "zaoshang".chars() {
+            let out = session.handle_key(DesktopKeyEvent {
+                key: DesktopKey::Char(ch),
+                shift: false,
+                control: false,
+                option: false,
+                command: false,
+            });
+            assert!(out.handled);
+        }
+        let punct = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Char(','),
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(punct.handled);
+        assert_eq!(punct.commit_text.as_deref(), Some("早上，"));
+        assert!(!session.view_state().next_word_active);
+        commit_pinyin(&mut session, "bangwan");
+        let _ = personalization.flush();
+        assert_eq!(personalization.full_snapshot().next_word_pair_count(), 1);
     }
 }

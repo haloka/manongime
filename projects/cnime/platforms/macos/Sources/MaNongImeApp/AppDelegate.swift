@@ -59,6 +59,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             DistributedNotificationCenter.default().removeObserver(themeObserver)
             self.themeObserver = nil
         }
+        if let mouseDownMonitor {
+            NSEvent.removeMonitor(mouseDownMonitor)
+            self.mouseDownMonitor = nil
+        }
         engine?.shutdown()
     }
 

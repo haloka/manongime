@@ -21,6 +21,10 @@ public final class MaNongImeController: IMKInputController {
     private static let nextWordIdleTimeout: TimeInterval = 3
     private var nextWordTimer: Timer?
 
+    deinit {
+        nextWordTimer?.invalidate()
+    }
+
     private func ensureSession() -> MacImeSession? {
         if let existing = session {
             return existing
@@ -43,6 +47,7 @@ public final class MaNongImeController: IMKInputController {
 
     public override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        cancelNextWordTimer()
         lastShiftDown = false
         hasMarkedText = false
         lastCaretRect = nil
@@ -75,6 +80,7 @@ public final class MaNongImeController: IMKInputController {
     }
 
     public override func commitComposition(_ sender: Any!) {
+        cancelNextWordTimer()
         guard let s = ensureSession() else { return }
         let client = activeClient(sender: sender)
         let vm = s.candidateViewModel()
@@ -98,11 +104,11 @@ public final class MaNongImeController: IMKInputController {
     public override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         guard let event = event else { return false }
         let client = activeClient(sender: sender)
-        cancelNextWordTimer()
 
         // Pass keys untouched while macOS SecureEventInput (password/terminal secure prompt) is active.
         if IsSecureEventInputEnabled() {
             Log.input.debug("secure event input on: passing keys through")
+            cancelNextWordTimer()
             session?.cancelComposition()
             lastShiftDown = false
             hasMarkedText = false
@@ -139,8 +145,10 @@ public final class MaNongImeController: IMKInputController {
         let flags = event.modifierFlags
         guard let keyEvent = mapKeyEvent(event, flags: flags) else {
             s.cancelShiftTap()
+            dismissNextWordSuggestions()
             return false
         }
+        cancelNextWordTimer()
         let started = DispatchTime.now().uptimeNanoseconds
         let outcome = s.handleKeyEvent(event: keyEvent)
         let engineMs = Log.elapsedMs(since: started)
@@ -191,6 +199,7 @@ public final class MaNongImeController: IMKInputController {
     }
 
     public func notifyFrontAppChanged(bundleId: String) {
+        cancelNextWordTimer()
         guard let s = ensureSession() else { return }
         lastCaretRect = nil
         _ = s.activateApp(bundleId: bundleId, systemDark: isSystemDarkAppearance())
@@ -203,7 +212,33 @@ public final class MaNongImeController: IMKInputController {
     }
 
     public func syncStatusFieldFromHost(field: String, value: Bool) {
-        session?.applyStatusFieldSync(field: field, value: value)
+        guard let s = session else { return }
+        s.applyStatusFieldSync(field: field, value: value)
+        let client = activeClient()
+        let vm = s.candidateViewModel()
+        if vm.visible {
+            if !vm.nextWordActive && hasMarkedText {
+                let nsPre = vm.preeditDisplay as NSString
+                client?.setMarkedText(
+                    vm.preeditDisplay,
+                    selectionRange: NSRange(location: nsPre.length, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+            }
+            updateCandidateOverlay(client: client, session: s)
+        } else {
+            if hasMarkedText {
+                client?.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+                hasMarkedText = false
+            }
+            cancelNextWordTimer()
+            lastCaretRect = nil
+            AppDelegate.shared?.candidatePanel?.hide()
+        }
     }
 
     public func currentStatusSnapshot(systemDark: Bool) -> MacStatusBarSnapshot? {
@@ -241,6 +276,7 @@ public final class MaNongImeController: IMKInputController {
             if vm.visible && (!outcome.handled || vm.nextWordActive) {
                 updateCandidateOverlay(client: client, session: session)
             } else {
+                cancelNextWordTimer()
                 lastCaretRect = nil
                 AppDelegate.shared?.candidatePanel?.hide()
             }
@@ -267,8 +303,14 @@ public final class MaNongImeController: IMKInputController {
         cancelNextWordTimer()
         guard let s = session else { return }
         let vm = s.candidateViewModel()
+        if !vm.visible {
+            lastCaretRect = nil
+            AppDelegate.shared?.candidatePanel?.hide()
+            return
+        }
         guard vm.nextWordActive, vm.rawPinyin.isEmpty else { return }
         s.cancelComposition()
+        lastCaretRect = nil
         AppDelegate.shared?.candidatePanel?.hide()
     }
 

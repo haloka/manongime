@@ -95,6 +95,11 @@ public struct PairingQrSheet: View {
             if !didComplete {
                 _ = try? store.client.p2pAction(["action": "cancel_pairing"])
             }
+            pairingUri = ""
+            qrImage = nil
+            sasCode = nil
+            sasDeviceName = ""
+            sasRequestId = 0
         }
     }
 
@@ -221,10 +226,14 @@ public struct HubAccountSheet: View {
             HStack {
                 if store.hubLinked {
                     Button("退出账号绑定", role: .destructive) {
-                        _ = try? store.client.p2pAction(["action": "unlink_hub"])
-                        store.refreshP2pState()
-                        stopHubPolling()
-                        isPresented = false
+                        do {
+                            _ = try store.client.p2pAction(["action": "unlink_hub"])
+                            store.refreshP2pState()
+                            stopHubPolling()
+                            isPresented = false
+                        } catch {
+                            statusText = "退出绑定失败：\(error.localizedDescription)"
+                        }
                     }
                 } else {
                     Button("发起浏览器登录") {
@@ -244,7 +253,12 @@ public struct HubAccountSheet: View {
         }
         .padding(22)
         .frame(width: 440)
-        .onDisappear { stopHubPolling() }
+        .onDisappear {
+            stopHubPolling()
+            userCode = ""
+            verifyUrl = ""
+            didOpenBrowser = false
+        }
     }
 
     @MainActor
@@ -284,7 +298,9 @@ public struct HubAccountSheet: View {
             userCode = code
             verifyUrl = urlStr
             statusText = "已打开浏览器授权页面，等待完成登录..."
-            if !didOpenBrowser, let url = URL(string: urlStr) {
+            if !didOpenBrowser,
+               let url = URL(string: urlStr),
+               url.scheme?.lowercased() == "https" {
                 didOpenBrowser = true
                 NSWorkspace.shared.open(url)
             }
@@ -338,15 +354,23 @@ public struct LuaProposalReviewSheet: View {
 
             HStack {
                 Button("拒绝脚本", role: .destructive) {
-                    _ = try? store.client.p2pAction(["action": "respond_lua", "accept": false, "expected_sha384_hex": store.pendingLuaSha ?? ""])
-                    store.refreshP2pState()
-                    isPresented = false
+                    do {
+                        _ = try store.client.p2pAction(["action": "respond_lua", "accept": false, "expected_sha384_hex": store.pendingLuaSha ?? ""])
+                        store.refreshP2pState()
+                        isPresented = false
+                    } catch {
+                        store.statusMessage = "操作失败：\(error.localizedDescription)"
+                    }
                 }
                 Spacer()
                 Button("批准并启用") {
-                    _ = try? store.client.p2pAction(["action": "respond_lua", "accept": true, "expected_sha384_hex": store.pendingLuaSha ?? ""])
-                    store.refreshP2pState()
-                    isPresented = false
+                    do {
+                        _ = try store.client.p2pAction(["action": "respond_lua", "accept": true, "expected_sha384_hex": store.pendingLuaSha ?? ""])
+                        store.refreshP2pState()
+                        isPresented = false
+                    } catch {
+                        store.statusMessage = "操作失败：\(error.localizedDescription)"
+                    }
                 }
                 .buttonStyle(.borderedProminent)
             }

@@ -56,7 +56,8 @@ public final class MaNongImeController: IMKInputController {
 
         if let s = ensureSession() {
             s.reloadConfig()
-            if let frontID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
+            if let frontID = (client?.bundleIdentifier()).flatMap({ $0.isEmpty ? nil : $0 })
+                ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier {
                 _ = s.activateApp(bundleId: frontID, systemDark: isSystemDarkAppearance())
             }
             refreshLeftContext(client: client, session: s)
@@ -109,9 +110,17 @@ public final class MaNongImeController: IMKInputController {
         if IsSecureEventInputEnabled() {
             Log.input.debug("secure event input on: passing keys through")
             cancelNextWordTimer()
+            if hasMarkedText {
+                client?.setMarkedText(
+                    "",
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: NSRange(location: NSNotFound, length: 0)
+                )
+                hasMarkedText = false
+            }
+            session?.cancelShiftTap()
             session?.cancelComposition()
             lastShiftDown = false
-            hasMarkedText = false
             lastCaretRect = nil
             AppDelegate.shared?.candidatePanel?.hide()
             return false
@@ -199,12 +208,12 @@ public final class MaNongImeController: IMKInputController {
     }
 
     public func notifyFrontAppChanged(bundleId: String) {
+        _ = bundleId
         cancelNextWordTimer()
-        guard let s = ensureSession() else { return }
+        session?.cancelShiftTap()
+        lastShiftDown = false
         lastCaretRect = nil
-        _ = s.activateApp(bundleId: bundleId, systemDark: isSystemDarkAppearance())
         AppDelegate.shared?.candidatePanel?.hide()
-        AppDelegate.shared?.refreshStatusBar()
     }
 
     public func reloadEnginePreferences() {
@@ -297,6 +306,13 @@ public final class MaNongImeController: IMKInputController {
         }
     }
 
+    /// Cancels a pending Shift tap and closes leftover next-word suggestions when the user clicks elsewhere.
+    func cancelPendingInteractionsOnClick() {
+        lastShiftDown = false
+        session?.cancelShiftTap()
+        dismissNextWordSuggestions()
+    }
+
     /// Closes a next-word suggestion left on screen: after a click elsewhere or a few idle
     /// seconds; the engine would otherwise keep it until the next key.
     func dismissNextWordSuggestions() {
@@ -355,7 +371,11 @@ public final class MaNongImeController: IMKInputController {
         let take = min(sel.location, 64)
         let range = NSRange(location: sel.location - take, length: take)
         if let attrStr = client.attributedSubstring(from: range) {
-            session.updateContext(leftContext: attrStr.string, rightContext: "")
+            var leftText = attrStr.string
+            if let firstUnit = leftText.utf16.first, UTF16.isTrailSurrogate(firstUnit) {
+                leftText = String(leftText.utf16.dropFirst()) ?? ""
+            }
+            session.updateContext(leftContext: leftText, rightContext: "")
         }
     }
 

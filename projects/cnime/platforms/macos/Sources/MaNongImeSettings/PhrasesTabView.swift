@@ -99,10 +99,13 @@ public struct PhrasesTabView: View {
                                     Text(phrase.text)
                                     Spacer()
                                     Button("删除", role: .destructive) {
+                                        guard let liveIdx = store.config.preferences.phrases.firstIndex(of: phrase) else {
+                                            return
+                                        }
                                         if store.serverOnline {
-                                            store.applyDataAction(["action": "remove_phrase", "index": idx])
+                                            store.applyDataAction(["action": "remove_phrase", "index": liveIdx])
                                         } else {
-                                            store.config.preferences.phrases.remove(at: idx)
+                                            store.config.preferences.phrases.remove(at: liveIdx)
                                             store.saveConfig()
                                         }
                                     }

@@ -31,8 +31,31 @@ public enum FontCatalog {
         ("Noto Serif CJK SC", "思源宋体 (Noto Serif CJK SC)"),
     ]
 
-    /// Enumerates installed font families on macOS via CoreText and prioritizes CJK/recommended fonts.
+    private static let cacheLock = NSLock()
+    private static var cachedAvailableFonts: [FontCandidateItem]?
+    private static var observerInstalled = false
+
+    /// Enumerates installed font families on macOS via CoreText (cached until fonts change).
     public static func availableFonts() -> [FontCandidateItem] {
+        cacheLock.lock()
+        if !observerInstalled {
+            observerInstalled = true
+            NotificationCenter.default.addObserver(
+                forName: kCTFontManagerRegisteredFontsChangedNotification as Notification.Name,
+                object: nil,
+                queue: nil
+            ) { _ in
+                cacheLock.lock()
+                cachedAvailableFonts = nil
+                cacheLock.unlock()
+            }
+        }
+        if let cached = cachedAvailableFonts {
+            cacheLock.unlock()
+            return cached
+        }
+        cacheLock.unlock()
+
         let cfArray = CTFontManagerCopyAvailableFontFamilyNames() as NSArray
         let rawNames = (cfArray as? [String]) ?? []
         let installedSet = Set(rawNames)
@@ -66,6 +89,9 @@ public enum FontCatalog {
         if items.isEmpty {
             items.append(FontCandidateItem(family: defaultFamily, displayName: "苹方-简 (PingFang SC)", isRecommended: true))
         }
+        cacheLock.lock()
+        cachedAvailableFonts = items
+        cacheLock.unlock()
         return items
     }
 

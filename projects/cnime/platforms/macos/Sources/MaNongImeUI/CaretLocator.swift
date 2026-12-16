@@ -49,6 +49,7 @@ public enum CaretLocator {
     ) -> NSPoint {
         let caretCenter = NSPoint(x: caretRect.midX, y: caretRect.midY)
         let targetScreen = screens.first(where: { NSPointInRect(caretCenter, $0.frame) })
+            ?? screens.first(where: { $0.frame.intersects(caretRect) })
             ?? mainScreen
             ?? screens.first
         guard let visible = targetScreen?.visibleFrame else {
@@ -97,6 +98,6 @@ public enum CaretLocator {
         rect.origin.x.isFinite && rect.origin.y.isFinite
             && rect.size.width.isFinite && rect.size.height.isFinite
             && rect.size.width >= 0 && rect.size.height >= 0
-            && (abs(rect.origin.x) > 0.5 || abs(rect.origin.y) > 0.5)
+            && (abs(rect.origin.x) > 0.5 || abs(rect.origin.y) > 0.5 || rect.size.height >= 4)
     }
 }

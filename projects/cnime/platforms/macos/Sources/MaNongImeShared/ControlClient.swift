@@ -184,6 +184,21 @@ public final class ControlClient {
     }
 
     private func sendUnixLine(_ message: String) throws -> String {
+        let selfUid = Darwin.geteuid()
+        let parentPath = URL(fileURLWithPath: socketPath).deletingLastPathComponent().path
+        var parentStat = Darwin.stat()
+        guard Darwin.lstat(parentPath, &parentStat) == 0,
+              (parentStat.st_mode & S_IFMT) == S_IFDIR,
+              parentStat.st_uid == selfUid else {
+            throw ControlClientError.socketUnavailable("socket parent directory invalid")
+        }
+        var sockStat = Darwin.stat()
+        guard Darwin.lstat(socketPath, &sockStat) == 0,
+              (sockStat.st_mode & S_IFMT) == S_IFSOCK,
+              sockStat.st_uid == selfUid else {
+            throw ControlClientError.socketUnavailable("socket path invalid")
+        }
+
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         if fd < 0 {
             throw ControlClientError.socketUnavailable(String(cString: strerror(errno)))
@@ -219,6 +234,11 @@ public final class ControlClient {
         if rc != 0 {
             throw ControlClientError.socketUnavailable(String(cString: strerror(errno)))
         }
+        var peerUid: uid_t = uid_t.max
+        var peerGid: gid_t = gid_t.max
+        guard Darwin.getpeereid(fd, &peerUid, &peerGid) == 0, peerUid == selfUid else {
+            throw ControlClientError.socketUnavailable("socket peer user mismatch")
+        }
 
         let bytes = Array(message.utf8)
         var sent = 0
@@ -236,6 +256,7 @@ public final class ControlClient {
             sent += n
         }
 
+        let maxResponseBytes = 4 * 1024 * 1024
         var responseData = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
@@ -249,11 +270,15 @@ public final class ControlClient {
             if n == 0 {
                 break
             }
+            if responseData.count + n > maxResponseBytes {
+                throw ControlClientError.invalidResponse
+            }
             let slice = buffer[0..<n]
-            responseData.append(contentsOf: slice)
-            if slice.contains(UInt8(ascii: "\n")) {
+            if let newlineIdx = slice.firstIndex(of: UInt8(ascii: "\n")) {
+                responseData.append(contentsOf: slice[..<newlineIdx])
                 break
             }
+            responseData.append(contentsOf: slice)
         }
         guard let line = String(data: responseData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !line.isEmpty else {

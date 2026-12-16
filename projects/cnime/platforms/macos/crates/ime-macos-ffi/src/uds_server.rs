@@ -168,19 +168,46 @@ impl UdsControlServer {
     ) -> std::io::Result<Self> {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::os::fd::AsRawFd;
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
         use std::os::unix::net::UnixListener;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
 
-        if let Some(parent) = socket_path.parent() {
+        // SAFETY: `libc::geteuid()` is always safe to call.
+        let self_uid = unsafe { libc::geteuid() };
+        if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            let parent_meta = std::fs::symlink_metadata(parent)?;
+            if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "control socket parent must be a real directory",
+                ));
+            }
+            if parent_meta.uid() != self_uid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "control socket parent directory not owned by current user",
+                ));
+            }
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         }
-        let _ = std::fs::remove_file(&socket_path);
+        match std::fs::symlink_metadata(&socket_path) {
+            Ok(meta) => {
+                if meta.uid() != self_uid || !meta.file_type().is_socket() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing to remove non-socket or foreign control socket path",
+                    ));
+                }
+                std::fs::remove_file(&socket_path)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         let listener = UnixListener::bind(&socket_path)?;
-        let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
 
         let (wake_read, wake_write) = create_wake_pipe()?;
@@ -191,8 +218,6 @@ impl UdsControlServer {
         let join = std::thread::Builder::new()
             .name("cnime-macos-uds".to_owned())
             .spawn(move || {
-                // SAFETY: `libc::geteuid()` is always safe to call.
-                let self_uid = unsafe { libc::geteuid() };
                 'outer: while !stop_bg.load(Ordering::Acquire) {
                     let mut pfds = [
                         libc::pollfd {

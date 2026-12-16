@@ -1,18 +1,21 @@
 #!/bin/bash
 set -euo pipefail
 
+CURRENT_UID="$(id -u)"
 echo "正在卸载 码农输入法 (MaNongIme)..."
-pkill -x MaNongIme || true
-pkill -x MaNongImeSettings || true
+pkill -u "$CURRENT_UID" -x MaNongIme || true
+pkill -u "$CURRENT_UID" -x MaNongImeSettings || true
 
 if [ -d "/Library/Input Methods/MaNongIme.app" ]; then
+    sudo pkill -x MaNongIme || true
+    sudo pkill -x MaNongImeSettings || true
     sudo rm -rf "/Library/Input Methods/MaNongIme.app"
 fi
 if [ -d "$HOME/Library/Input Methods/MaNongIme.app" ]; then
     rm -rf "$HOME/Library/Input Methods/MaNongIme.app"
 fi
-pkill -x MaNongIme || true
-pkill -x MaNongImeSettings || true
+pkill -u "$CURRENT_UID" -x MaNongIme || true
+pkill -u "$CURRENT_UID" -x MaNongImeSettings || true
 
 if command -v pkgutil >/dev/null 2>&1 && pkgutil --pkg-info com.manongime.inputmethod.MaNongIme.pkg >/dev/null 2>&1; then
     sudo pkgutil --forget com.manongime.inputmethod.MaNongIme.pkg >/dev/null 2>&1 || true

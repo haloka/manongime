@@ -31,6 +31,11 @@ APP_BUNDLE="$STAGE_ROOT/Library/Input Methods/MaNongIme.app"
 SETTINGS_BUNDLE="$APP_BUNDLE/Contents/Helpers/MaNongImeSettings.app"
 OUT_DIR="$MACOS_DIR/build/release"
 
+cleanup_stage() {
+    rm -rf "$STAGE_ROOT" "$STAGE_SCRIPTS" "${APP_ZIP:-}" "${COMPONENT_PKG:-}" "${COMP_PLIST:-}" "${STAGED_DIST:-}"
+}
+trap cleanup_stage EXIT
+
 rm -rf "$STAGE_ROOT" "$STAGE_SCRIPTS" "$OUT_DIR"
 mkdir -p \
     "$APP_BUNDLE/Contents/MacOS" \

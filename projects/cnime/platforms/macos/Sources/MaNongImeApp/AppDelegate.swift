@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import CnimeMacosFfi
 import InputMethodKit
 import MaNongImeShared
@@ -23,6 +24,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clipboardSyncWasActive = false
     private var themeObserver: NSObjectProtocol?
     private var appearanceObservation: NSKeyValueObservation?
+    private var sigtermSource: DispatchSourceSignal?
 
     private static let concealedPasteboardTypes: [NSPasteboard.PasteboardType] = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
@@ -46,9 +48,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             ?? "MaNongIme_1_Connection"
         let bundleID = Bundle.main.bundleIdentifier ?? "com.manongime.inputmethod.MaNongIme"
         imkServer = IMKServer(name: connectionName, bundleIdentifier: bundleID)
+        Darwin.signal(SIGTERM, SIG_IGN)
+        let sigSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        sigSource.setEventHandler { [weak self] in
+            self?.engine?.shutdown()
+            NSApp.terminate(nil)
+        }
+        sigSource.resume()
+        sigtermSource = sigSource
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
         clipboardTimer?.invalidate()
         clipboardTimer = nil
         speedDecayTimer?.invalidate()
@@ -162,7 +174,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         mouseDownMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
-            self?.activeController?.dismissNextWordSuggestions()
+            self?.activeController?.cancelPendingInteractionsOnClick()
         }
         themeObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
@@ -227,7 +239,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             if let types = pb.types, types.contains(where: { Self.concealedPasteboardTypes.contains($0) }) {
                 return
             }
-            guard let text = pb.string(forType: .string), !text.isEmpty else {
+            guard let text = pb.string(forType: .string), !text.isEmpty, text.utf8.count <= 65_536 else {
                 return
             }
             if text == lastWrittenRemoteText {

@@ -9,7 +9,8 @@ use std::io;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ime_desktop_engine::{
@@ -431,12 +432,7 @@ fn load_configuration_or_default(path: &Path) -> Configuration {
                         cfg.preferences.privacy.observation_limit_mb.clamp(10, 500);
                     let mut seen_phrases = BTreeSet::new();
                     cfg.preferences.phrases.retain(|p| {
-                        let valid = !p.code.is_empty()
-                            && p.code.len() <= 64
-                            && p.code.bytes().any(|b| b.is_ascii_lowercase())
-                            && p.code
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b == b'\'' || b == b' ')
+                        let valid = ime_preferences::is_valid_phrase_code(&p.code)
                             && !p.text.is_empty()
                             && p.text.chars().count() <= 64
                             && !p.text.chars().any(char::is_control);
@@ -466,6 +462,17 @@ fn load_configuration_or_default(path: &Path) -> Configuration {
     cfg
 }
 
+enum PersistJob {
+    Config(Configuration),
+    TypingSpeed,
+}
+
+struct TypingCounterState {
+    counters: TypingCounters,
+    revision: u64,
+    last_seen: Instant,
+}
+
 /// Top-level singleton host engine shared between macOS IMK controller and UDS settings IPC.
 #[derive(uniffi::Object)]
 pub struct MacImeEngine {
@@ -479,13 +486,14 @@ pub struct MacImeEngine {
     config: RwLock<Configuration>,
     config_write_lock: Mutex<()>,
     typing_speed: Arc<TypingSpeed>,
-    typing_revision: AtomicU64,
     p2p_switch: Arc<P2pSwitch>,
     pending_remote_clipboard: Arc<Mutex<Option<String>>>,
     uds_server: Mutex<Option<UdsControlServer>>,
     status_full_width: Mutex<bool>,
     live_session_mode: Mutex<(bool, bool, bool, bool)>,
-    total_counters: Mutex<TypingCounters>,
+    total_counters: Mutex<TypingCounterState>,
+    persist_tx: Mutex<Option<mpsc::SyncSender<PersistJob>>>,
+    persist_join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl MacImeEngine {
@@ -513,7 +521,12 @@ impl MacImeEngine {
         let prefs_path = data_dir.join(PREFS_FILENAME);
         let config = match boot_mode {
             BootMode::PreviewOnly => load_configuration_or_default(Path::new("")),
-            BootMode::DegradedFallback => load_configuration_or_default(&prefs_path),
+            BootMode::DegradedFallback => {
+                if start_uds_server {
+                    let _ = fs::create_dir_all(&data_dir);
+                }
+                load_configuration_or_default(&prefs_path)
+            }
             BootMode::Production | BootMode::TestInMemory => {
                 fs::create_dir_all(&data_dir)?;
                 load_configuration_or_default(&prefs_path)
@@ -629,6 +642,49 @@ impl MacImeEngine {
             config.traditional,
         );
 
+        let (persist_tx, persist_join) = if !matches!(boot_mode, BootMode::PreviewOnly) {
+            let (tx, rx) = mpsc::sync_channel::<PersistJob>(64);
+            let bg_prefs = prefs_path.clone();
+            let bg_speed = Arc::clone(&typing_speed);
+            let bg_degraded = matches!(boot_mode, BootMode::DegradedFallback);
+            let join = thread::Builder::new()
+                .name("cnime-macos-persist".to_owned())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        let mut latest_cfg = None;
+                        let mut save_speed = false;
+                        match job {
+                            PersistJob::Config(cfg) => latest_cfg = Some(cfg),
+                            PersistJob::TypingSpeed => save_speed = true,
+                        }
+                        while let Ok(next_job) = rx.try_recv() {
+                            match next_job {
+                                PersistJob::Config(cfg) => latest_cfg = Some(cfg),
+                                PersistJob::TypingSpeed => save_speed = true,
+                            }
+                        }
+                        if let Some(cfg) = latest_cfg {
+                            if bg_degraded {
+                                let _ = save_configuration_atomic(&bg_prefs, &cfg);
+                            } else if let Err(err) = save_configuration_atomic(&bg_prefs, &cfg) {
+                                eprintln!("async config persistence failed: {err}");
+                            }
+                        }
+                        if save_speed {
+                            bg_speed.save(false);
+                        }
+                    }
+                })
+                .ok();
+            if join.is_some() {
+                (Some(tx), join)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         let engine = Arc::new(Self {
             boot_mode,
             data_dir: data_dir.clone(),
@@ -640,19 +696,29 @@ impl MacImeEngine {
             config: RwLock::new(config),
             config_write_lock: Mutex::new(()),
             typing_speed,
-            typing_revision: AtomicU64::new(0),
             p2p_switch,
             pending_remote_clipboard,
             uds_server: Mutex::new(None),
             status_full_width: Mutex::new(false),
             live_session_mode: Mutex::new(initial_modes),
-            total_counters: Mutex::new(TypingCounters {
-                units: 0,
-                composing_ms: 0,
+            total_counters: Mutex::new(TypingCounterState {
+                counters: TypingCounters {
+                    units: 0,
+                    composing_ms: 0,
+                },
+                revision: 0,
+                last_seen: Instant::now(),
             }),
+            persist_tx: Mutex::new(persist_tx),
+            persist_join: Mutex::new(persist_join),
         });
 
-        if start_uds_server && matches!(boot_mode, BootMode::Production | BootMode::TestInMemory) {
+        if start_uds_server
+            && matches!(
+                boot_mode,
+                BootMode::Production | BootMode::TestInMemory | BootMode::DegradedFallback
+            )
+        {
             let sock_path = resolve_control_socket_path(&data_dir);
             let dispatcher: Weak<dyn ControlDispatcher> =
                 Arc::downgrade(&engine) as Weak<dyn ControlDispatcher>;
@@ -676,6 +742,13 @@ impl MacImeEngine {
     where
         F: FnOnce(&mut Configuration) -> Result<bool, MacFfiError>,
     {
+        self.mutate_config_with_persist(mutator, false)
+    }
+
+    fn mutate_config_with_persist<F>(&self, mutator: F, persist_async: bool) -> Result<(), MacFfiError>
+    where
+        F: FnOnce(&mut Configuration) -> Result<bool, MacFfiError>,
+    {
         let _write_guard = self
             .config_write_lock
             .lock()
@@ -695,7 +768,17 @@ impl MacImeEngine {
             next.revision = current.revision.saturating_add(1);
         }
         if !matches!(self.boot_mode, BootMode::PreviewOnly) {
-            if matches!(self.boot_mode, BootMode::DegradedFallback) {
+            if persist_async {
+                let queued = self
+                    .persist_tx
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                    .is_some_and(|tx| tx.try_send(PersistJob::Config(next.clone())).is_ok());
+                if !queued && !matches!(self.boot_mode, BootMode::DegradedFallback) {
+                    save_configuration_atomic(&self.prefs_path, &next)?;
+                }
+            } else if matches!(self.boot_mode, BootMode::DegradedFallback) {
                 let _ = save_configuration_atomic(&self.prefs_path, &next);
             } else {
                 save_configuration_atomic(&self.prefs_path, &next)?;
@@ -746,7 +829,7 @@ impl MacImeEngine {
             return false;
         }
         let mut saved = false;
-        let _ = self.mutate_config(|cfg| {
+        let _ = self.mutate_config_with_persist(|cfg| {
             if !cfg.preferences.general.remember_app_mode {
                 return Ok(false);
             }
@@ -765,7 +848,7 @@ impl MacImeEngine {
                 .insert(trimmed.to_owned(), chinese);
             saved = true;
             Ok(true)
-        });
+        }, true);
         saved
     }
 
@@ -780,23 +863,29 @@ impl MacImeEngine {
                 .unwrap_or_else(PoisonError::into_inner);
             is_speed_recording_enabled(&cfg)
         };
-        let revision = self.typing_revision.fetch_add(1, Ordering::Relaxed) + 1;
-        let updated = {
-            let mut total = self
-                .total_counters
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            total.units = total.units.saturating_add(units);
-            total.composing_ms = total.composing_ms.saturating_add(elapsed_ms.max(80));
-            *total
-        };
         let key = SessionKey {
             process_id: std::process::id(),
             thread_id: 1,
             session_id: 1,
         };
+        let now = Instant::now();
+        let mut state = self
+            .total_counters
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.revision > 0
+            && now.saturating_duration_since(state.last_seen) >= Duration::from_secs(29 * 60)
+        {
+            state.revision = state.revision.saturating_add(1);
+            self.typing_speed
+                .apply_with_enabled(key, state.revision, state.counters, enabled);
+        }
+        state.revision = state.revision.saturating_add(1);
+        state.counters.units = state.counters.units.saturating_add(units);
+        state.counters.composing_ms = state.counters.composing_ms.saturating_add(elapsed_ms.max(80));
+        state.last_seen = now;
         self.typing_speed
-            .apply_with_enabled(key, revision, updated, enabled);
+            .apply_with_enabled(key, state.revision, state.counters, enabled);
     }
 
     fn build_tokens(cfg: &Configuration, base: &CandidateSkinSpec, system_dark: bool) -> MacSkinTokens {
@@ -923,7 +1012,7 @@ impl MacImeEngine {
             None,
             None,
             Arc::new(keychain_store::MemoryMasterKeyProvider::default()),
-            false,
+            true,
         )
     }
 
@@ -945,6 +1034,20 @@ impl MacImeEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        drop(
+            self.persist_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        if let Some(join) = self
+            .persist_join
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = join.join();
+        }
         self.p2p_switch.apply_collaboration_config(false, false);
         let _ = self.personalization.flush();
         self.typing_speed.save(true);
@@ -952,7 +1055,15 @@ impl MacImeEngine {
 
     pub fn save_typing_speed_if_due(&self) {
         if matches!(self.boot_mode, BootMode::Production | BootMode::TestInMemory) {
-            self.typing_speed.save(false);
+            let queued = self
+                .persist_tx
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(PersistJob::TypingSpeed).is_ok());
+            if !queued {
+                self.typing_speed.save(false);
+            }
         }
     }
 
@@ -1410,7 +1521,32 @@ impl MacImeEngine {
             .map_err(|e| MacFfiError::from(format!("无效的数据操作：{e}")))?;
         match action {
             DataActionPayload::AddPhrase { code, text } => {
+                let code = code.trim().to_owned();
+                let text = text.trim().to_owned();
+                if !ime_preferences::is_valid_phrase_code(&code)
+                    || text.is_empty()
+                    || text.chars().count() > 64
+                    || text.chars().any(char::is_control)
+                {
+                    return Err(MacFfiError::from(
+                        "短语输入码须为小写字母或以 / 开头的字母数字编码，文字须为1至64字".to_owned(),
+                    ));
+                }
                 self.mutate_config(|cfg| {
+                    if cfg
+                        .preferences
+                        .phrases
+                        .iter()
+                        .any(|p| p.code == code && p.text == text)
+                    {
+                        return Err(MacFfiError::from("该短语已存在".to_owned()));
+                    }
+                    if cfg.preferences.phrases.len() >= ime_preferences::MAX_PHRASES {
+                        return Err(MacFfiError::from(format!(
+                            "自定义短语数量已达上限（最多 {} 条）",
+                            ime_preferences::MAX_PHRASES
+                        )));
+                    }
                     cfg.preferences.phrases.push(Phrase { code, text });
                     Ok(true)
                 })?;
@@ -1435,7 +1571,20 @@ impl MacImeEngine {
                         .iter()
                         .map(|p| ((p.code.clone(), p.text.clone()), ()))
                         .collect();
-                    for p in phrases {
+                    for raw in phrases {
+                        if cfg.preferences.phrases.len() >= ime_preferences::MAX_PHRASES {
+                            break;
+                        }
+                        let code = raw.code.trim().to_owned();
+                        let text = raw.text.trim().to_owned();
+                        if !ime_preferences::is_valid_phrase_code(&code)
+                            || text.is_empty()
+                            || text.chars().count() > 64
+                            || text.chars().any(char::is_control)
+                        {
+                            continue;
+                        }
+                        let p = Phrase { code, text };
                         if existing.insert((p.code.clone(), p.text.clone()), ()).is_none() {
                             cfg.preferences.phrases.push(p);
                             added += 1;
@@ -1519,10 +1668,21 @@ impl MacImeEngine {
                 if env.schema != BACKUP_MAGIC {
                     return Err(MacFfiError::from("不支持的备份文件版本".to_owned()));
                 }
+                env.configuration
+                    .validate()
+                    .map_err(|e| MacFfiError::from(format!("备份配置无效：{e}")))?;
                 let raw = decode_base64(&env.user_data_b64)?;
                 let restored = UserData::decode_snapshot(&raw)?;
+                let previous_cfg = self
+                    .config
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
                 self.apply_config_internal(env.configuration)?;
-                self.personalization.replace_snapshot(restored)?;
+                if let Err(err) = self.personalization.replace_snapshot(restored) {
+                    let _ = self.apply_config_internal(previous_cfg);
+                    return Err(err.into());
+                }
                 Ok(r#"{"status":"imported"}"#.to_owned())
             }
         }
@@ -1689,14 +1849,17 @@ impl MacImeSession {
                 )
             {
                 let mut mutated = false;
-                let _ = self.engine.mutate_config(|cfg| {
-                    let changed = cfg.full_width_punctuation != v.chinese_punctuation
-                        || cfg.traditional != v.traditional;
-                    cfg.full_width_punctuation = v.chinese_punctuation;
-                    cfg.traditional = v.traditional;
-                    mutated = changed;
-                    Ok(changed)
-                });
+                let _ = self.engine.mutate_config_with_persist(
+                    |cfg| {
+                        let changed = cfg.full_width_punctuation != v.chinese_punctuation
+                            || cfg.traditional != v.traditional;
+                        cfg.full_width_punctuation = v.chinese_punctuation;
+                        cfg.traditional = v.traditional;
+                        mutated = changed;
+                        Ok(changed)
+                    },
+                    true,
+                );
                 if mutated {
                     config_persisted = true;
                 }
@@ -1939,8 +2102,14 @@ impl MacImeSession {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let full_width = *self
+            .engine
+            .status_full_width
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.apply_preferences(cfg);
+        inner.set_full_width_mode(full_width);
         let v = inner.view_state();
         *self
             .engine
@@ -1952,6 +2121,12 @@ impl MacImeSession {
             v.chinese_punctuation,
             v.traditional,
         );
+    }
+}
+
+impl Drop for MacImeEngine {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -2401,5 +2576,60 @@ mod tests {
         let _ = fs::remove_dir_all(&dir1);
         let _ = fs::remove_dir_all(&dir2);
         let _ = fs::remove_dir_all(&dirty_dir);
+    }
+
+    #[test]
+    fn slash_phrases_survive_reload_cap_enforced_and_full_width_preserved() {
+        let dir = temp_test_dir("stage4-checks");
+        let engine =
+            MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+
+        let err = engine
+            .apply_data_action_json(r#"{"action":"add_phrase","code":"bad 123","text":"无效"}"#.to_owned())
+            .unwrap_err();
+        assert!(err.to_string().contains("短语"));
+
+        engine
+            .apply_data_action_json(r#"{"action":"add_phrase","code":"/mail","text":"dev@example.com"}"#.to_owned())
+            .unwrap();
+        let reloaded_cfg = load_configuration_or_default(&dir.join(PREFS_FILENAME));
+        assert!(
+            reloaded_cfg
+                .preferences
+                .phrases
+                .iter()
+                .any(|p| p.code == "/mail" && p.text == "dev@example.com"),
+            "valid /slash phrase code must survive load_configuration_or_default"
+        );
+
+        let batch: Vec<Phrase> = (0..(ime_preferences::MAX_PHRASES + 50))
+            .map(|i| Phrase {
+                code: format!("/k{i}"),
+                text: format!("词条{i}"),
+            })
+            .collect();
+        let import_payload = serde_json::json!({
+            "action": "import_phrases_json",
+            "phrases": batch,
+        });
+        engine
+            .apply_data_action_json(import_payload.to_string())
+            .unwrap();
+        let after_import: Configuration = serde_json::from_str(&engine.config_json()).unwrap();
+        assert_eq!(after_import.preferences.phrases.len(), ime_preferences::MAX_PHRASES);
+
+        let session = engine.new_session();
+        engine
+            .set_status_field("full_width".to_owned(), true, None)
+            .unwrap();
+        session.reload_config();
+        assert!(engine.status_bar_snapshot(false).full_width);
+        assert!(session.status_bar_snapshot(false).full_width);
+
+        engine.add_typing_units(3, 500);
+        assert_eq!(engine.status_bar_snapshot(false).today_units, 3);
+
+        engine.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

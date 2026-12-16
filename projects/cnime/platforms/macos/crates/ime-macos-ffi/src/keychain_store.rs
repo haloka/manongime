@@ -556,28 +556,40 @@ impl KeychainUserDataStore {
     }
 
     fn load_with_recovery(path: &Path, key: &[u8; KEY_BYTES]) -> io::Result<UserData> {
-        if path.exists() {
-            match fs::read(path)
-                .and_then(|bytes| unseal_cnimemc2(key, &bytes))
-                .and_then(|plain| UserData::decode_snapshot(&plain))
-            {
-                Ok(data) => return Ok(data),
-                Err(_) => {
-                    quarantine_corrupt(path);
+        match fs::read(path) {
+            Ok(bytes) => {
+                match unseal_cnimemc2(key, &bytes)
+                    .and_then(|plain| UserData::decode_snapshot(&plain))
+                {
+                    Ok(data) => return Ok(data),
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                        quarantine_corrupt(path);
+                    }
+                    Err(err) => return Err(err),
                 }
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         let bak = backup_path(path);
-        if bak.exists() {
-            if let Ok(bytes) = fs::read(&bak) {
-                if let Ok(plain) = unseal_cnimemc2(key, &bytes) {
-                    if let Ok(data) = UserData::decode_snapshot(&plain) {
-                        let sealed = seal_cnimemc2(key, &plain)?;
+        match fs::read(&bak) {
+            Ok(bytes) => {
+                match unseal_cnimemc2(key, &bytes)
+                    .and_then(|plain| UserData::decode_snapshot(&plain))
+                {
+                    Ok(data) => {
+                        let sealed = seal_cnimemc2(key, &data.encode_snapshot()?)?;
                         let _ = write_atomic_sealed(path, &sealed);
                         return Ok(data);
                     }
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                        quarantine_corrupt(&bak);
+                    }
+                    Err(err) => return Err(err),
                 }
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         let fresh = UserData::default();
         let plain = fresh.encode_snapshot()?;
@@ -798,31 +810,38 @@ impl CredentialsStore for KeychainCredentialsStore {
         };
 
         let key = self.keys.load_or_create_key("p2p-credentials-v1")?;
-        if path.exists() {
-            match fs::read(path).and_then(|bytes| decode_bytes(&key, &bytes)) {
+        match fs::read(path) {
+            Ok(bytes) => match decode_bytes(&key, &bytes) {
                 Ok(blob) => return Ok(Some(blob)),
-                Err(primary_err) => {
+                Err(primary_err) if primary_err.kind() == io::ErrorKind::InvalidData => {
                     let bak = backup_path(path);
-                    if bak.exists() {
-                        if let Ok(bak_bytes) = fs::read(&bak) {
+                    match fs::read(&bak) {
+                        Ok(bak_bytes) => {
                             if let Ok(blob) = decode_bytes(&key, &bak_bytes) {
                                 let _ = self.save(path, &blob);
                                 return Ok(Some(blob));
                             }
                         }
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err),
                     }
                     return Err(primary_err);
                 }
-            }
+                Err(primary_err) => return Err(primary_err),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
         let bak = backup_path(path);
-        if !bak.exists() {
-            return Ok(None);
+        match fs::read(&bak) {
+            Ok(bak_bytes) => {
+                let blob = decode_bytes(&key, &bak_bytes)?;
+                let _ = self.save(path, &blob);
+                Ok(Some(blob))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
         }
-        let bak_bytes = fs::read(&bak)?;
-        let blob = decode_bytes(&key, &bak_bytes)?;
-        let _ = self.save(path, &blob);
-        Ok(Some(blob))
     }
 
     fn save(&self, path: &Path, blob: &DeviceCredentialsBlob) -> io::Result<()> {
@@ -907,6 +926,27 @@ mod tests {
         let loaded = store.load(&path).unwrap().unwrap();
         assert_eq!(loaded.device_id, blob.device_id);
         assert_eq!(loaded.mldsa87_seed, blob.mldsa87_seed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_corruption_read_error_does_not_quarantine_primary_store() {
+        let dir = std::env::temp_dir().join(format!(
+            "cnime-mc-ioerr-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // Point primary store path at a directory so `fs::read(path)` fails with non-InvalidData I/O error.
+        let as_dir = dir.join("user-data.cnimemc2");
+        fs::create_dir_all(&as_dir).unwrap();
+        let keys = MemoryMasterKeyProvider::with_fixed_key("user-data-v2", [0x55; KEY_BYTES]);
+        let err = KeychainUserDataStore::open(&as_dir, &keys)
+            .err()
+            .expect("directory read error must propagate instead of wiping");
+        assert_ne!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(as_dir.is_dir(), "primary path must not be quarantined on I/O error");
         let _ = fs::remove_dir_all(&dir);
     }
 }

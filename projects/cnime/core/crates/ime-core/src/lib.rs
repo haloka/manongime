@@ -4570,6 +4570,7 @@ mod tests {
                 score: 0.8,
                 original_rank: 2,
                 partial: false,
+                consumed_input_bytes: 5,
             }],
         };
         core.candidates
@@ -4584,6 +4585,7 @@ mod tests {
                 text: "拟好".into(),
                 score: 0.5,
                 original_rank: 2,
+                consumed_input_bytes: 5,
             }],
         };
         assert!(core.apply_context_preview(

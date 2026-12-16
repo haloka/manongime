@@ -2021,14 +2021,27 @@ impl MobileImeSession {
     ) -> Result<(), FfiError> {
         #[cfg(unix)]
         {
-            use std::os::fd::FromRawFd;
-            if lexicon_fd < 0 || lm_fd < 0 || lexicon_fd == lm_fd {
+            use std::os::fd::{BorrowedFd, RawFd};
+            if lexicon_fd <= 2 || lm_fd <= 2 || lexicon_fd == lm_fd {
                 return Err(FfiError::Engine("invalid lexicon descriptors".to_owned()));
             }
-            // SAFETY: the caller hands over two distinct open descriptors to read-only APK asset
-            // ranges that are immutable for the lifetime of the installed APK.
-            let lexicon_file = unsafe { std::fs::File::from_raw_fd(lexicon_fd) };
-            let lm_file = unsafe { std::fs::File::from_raw_fd(lm_fd) };
+            // SAFETY: duplicate the caller-provided descriptors with F_DUPFD_CLOEXEC so we never
+            // close the caller's AssetFileDescriptor handles out from under Java/Swift, and
+            // verify both point to regular files before memory-mapping.
+            let dup_regular_file = |raw_fd: i32, label: &str| -> Result<std::fs::File, FfiError> {
+                let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd as RawFd) };
+                let owned = borrowed
+                    .try_clone_to_owned()
+                    .map_err(|e| FfiError::Engine(format!("dup {label} fd: {e}")))?;
+                let file = std::fs::File::from(owned);
+                let is_regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
+                if !is_regular {
+                    return Err(FfiError::Engine(format!("{label} descriptor is not a regular file")));
+                }
+                Ok(file)
+            };
+            let lexicon_file = dup_regular_file(lexicon_fd, "lexicon")?;
+            let lm_file = dup_regular_file(lm_fd, "lm")?;
             let mut lexicon = unsafe {
                 Lexicon::open_file_range_trusted(lexicon_file, lexicon_offset, lexicon_len)
             }

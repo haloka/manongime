@@ -18,8 +18,10 @@ pub struct HostLuaExtension {
 
 impl HostLuaExtension {
     pub fn load_if_present(dir: &Path) -> Option<Arc<Self>> {
+        const MAX_LUA_FILE_BYTES: u64 = 64 * 1024;
         let path = dir.join("rules.lua");
-        if !path.is_file() {
+        let meta = fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_LUA_FILE_BYTES {
             return None;
         }
         let script = fs::read_to_string(&path).ok()?;

@@ -466,12 +466,12 @@ pub fn initialize_from_paths(
 ) -> Result<(), Box<dyn Error>> {
     let tokens = load_tokens_from_path(tokens_path)?;
     let associations = load_associations_from_path(associations_path)?;
-    PRODUCT_TOKENS
-        .set(tokens)
-        .map_err(|_| "English token lexicon already initialized")?;
-    PRODUCT_ASSOCIATIONS
-        .set(associations)
-        .map_err(|_| "English token associations already initialized")?;
+    if PRODUCT_TOKENS.get().is_none() {
+        let _ = PRODUCT_TOKENS.set(tokens);
+    }
+    if PRODUCT_ASSOCIATIONS.get().is_none() {
+        let _ = PRODUCT_ASSOCIATIONS.set(associations);
+    }
     Ok(())
 }
 
@@ -489,17 +489,11 @@ pub fn initialize_test_fixture() {
     });
 }
 
-fn product_tokens() -> &'static EnglishTokenLexicon {
-    PRODUCT_TOKENS
-        .get()
-        .expect("English token lexicon must be initialized from engine-current.json")
-}
-
-/// Whether the whole input is an English word of the product's token list (rust, test, json,
-/// react…): its letters are not pinyin initials, so it is not read as a mixed abbreviation
-/// (docs/155 review).
 pub fn is_english_word(raw: &str) -> bool {
-    product_tokens()
+    let Some(tokens) = PRODUCT_TOKENS.get() else {
+        return false;
+    };
+    tokens
         .tokens(raw)
         .iter()
         .any(|token| raw.len() >= token.tier.minimum_key_bytes())
@@ -760,12 +754,12 @@ impl<'a> MixedEnglishRequest<'a> {
         if raw.len() < 2 || !raw.bytes().all(|byte| byte.is_ascii_lowercase()) {
             return Ok(MixedEnglishMerge::default());
         }
-        let tokens = PRODUCT_TOKENS.get().ok_or_else(|| {
-            io::Error::other("English token lexicon was not loaded from engine-current.json")
-        })?;
-        let associations = PRODUCT_ASSOCIATIONS.get().ok_or_else(|| {
-            io::Error::other("English token associations were not loaded from engine-current.json")
-        })?;
+        let Some(tokens) = PRODUCT_TOKENS.get() else {
+            return Ok(MixedEnglishMerge::default());
+        };
+        let Some(associations) = PRODUCT_ASSOCIATIONS.get() else {
+            return Ok(MixedEnglishMerge::default());
+        };
         merge_mixed_english_cached(
             tokens,
             associations,

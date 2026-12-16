@@ -234,12 +234,11 @@ impl DesktopRuntimeEngine {
             None
         };
 
-        if let Some(dir) = config_dir
-            && let Some(ext) = HostLuaExtension::load_if_present(dir)
-        {
+        if let Some(dir) = config_dir {
             *HOST_LUA_EXTENSION
                 .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ext);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                HostLuaExtension::load_if_present(dir);
         }
 
         let mut gen_bytes = [0_u8; 32];
@@ -248,12 +247,14 @@ impl DesktopRuntimeEngine {
             && let Ok(text) = std::fs::read_to_string(&gen_file)
         {
             let trimmed = text.trim();
-            if trimmed.len() == 64 {
+            if trimmed.len() == 64 && trimmed.is_ascii() {
                 for (i, byte) in gen_bytes.iter_mut().enumerate() {
                     if let Ok(v) = u8::from_str_radix(&trimmed[i * 2..i * 2 + 2], 16) {
                         *byte = v;
                     }
                 }
+            } else {
+                gen_bytes[..16].copy_from_slice(b"CNIME-MAC-BUNDLE");
             }
         } else {
             gen_bytes[..16].copy_from_slice(b"CNIME-MAC-BUNDLE");
@@ -3365,5 +3366,29 @@ mod tests {
         commit_pinyin(&mut session, "bangwan");
         let _ = personalization.flush();
         assert_eq!(personalization.full_snapshot().next_word_pair_count(), 1);
+    }
+
+    #[test]
+    fn open_bundle_dir_handles_non_ascii_generation_id_and_repeated_calls() {
+        let dir = std::env::temp_dir().join(format!(
+            "cnime-nonascii-gen-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 64 UTF-8 bytes made of multi-byte scalars (21 * 3 + 1 ASCII) must not panic.
+        let non_ascii_64 = format!("{}a", "中".repeat(21));
+        assert_eq!(non_ascii_64.len(), 64);
+        std::fs::write(dir.join("engine-generation.id"), non_ascii_64).unwrap();
+
+        let eng1 = DesktopRuntimeEngine::open_bundle_dir(&dir, None, None, None)
+            .expect("first open_bundle_dir succeeds");
+        assert_eq!(&eng1.generation_id_bytes[..16], b"CNIME-MAC-BUNDLE");
+        let eng2 = DesktopRuntimeEngine::open_bundle_dir(&dir, None, None, None)
+            .expect("second open_bundle_dir succeeds");
+        assert_eq!(eng1.generation_id_bytes, eng2.generation_id_bytes);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

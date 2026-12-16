@@ -232,9 +232,10 @@ impl WorldNamesIndex {
 
 pub fn initialize_from_path(path: &Path) -> Result<(), Box<dyn Error>> {
     let index = WorldNamesIndex::load_from_path(path)?;
-    INDEX
-        .set(index)
-        .map_err(|_| "world names index already initialized".into())
+    if INDEX.get().is_none() {
+        let _ = INDEX.set(index);
+    }
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -250,6 +251,10 @@ pub fn initialize_test_fixture() {
         header.extend_from_slice(&0_u32.to_le_bytes());
         WorldNamesIndex::from_bytes(header).expect("valid empty test world names fixture")
     });
+}
+
+pub fn try_global_index() -> Option<&'static WorldNamesIndex> {
+    INDEX.get()
 }
 
 pub fn global_index() -> &'static WorldNamesIndex {

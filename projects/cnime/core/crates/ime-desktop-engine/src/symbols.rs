@@ -285,11 +285,11 @@ pub fn query_slash_candidates(
     bucket: u32,
 ) -> Vec<DecodeCandidatePayload> {
     let cap = limit.min(MAX_DECODE_CANDIDATES);
-    if cap == 0 || !raw.starts_with('/') {
+    if cap == 0 || !raw.starts_with('/') || raw.len() > ime_ipc_protocol::MAX_DECODE_PINYIN_BYTES {
         return Vec::new();
     }
 
-    let consumed = raw.len() as u16;
+    let consumed = u16::try_from(raw.len()).unwrap_or(0);
     let mut out: Vec<DecodeCandidatePayload> = Vec::new();
     let mut seen_texts: HashSet<String> = HashSet::new();
     let mut seen_ids: HashSet<u64> = HashSet::new();

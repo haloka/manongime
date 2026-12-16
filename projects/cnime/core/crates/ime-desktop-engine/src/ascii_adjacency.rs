@@ -232,9 +232,10 @@ fn load_from_path(path: &Path) -> Result<AsciiAdjacency, Box<dyn Error>> {
 
 pub fn initialize_from_path(path: &Path) -> Result<(), Box<dyn Error>> {
     let table = load_from_path(path)?;
-    PRODUCT_TABLE
-        .set(table)
-        .map_err(|_| "ASCII adjacency table already initialized".into())
+    if PRODUCT_TABLE.get().is_none() {
+        let _ = PRODUCT_TABLE.set(table);
+    }
+    Ok(())
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]
@@ -247,34 +248,18 @@ pub fn initialize_test_fixture() {
     });
 }
 
-fn product_table() -> &'static AsciiAdjacency {
-    PRODUCT_TABLE
-        .get()
-        .expect("ASCII adjacency table must be initialized from engine-current.json")
-}
-
-/// Pointwise mutual information between `left_char` and an immediately following ASCII `token_key`
-/// (`before_token` / `L` table), or `None` when the table is not loaded, the token has no entry,
-/// or `left_char` is not a Han character.
 pub fn before_token_score(token_key: &str, left_char: char) -> Option<f32> {
     let table = PRODUCT_TABLE.get()?;
     let neighbors = table.before_token.get(token_key)?;
     Some(neighbors.score(boundary(Some(left_char))?))
 }
 
-/// Pointwise mutual information between an ASCII `token_key` and an immediately following
-/// `right_char` (`after_token` / `R` table), or `None` when the table is not loaded, the token has
-/// no entry, or `right_char` is not a Han character.
 pub fn after_token_score(token_key: &str, right_char: char) -> Option<f32> {
     let table = PRODUCT_TABLE.get()?;
     let neighbors = table.after_token.get(token_key)?;
     Some(neighbors.score(boundary(Some(right_char))?))
 }
 
-/// Moves the best-associated first-page candidate to the top when the composition has explicit
-/// ASCII right after the pinyin or right before it. Returns whether the first candidate changed.
-/// `language` gives the natural-log probability of a candidate text after the editor context
-/// and the converted prefix, or None when the model cannot judge it.
 pub fn promote_ascii_neighbor(
     converted_prefix: &str,
     right_context: &str,
@@ -282,7 +267,10 @@ pub fn promote_ascii_neighbor(
     candidates: &mut [ProductDecodeCandidate],
     language: Option<LanguageScore<'_>>,
 ) -> bool {
-    product_table().promote(
+    let Some(table) = PRODUCT_TABLE.get() else {
+        return false;
+    };
+    table.promote(
         converted_prefix,
         right_context,
         raw_input_bytes,

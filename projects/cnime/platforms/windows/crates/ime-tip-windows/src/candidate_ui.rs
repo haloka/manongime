@@ -1193,6 +1193,7 @@ mod tests {
                 score: 0.7,
                 original_rank: 2,
                 partial: false,
+                consumed_input_bytes: 5,
             }],
         });
         assert!(shared.replace_snapshot(preview.clone()));

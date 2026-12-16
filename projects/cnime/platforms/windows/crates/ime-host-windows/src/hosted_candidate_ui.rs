@@ -1691,6 +1691,7 @@ fn convert_rerank_preview(preview: &RerankPreviewPayload) -> ContextPreview {
             text: candidate.text.clone(),
             score: candidate.score,
             original_rank: usize::from(primary_rank),
+            consumed_input_bytes: candidate.consumed_input_bytes,
         })
         .collect();
     ContextPreview {

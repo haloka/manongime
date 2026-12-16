@@ -10,6 +10,10 @@ use mlua::{Error as MluaError, Function, HookTriggers, Lua, LuaOptions, StdLib, 
 
 const INSTRUCTION_STEP: u32 = 1_000;
 const DEFAULT_MAX_INSTRUCTIONS: usize = 50_000;
+const MAX_LUA_OUTPUT_CANDIDATES: usize = 128;
+const MAX_LUA_STRING_SUBJECT_BYTES: usize = 1_024;
+const MAX_LUA_PATTERN_BYTES: usize = 128;
+const MAX_LUA_PATTERN_QUANTIFIERS: usize = 2;
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 2 * 1024 * 1024;
 static LOCAL_UTC_OFFSET_MINUTES: AtomicI32 = AtomicI32::new(0);
 
@@ -162,6 +166,8 @@ impl LuaRuleEngine {
         )
         .map_err(|e| LuaEngineError::Init(e.to_string()))?;
 
+        harden_lua_sandbox(&lua).map_err(|e| LuaEngineError::Init(e.to_string()))?;
+
         let mut engine = Self {
             lua,
             counter,
@@ -243,8 +249,12 @@ impl LuaRuleEngine {
         let result_tbl: Table = hook
             .call((ctx_tbl, list_tbl))
             .map_err(|e| self.map_error(e))?;
-        let mut out = Vec::with_capacity(result_tbl.raw_len());
-        for entry in result_tbl.sequence_values::<Table>() {
+        let cap = result_tbl.raw_len().min(MAX_LUA_OUTPUT_CANDIDATES);
+        let mut out = Vec::with_capacity(cap);
+        for entry in result_tbl
+            .sequence_values::<Table>()
+            .take(MAX_LUA_OUTPUT_CANDIDATES)
+        {
             let row = entry.map_err(|e| self.map_error(e))?;
             let text: String = row.get("text").map_err(|e| self.map_error(e))?;
             if text.is_empty() {
@@ -307,6 +317,119 @@ pub fn validate_syntax(script: &str) -> Result<(), LuaEngineError> {
         .set_name("cnime_rules.lua")
         .into_function()
         .map_err(|e| LuaEngineError::Script(e.to_string()))?;
+    Ok(())
+}
+
+fn validate_lua_pattern(pattern: &str) -> Result<(), MluaError> {
+    if pattern.len() > MAX_LUA_PATTERN_BYTES {
+        return Err(MluaError::RuntimeError(format!(
+            "lua pattern exceeds {MAX_LUA_PATTERN_BYTES} bytes"
+        )));
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut quantifiers = 0_usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            // Skip escaped character (or %bxy balanced pair).
+            i += if i + 1 < bytes.len() && bytes[i + 1] == b'b' {
+                4
+            } else {
+                2
+            };
+            continue;
+        }
+        if in_class {
+            if b == b']' {
+                in_class = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'[' => {
+                in_class = true;
+                // Leading ']' or '^]' inside a class is literal.
+                if i + 1 < bytes.len() && bytes[i + 1] == b'^' {
+                    i += 2;
+                    if i < bytes.len() && bytes[i] == b']' {
+                        i += 1;
+                    }
+                    continue;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                    i += 2;
+                    continue;
+                }
+            }
+            b'*' | b'+' | b'-' => {
+                quantifiers += 1;
+                if quantifiers > MAX_LUA_PATTERN_QUANTIFIERS {
+                    return Err(MluaError::RuntimeError(format!(
+                        "lua pattern exceeds {MAX_LUA_PATTERN_QUANTIFIERS} quantifiers"
+                    )));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn wrap_string_pattern_fn(
+    lua: &Lua,
+    string_tbl: &Table,
+    name: &str,
+    allow_plain_fourth_arg: bool,
+) -> Result<(), MluaError> {
+    let orig: Function = string_tbl.get(name)?;
+    let wrapped = lua.create_function(move |_, args: mlua::MultiValue| {
+        let mut iter = args.iter();
+        let subject_len = match iter.next() {
+            Some(mlua::Value::String(s)) => s.as_bytes().len(),
+            _ => 0,
+        };
+        let pattern_val = iter.next();
+        let _init = iter.next();
+        let plain = allow_plain_fourth_arg
+            && matches!(iter.next(), Some(mlua::Value::Boolean(true)));
+        if plain {
+            if subject_len > 4 * 1024 {
+                return Err(MluaError::RuntimeError(
+                    "lua string subject exceeds 4096 bytes".to_owned(),
+                ));
+            }
+        } else {
+            if subject_len > MAX_LUA_STRING_SUBJECT_BYTES {
+                return Err(MluaError::RuntimeError(format!(
+                    "lua pattern subject exceeds {MAX_LUA_STRING_SUBJECT_BYTES} bytes"
+                )));
+            }
+            if let Some(mlua::Value::String(pat)) = pattern_val {
+                let pat_str = pat.to_str().map_err(|_| {
+                    MluaError::RuntimeError("lua pattern must be valid UTF-8".to_owned())
+                })?;
+                validate_lua_pattern(&pat_str)?;
+            }
+        }
+        orig.call::<mlua::MultiValue>(args)
+    })?;
+    string_tbl.set(name, wrapped)
+}
+
+fn harden_lua_sandbox(lua: &Lua) -> Result<(), MluaError> {
+    let globals = lua.globals();
+    for name in ["pcall", "xpcall", "load", "loadstring", "dofile", "loadfile"] {
+        globals.set(name, mlua::Value::Nil)?;
+    }
+    if let Ok(string_tbl) = globals.get::<Table>("string") {
+        wrap_string_pattern_fn(lua, &string_tbl, "find", true)?;
+        wrap_string_pattern_fn(lua, &string_tbl, "match", false)?;
+        wrap_string_pattern_fn(lua, &string_tbl, "gsub", false)?;
+        wrap_string_pattern_fn(lua, &string_tbl, "gmatch", false)?;
+    }
     Ok(())
 }
 
@@ -503,5 +626,55 @@ mod tests {
         assert_eq!(u1.len(), 36);
         assert_eq!(u1.as_bytes()[14] as char, '4');
         assert!(matches!(u1.as_bytes()[19] as char, '8' | '9' | 'a' | 'b'));
+    }
+
+    #[test]
+    fn sparse_table_and_pattern_backtracking_and_pcall_are_blocked() {
+        let sparse_script = r#"
+            function on_candidates(ctx, list)
+                local t = {}
+                for i = 0, 30 do
+                    t[2^i] = { text = "a" }
+                end
+                return t
+            end
+        "#;
+        let engine = LuaRuleEngine::new(sparse_script, 10_000).expect("load sparse script");
+        let out = engine
+            .apply_on_candidates(&sample_ctx("test"), vec![])
+            .expect("sparse table does not OOM");
+        assert_eq!(out.len(), 2);
+
+        let huge_sparse = r#"
+            function on_candidates(ctx, list)
+                local t = {}
+                for i = 0, 59 do
+                    t[2^i] = { text = "a" }
+                end
+                return t
+            end
+        "#;
+        let engine_huge = LuaRuleEngine::new(huge_sparse, 10_000).expect("load huge sparse");
+        let out_huge = engine_huge
+            .apply_on_candidates(&sample_ctx("test"), vec![])
+            .expect("huge sparse table does not panic with capacity overflow");
+        assert_eq!(out_huge.len(), 2);
+
+        let backtrack_script = r#"
+            function on_candidates(ctx, list)
+                local _ = ("a"):rep(40):match(("a*"):rep(12) .. "b")
+                return list
+            end
+        "#;
+        let engine_bt = LuaRuleEngine::new(backtrack_script, 10_000).expect("load bt");
+        assert!(matches!(
+            engine_bt.apply_on_candidates(&sample_ctx("test"), vec![]),
+            Err(LuaEngineError::Script(_))
+        ));
+
+        let pcall_hidden = engine
+            .eval_sandbox_check("pcall == nil and xpcall == nil and load == nil")
+            .expect("check globals");
+        assert!(pcall_hidden);
     }
 }

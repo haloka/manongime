@@ -168,6 +168,7 @@ pub struct ContextPreviewEntry {
     pub text: String,
     pub score: f32,
     pub original_rank: usize,
+    pub consumed_input_bytes: u16,
 }
 
 #[derive(Clone, Debug, PartialEq)]

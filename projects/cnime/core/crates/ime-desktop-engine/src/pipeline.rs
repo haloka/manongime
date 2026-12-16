@@ -350,6 +350,12 @@ pub fn install_host_lua_extension(script: &str) -> Result<(), String> {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ext);
     Ok(())
 }
+
+pub fn clear_host_lua_extension() {
+    *HOST_LUA_EXTENSION
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+}
 /// The neural model is used regardless of the user's enhanced-model preference: a scoped
 /// neural experiment, or `CNIME_TEST_ENHANCED_MODEL` on an isolated test endpoint.
 pub static PRIMARY_NEURAL_FORCED: std::sync::atomic::AtomicBool =
@@ -565,6 +571,7 @@ pub struct CommitToken {
 /// after it in that field: it was a mistake, and what they taught is taken back.
 pub struct CommitTrace {
     token: CommitToken,
+    learning_epoch: u64,
     raw_pinyin: String,
     document_context: String,
     committed: Instant,
@@ -575,13 +582,15 @@ pub struct CommitTrace {
 impl CommitTrace {
     fn retyped_by(
         &self,
+        learning_epoch: u64,
         session_nonce: u64,
         context_id: u64,
         composition_generation: u64,
         raw_pinyin: &str,
         document_context: &str,
     ) -> bool {
-        self.token.session_nonce == session_nonce
+        self.learning_epoch == learning_epoch
+            && self.token.session_nonce == session_nonce
             && self.token.context_id == context_id
             && composition_generation > self.token.composition_generation
             && self.raw_pinyin == raw_pinyin
@@ -979,7 +988,7 @@ impl PersonalizationState {
                             continue;
                         }
                         PersonalizationWrite::Clear(reply) => {
-                            let result = store.clear_learned();
+                            let result = store.clear_learned().and_then(|()| store.flush());
                             if result.is_ok() {
                                 writer_epoch.fetch_add(1, Ordering::AcqRel);
                                 for decode in writer_recent
@@ -1079,7 +1088,16 @@ impl PersonalizationState {
                         } => {
                             let res = store.sync_crdt_chunks(&incoming_chunks, since_bucket);
                             if let Ok((true, _)) = &res {
+                                writer_epoch.fetch_add(1, Ordering::AcqRel);
+                                for decode in writer_recent
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .iter_mut()
+                                {
+                                    decode.feedback_recorded = true;
+                                }
                                 PersonalizationSnapshots::publish(&writer_snapshot, store.data());
+                                retractable.clear();
                             }
                             let _ = reply.send(res);
                             continue;
@@ -1301,6 +1319,7 @@ impl PersonalizationState {
         raw_pinyin: &str,
         document_context: &str,
     ) -> Arc<UserData> {
+        let current_epoch = self.learning_epoch.load(Ordering::Acquire);
         if self.learning_enabled()
             && let Some(before) = self
                 .recent_commits
@@ -1310,6 +1329,7 @@ impl PersonalizationState {
                 .rev()
                 .find(|trace| {
                     trace.retyped_by(
+                        current_epoch,
                         session_nonce,
                         context_id,
                         composition_generation,
@@ -1341,9 +1361,24 @@ impl PersonalizationState {
             .ok_or_else(|| io::Error::other("学习服务未启动"))?
             .send(PersonalizationWrite::Clear(reply))
             .map_err(|_| io::Error::other("学习服务已停止"))?;
-        response
+        let res = response
             .recv()
-            .map_err(|_| io::Error::other("学习服务未返回结果"))?
+            .map_err(|_| io::Error::other("学习服务未返回结果"))?;
+        if res.is_ok() {
+            self.composition_chains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.recent_commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.recent_symbol_decodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+        res
     }
     pub fn undo_learning(&self) -> io::Result<bool> {
         let (reply, response) = mpsc::sync_channel(1);
@@ -1352,9 +1387,24 @@ impl PersonalizationState {
             .ok_or_else(|| io::Error::other("学习服务未启动"))?
             .send(PersonalizationWrite::Undo(reply))
             .map_err(|_| io::Error::other("学习服务已停止"))?;
-        response
+        let res = response
             .recv()
-            .map_err(|_| io::Error::other("学习服务未返回结果"))?
+            .map_err(|_| io::Error::other("学习服务未返回结果"))?;
+        if matches!(res, Ok(true)) {
+            self.composition_chains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.recent_commits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.recent_symbol_decodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+        res
     }
 
     pub fn replace_snapshot(&self, snapshot: UserData) -> io::Result<()> {
@@ -1785,6 +1835,7 @@ impl PersonalizationState {
             }
             commits.push_back(CommitTrace {
                 token: commit,
+                learning_epoch,
                 raw_pinyin: decode.raw_pinyin.clone(),
                 document_context: decode.document_context.clone(),
                 committed: Instant::now(),
@@ -1836,7 +1887,8 @@ impl PersonalizationState {
                 return;
             }
         }
-        let retyped = {
+        let current_epoch = self.learning_epoch.load(Ordering::Acquire);
+        {
             let mut commits = self
                 .recent_commits
                 .lock()
@@ -1847,6 +1899,7 @@ impl PersonalizationState {
             };
             let found = commits.iter().rposition(|trace| {
                 trace.retyped_by(
+                    current_epoch,
                     decode.session_nonce,
                     decode.context_id,
                     decode.composition_generation,
@@ -1854,19 +1907,16 @@ impl PersonalizationState {
                     &decode.document_context,
                 )
             });
-            found.and_then(|index| {
+            if let Some(index) = found
+                && let Some(writer) = self.writer.as_ref()
+                && let Some(token) = commits.get(index).map(|t| t.token)
+                && writer.try_send(PersonalizationWrite::Retract(token)).is_ok()
+            {
                 // The commits after it in this field were deleted with it.
                 let mut later = commits.split_off(index);
-                let retyped = later.pop_front()?.token;
+                let _ = later.pop_front();
                 commits.extend(later.into_iter().filter(|trace| !same_field(trace)));
-                Some(retyped)
-            })
-        };
-        if let Some(token) = retyped
-            && let Some(writer) = self.writer.as_ref()
-        {
-            // Never wait on the writer here; a full queue only loses this retraction.
-            let _ = writer.try_send(PersonalizationWrite::Retract(token));
+            }
         }
         let mut recent = self
             .recent_decodes
@@ -3236,10 +3286,6 @@ pub fn process_decode_request(
             }
         }
     };
-    if let (Some(observed), Some(personalization)) = (view.observed.take(), models.personalization)
-    {
-        personalization.observe_decode(observed);
-    }
     if TYPO_TRACE.load(std::sync::atomic::Ordering::Relaxed)
         && rewriting
         && rewrite.is_none()
@@ -3298,6 +3344,34 @@ pub fn process_decode_request(
         if let Some(lua_ext) = lua_ext {
             lua_ext.apply_to_decode_response(&payload.raw_pinyin, &immediate_context, &mut response);
         }
+    }
+    if let (Some(mut observed), Some(personalization)) =
+        (view.observed.take(), models.personalization)
+    {
+        if !response.candidates.is_empty() {
+            let previous = std::mem::take(&mut observed.candidates);
+            let mut reconciled = Vec::with_capacity(response.candidates.len());
+            for (idx, cand) in response.candidates.iter().enumerate() {
+                if let Some(mut existing) =
+                    previous.iter().find(|o| o.stable_id == cand.stable_id).cloned()
+                {
+                    existing.shown_rank = idx + 1;
+                    reconciled.push(existing);
+                } else {
+                    reconciled.push(ObservedCandidate {
+                        stable_id: cand.stable_id,
+                        text: cand.text.clone(),
+                        consumed_input_bytes: usize::from(cand.consumed_input_bytes),
+                        before_nextword_rank: idx + 1,
+                        before_personalization_rank: idx + 1,
+                        shown_rank: idx + 1,
+                    });
+                }
+            }
+            observed.candidates = reconciled;
+            observed.shown_top1 = response.candidates[0].text.clone();
+        }
+        personalization.observe_decode(observed);
     }
     response.elapsed_us = elapsed_us(started);
     if std::env::var_os("CNIME_TRACE_DECODE").as_deref() == Some(std::ffi::OsStr::new("1")) {
@@ -4582,8 +4656,10 @@ pub fn decode_view(
                         frame.header.request_id
                     );
                 }
-                if !sensitive_base_only && !is_abbreviation_resolution {
-                    let world_index = world_names::global_index();
+                if !sensitive_base_only
+                    && !is_abbreviation_resolution
+                    && let Some(world_index) = world_names::try_global_index()
+                {
                     let world_context = format!("{immediate_context}{}", payload.converted_prefix);
                     let bucket = current_learning_time_bucket();
                     let mut world_score_cache = std::collections::HashMap::new();
@@ -4912,9 +4988,10 @@ pub fn configured_phrase_candidates(
     config: &ime_preferences::Configuration,
 ) -> Vec<DecodeCandidatePayload> {
     let mut candidates: Vec<DecodeCandidatePayload> = Vec::new();
-    if limit == 0 {
+    if limit == 0 || raw.is_empty() || raw.len() > MAX_DECODE_PINYIN_BYTES {
         return candidates;
     }
+    let consumed_bytes = u16::try_from(raw.len()).unwrap_or(0);
     for phrase in &config.preferences.phrases {
         if raw.starts_with('/') {
             if !phrase.code.starts_with('/') || phrase.code != raw {
@@ -4944,7 +5021,7 @@ pub fn configured_phrase_candidates(
             text: phrase.text.clone(),
             score: 1.0,
             base_rank: candidates.len() as u8,
-            consumed_input_bytes: raw.len() as u16,
+            consumed_input_bytes: consumed_bytes,
         });
         if candidates.len() >= limit {
             break;

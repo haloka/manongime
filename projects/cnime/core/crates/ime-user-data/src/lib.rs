@@ -365,6 +365,7 @@ pub struct UserData {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SyncDigest {
     pub clear_epoch: u64,
+    pub clear_all_epoch: u64,
     pub max_bucket: u32,
     pub term_count: usize,
     pub learned_count: usize,
@@ -704,6 +705,7 @@ impl UserData {
         let Some(existing) = self.terms.remove(&entry_id) else {
             return false;
         };
+        self.new_term_evidence.remove(&entry_id);
         self.record_tombstone_for_term(entry_id, existing.last_used_bucket, existing.life_ver.seq, 0);
         self.prune_tombstones();
         self.rebuild_pinyin_index();
@@ -714,6 +716,7 @@ impl UserData {
         let Some(existing) = self.terms.remove(&entry_id) else {
             return false;
         };
+        self.new_term_evidence.remove(&entry_id);
         self.record_tombstone_for_term(
             entry_id,
             existing.last_used_bucket,
@@ -1494,6 +1497,7 @@ impl UserData {
             .unwrap_or(0);
         SyncDigest {
             clear_epoch: self.clear_epoch,
+            clear_all_epoch: self.clear_all_epoch,
             max_bucket,
             term_count: self.terms.len(),
             learned_count: self.learned_candidates.len(),
@@ -1672,7 +1676,12 @@ impl UserData {
         let mut decoded_contextual = 0_usize;
         let mut decoded_evidence = 0_usize;
         let mut decoded_next_word_pairs = 0_usize;
+        let mut total_bytes = 0_usize;
         for raw in chunks {
+            total_bytes = total_bytes.saturating_add(raw.len());
+            if total_bytes > 2 * MAX_SNAPSHOT_BYTES {
+                return Err(invalid("CRDT sync chunks exceed aggregate size limit"));
+            }
             if raw.len() < 12 || raw.len() > MAX_SNAPSHOT_BYTES || &raw[..8] != SYNC_CHUNK_MAGIC {
                 return Err(invalid("invalid CRDT sync chunk header"));
             }
@@ -2174,11 +2183,33 @@ impl UserData {
     }
 
     pub fn write_snapshot(&self, path: &Path) -> io::Result<()> {
+        static SNAPSHOT_TEMP_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        use std::io::Write;
         let bytes = self.encode_snapshot()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(path, bytes)
+        let seq = SNAPSHOT_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
+        let write_res = (|| -> io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn read_snapshot(path: &Path) -> io::Result<Self> {
@@ -3903,5 +3934,23 @@ mod tests {
         let wipe_chunks = phone.export_sync_chunks(0, 64 * 1024).unwrap();
         assert!(pc.apply_sync_chunks(&wipe_chunks).unwrap());
         assert_eq!(pc.next_word_pair_count(), 0);
+    }
+
+    #[test]
+    fn deleted_learned_term_does_not_resurrect_after_one_observation() {
+        let mut user = UserData::default();
+        let pinyin = "ce shi ci";
+        let text = "测试词";
+        for (i, ctx) in ["语境甲", "语境乙", "语境丙"].into_iter().enumerate() {
+            user.record_new_term_evidence(100 + i as u32, ctx, text, pinyin, true, false);
+        }
+        let id = stable_entry_id("learned", "", text, pinyin);
+        assert!(user.terms.contains_key(&id), "term should promote after 3 contexts");
+        assert!(user.remove_term_at(id, 105));
+        assert!(!user.terms.contains_key(&id));
+
+        // One subsequent observation must NOT immediately resurrect the deleted term.
+        user.record_new_term_evidence(106, "语境丁", text, pinyin, true, false);
+        assert!(!user.terms.contains_key(&id));
     }
 }

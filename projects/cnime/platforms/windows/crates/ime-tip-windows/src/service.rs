@@ -4633,6 +4633,7 @@ fn apply_engine_decode_response_to_core(
                     text: candidate.text.clone(),
                     score: candidate.score,
                     original_rank: usize::from(*rank),
+                    consumed_input_bytes: candidate.consumed_input_bytes,
                 })
                 .collect(),
         }) {
@@ -4686,6 +4687,7 @@ fn context_preview_from_response(
                 text: candidate.text.clone(),
                 score: candidate.score,
                 original_rank: usize::from(*original_rank),
+                consumed_input_bytes: candidate.consumed_input_bytes,
             })
             .collect(),
     }
@@ -5317,6 +5319,7 @@ mod tests {
                 text: "头发发展".into(),
                 score: 1.0,
                 original_rank: CANDIDATE_PAGE_SIZE,
+                consumed_input_bytes: 12,
             }],
         };
         assert!(snapshot.set_context_preview(preview.clone()));

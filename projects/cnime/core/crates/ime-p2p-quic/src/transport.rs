@@ -346,10 +346,14 @@ type QuarantinePendingReservations = Arc<Mutex<Vec<([u8; SHA384_BYTES], Instant)
 
 fn extract_mldsa87_pubkey_from_session_value(value: &[u8]) -> Option<[u8; MLDSA87_PUBKEY_BYTES]> {
     let mut start = 0_usize;
+    let mut found: Option<[u8; MLDSA87_PUBKEY_BYTES]> = None;
     while start + MLDSA87_OID_TLV.len() < value.len() {
-        let rel = value[start..]
+        let Some(rel) = value[start..]
             .windows(MLDSA87_OID_TLV.len())
-            .position(|w| w == MLDSA87_OID_TLV)?;
+            .position(|w| w == MLDSA87_OID_TLV)
+        else {
+            break;
+        };
         let after_oid = start + rel + MLDSA87_OID_TLV.len();
         let mut rest = &value[after_oid..];
         if rest.starts_with(&[0x05, 0x00]) {
@@ -360,11 +364,19 @@ fn extract_mldsa87_pubkey_from_session_value(value: &[u8]) -> Option<[u8; MLDSA8
         {
             let pk_slice = &rest[MLDSA87_SPKI_BITSTR_HDR.len()
                 ..MLDSA87_SPKI_BITSTR_HDR.len() + MLDSA87_PUBKEY_BYTES];
-            return pk_slice.try_into().ok();
+            if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(pk_slice) {
+                if let Some(prev) = found {
+                    if prev != pk {
+                        return None;
+                    }
+                } else {
+                    found = Some(pk);
+                }
+            }
         }
         start = after_oid;
     }
-    None
+    found
 }
 
 /// Server-side TLS 1.3 session store that enforces:
@@ -535,12 +547,15 @@ impl TrustPolicy {
                         TlsError::InvalidCertificate(CertificateError::UnknownIssuer)
                     })?;
                     pending.retain(|(_, exp)| *exp > now);
-                    if active_q + pending.len() >= MAX_QUARANTINED_CONNECTIONS {
-                        return Err(TlsError::InvalidCertificate(
-                            CertificateError::UnknownIssuer,
-                        ));
+                    let fp = sha384_bytes(&pk);
+                    if !pending.iter().any(|(existing, _)| existing == &fp) {
+                        if active_q + pending.len() >= MAX_QUARANTINED_CONNECTIONS {
+                            return Err(TlsError::InvalidCertificate(
+                                CertificateError::UnknownIssuer,
+                            ));
+                        }
+                        pending.push((fp, now + Duration::from_secs(2)));
                     }
-                    pending.push((sha384_bytes(&pk), now + HANDSHAKE_TIMEOUT));
                     Ok(())
                 } else if active_q < MAX_QUARANTINED_CONNECTIONS {
                     Ok(())
@@ -1441,5 +1456,24 @@ mod tests {
 
         item.zeroize_text();
         assert!(item.text.is_empty());
+    }
+
+    #[test]
+    fn session_value_pubkey_extractor_rejects_decoy_dual_oid_patterns() {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(MLDSA87_OID_TLV);
+        blob.extend_from_slice(MLDSA87_SPKI_BITSTR_HDR);
+        blob.extend_from_slice(&[0x11_u8; MLDSA87_PUBKEY_BYTES]);
+        assert_eq!(
+            extract_mldsa87_pubkey_from_session_value(&blob),
+            Some([0x11_u8; MLDSA87_PUBKEY_BYTES])
+        );
+
+        // Appending a second distinct OID+BitString key (e.g. decoy in Subject + real SPKI)
+        // must fail closed with None.
+        blob.extend_from_slice(MLDSA87_OID_TLV);
+        blob.extend_from_slice(MLDSA87_SPKI_BITSTR_HDR);
+        blob.extend_from_slice(&[0x22_u8; MLDSA87_PUBKEY_BYTES]);
+        assert_eq!(extract_mldsa87_pubkey_from_session_value(&blob), None);
     }
 }

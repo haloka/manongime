@@ -465,6 +465,7 @@ impl HubClient {
                 pubkey_sha384: actual_sha.to_vec(),
                 mldsa87_pubkey,
                 mdns_secret: None,
+                hub_only: true,
             };
             if trusted_peer.validate().is_err() {
                 continue;

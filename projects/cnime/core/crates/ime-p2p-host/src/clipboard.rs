@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +21,7 @@ struct LastRemoteWrite {
 pub struct ClipboardSyncState {
     enabled: AtomicBool,
     recent: Mutex<Option<(Instant, ClipboardSyncItemV1)>>,
-    last_remote: Mutex<Option<LastRemoteWrite>>,
+    last_remote: Mutex<VecDeque<LastRemoteWrite>>,
 }
 
 impl Default for ClipboardSyncState {
@@ -34,7 +35,7 @@ impl ClipboardSyncState {
         Self {
             enabled: AtomicBool::new(enabled),
             recent: Mutex::new(None),
-            last_remote: Mutex::new(None),
+            last_remote: Mutex::new(VecDeque::with_capacity(8)),
         }
     }
 
@@ -117,7 +118,10 @@ impl ClipboardSyncState {
             .last_remote
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        *slot = Some(LastRemoteWrite {
+        if slot.len() >= 8 {
+            slot.pop_front();
+        }
+        slot.push_back(LastRemoteWrite {
             sha384_hex,
             platform_seq,
             written_at: Instant::now(),
@@ -126,23 +130,15 @@ impl ClipboardSyncState {
 
     /// Anti-loop check: ignores OS clipboard notifications caused by our own inbound remote write.
     pub fn is_remote_echo(&self, platform_seq: u32, sha384_hex: Option<&str>) -> bool {
-        let slot = self
+        let mut slot = self
             .last_remote
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(last) = slot.as_ref() else {
-            return false;
-        };
-        if last.platform_seq != 0 && last.platform_seq == platform_seq {
-            return true;
-        }
-        if last.written_at.elapsed() < CLIPBOARD_ANTI_LOOP_WINDOW
-            && let Some(hash) = sha384_hex
-            && last.sha384_hex.eq_ignore_ascii_case(hash)
-        {
-            return true;
-        }
-        false
+        slot.retain(|entry| entry.written_at.elapsed() < CLIPBOARD_ANTI_LOOP_WINDOW);
+        slot.iter().any(|last| {
+            (last.platform_seq != 0 && last.platform_seq == platform_seq)
+                || sha384_hex.is_some_and(|hash| last.sha384_hex.eq_ignore_ascii_case(hash))
+        })
     }
 }
 

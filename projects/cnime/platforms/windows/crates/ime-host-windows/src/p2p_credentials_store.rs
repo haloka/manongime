@@ -290,6 +290,7 @@ mod tests {
             pubkey_sha384: sha384_bytes(&peer_pk).to_vec(),
             mldsa87_pubkey: peer_pk,
             mdns_secret: None,
+            hub_only: false,
         });
 
         save_credentials(&path, &blob).unwrap();

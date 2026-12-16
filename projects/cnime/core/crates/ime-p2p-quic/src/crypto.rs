@@ -349,6 +349,10 @@ pub enum PlatformKind {
     Android,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedPeer {
     pub device_id: [u8; 16],
@@ -359,6 +363,8 @@ pub struct TrustedPeer {
     pub mldsa87_pubkey: Vec<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mdns_secret: Option<[u8; MDNS_SECRET_BYTES]>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hub_only: bool,
 }
 
 impl fmt::Debug for TrustedPeer {
@@ -413,6 +419,8 @@ pub struct DeviceCredentialsBlob {
     pub trusted_peers: Vec<TrustedPeer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mdns_secret: Option<[u8; MDNS_SECRET_BYTES]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_peer_ids: Vec<[u8; 16]>,
 }
 
 impl fmt::Debug for DeviceCredentialsBlob {
@@ -457,6 +465,7 @@ impl DeviceCredentialsBlob {
             hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
             trusted_peers: Vec::new(),
             mdns_secret: generate_mdns_secret().ok(),
+            revoked_peer_ids: Vec::new(),
         }
     }
 

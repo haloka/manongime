@@ -10,8 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use ime_desktop_engine::{
-    HOST_COMPUTE_TELEMETRY, HostLuaExtension, LATTICE_LM, PRIMARY_NEURAL,
-    compute_next_word_response,
+    HOST_COMPUTE_TELEMETRY, LATTICE_LM, PRIMARY_NEURAL,
+    compute_next_word_response, install_host_lua_extension,
 };
 use ime_ipc_protocol::{
     Frame, MessageKind, NextWordRequestPayload, RankRequestPayload, RankResponsePayload,
@@ -248,6 +248,70 @@ struct HostBridgeContext {
     wake_hub: Arc<(Mutex<bool>, Condvar)>,
     clipboard_state: Arc<ClipboardSyncState>,
     clipboard_tx: tokio::sync::broadcast::Sender<ClipboardSyncItemV1>,
+    active_conns: Arc<Mutex<Vec<(u64, [u8; MLDSA87_PUBKEY_BYTES], P2pConnection)>>>,
+    peer_names: Arc<Mutex<Vec<([u8; MLDSA87_PUBKEY_BYTES], String)>>>,
+}
+
+static NEXT_ACTIVE_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ActiveConnGuard {
+    id: u64,
+    conns: Arc<Mutex<Vec<(u64, [u8; MLDSA87_PUBKEY_BYTES], P2pConnection)>>>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        let mut list = self.conns.lock().unwrap_or_else(PoisonError::into_inner);
+        list.retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+impl HostBridgeContext {
+    fn is_pubkey_pinned(&self, pk: &[u8; MLDSA87_PUBKEY_BYTES]) -> bool {
+        self.trust_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pinned_pubkeys
+            .iter()
+            .any(|k| k == pk)
+    }
+
+    fn peer_device_name(&self, pk: &[u8; MLDSA87_PUBKEY_BYTES]) -> Option<String> {
+        self.peer_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(k, _)| k == pk)
+            .map(|(_, name)| name.clone())
+    }
+
+    fn set_peer_name(&self, pk: [u8; MLDSA87_PUBKEY_BYTES], name: String) {
+        let mut names = self
+            .peer_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, slot)) = names.iter_mut().find(|(k, _)| k == &pk) {
+            *slot = name;
+        } else {
+            names.push((pk, name));
+        }
+    }
+
+    fn disconnect_pubkey(&self, pk: &[u8; MLDSA87_PUBKEY_BYTES]) {
+        let mut conns = self
+            .active_conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut i = 0;
+        while i < conns.len() {
+            if &conns[i].1 == pk {
+                let (_, _, conn) = conns.swap_remove(i);
+                conn.close(0u32.into(), b"peer_revoked");
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 /// Runs the Windows Host PQC QUIC server (`ML-DSA-87 + ML-KEM-1024 + AES-256-GCM`) to answer
@@ -317,10 +381,12 @@ impl P2pHostBridge {
             .mdns_secret
             .unwrap_or_else(|| generate_mdns_secret().unwrap_or([0xA5; MDNS_SECRET_BYTES]));
         let mut trusted_keys = Vec::with_capacity(blob.trusted_peers.len());
+        let mut initial_peer_names = Vec::with_capacity(blob.trusted_peers.len());
         for peer in &blob.trusted_peers {
             if peer.validate().is_ok() {
                 if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(peer.mldsa87_pubkey.as_slice()) {
                     trusted_keys.push(pk);
+                    initial_peer_names.push((pk, peer.device_name.clone()));
                 }
             }
         }
@@ -347,6 +413,8 @@ impl P2pHostBridge {
             wake_hub: Arc::new((Mutex::new(false), Condvar::new())),
             clipboard_state: Arc::new(ClipboardSyncState::new(false)),
             clipboard_tx: tokio::sync::broadcast::channel(16).0,
+            active_conns: Arc::new(Mutex::new(Vec::new())),
+            peer_names: Arc::new(Mutex::new(initial_peer_names)),
         };
         Self::start_internal(
             bind_addr,
@@ -747,8 +815,15 @@ impl P2pHostBridge {
             return;
         };
         if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(pubkey_bytes) {
-            let mut trust = ctx.trust_state.lock().unwrap_or_else(PoisonError::into_inner);
-            trust.pinned_pubkeys.retain(|k| k != &pk);
+            {
+                let mut trust = ctx.trust_state.lock().unwrap_or_else(PoisonError::into_inner);
+                trust.pinned_pubkeys.retain(|k| k != &pk);
+            }
+            ctx.peer_names
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(k, _)| k != &pk);
+            ctx.disconnect_pubkey(&pk);
         }
     }
 
@@ -824,22 +899,35 @@ impl P2pHostBridge {
             if !matches {
                 return Ok(false);
             }
-            slot.take()
+            if !accept {
+                let _ = slot.take();
+                return Ok(false);
+            }
+            slot.clone()
         };
         let Some(proposal) = proposal else {
             return Ok(false);
         };
-        if !accept {
-            return Ok(false);
-        }
-        // Compile/apply in sandbox FIRST; write `rules.lua` atomically ONLY after apply succeeds.
+        // Validate syntax before touching disk, write `rules.lua` atomically, then install in memory
+        // and consume `pending_lua` only after both succeed.
+        validate_lua_syntax(&proposal.script).map_err(|e| io::Error::other(e.to_string()))?;
+        let rules_path = ctx.dir.join("rules.lua");
+        write_text_atomic(&rules_path, proposal.script.as_bytes())?;
         if let Some(ref apply) = ctx.lua_apply {
             apply(&proposal.script).map_err(io::Error::other)?;
         } else {
-            HostLuaExtension::from_script(&proposal.script).map_err(io::Error::other)?;
+            install_host_lua_extension(&proposal.script).map_err(io::Error::other)?;
         }
-        let rules_path = ctx.dir.join("rules.lua");
-        write_text_atomic(&rules_path, proposal.script.as_bytes())?;
+        let mut slot = ctx
+            .pending_lua
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|p| {
+            p.sha384_hex
+                .eq_ignore_ascii_case(expected_sha384_hex.trim())
+        }) {
+            let _ = slot.take();
+        }
         Ok(true)
     }
 
@@ -940,13 +1028,6 @@ fn write_text_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(err);
     }
     if let Err(err) = fs::rename(&tmp, path) {
-        #[cfg(windows)]
-        if path.exists() {
-            let _ = fs::remove_file(path);
-            if fs::rename(&tmp, path).is_ok() {
-                return Ok(());
-            }
-        }
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -1280,16 +1361,26 @@ impl P2pSwitch {
                 return Ok(false);
             };
             let mut removed = Vec::new();
+            let mut removed_ids = Vec::new();
             let before = blob.trusted_peers.len();
             blob.trusted_peers.retain(|peer| {
                 let matches = encode_hex(&peer.device_id).eq_ignore_ascii_case(device_id_hex);
                 if matches {
                     removed.push(peer.mldsa87_pubkey.clone());
+                    removed_ids.push(peer.device_id);
                 }
                 !matches
             });
             if blob.trusted_peers.len() == before {
                 return Ok(false);
+            }
+            for id in removed_ids {
+                if !blob.revoked_peer_ids.contains(&id) {
+                    if blob.revoked_peer_ids.len() >= 256 {
+                        blob.revoked_peer_ids.remove(0);
+                    }
+                    blob.revoked_peer_ids.push(id);
+                }
             }
             self.env.credentials.save(&path, &blob)?;
             removed
@@ -1464,23 +1555,26 @@ impl P2pSwitch {
                                     let final_id = blob.device_id;
                                     blob.device_token = Some(device_token);
                                     for peer in peers {
-                                        if peer.device_id == final_id {
+                                        if peer.device_id == final_id
+                                            || blob.revoked_peer_ids.contains(&peer.device_id)
+                                        {
                                             continue;
                                         }
                                         if peer.trusted_peer.validate().is_ok() {
-                                            let existing_sec = blob
-                                                .trusted_peers
-                                                .iter()
-                                                .find(|p| {
-                                                    p.device_id == peer.device_id
-                                                        || p.pubkey_sha384
-                                                            == peer.trusted_peer.pubkey_sha384
-                                                })
-                                                .and_then(|p| p.mdns_secret);
+                                            let existing_local = blob.trusted_peers.iter().find(|p| {
+                                                p.device_id == peer.device_id
+                                                    || p.pubkey_sha384
+                                                        == peer.trusted_peer.pubkey_sha384
+                                            });
+                                            let existing_sec =
+                                                existing_local.and_then(|p| p.mdns_secret);
+                                            let keep_local =
+                                                existing_local.is_some_and(|p| !p.hub_only);
                                             let mut tp = peer.trusted_peer;
                                             if tp.mdns_secret.is_none() {
                                                 tp.mdns_secret = existing_sec;
                                             }
+                                            tp.hub_only = !keep_local;
                                             blob.trusted_peers.retain(|p| {
                                                 p.device_id != peer.device_id
                                                     && p.pubkey_sha384 != tp.pubkey_sha384
@@ -1529,15 +1623,24 @@ impl P2pSwitch {
 
     pub fn unlink_hub_account(&self) -> io::Result<bool> {
         let path = self.directory.join(self.env.credentials.credentials_filename());
-        let was_linked = {
+        let (was_linked, removed_pubkeys) = {
             let _g = self.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(mut blob) = self.env.credentials.load(&path)? else {
                 return Ok(false);
             };
             let linked = blob.device_token.is_some();
             blob.device_token = None;
+            let mut removed = Vec::new();
+            blob.trusted_peers.retain(|peer| {
+                if peer.hub_only {
+                    removed.push(peer.mldsa87_pubkey.clone());
+                    false
+                } else {
+                    true
+                }
+            });
             self.env.credentials.save(&path, &blob)?;
-            linked
+            (linked, removed)
         };
         *self
             .hub_link_state
@@ -1546,6 +1649,9 @@ impl P2pSwitch {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if let SwitchState::On(bridge) = &*state {
             bridge.clear_hub_runtime();
+            for pk in &removed_pubkeys {
+                bridge.remove_pinned_pubkey(pk);
+            }
         }
         Ok(was_linked)
     }
@@ -1573,7 +1679,7 @@ fn platform_label(platform: PlatformKind) -> &'static str {
 
 async fn dispatch_accepted_peer(peer: AcceptedPeer, ctx: Option<HostBridgeContext>) {
     match peer.auth {
-        PeerAuth::Pinned => handle_peer_connection(peer.conn, ctx).await,
+        PeerAuth::Pinned => handle_peer_connection(peer.conn, peer.peer_pubkey, ctx).await,
         PeerAuth::Quarantined { nonce, permit } => {
             let Some(ctx) = ctx else {
                 drop(permit);
@@ -1584,7 +1690,7 @@ async fn dispatch_accepted_peer(peer: AcceptedPeer, ctx: Option<HostBridgeContex
                 handle_quarantined_connection(peer.conn, peer.peer_pubkey, nonce, ctx.clone()).await
             {
                 drop(permit);
-                handle_peer_connection(conn, Some(ctx)).await;
+                handle_peer_connection(conn, peer.peer_pubkey, Some(ctx)).await;
             } else {
                 drop(permit);
             }
@@ -1634,7 +1740,6 @@ async fn handle_quarantined_connection(
     let Ok(Ok((mut send, mut recv))) =
         tokio::time::timeout(PAIRING_REQUEST_READ_TIMEOUT, conn.accept_bi()).await
     else {
-        burn_and_close("未在 5 秒内收到配对请求，配对口令已失效。", None);
         conn.close(0u32.into(), b"pairing-timeout");
         return None;
     };
@@ -1644,43 +1749,35 @@ async fn handle_quarantined_connection(
     )
     .await
     else {
-        burn_and_close("读取配对报文失败，配对口令已失效。", None);
         conn.close(0u32.into(), b"pairing-read-failed");
         return None;
     };
     if env.kind != "pair.request.v2" {
-        burn_and_close("收到非法的配对报文类型，配对口令已失效。", None);
         conn.close(0u32.into(), b"invalid-pairing-kind");
         return None;
     }
     let Ok(req) = serde_json::from_str::<PairRequestV2>(&env.body) else {
-        burn_and_close("配对请求格式错误，配对口令已失效。", None);
         conn.close(0u32.into(), b"invalid-pairing-json");
         return None;
     };
     let Ok(device_name) = sanitize_device_name(&req.device_name) else {
-        burn_and_close("对端设备名非法，配对口令已失效。", None);
         conn.close(0u32.into(), b"invalid-device-name");
         return None;
     };
     let Ok(peer_device_id) = decode_hex_16(&req.device_id_hex) else {
-        burn_and_close("对端设备 ID 非法，配对口令已失效。", None);
         conn.close(0u32.into(), b"invalid-device-id");
         return None;
     };
     let Ok(ekm) = export_pairing_ekm(&conn, &nonce) else {
-        burn_and_close("无法导出 TLS 会话绑定材料。", None);
         conn.close(0u32.into(), b"ekm-failed");
         return None;
     };
     let mobile_fp48 = sha384_bytes(&peer_pubkey);
     let Ok(proof) = decode_proof_b64(&req.proof_b64) else {
-        burn_and_close("配对口令证明格式错误，已销毁本次二维码。", None);
         conn.close(0u32.into(), b"proof-decode-failed");
         return None;
     };
     if verify_pair_request_proof(&nonce, &ekm, &mobile_fp48, &ctx.pc_fp48, &proof).is_err() {
-        burn_and_close("配对口令校验失败（单次失败即焚），请刷新二维码重试。", None);
         conn.close(0u32.into(), b"proof-mismatch");
         return None;
     }
@@ -1755,6 +1852,7 @@ async fn handle_quarantined_connection(
         pubkey_sha384: mobile_fp48.to_vec(),
         mldsa87_pubkey: peer_pubkey.to_vec(),
         mdns_secret: None,
+        hub_only: false,
     };
     let creds_store_io = Arc::clone(&ctx.env.credentials);
     let creds_lock_io = Arc::clone(&ctx.creds_lock);
@@ -1762,6 +1860,7 @@ async fn handle_quarantined_connection(
     let persist_res = tokio::task::spawn_blocking(move || -> io::Result<()> {
         let _guard = creds_lock_io.lock().unwrap_or_else(PoisonError::into_inner);
         let mut blob = creds_store_io.load_or_init(&creds_path_io)?;
+        blob.revoked_peer_ids.retain(|id| id != &peer_device_id);
         blob.trusted_peers
             .retain(|p| p.device_id != peer_device_id && p.pubkey_sha384 != mobile_fp48.as_slice());
         blob.trusted_peers.push(new_peer);
@@ -1775,6 +1874,7 @@ async fn handle_quarantined_connection(
         conn.close(0u32.into(), b"persist-failed");
         return None;
     }
+    ctx.set_peer_name(peer_pubkey, device_name.clone());
 
     {
         let mut trust = ctx.trust_state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1884,7 +1984,23 @@ pub struct LuaProposeReq {
     pub script: String,
 }
 
-async fn handle_peer_connection(conn: P2pConnection, ctx: Option<HostBridgeContext>) {
+async fn handle_peer_connection(
+    conn: P2pConnection,
+    peer_pubkey: [u8; MLDSA87_PUBKEY_BYTES],
+    ctx: Option<HostBridgeContext>,
+) {
+    let _active_guard = ctx.as_ref().map(|c| {
+        let id = NEXT_ACTIVE_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        c.active_conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, peer_pubkey, conn.clone()));
+        ActiveConnGuard {
+            id,
+            conns: Arc::clone(&c.active_conns),
+        }
+    });
+    let infer_sem = Arc::new(tokio::sync::Semaphore::new(4));
     let datagram_conn = conn.clone();
     let datagram_fut = async move {
         while let Ok(frame) = recv_cnip_datagram(&datagram_conn).await {
@@ -1893,9 +2009,13 @@ async fn handle_peer_connection(conn: P2pConnection, ctx: Option<HostBridgeConte
                     let Ok(req) = RankRequestPayload::decode(&frame.payload) else {
                         continue;
                     };
+                    let Ok(permit) = Arc::clone(&infer_sem).try_acquire_owned() else {
+                        continue;
+                    };
                     let hdr = frame.header;
                     let reply_conn = datagram_conn.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let Ok(resp) =
                             tokio::task::spawn_blocking(move || score_rank_request(&req)).await
                         else {
@@ -1921,9 +2041,13 @@ async fn handle_peer_connection(conn: P2pConnection, ctx: Option<HostBridgeConte
                     let Ok(req) = NextWordRequestPayload::decode(&frame.payload) else {
                         continue;
                     };
+                    let Ok(permit) = Arc::clone(&infer_sem).try_acquire_owned() else {
+                        continue;
+                    };
                     let hdr = frame.header;
                     let reply_conn = datagram_conn.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let Ok(resp) = tokio::task::spawn_blocking(move || {
                             compute_next_word_response(&req, None)
                         })
@@ -1956,11 +2080,17 @@ async fn handle_peer_connection(conn: P2pConnection, ctx: Option<HostBridgeConte
     let sync_ctx = ctx.clone();
     let sync_fut = async move {
         while let Ok((send, recv)) = sync_conn.accept_bi().await {
+            if let Some(ref c) = sync_ctx
+                && !c.is_pubkey_pinned(&peer_pubkey)
+            {
+                sync_conn.close(0u32.into(), b"peer_revoked");
+                break;
+            }
             let stream_ctx = sync_ctx.clone();
             tokio::spawn(async move {
                 let _ = tokio::time::timeout(
                     BI_STREAM_TIMEOUT,
-                    handle_peer_bi_stream(send, recv, stream_ctx),
+                    handle_peer_bi_stream(send, recv, peer_pubkey, stream_ctx),
                 )
                 .await;
             });
@@ -1980,6 +2110,10 @@ async fn handle_peer_connection(conn: P2pConnection, ctx: Option<HostBridgeConte
                 _ = clip_conn.closed() => break,
                 recv = rx.recv() => match recv {
                     Ok(item) => {
+                        if !c.is_pubkey_pinned(&peer_pubkey) {
+                            clip_conn.close(0u32.into(), b"peer_revoked");
+                            break;
+                        }
                         if !c.clipboard_state.is_enabled() {
                             continue;
                         }
@@ -2022,14 +2156,23 @@ async fn handle_peer_connection(conn: P2pConnection, ctx: Option<HostBridgeConte
 async fn handle_peer_bi_stream(
     mut send: ime_p2p_quic::P2pSendStream,
     mut recv: ime_p2p_quic::P2pRecvStream,
+    peer_pubkey: [u8; MLDSA87_PUBKEY_BYTES],
     ctx: Option<HostBridgeContext>,
 ) {
+    const MAX_INCOMING_SYNC_CHUNK_BYTES: usize = 2 * 1024 * 1024 + 64;
+    const MAX_INCOMING_SYNC_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+    if let Some(ref c) = ctx
+        && !c.is_pubkey_pinned(&peer_pubkey)
+    {
+        return;
+    }
     let Ok(env) = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await else {
         return;
     };
     match env.kind.as_str() {
         "sync.userdata.chunk.v2" | "sync.userdata.done.v2" => {
             let mut incoming: Vec<Vec<u8>> = Vec::new();
+            let mut total_incoming_bytes: usize = 0;
             let (expected_count, since_bucket) = if env.kind == "sync.userdata.done.v2" {
                 let Ok(done) = serde_json::from_str::<UserDataSyncDoneV2>(&env.body) else {
                     return;
@@ -2042,6 +2185,13 @@ async fn handle_peer_bi_stream(
                 let Ok(raw) = BASE64_STD.decode(first.chunk_b64.trim()) else {
                     return;
                 };
+                if raw.len() > MAX_INCOMING_SYNC_CHUNK_BYTES {
+                    return;
+                }
+                total_incoming_bytes = total_incoming_bytes.saturating_add(raw.len());
+                if total_incoming_bytes > MAX_INCOMING_SYNC_TOTAL_BYTES {
+                    return;
+                }
                 incoming.push(raw);
                 loop {
                     let Ok(next_env) =
@@ -2062,6 +2212,13 @@ async fn handle_peer_bi_stream(
                             let Ok(raw) = BASE64_STD.decode(item.chunk_b64.trim()) else {
                                 return;
                             };
+                            if raw.len() > MAX_INCOMING_SYNC_CHUNK_BYTES {
+                                return;
+                            }
+                            total_incoming_bytes = total_incoming_bytes.saturating_add(raw.len());
+                            if total_incoming_bytes > MAX_INCOMING_SYNC_TOTAL_BYTES {
+                                return;
+                            }
                             incoming.push(raw);
                         }
                         "sync.userdata.done.v2" => {
@@ -2160,11 +2317,22 @@ async fn handle_peer_bi_stream(
             let Ok(req) = serde_json::from_str::<UserDataSyncReq>(&env.body) else {
                 return;
             };
+            if req.chunks_b64.len() > MAX_SYNC_CHUNKS_RECV {
+                return;
+            }
             let mut incoming = Vec::with_capacity(req.chunks_b64.len());
+            let mut total_bytes: usize = 0;
             for b64 in &req.chunks_b64 {
                 let Ok(bytes) = BASE64_STD.decode(b64.trim()) else {
                     return;
                 };
+                if bytes.len() > MAX_INCOMING_SYNC_CHUNK_BYTES {
+                    return;
+                }
+                total_bytes = total_bytes.saturating_add(bytes.len());
+                if total_bytes > MAX_INCOMING_SYNC_TOTAL_BYTES {
+                    return;
+                }
                 incoming.push(bytes);
             }
             let handler = ctx.as_ref().and_then(|c| c.crdt_sync.clone());
@@ -2214,8 +2382,11 @@ async fn handle_peer_bi_stream(
                 && req.script.len() <= MAX_LUA_PROPOSAL_BYTES
                 && validate_lua_syntax(&req.script).is_ok();
             let resp_env = if valid {
-                let from_name = sanitize_device_name(&req.from_device_name)
-                    .unwrap_or_else(|_| "手机".to_owned());
+                let from_name = ctx
+                    .as_ref()
+                    .and_then(|c| c.peer_device_name(&peer_pubkey))
+                    .or_else(|| sanitize_device_name(&req.from_device_name).ok())
+                    .unwrap_or_else(|| "手机".to_owned());
                 let sha384_hex = encode_hex(&sha384_bytes(req.script.as_bytes()));
                 if let Some(ref c) = ctx {
                     let mut slot = c
@@ -2533,21 +2704,29 @@ fn spawn_hub_workers(
                                     last_peers_sync = Some(Instant::now());
                                     let mut online_cnt = 0_usize;
                                     let mut summaries = Vec::new();
-                                    {
+                                    let mut evicted_pubkeys = Vec::new();
+                                    if !hb_stop.load(Ordering::Acquire) {
                                         let _g = hb_ctx
                                             .creds_lock
                                             .lock()
                                             .unwrap_or_else(PoisonError::into_inner);
-                                        if let Ok(mut cur) = hb_ctx.env.credentials.load_or_init(&hb_ctx.creds_path) {
+                                        if let Ok(mut cur) = hb_ctx.env.credentials.load_or_init(&hb_ctx.creds_path)
+                                            && cur.device_token.is_some()
+                                            && !hb_stop.load(Ordering::Acquire)
+                                        {
                                             let mut changed = false;
+                                            let mut active_hub_ids = Vec::new();
                                             let mut trust = hb_ctx
                                                 .trust_state
                                                 .lock()
                                                 .unwrap_or_else(PoisonError::into_inner);
                                             for p in &snapshot.peers {
-                                                if p.device_id == snapshot.self_device_id {
+                                                if p.device_id == snapshot.self_device_id
+                                                    || cur.revoked_peer_ids.contains(&p.device_id)
+                                                {
                                                     continue;
                                                 }
+                                                active_hub_ids.push(p.device_id);
                                                 if p.online {
                                                     online_cnt += 1;
                                                 }
@@ -2566,26 +2745,27 @@ fn spawn_hub_workers(
                                                         if !trust.pinned_pubkeys.iter().any(|k| k == &pk) {
                                                             trust.pinned_pubkeys.push(pk);
                                                         }
+                                                        hb_ctx.set_peer_name(pk, p.trusted_peer.device_name.clone());
                                                     }
-                                                    let already = cur.trusted_peers.iter().any(|t| {
+                                                    let existing_local = cur.trusted_peers.iter().find(|t| {
+                                                        t.device_id == p.device_id
+                                                            || t.pubkey_sha384
+                                                                == p.trusted_peer.pubkey_sha384
+                                                    });
+                                                    let already = existing_local.is_some_and(|t| {
                                                         t.device_id == p.device_id
                                                             && t.pubkey_sha384
                                                                 == p.trusted_peer.pubkey_sha384
+                                                            && t.device_name == p.trusted_peer.device_name
                                                     });
                                                     if !already {
-                                                        let existing_sec = cur
-                                                            .trusted_peers
-                                                            .iter()
-                                                            .find(|t| {
-                                                                t.device_id == p.device_id
-                                                                    || t.pubkey_sha384
-                                                                        == p.trusted_peer.pubkey_sha384
-                                                            })
-                                                            .and_then(|t| t.mdns_secret);
+                                                        let existing_sec = existing_local.and_then(|t| t.mdns_secret);
+                                                        let keep_local = existing_local.is_some_and(|t| !t.hub_only);
                                                         let mut tp = p.trusted_peer.clone();
                                                         if tp.mdns_secret.is_none() {
                                                             tp.mdns_secret = existing_sec;
                                                         }
+                                                        tp.hub_only = !keep_local;
                                                         cur.trusted_peers.retain(|t| {
                                                             t.device_id != p.device_id
                                                                 && t.pubkey_sha384
@@ -2595,6 +2775,31 @@ fn spawn_hub_workers(
                                                         changed = true;
                                                     }
                                                 }
+                                            }
+                                            cur.trusted_peers.retain(|t| {
+                                                if t.hub_only && !active_hub_ids.contains(&t.device_id) {
+                                                    if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(
+                                                        t.mldsa87_pubkey.as_slice(),
+                                                    ) {
+                                                        evicted_pubkeys.push(pk);
+                                                    }
+                                                    changed = true;
+                                                    false
+                                                } else {
+                                                    true
+                                                }
+                                            });
+                                            for pk in &evicted_pubkeys {
+                                                trust.pinned_pubkeys.retain(|k| k != pk);
+                                                hb_ctx
+                                                    .peer_names
+                                                    .lock()
+                                                    .unwrap_or_else(PoisonError::into_inner)
+                                                    .retain(|(k, _)| k != pk);
+                                            }
+                                            drop(trust);
+                                            for pk in &evicted_pubkeys {
+                                                hb_ctx.disconnect_pubkey(pk);
                                             }
                                             if changed {
                                                 let _ = hb_ctx.env.credentials.save(&hb_ctx.creds_path, &cur);

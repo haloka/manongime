@@ -407,6 +407,7 @@ mod tests {
             pubkey_sha384: sha384_bytes(&pc_pk).to_vec(),
             mldsa87_pubkey: pc_pk.to_vec(),
             mdns_secret: None,
+            hub_only: false,
         };
         let base_secs = 1_800_000_000_u64;
         let tag_now = compute_mdns_tag16(&pc_pk, base_secs);
@@ -1092,6 +1093,7 @@ mod tests {
             pubkey_sha384: sha384_bytes(&pk).to_vec(),
             mldsa87_pubkey: pk.to_vec(),
             mdns_secret: Some(secret),
+            hub_only: false,
         };
         let now = 1_800_000_000_u64;
         let secret_tag = compute_mdns_tag16_from_secret(&secret, now);

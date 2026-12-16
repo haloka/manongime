@@ -281,26 +281,27 @@ impl HubLinkPendingSession {
                     if entry.device_id == final_self_id {
                         continue;
                     }
-                    if entry.trusted_peer.validate().is_ok() {
-                        let existing_secret = blob
-                            .trusted_peers
-                            .iter()
-                            .find(|existing| {
+                        if entry.trusted_peer.validate().is_ok()
+                            && !blob.revoked_peer_ids.contains(&entry.device_id)
+                        {
+                            let existing_local = blob.trusted_peers.iter().find(|existing| {
                                 existing.device_id == entry.trusted_peer.device_id
                                     || existing.mldsa87_pubkey == entry.trusted_peer.mldsa87_pubkey
-                            })
-                            .and_then(|p| p.mdns_secret);
-                        let mut peer = entry.trusted_peer;
-                        if peer.mdns_secret.is_none() {
-                            peer.mdns_secret = existing_secret;
+                            });
+                            let existing_secret = existing_local.and_then(|p| p.mdns_secret);
+                            let keep_local = existing_local.is_some_and(|p| !p.hub_only);
+                            let mut peer = entry.trusted_peer;
+                            if peer.mdns_secret.is_none() {
+                                peer.mdns_secret = existing_secret;
+                            }
+                            peer.hub_only = !keep_local;
+                            blob.trusted_peers.retain(|existing| {
+                                existing.device_id != peer.device_id
+                                    && existing.mldsa87_pubkey != peer.mldsa87_pubkey
+                            });
+                            blob.trusted_peers.push(peer);
+                            merged_count = merged_count.saturating_add(1);
                         }
-                        blob.trusted_peers.retain(|existing| {
-                            existing.device_id != peer.device_id
-                                && existing.mldsa87_pubkey != peer.mldsa87_pubkey
-                        });
-                        blob.trusted_peers.push(peer);
-                        merged_count = merged_count.saturating_add(1);
-                    }
                 }
                 let updated_credentials_json = blob
                     .to_json_bytes()
@@ -331,6 +332,7 @@ pub fn unlink_hub_account(mut credentials_json: Vec<u8>) -> Result<Vec<u8>, FfiE
     let mut blob =
         blob_res.map_err(|e| FfiError::Engine(format!("invalid credentials json: {e}")))?;
     blob.device_token = None;
+    blob.trusted_peers.retain(|p| !p.hub_only);
     blob.to_json_bytes()
         .map_err(|e| FfiError::Engine(e.to_string()))
 }
@@ -440,8 +442,22 @@ pub fn remove_trusted_peer(
     credentials_json.zeroize();
     let mut blob =
         blob_res.map_err(|e| FfiError::Engine(format!("invalid credentials json: {e}")))?;
-    blob.trusted_peers
-        .retain(|p| !encode_hex(&p.device_id).eq_ignore_ascii_case(&device_id_hex));
+    let mut removed_ids = Vec::new();
+    blob.trusted_peers.retain(|p| {
+        let matches = encode_hex(&p.device_id).eq_ignore_ascii_case(&device_id_hex);
+        if matches {
+            removed_ids.push(p.device_id);
+        }
+        !matches
+    });
+    for id in removed_ids {
+        if !blob.revoked_peer_ids.contains(&id) {
+            if blob.revoked_peer_ids.len() >= 256 {
+                blob.revoked_peer_ids.remove(0);
+            }
+            blob.revoked_peer_ids.push(id);
+        }
+    }
     blob.to_json_bytes()
         .map_err(|e| FfiError::Engine(e.to_string()))
 }
@@ -688,7 +704,9 @@ impl PairingPendingSession {
                 pubkey_sha384: inner.pc_fp48.to_vec(),
                 mldsa87_pubkey: inner.pc_pubkey.to_vec(),
                 mdns_secret,
+                hub_only: false,
             };
+            inner.blob.revoked_peer_ids.retain(|id| id != &pc_id);
             inner
                 .blob
                 .trusted_peers
@@ -2353,6 +2371,9 @@ impl MobileImeSession {
                         .map_err(|e| format!("finish sync stream: {e}"))?;
 
                     let mut incoming_raw: Vec<Vec<u8>> = Vec::new();
+                    let mut total_incoming_bytes: usize = 0;
+                    const MAX_INCOMING_SYNC_CHUNK_BYTES: usize = 2 * 1024 * 1024 + 64;
+                    const MAX_INCOMING_SYNC_TOTAL_BYTES: usize = 32 * 1024 * 1024;
                     loop {
                         let env = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES)
                             .await
@@ -2367,6 +2388,13 @@ impl MobileImeSession {
                                 let raw = BASE64_STD
                                     .decode(item.chunk_b64.trim())
                                     .map_err(|e| format!("decode ack chunk b64: {e}"))?;
+                                if raw.len() > MAX_INCOMING_SYNC_CHUNK_BYTES {
+                                    return Err("incoming sync chunk exceeds limit".to_owned());
+                                }
+                                total_incoming_bytes = total_incoming_bytes.saturating_add(raw.len());
+                                if total_incoming_bytes > MAX_INCOMING_SYNC_TOTAL_BYTES {
+                                    return Err("incoming sync stream exceeds total byte limit".to_owned());
+                                }
                                 incoming_raw.push(raw);
                             }
                             "sync.userdata.ack_done.v2" => {
@@ -4356,6 +4384,7 @@ mod tests {
             pubkey_sha384: sha384_bytes(pc_id.public_key_bytes()).to_vec(),
             mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
             mdns_secret: None,
+            hub_only: false,
         });
         session
             .configure_p2p_peer(blob.to_json_bytes().expect("json"), server_addr.to_string())
@@ -4884,6 +4913,7 @@ mod tests {
             pubkey_sha384: sha384_bytes(pc_id.public_key_bytes()).to_vec(),
             mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
             mdns_secret: None,
+            hub_only: false,
         });
         let configured_creds = mobile_blob.to_json_bytes().expect("configured creds");
 
@@ -5303,6 +5333,7 @@ mod tests {
             mldsa87_pubkey: id.public_key_bytes().to_vec(),
             pubkey_sha384: id.fingerprint_sha384().to_vec(),
             mdns_secret: None,
+            hub_only: false,
         };
         let blob = DeviceCredentialsBlob {
             version: 1,
@@ -5311,6 +5342,7 @@ mod tests {
             hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
             device_token: None,
             mdns_secret: None,
+            revoked_peer_ids: Vec::new(),
             trusted_peers: vec![
                 make_trusted(&laptop_id, 0x11, "Battery-Laptop"),
                 make_trusted(&desktop_id, 0x22, "AC-Desktop"),
@@ -5522,6 +5554,7 @@ mod tests {
             hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
             device_token: None,
             mdns_secret: None,
+            revoked_peer_ids: Vec::new(),
             trusted_peers: vec![TrustedPeer {
                 device_id: [0x66; 16],
                 device_name: "NextWord-PC".to_owned(),
@@ -5530,6 +5563,7 @@ mod tests {
                 mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
                 pubkey_sha384: pc_id.fingerprint_sha384().to_vec(),
                 mdns_secret: None,
+                hub_only: false,
             }],
         };
 
@@ -5755,6 +5789,7 @@ mod tests {
             hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
             device_token: None,
             mdns_secret: None,
+            revoked_peer_ids: Vec::new(),
             trusted_peers: vec![TrustedPeer {
                 device_id: [0x88; 16],
                 device_name: "Win11-Workstation".to_owned(),
@@ -5763,6 +5798,7 @@ mod tests {
                 mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
                 pubkey_sha384: pc_id.fingerprint_sha384().to_vec(),
                 mdns_secret: None,
+                hub_only: false,
             }],
         };
 

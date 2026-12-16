@@ -1486,6 +1486,112 @@ impl HybridLanguageModel {
         total
     }
 
+    /// Detects an unattested boundary where multi-char word `u` has a tightly locked final character
+    /// followed by a single character `v_char` without word-bigram or char-trigram support.
+    #[must_use]
+    pub fn unattested_locked_boundary_stats(
+        &self,
+        prev_char_before_u: Option<char>,
+        u: &str,
+        v_char: char,
+    ) -> Option<(f32, f32)> {
+        let u_chars: Vec<char> = u.chars().collect();
+        if u_chars.len() < 2 {
+            return None;
+        }
+        let a = u_chars[u_chars.len() - 2];
+        let b = u_chars[u_chars.len() - 1];
+        let c = v_char;
+        let ca = self.char_id(a);
+        let cb = self.char_id(b);
+        let cc = self.char_id(c);
+        if ca == UNK_ID || cb == UNK_ID || cc == UNK_ID {
+            return None;
+        }
+        let mut v_buf = [0_u8; 4];
+        let v_str = c.encode_utf8(&mut v_buf);
+        if let (Some(wu), Some(wv)) = (self.lookup_word(u), self.lookup_word(v_str))
+            && (wu as usize) < self.word_vocab_size
+            && self.lookup_word_bigram(wu, wv).is_some()
+        {
+            return None;
+        }
+        if usize::from(ca) < self.char_vocab_size
+            && self
+                .lookup_trigram(self.ctri_dir, self.ctri_recs, self.ctri_cnt, ca, cb, cc)
+                .is_some()
+        {
+            return None;
+        }
+        let c_before_a = if u_chars.len() >= 3 {
+            self.char_id(u_chars[u_chars.len() - 3])
+        } else {
+            prev_char_before_u.map_or(BOS_ID, |ch| {
+                let id = self.char_id(ch);
+                if id == UNK_ID { BOS_ID } else { id }
+            })
+        };
+        let intra_lp = self.char_log_prob(c_before_a, ca, cb);
+        if intra_lp <= -0.25 {
+            return None;
+        }
+        let bigram_theft = if usize::from(cb) < self.char_vocab_size
+            && let Some((bi_lp, _)) =
+                self.lookup_bigram(self.cbi_dir, self.cbi_recs, self.cbi_cnt, cb, cc)
+        {
+            let uni_c = self.char_uni_ln(cc).unwrap_or(-14.0);
+            (bi_lp - uni_c).max(0.0)
+        } else {
+            0.0
+        };
+        Some((intra_lp, bigram_theft))
+    }
+
+    /// Measures how strongly two high-frequency single-character words `(u_ch, v_ch)` repel each
+    /// other when competing against an attested 2-syllable dictionary word on the same span.
+    /// Returns `0.0` whenever `(u_ch, v_ch)` has an attested word bigram with `PMI >= -1.2`,
+    /// whenever characters are below high-frequency cutoffs (`uni_u + uni_v < -12.6 || uni_v < -5.8`),
+    /// or whenever char-bigram `PMI >= -1.2`.
+    #[must_use]
+    pub fn repelling_singleton_pair_deficit(&self, u_ch: char, v_ch: char) -> f32 {
+        let cu = self.char_id(u_ch);
+        let cv = self.char_id(v_ch);
+        if cu == UNK_ID || cv == UNK_ID {
+            return 0.0;
+        }
+        let (Some(uni_u), Some(uni_v)) = (self.char_uni_ln(cu), self.char_uni_ln(cv)) else {
+            return 0.0;
+        };
+        if uni_u + uni_v < -12.6 || uni_v < -5.8 {
+            return 0.0;
+        }
+        let mut u_buf = [0_u8; 4];
+        let mut v_buf = [0_u8; 4];
+        let u_str = u_ch.encode_utf8(&mut u_buf);
+        let v_str = v_ch.encode_utf8(&mut v_buf);
+        if let (Some(wu), Some(wv)) = (self.lookup_word(u_str), self.lookup_word(v_str))
+            && (wu as usize) < self.word_vocab_size
+            && let Some((w_lp, _)) = self.lookup_word_bigram(wu, wv)
+        {
+            let w_uni_v = self.word_uni_ln(wv).unwrap_or(-12.0);
+            if w_lp - w_uni_v >= -1.2 {
+                return 0.0;
+            }
+        }
+        let c_pmi = if usize::from(cu) < self.char_vocab_size
+            && let Some((bi_lp, _)) =
+                self.lookup_bigram(self.cbi_dir, self.cbi_recs, self.cbi_cnt, cu, cv)
+        {
+            bi_lp - uni_v
+        } else {
+            (self.char_uni_bo(cu).unwrap_or(0.0) - 2.2).min(-1.8)
+        };
+        if c_pmi >= -1.2 {
+            return 0.0;
+        }
+        ((-0.6 - c_pmi) * 1.80).clamp(0.0, 5.0)
+    }
+
     fn trailing_han_slice(history: &str, limit: usize) -> &str {
         let mut start = history.len();
         for (taken, (idx, ch)) in history.char_indices().rev().enumerate() {
@@ -1918,5 +2024,72 @@ mod next_word_tests {
             after_zhrm.iter().any(|c| c.text == "共和国"),
             "expected RMM + prefix completion to recall 共和国: {after_zhrm:?}"
         );
+    }
+
+    #[test]
+    fn unattested_locked_boundary_stats_detects_bound_chimera_and_spares_attested_or_unlocked_words() {
+        let words = vec![
+            ("<unk>".to_owned(), 1e-8, 1.0),
+            ("<s>".to_owned(), 1e-4, 1.0),
+            ("刹那".to_owned(), 0.005, 0.5),
+            ("开放".to_owned(), 0.005, 0.5),
+            ("张".to_owned(), 0.002, 0.5),
+            ("间".to_owned(), 0.002, 0.5),
+            ("跟".to_owned(), 0.005, 0.5),
+            ("着".to_owned(), 0.005, 0.5),
+            ("但".to_owned(), 0.010, 0.5),
+        ];
+        // Chars: 0=\0, 1=\x01(BOS), 2=刹, 3=那, 4=间, 5=张, 6=开, 7=放, 8=跟, 9=但, 10=着
+        let chars = vec![
+            ('\0', 1e-6, 1.0),
+            ('\x01', 1e-4, 1.0),
+            ('刹', 0.0002, 0.5),
+            ('那', 0.003, 0.1),
+            ('间', 0.001, 0.5),
+            ('张', 0.001, 0.5),
+            ('开', 0.002, 0.5),
+            ('放', 0.002, 0.5),
+            ('跟', 0.004, 0.5),
+            ('但', 0.010, 0.5),
+            ('着', 0.003, 0.5),
+        ];
+        let bytes = encode_hybrid_lm_v2(HybridLmBuildInputV2 {
+            words,
+            chars,
+            word_bigrams: vec![(6, 7, 0.02, 0.5)], // "跟"+"着" attested wbi with PMI >= -0.8
+            word_trigrams: vec![],
+            char_bigrams: vec![
+                (2, 3, 0.90, 0.5),   // 刹->那 intra_lp = ln(0.90) > -0.25
+                (3, 5, 0.05, 0.5),   // 那->张 high bigram theft
+                (6, 7, 0.60, 0.5),   // 开->放 intra_lp = ln(0.60) = -0.51 <= -0.25 (unlocked)
+                (7, 5, 0.05, 0.5),
+                (8, 9, 0.0002, 0.5), // 跟->但 very negative PMI (< -1.0)
+            ],
+            char_trigrams: vec![
+                (1, 2, 3, 0.90),
+                (2, 3, 4, 0.70), // 刹那间 attested
+                (1, 6, 7, 0.60),
+            ],
+        })
+        .expect("encode v2");
+        let lm = HybridLanguageModel::from_bytes(bytes).expect("open v2");
+
+        // Attested ("刹那", '间') has ctri('刹','那','间'), so returns None.
+        assert_eq!(lm.unattested_locked_boundary_stats(None, "刹那", '间'), None);
+
+        // Unattested bound ("刹那", '张') returns Some((intra_lp, bigram_theft)) with intra_lp > -0.25.
+        let chimera = lm.unattested_locked_boundary_stats(None, "刹那", '张');
+        assert!(chimera.is_some(), "expected unattested Chimera stats for 刹那+张");
+        let (intra_lp, theft) = chimera.unwrap();
+        assert!(intra_lp > -0.25 && theft > 0.0, "got intra={intra_lp}, theft={theft}");
+
+        // Unlocked word ("开放", '张') has intra_lp = ln(0.60) <= -0.25, so returns None.
+        assert_eq!(lm.unattested_locked_boundary_stats(None, "开放", '张'), None);
+
+        // Anti-correlated high-frequency singleton pair ('跟', '但') returns positive deficit;
+        // attested word bigram ('跟', '着') with PMI >= -0.8 returns 0.0.
+        let deficit = lm.repelling_singleton_pair_deficit('跟', '但');
+        assert!(deficit > 0.0, "expected positive deficit for 跟+但, got {deficit}");
+        assert_eq!(lm.repelling_singleton_pair_deficit('跟', '着'), 0.0);
     }
 }

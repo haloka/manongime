@@ -301,6 +301,7 @@ pub fn rank_t9_and_format(req: T9EngineRequest<'_>) -> io::Result<Vec<(Candidate
             final_score: stage1,
             is_personal,
             has_whole_entry,
+            chimera_penalized: false,
         });
     }
 

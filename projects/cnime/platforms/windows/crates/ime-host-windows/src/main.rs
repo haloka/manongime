@@ -122,11 +122,16 @@ fn create_data_server(
     }
 }
 
-fn create_control_server(endpoint_scope: Option<&str>) -> Result<PipeServer, TransportError> {
-    endpoint_scope.map_or_else(
-        PipeServer::create_control_current_user,
-        PipeServer::create_control_scoped_current_user,
-    )
+fn create_control_server(
+    endpoint_scope: Option<&str>,
+    first_instance: bool,
+) -> Result<PipeServer, TransportError> {
+    match (endpoint_scope, first_instance) {
+        (Some(scope), true) => PipeServer::create_control_scoped_current_user(scope),
+        (Some(scope), false) => PipeServer::create_additional_control_scoped_current_user(scope),
+        (None, true) => PipeServer::create_control_current_user(),
+        (None, false) => PipeServer::create_additional_control_current_user(),
+    }
 }
 
 fn connect_data_client(
@@ -1249,7 +1254,7 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
         admit: None,
     };
     let listener = create_data_server(options.endpoint_scope.as_deref(), true)?;
-    let control_listener = create_control_server(options.endpoint_scope.as_deref())?;
+    let control_listener = create_control_server(options.endpoint_scope.as_deref(), true)?;
     let control_pipe_name = control_listener.endpoint().pipe_name.clone();
     let desktop_control = control_endpoint.clone();
     let control_handle = thread::Builder::new()
@@ -1258,7 +1263,7 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
             let endpoint_scope = desktop_control.endpoint_scope.clone();
             run_control_listener(
                 control_listener,
-                &|| create_control_server(endpoint_scope.as_deref()),
+                &|| create_control_server(endpoint_scope.as_deref(), false),
                 &desktop_control,
             )
             .map_err(|error| error.to_string())
@@ -1386,7 +1391,7 @@ fn run_data_listener(
 ) -> Result<(), Box<dyn Error>> {
     let (finished_tx, finished_rx) = mpsc::channel::<(u64, String)>();
     let mut connections = BTreeMap::<u64, JoinHandle<()>>::new();
-    'data: loop {
+    let loop_result: Result<(), Box<dyn Error>> = 'data: loop {
         reap_finished_connections(&finished_rx, &mut connections, false)?;
         let client = loop {
             match listener.accept(PERSISTENT_WAIT) {
@@ -1396,7 +1401,10 @@ fn run_data_listener(
                 }
                 Err(error) if error.is_recoverable_listener_accept_error() => {
                     eprintln!("data listener recovered transient peer disconnect: {error}");
-                    listener = create_instance()?;
+                    listener = match create_instance() {
+                        Ok(next) => next,
+                        Err(err) => break 'data Err(Box::<dyn Error>::from(err)),
+                    };
                 }
                 Err(error) => break 'data Err(Box::<dyn Error>::from(error)),
             }
@@ -1406,7 +1414,10 @@ fn run_data_listener(
         }
         if admit.is_some_and(|admit| !admit(&client)) {
             if listener.reset().is_err() {
-                listener = create_instance()?;
+                listener = match create_instance() {
+                    Ok(next) => next,
+                    Err(err) => break 'data Err(Box::<dyn Error>::from(err)),
+                };
             }
             continue;
         }
@@ -1414,7 +1425,7 @@ fn run_data_listener(
         let connected_server = listener;
         let connection = Arc::clone(shared);
         let finished_tx = finished_tx.clone();
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name(format!("cnime-host-client-{connection_id}"))
             .spawn(move || {
                 let result = serve_persistent_connection(
@@ -1452,7 +1463,10 @@ fn run_data_listener(
                     println!("connection={connection_id} status={status}");
                 }
                 let _ = finished_tx.send((connection_id, status));
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(error) => break 'data Err(Box::<dyn Error>::from(error)),
+        };
         connections.insert(connection_id, handle);
         let next_listener = loop {
             match create_instance() {
@@ -1461,19 +1475,26 @@ fn run_data_listener(
                     // This is the Windows kernel ceiling (currently 255), not the old
                     // eight-client software gate. Reap one closed client and immediately arm
                     // the next accept instead of terminating the host.
-                    reap_finished_connections(&finished_rx, &mut connections, true)?;
+                    if let Err(err) = reap_finished_connections(&finished_rx, &mut connections, true)
+                    {
+                        break 'data Err(err);
+                    }
                     if shared.shutting_down.load(Ordering::Acquire) {
                         break None;
                     }
                 }
-                Err(error) => return Err(Box::<dyn Error>::from(error)),
+                Err(error) => break 'data Err(Box::<dyn Error>::from(error)),
             }
         };
         let Some(next_listener) = next_listener else {
             break Ok(());
         };
         listener = next_listener;
+    };
+    for (_, handle) in connections {
+        let _ = handle.join();
     }
+    loop_result
 }
 
 /// Which clients an endpoint serves, beyond the user and session checks of the pipe itself. The
@@ -1512,14 +1533,17 @@ pub(crate) fn run_candidate_ui_listener(
     let (finished_tx, finished_rx) = mpsc::channel::<(u64, String)>();
     let mut connections = BTreeMap::<u64, JoinHandle<()>>::new();
     let mut next_id = 1_u64;
-    'cui: loop {
+    let loop_result: Result<(), Box<dyn Error>> = 'cui: loop {
         reap_finished_connections(&finished_rx, &mut connections, false)?;
         let client = loop {
             match listener.accept(PERSISTENT_WAIT) {
                 Ok(client) => break client,
                 Err(_) if shutting_down.load(Ordering::Acquire) => break 'cui Ok(()),
                 Err(error) if error.is_recoverable_listener_accept_error() => {
-                    listener = create()?;
+                    listener = match create() {
+                        Ok(next) => next,
+                        Err(err) => break 'cui Err(Box::<dyn Error>::from(err)),
+                    };
                 }
                 Err(error) => break 'cui Err(Box::<dyn Error>::from(error)),
             }
@@ -1534,7 +1558,7 @@ pub(crate) fn run_candidate_ui_listener(
         let finished_tx = finished_tx.clone();
         // Wait flags on this pipe use an Arc<AtomicBool>? `shutting_down` is borrowed here, so check via hub or pass Arc?
         // Actually `hub` holds `inner.shutting_down` too! So `serve_candidate_ui_connection` checks `hub` shutdown!
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name(format!("cnime-host-cui-{connection_id}"))
             .spawn(move || {
                 let result = serve_candidate_ui_connection(
@@ -1551,25 +1575,35 @@ pub(crate) fn run_candidate_ui_listener(
                     Err(error) => format!("failed:{error}"),
                 };
                 let _ = finished_tx.send((connection_id, status));
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(error) => break 'cui Err(Box::<dyn Error>::from(error)),
+        };
         connections.insert(connection_id, handle);
         let next_listener = loop {
             match create() {
                 Ok(next) => break Some(next),
                 Err(error) if error.is_pipe_capacity_exhausted() => {
-                    reap_finished_connections(&finished_rx, &mut connections, true)?;
+                    if let Err(err) = reap_finished_connections(&finished_rx, &mut connections, true)
+                    {
+                        break 'cui Err(err);
+                    }
                     if shutting_down.load(Ordering::Acquire) {
                         break None;
                     }
                 }
-                Err(error) => return Err(Box::<dyn Error>::from(error)),
+                Err(error) => break 'cui Err(Box::<dyn Error>::from(error)),
             }
         };
         let Some(next_listener) = next_listener else {
             break Ok(());
         };
         listener = next_listener;
+    };
+    for (_, handle) in connections {
+        let _ = handle.join();
     }
+    loop_result
 }
 
 fn serve_candidate_ui_connection(
@@ -1674,67 +1708,146 @@ fn serve_candidate_ui_connection(
     Ok(())
 }
 
+fn reap_control_connections(
+    finished_rx: &mpsc::Receiver<u64>,
+    connections: &mut BTreeMap<u64, JoinHandle<()>>,
+    wait_for_one: bool,
+) -> Result<(), Box<dyn Error>> {
+    let first = if wait_for_one {
+        Some(finished_rx.recv()?)
+    } else {
+        finished_rx.try_recv().ok()
+    };
+    let Some(id) = first else {
+        return Ok(());
+    };
+    if let Some(handle) = connections.remove(&id) {
+        let _ = handle.join();
+    }
+    while let Ok(id) = finished_rx.try_recv() {
+        if let Some(handle) = connections.remove(&id) {
+            let _ = handle.join();
+        }
+    }
+    Ok(())
+}
+
 fn run_control_listener(
     mut listener: PipeServer,
-    create: &dyn Fn() -> Result<PipeServer, TransportError>,
+    create_additional: &dyn Fn() -> Result<PipeServer, TransportError>,
     endpoint: &ControlEndpoint,
 ) -> Result<(), Box<dyn Error>> {
     let shutting_down = endpoint.shutting_down.as_ref();
-    loop {
-        let client = match listener.accept(PERSISTENT_WAIT) {
-            Ok(client) => client,
-            Err(_) if shutting_down.load(Ordering::Acquire) => return Ok(()),
-            Err(error) if error.is_recoverable_listener_accept_error() => {
-                eprintln!("control listener recovered transient peer disconnect: {error}");
-                if listener.reset().is_err() {
-                    // The control endpoint has a single instance, so the broken one has to be
-                    // gone before its replacement can be created.
-                    drop(listener);
-                    listener = create()?;
+    let (finished_tx, finished_rx) = mpsc::channel::<u64>();
+    let mut connections = BTreeMap::<u64, JoinHandle<()>>::new();
+    let mut next_id = 1_u64;
+    let loop_result: Result<(), Box<dyn Error>> = 'ctrl: loop {
+        reap_control_connections(&finished_rx, &mut connections, false)?;
+        let client = loop {
+            match listener.accept(PERSISTENT_WAIT) {
+                Ok(client) => break client,
+                Err(_) if shutting_down.load(Ordering::Acquire) => break 'ctrl Ok(()),
+                Err(error) if error.is_recoverable_listener_accept_error() => {
+                    eprintln!("control listener recovered transient peer disconnect: {error}");
+                    listener = match create_additional() {
+                        Ok(next) => next,
+                        Err(err) if err.is_pipe_capacity_exhausted() => {
+                            if let Err(reap_err) =
+                                reap_control_connections(&finished_rx, &mut connections, true)
+                            {
+                                break 'ctrl Err(reap_err);
+                            }
+                            if shutting_down.load(Ordering::Acquire) {
+                                break 'ctrl Ok(());
+                            }
+                            match create_additional() {
+                                Ok(next) => next,
+                                Err(err2) => break 'ctrl Err(Box::<dyn Error>::from(err2)),
+                            }
+                        }
+                        Err(err) => break 'ctrl Err(Box::<dyn Error>::from(err)),
+                    };
                 }
-                continue;
+                Err(error) => break 'ctrl Err(Box::<dyn Error>::from(error)),
             }
-            Err(error) => return Err(error.into()),
         };
         if shutting_down.load(Ordering::Acquire) {
-            return Ok(());
+            break Ok(());
         }
         if endpoint.admit.as_ref().is_some_and(|admit| !admit(&client)) {
             if listener.reset().is_err() {
-                drop(listener);
-                listener = create()?;
+                listener = match create_additional() {
+                    Ok(next) => next,
+                    Err(err) => break 'ctrl Err(Box::<dyn Error>::from(err)),
+                };
             }
             continue;
         }
-        let served = serve_control_connection(
-            &mut listener,
-            client,
-            endpoint.io_timeout,
-            ControlConnectionContext {
-                endpoint_scope: endpoint.endpoint_scope.as_deref(),
-                engine_generation_id: endpoint.engine_generation_id,
-                input_config: endpoint.input_config.as_deref(),
-                frontend_registry: &endpoint.frontend_registry,
-                shutting_down,
-                allow_shutdown: endpoint.allow_shutdown,
-            },
-        );
-        // Served or not, the instance goes back to listening for the next client.
-        if listener.reset().is_err() {
-            drop(listener);
-            listener = create()?;
-        }
-        match served {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(error) => {
-                eprintln!("control connection rejected: {error}");
+        let connection_id = next_id;
+        next_id = next_id.saturating_add(1);
+        let mut connected_server = listener;
+        let conn_endpoint = endpoint.clone();
+        let conn_finished_tx = finished_tx.clone();
+        let handle = match thread::Builder::new()
+            .name(format!("cnime-host-control-{connection_id}"))
+            .spawn(move || {
+                let served = serve_control_connection(
+                    &mut connected_server,
+                    client,
+                    conn_endpoint.io_timeout,
+                    ControlConnectionContext {
+                        endpoint_scope: conn_endpoint.endpoint_scope.as_deref(),
+                        engine_generation_id: conn_endpoint.engine_generation_id,
+                        input_config: conn_endpoint.input_config.as_deref(),
+                        frontend_registry: &conn_endpoint.frontend_registry,
+                        shutting_down: conn_endpoint.shutting_down.as_ref(),
+                        allow_shutdown: conn_endpoint.allow_shutdown,
+                    },
+                );
+                match served {
+                    Ok(true) => {
+                        let _ = connect_control_client(
+                            conn_endpoint.endpoint_scope.as_deref(),
+                            conn_endpoint.io_timeout,
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("control connection rejected: {error}");
+                    }
+                }
+                drop(connected_server);
+                let _ = conn_finished_tx.send(connection_id);
+            }) {
+            Ok(handle) => handle,
+            Err(error) => break 'ctrl Err(Box::<dyn Error>::from(error)),
+        };
+        connections.insert(connection_id, handle);
+        let next_listener = loop {
+            match create_additional() {
+                Ok(next) => break Some(next),
+                Err(error) if error.is_pipe_capacity_exhausted() => {
+                    if let Err(reap_err) =
+                        reap_control_connections(&finished_rx, &mut connections, true)
+                    {
+                        break 'ctrl Err(reap_err);
+                    }
+                    if shutting_down.load(Ordering::Acquire) {
+                        break None;
+                    }
+                }
+                Err(error) => break 'ctrl Err(Box::<dyn Error>::from(error)),
             }
-        }
-        if shutting_down.load(Ordering::Acquire) {
-            return Ok(());
-        }
+        };
+        let Some(next_listener) = next_listener else {
+            break Ok(());
+        };
+        listener = next_listener;
+    };
+    for (_, handle) in connections {
+        let _ = handle.join();
     }
+    loop_result
 }
 
 struct ControlConnectionContext<'a> {
@@ -1917,9 +2030,9 @@ fn serve_control_connection(
         }
         _ => return Err("non-management message on control endpoint".into()),
     };
-    // DisconnectNamedPipe discards unread response bytes. Wait, within the existing IO budget, for
-    // the one-shot control client to consume the response and close its end before disconnecting.
-    let _ = server.read_frame(io_timeout);
+    // DisconnectNamedPipe discards unread response bytes. Wait briefly for the one-shot control
+    // client to consume the response and close its end before disconnecting.
+    let _ = server.read_frame(io_timeout.min(Duration::from_millis(15)));
     server.disconnect()?;
     Ok(shutdown_requested)
 }

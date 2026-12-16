@@ -182,6 +182,7 @@ internal static partial class Machine
         RemoveOldVersions(root, versions, trashRoot, versionDirectory, previousVersionDir, previousGeneration, previous);
         RemoveOldTips(root, tipsRoot, trashRoot, tipDirectory, previousTipDir, previousRegisteredDll);
         SweepTrash(root);
+        ScrubPendingRenameOperationsForRoot(root);
         return 0;
     }
 
@@ -503,6 +504,47 @@ internal static partial class Machine
             List<string> trashed;
             EvictDirectoryTree(root, Native.ChildPath(tipsRoot, directory), trashRoot, out trashed);
             foreach (string item in trashed) Log.Write("Old TIP still locked; moved to trash and scheduled for reboot deletion: {0}", item);
+        }
+    }
+
+    internal static string[] FilterPendingRenameOperations(string[] ops, string root)
+    {
+        if (ops == null || ops.Length == 0 || String.IsNullOrEmpty(root)) return ops ?? new string[0];
+        string fullRoot = Native.FullPath(root);
+        string rootNt = @"\??\" + fullRoot;
+        string rootNtPrefix = rootNt + @"\";
+        string trashNtPrefix = @"\??\" + Native.FullPath(Path.Combine(fullRoot, TrashDirName)) + @"\";
+        var kept = new List<string>(ops.Length);
+        for (int i = 0; i + 1 < ops.Length; i += 2) {
+            string source = ops[i] ?? "";
+            string destination = ops[i + 1] ?? "";
+            bool underRoot = String.Equals(source, rootNt, StringComparison.OrdinalIgnoreCase) ||
+                source.StartsWith(rootNtPrefix, StringComparison.OrdinalIgnoreCase);
+            bool underTrash = source.StartsWith(trashNtPrefix, StringComparison.OrdinalIgnoreCase);
+            if (underRoot && !underTrash) continue;
+            kept.Add(source);
+            kept.Add(destination);
+        }
+        return kept.ToArray();
+    }
+
+    static void ScrubPendingRenameOperationsForRoot(string root)
+    {
+        try {
+            using (RegistryKey hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+            using (RegistryKey key = hklm.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager", true)) {
+                if (key == null) return;
+                var ops = key.GetValue("PendingFileRenameOperations") as string[];
+                if (ops == null || ops.Length == 0) return;
+                string[] filtered = FilterPendingRenameOperations(ops, root);
+                if (filtered.Length == ops.Length) return;
+                if (filtered.Length == 0) key.DeleteValue("PendingFileRenameOperations", false);
+                else key.SetValue("PendingFileRenameOperations", filtered, RegistryValueKind.MultiString);
+                Log.Write("Scrubbed {0} stale reboot rename/delete entries under {1}.", (ops.Length - filtered.Length) / 2, root);
+            }
+        }
+        catch (Exception error) {
+            Log.Write("Could not scrub stale PendingFileRenameOperations under {0}: {1}", root, error.Message);
         }
     }
 }

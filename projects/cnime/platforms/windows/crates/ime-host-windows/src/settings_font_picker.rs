@@ -1383,6 +1383,20 @@ unsafe extern "system" fn search_edit_proc(
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    id: usize,
+    popup_ptr: usize,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        search_edit_proc_inner(hwnd, message, wparam, lparam, id, popup_ptr)
+    }))
+    .unwrap_or(LRESULT(0))
+}
+
+unsafe fn search_edit_proc_inner(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
     _id: usize,
     popup_ptr: usize,
 ) -> LRESULT {
@@ -1409,6 +1423,7 @@ unsafe extern "system" fn search_edit_proc(
                 let res = windows::Win32::UI::Shell::DefSubclassProc(hwnd, message, wparam, lparam);
                 if GetWindowTextLengthW(hwnd) == 0
                     && let Some(shared) = font_picker_state(popup)
+                    && let Ok(s) = shared.try_borrow()
                 {
                     let dc = if message == WM_PAINT {
                         GetDC(Some(hwnd))
@@ -1418,7 +1433,6 @@ unsafe extern "system" fn search_edit_proc(
                     if !dc.is_invalid() {
                         let mut r = RECT::default();
                         let _ = GetClientRect(hwnd, &raw mut r);
-                        let s = shared.borrow();
                         r.left += scale(2, s.dpi);
                         draw_text_with_font(
                             dc,

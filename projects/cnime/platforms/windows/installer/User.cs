@@ -24,24 +24,52 @@ internal static partial class Hosts
     static readonly string[] Names = { "MaNongImeHost", "ime-host-windows" };
     const int ExitTimeoutMilliseconds = 3000;
 
-    // Processes running exactly this executable: the supervisor and its worker.
+    // Processes in this session running exactly this executable: the supervisor and its worker.
     internal static List<Process> Owned(string hostPath)
     {
         var owned = new List<Process>();
         if (String.IsNullOrEmpty(hostPath)) return owned;
         foreach (string name in Names) {
             foreach (Process process in Process.GetProcessesByName(name)) {
-                if (Native.SamePath(Native.ProcessPath(process.Id), hostPath)) owned.Add(process);
+                bool keep = false;
+                try {
+                    if (InThisSession(process) && Native.SamePath(Native.ProcessPath(process.Id), hostPath)) {
+                        owned.Add(process);
+                        keep = true;
+                    }
+                }
+                finally {
+                    if (!keep) process.Dispose();
+                }
             }
         }
         return owned;
+    }
+
+    internal static int OwnedCount(string hostPath)
+    {
+        List<Process> processes = Owned(hostPath);
+        try { return processes.Count; }
+        finally { DisposeAll(processes); }
+    }
+
+    internal static void DisposeAll(IEnumerable<Process> processes)
+    {
+        if (processes == null) return;
+        foreach (Process process in processes) {
+            try { process.Dispose(); }
+            catch (Exception) { }
+        }
     }
 
     internal static int SameSessionCount()
     {
         int count = 0;
         foreach (string name in Names) {
-            foreach (Process process in Process.GetProcessesByName(name)) if (InThisSession(process)) count++;
+            foreach (Process process in Process.GetProcessesByName(name)) {
+                try { if (InThisSession(process)) count++; }
+                finally { process.Dispose(); }
+            }
         }
         return count;
     }
@@ -59,7 +87,7 @@ internal static partial class Hosts
     {
         if (String.IsNullOrEmpty(hostPath) || !File.Exists(hostPath))
             return new JObject { { "stopped", false }, { "was_running", false }, { "reason", "host-not-installed" } };
-        bool running = Owned(hostPath).Count > 0 || SameSessionCount() > 0;
+        bool running = OwnedCount(hostPath) > 0 || SameSessionCount() > 0;
         ProcessResult result = Native.Run(hostPath, new[] { "--shutdown-existing", "true", "--accept-timeout-ms", "500", "--io-timeout-ms", "500" }, 30000);
         DateTime deadline = DateTime.UtcNow.AddMilliseconds(ExitTimeoutMilliseconds);
         if (result.ExitCode != 0) {
@@ -75,7 +103,7 @@ internal static partial class Hosts
         if (!server.Success) throw new InvalidOperationException("Model host acknowledged shutdown without reporting its server PID.");
         int serverPid = Int32.Parse(server.Groups[1].Value);
         do {
-            if (!IsRunning(serverPid) && Owned(hostPath).Count == 0 && SameSessionCount() == 0)
+            if (!IsRunning(serverPid) && OwnedCount(hostPath) == 0 && SameSessionCount() == 0)
                 return new JObject { { "stopped", true }, { "was_running", true }, { "reason", "shutdown-acknowledged" }, { "process_id", serverPid } };
             Thread.Sleep(50);
         } while (DateTime.UtcNow < deadline);
@@ -328,7 +356,7 @@ internal static class Startup
     {
         dynamic task = FindTask(name);
         if (task == null) throw new InvalidOperationException("Per-user model-host scheduled startup is not registered.");
-        int ownedBefore = Hosts.Owned(hostPath).Count;
+        int ownedBefore = Hosts.OwnedCount(hostPath);
         bool wasRunning = (int)task.State == StateRunning;
         DateTime startedUtc = DateTime.UtcNow;
         if (!wasRunning) task.Run(null);
@@ -336,27 +364,30 @@ internal static class Startup
         do {
             Thread.Sleep(100);
             List<Process> processes = Hosts.Owned(hostPath);
-            task = FindTask(name);
-            int state = (int)task.State;
-            var log = new FileInfo(stdoutLog);
-            string text = log.Exists ? ReadShared(stdoutLog) : "";
-            bool current = wasRunning || ownedBefore > 0 || (log.Exists && log.LastWriteTimeUtc >= startedUtc.AddSeconds(-1));
-            Match ready = Regex.Match(text, "^ready pipe=.*$", RegexOptions.Multiline);
-            if (processes.Count > 0 && state == StateRunning && current && ready.Success) {
-                return new JObject {
-                    { "started", !wasRunning },
-                    { "already_running", wasRunning },
-                    { "process_id", processes[0].Id },
-                    { "host", hostPath },
-                    { "task_state", "Running" },
-                    { "stdout", stdoutLog },
-                    { "ready_line", ready.Value.TrimEnd('\r') } };
+            try {
+                task = FindTask(name);
+                int state = (int)task.State;
+                var log = new FileInfo(stdoutLog);
+                string text = log.Exists ? ReadShared(stdoutLog) : "";
+                bool current = wasRunning || ownedBefore > 0 || (log.Exists && log.LastWriteTimeUtc >= startedUtc.AddSeconds(-1));
+                Match ready = Regex.Match(text, "^ready pipe=.*$", RegexOptions.Multiline);
+                if (processes.Count > 0 && state == StateRunning && current && ready.Success) {
+                    return new JObject {
+                        { "started", !wasRunning },
+                        { "already_running", wasRunning },
+                        { "process_id", processes[0].Id },
+                        { "host", hostPath },
+                        { "task_state", "Running" },
+                        { "stdout", stdoutLog },
+                        { "ready_line", ready.Value.TrimEnd('\r') } };
+                }
+                if (state == StateReady) {
+                    int result = (int)task.LastTaskResult;
+                    if (result != 0 && result != HasNotRun && result != StillRunning)
+                        throw new InvalidOperationException("Per-user model-host task exited during startup with result " + result + ".");
+                }
             }
-            if (state == StateReady) {
-                int result = (int)task.LastTaskResult;
-                if (result != 0 && result != HasNotRun && result != StillRunning)
-                    throw new InvalidOperationException("Per-user model-host task exited during startup with result " + result + ".");
-            }
+            finally { Hosts.DisposeAll(processes); }
         } while (DateTime.UtcNow < deadline);
         throw new TimeoutException("Scheduled model host did not become observable within " + timeoutMilliseconds + " ms.");
     }
@@ -988,9 +1019,9 @@ internal static class TipScan
         int scanned = 0;
         int errors = 0;
         foreach (Process process in Process.GetProcesses()) {
-            if (!Hosts.InThisSession(process)) continue;
-            scanned++;
             try {
+                if (!Hosts.InThisSession(process)) continue;
+                scanned++;
                 foreach (ProcessModule module in process.Modules) {
                     string name = module.ModuleName;
                     if (!String.Equals(name, "ime_tip_windows.dll", StringComparison.OrdinalIgnoreCase) &&
@@ -1024,6 +1055,7 @@ internal static class TipScan
             }
             catch (Win32Exception) { errors++; }
             catch (InvalidOperationException) { errors++; }
+            finally { process.Dispose(); }
         }
         if (staleUserApps.Count > 0) {
             CollectTrashDllPaths(expectedDll, staleUserDllPaths);

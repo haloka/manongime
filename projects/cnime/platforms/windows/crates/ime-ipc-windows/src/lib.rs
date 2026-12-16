@@ -52,7 +52,7 @@ const ENDPOINT_VERSION: u16 = 1;
 /// data connection per TIP process; this value is a kernel safety boundary, not an expected client
 /// count or a software admission gate.
 pub const MAX_PIPE_INSTANCES: u32 = PIPE_UNLIMITED_INSTANCES;
-pub const MAX_CONTROL_PIPE_INSTANCES: u32 = 1;
+pub const MAX_CONTROL_PIPE_INSTANCES: u32 = 16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EndpointIdentity {
@@ -402,6 +402,15 @@ impl PipeServer {
         )
     }
 
+    pub fn create_additional_control_current_user() -> Result<Self, TransportError> {
+        Self::create_current_user_instance(
+            EndpointRole::Control,
+            None,
+            false,
+            MAX_CONTROL_PIPE_INSTANCES,
+        )
+    }
+
     pub fn create_scoped_current_user(scope: &str) -> Result<Self, TransportError> {
         Self::create_current_user_instance(
             EndpointRole::Data,
@@ -429,6 +438,17 @@ impl PipeServer {
         )
     }
 
+    pub fn create_additional_control_scoped_current_user(
+        scope: &str,
+    ) -> Result<Self, TransportError> {
+        Self::create_current_user_instance(
+            EndpointRole::Control,
+            Some(scope),
+            false,
+            MAX_CONTROL_PIPE_INSTANCES,
+        )
+    }
+
     /// The data endpoint for TIPs inside AppContainers; see
     /// [`EndpointIdentity::current_for_app_containers`]. Besides this user, every AppContainer
     /// may open it, with a low mandatory label so a low-integrity token can write requests.
@@ -448,11 +468,24 @@ impl PipeServer {
     /// The control endpoint for TIPs inside AppContainers; see
     /// [`Self::create_app_containers_data`].
     pub fn create_app_containers_control(scope: Option<&str>) -> Result<Self, TransportError> {
+        Self::create_app_containers_control_instance(scope, true)
+    }
+
+    pub fn create_additional_app_containers_control(
+        scope: Option<&str>,
+    ) -> Result<Self, TransportError> {
+        Self::create_app_containers_control_instance(scope, false)
+    }
+
+    fn create_app_containers_control_instance(
+        scope: Option<&str>,
+        first_instance: bool,
+    ) -> Result<Self, TransportError> {
         Self::create_instance(
             EndpointRole::Control,
             scope,
             Namespace::AppContainers,
-            true,
+            first_instance,
             MAX_CONTROL_PIPE_INSTANCES,
         )
     }

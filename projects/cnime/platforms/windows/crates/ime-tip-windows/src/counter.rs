@@ -1,8 +1,13 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard};
 
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleHandleExW,
+};
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::core::PCWSTR;
 
 static ACTIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
 static SERVER_LOCKS: AtomicU32 = AtomicU32::new(0);
@@ -16,6 +21,8 @@ static CANDIDATE_WINDOWS: AtomicU32 = AtomicU32::new(0);
 static POINTER_CAPTURES: AtomicU32 = AtomicU32::new(0);
 static IPC_WORKERS: AtomicU32 = AtomicU32::new(0);
 static IPC_REQUESTS: AtomicU32 = AtomicU32::new(0);
+static DETACHED_WORKERS: AtomicUsize = AtomicUsize::new(0);
+static MODULE_PINNED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static TEST_COUNTER_GUARD: Mutex<()> = Mutex::new(());
 
@@ -183,6 +190,32 @@ pub fn ipc_request_stopped() {
     decrement(&IPC_REQUESTS);
 }
 
+/// Records that an IPC worker timed out during stop and outlived its owning guard, pinning the
+/// DLL in memory so `FreeLibrary` cannot unmap pages while the detached thread is still running.
+pub fn note_worker_detached() {
+    DETACHED_WORKERS.fetch_add(1, Ordering::AcqRel);
+    if MODULE_PINNED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let mut module = HMODULE::default();
+        // SAFETY: `note_worker_detached` is a static function inside this module; PIN prevents
+        // FreeLibrary from unloading code pages while a detached background thread still executes.
+        let pinned = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                PCWSTR(note_worker_detached as *const () as *const u16),
+                &raw mut module,
+            )
+        }
+        .is_ok();
+        if !pinned {
+            MODULE_PINNED.store(false, Ordering::Release);
+        }
+    }
+    publish_snapshot();
+}
+
 fn increment(counter: &AtomicU32) {
     counter.fetch_add(1, Ordering::Relaxed);
     publish_snapshot();
@@ -213,6 +246,7 @@ fn snapshot() -> CounterSnapshot {
     let pointer_captures = POINTER_CAPTURES.load(Ordering::Acquire);
     let ipc_workers = IPC_WORKERS.load(Ordering::Acquire);
     let ipc_requests = IPC_REQUESTS.load(Ordering::Acquire);
+    let detached_workers = DETACHED_WORKERS.load(Ordering::Acquire);
     CounterSnapshot {
         process_id,
         active_objects,
@@ -238,7 +272,8 @@ fn snapshot() -> CounterSnapshot {
             && candidate_windows == 0
             && pointer_captures == 0
             && ipc_workers == 0
-            && ipc_requests == 0,
+            && ipc_requests == 0
+            && detached_workers == 0,
     }
 }
 

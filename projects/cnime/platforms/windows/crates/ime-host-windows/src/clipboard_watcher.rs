@@ -270,13 +270,25 @@ unsafe extern "system" fn watcher_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        watcher_wnd_proc_inner(hwnd, message, wparam, lparam)
+    }))
+    .unwrap_or(LRESULT(0))
+}
+
+unsafe fn watcher_wnd_proc_inner(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match message {
         WM_NCCREATE => {
             let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
             }
-            LRESULT(1)
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_CLIPBOARDUPDATE => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WatcherCtx;

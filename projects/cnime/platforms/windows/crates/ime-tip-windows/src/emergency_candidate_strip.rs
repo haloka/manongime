@@ -397,8 +397,7 @@ impl EmergencyCandidateStrip {
         // SAFETY: pt is a stack local POINT and MONITOR_DEFAULTTONEAREST always returns a monitor.
         let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
         // SAFETY: hwnd is a valid top-level popup window owned by this strip.
-        let dpi = monitor_effective_dpi(monitor)
-            .unwrap_or_else(|| unsafe { GetDpiForWindow(self.hwnd) }.max(96));
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) }.max(96);
         self.state.borrow_mut().dpi = dpi;
         let scale = |logical: i32| ((logical * dpi as i32) + 48) / 96;
         let char_count = i32::try_from(self.state.borrow().line.chars().count()).unwrap_or(64);
@@ -501,11 +500,8 @@ fn paint_strip(hwnd: HWND, line: &str, state_dpi: u32) {
         SelectObject(hdc, old_brush);
         SelectObject(hdc, old_pen);
 
-        let dpi = if state_dpi >= 96 {
-            state_dpi as i32
-        } else {
-            GetDpiForWindow(hwnd).max(96) as i32
-        };
+        let _ = state_dpi;
+        let dpi = GetDpiForWindow(hwnd).max(96) as i32;
         let font_height = -((15 * dpi) + 48) / 96;
         let face = HSTRING::from("Microsoft YaHei UI");
         let font: HFONT = CreateFontW(
@@ -556,6 +552,18 @@ fn paint_strip(hwnd: HWND, line: &str, state_dpi: u32) {
 }
 
 unsafe extern "system" fn strip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        strip_wnd_proc_inner(hwnd, msg, wparam, lparam)
+    }))
+    .unwrap_or(LRESULT(0))
+}
+
+unsafe fn strip_wnd_proc_inner(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,

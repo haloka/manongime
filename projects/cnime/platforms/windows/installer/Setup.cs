@@ -420,7 +420,7 @@ internal static class Setup
         var changes = new Changes();
         changes.Upgraded = action == "upgrade";
         changes.PreviousDll = Json.Str(current, "current_dll");
-        changes.HostWasRunning = Hosts.SameSessionCount() > 0 || (current != null && Hosts.Owned(Json.Str(current, "current_model_host")).Count > 0);
+        changes.HostWasRunning = Hosts.SameSessionCount() > 0 || (current != null && Hosts.OwnedCount(Json.Str(current, "current_model_host")) > 0);
         result.Add("hosts_running_before", new JObject { { "current", changes.HostWasRunning } });
         try {
             if (changes.Upgraded) progress("正在停止旧版本输入引擎…");
@@ -603,7 +603,7 @@ internal static class Setup
             bool hasExactHost = !String.IsNullOrEmpty(hostPath) && File.Exists(hostPath);
             DateTime deadline = DateTime.UtcNow.AddSeconds(30);
             while (DateTime.UtcNow < deadline) {
-                bool running = hasExactHost ? Hosts.Owned(hostPath).Count > 0 : Hosts.SameSessionCount() > 0;
+                bool running = hasExactHost ? Hosts.OwnedCount(hostPath) > 0 : Hosts.SameSessionCount() > 0;
                 if (running) return new JObject { { "task", Startup.TaskName }, { "host_running", true } };
                 Thread.Sleep(200);
             }

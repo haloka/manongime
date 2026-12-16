@@ -952,6 +952,7 @@ impl TipIpcWorker {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // A detached worker remains counted by the TIP lifecycle observer until its
                 // bounded transport operation unwinds. DllCanUnloadNow therefore stays false.
+                crate::counter::note_worker_detached();
                 self.join.take();
                 StopDisposition::TimedOut
             }
@@ -1509,10 +1510,10 @@ impl Drop for WorkerExitGuard {
             .hosted_candidate_ui
             .store(false, Ordering::Release);
         self.stats.running.store(false, Ordering::Release);
-        self.observer.worker_stopped();
         if let Some(sender) = self.stopped_tx.take() {
             let _ = sender.try_send(());
         }
+        self.observer.worker_stopped();
     }
 }
 
@@ -1729,6 +1730,7 @@ impl ControlWorker {
                 true
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                crate::counter::note_worker_detached();
                 self.join.take();
                 false
             }
@@ -2650,8 +2652,8 @@ struct CandidateUiWaitExitGuard {
 
 impl Drop for CandidateUiWaitExitGuard {
     fn drop(&mut self) {
-        self.observer.worker_stopped();
         let _ = self.stopped_tx.try_send(());
+        self.observer.worker_stopped();
     }
 }
 
@@ -2787,7 +2789,10 @@ impl CandidateUiWaiter {
                 }
                 true
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                crate::counter::note_worker_detached();
+                false
+            }
         }
     }
 }
@@ -2887,7 +2892,13 @@ fn candidate_ui_wait_loop(
             session = None;
             continue;
         }
-        let Ok(reply) = active_session.client.read_frame(io_timeout) else {
+        let Ok(reply) = active_session.client.read_frame_cancellable(io_timeout, || {
+            shared
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stopping
+        }) else {
             session = None;
             continue;
         };

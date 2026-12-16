@@ -922,20 +922,24 @@ impl TextService {
         if self.input_settings.shift_toggle() {
             flags |= FRONTEND_STATUS_FLAG_SHIFT_TOGGLE;
         }
+        let thread_id = state.thread_id;
+        let session_id = state.frontend_session_id;
+        let revision = state.frontend_revision;
+        let context = state.current_context.clone();
+        let typing = state.typing;
+        drop(state);
+        let host_window = context
+            .as_ref()
+            .and_then(candidate_host_window)
+            .map_or(0, |window| window.0 as usize as u64);
         let status = FrontendStatusPayload {
             flags,
             process_id: unsafe { GetCurrentProcessId() },
-            thread_id: state.thread_id,
-            session_id: state.frontend_session_id,
-            revision: state.frontend_revision,
-            host_window: state
-                .current_context
-                .as_ref()
-                .and_then(candidate_host_window)
-                .map_or(0, |window| window.0 as usize as u64),
+            thread_id,
+            session_id,
+            revision,
+            host_window,
         };
-        let typing = state.typing;
-        drop(state);
         let _ = client.try_report(status, typing);
     }
 

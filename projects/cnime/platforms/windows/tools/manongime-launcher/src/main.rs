@@ -21,10 +21,11 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
     TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
-    WaitForSingleObject,
+    GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, INFINITE, OpenProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::core::PWSTR;
 
@@ -138,9 +139,13 @@ fn run(arguments: &Arguments) -> Result<i32, String> {
     Ok(status.code().unwrap_or(LAUNCH_FAILED))
 }
 
-/// The earliest started process running exactly this executable: the supervisor, not its worker.
+/// The earliest started process in the current session running this executable: the supervisor, not its worker.
 fn oldest_running(host: &Path) -> Option<HANDLE> {
     let expected = comparable(host);
+    let mut current_session = 0_u32;
+    let current_pid = unsafe { GetCurrentProcessId() };
+    let filter_session =
+        unsafe { ProcessIdToSessionId(current_pid, &raw mut current_session) }.is_ok();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -153,7 +158,11 @@ fn oldest_running(host: &Path) -> Option<HANDLE> {
         let name = String::from_utf16_lossy(&entry.szExeFile[..length.unwrap_or(0)]);
         let process_id = entry.th32ProcessID;
         if is_host_name(&name)
-            && let Some((created, process)) = open_if_running(process_id, &expected)
+            && let Some((created, process)) = open_if_running(
+                process_id,
+                &expected,
+                filter_session.then_some(current_session),
+            )
         {
             if oldest.is_none_or(|(time, id, _)| (created, process_id) < (time, id)) {
                 if let Some((_, _, replaced)) = oldest.replace((created, process_id, process)) {
@@ -169,7 +178,19 @@ fn oldest_running(host: &Path) -> Option<HANDLE> {
     oldest.map(|(_, _, process)| process)
 }
 
-fn open_if_running(process_id: u32, expected: &str) -> Option<(u64, HANDLE)> {
+fn open_if_running(
+    process_id: u32,
+    expected: &str,
+    expected_session: Option<u32>,
+) -> Option<(u64, HANDLE)> {
+    if let Some(session_id) = expected_session {
+        let mut proc_session = 0_u32;
+        if unsafe { ProcessIdToSessionId(process_id, &raw mut proc_session) }.is_err()
+            || proc_session != session_id
+        {
+            return None;
+        }
+    }
     let process = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,

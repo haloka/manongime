@@ -322,6 +322,20 @@ unsafe extern "system" fn button_proc(
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    id: usize,
+    data: usize,
+) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        button_proc_inner(hwnd, message, wparam, lparam, id, data)
+    }))
+    .unwrap_or(LRESULT(0))
+}
+
+unsafe fn button_proc_inner(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
     _id: usize,
     _data: usize,
 ) -> LRESULT {

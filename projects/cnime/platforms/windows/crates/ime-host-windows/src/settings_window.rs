@@ -2032,7 +2032,7 @@ unsafe fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
                 .borrow_mut()
                 .attached = true;
         }
-        return LRESULT(1);
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
     if message == WM_NCDESTROY {
         let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const ModelCell;

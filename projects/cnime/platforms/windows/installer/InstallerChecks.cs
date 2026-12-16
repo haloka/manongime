@@ -529,6 +529,25 @@ internal static class InstallerChecks
                 }
             }
         });
+        Check("msvc_quote_and_pending_rename_scrub", delegate {
+            Require(Native.Quote("") == "\"\"", "Empty argument must quote to empty pair.");
+            Require(Native.Quote(@"C:\Program Files\MaNongIme\") == "\"C:\\Program Files\\MaNongIme\\\\\"",
+                "Trailing backslash inside spaces must double before closing quote.");
+            Require(Native.Quote("a\\\"b c") == "\"a\\\\\\\"b c\"",
+                "Backslashes before embedded quote must double cleanly.");
+            string installRoot = @"C:\Program Files\MaNongIme";
+            string[] sampleOps = new[] {
+                @"\??\C:\Program Files\MaNongIme\versions\old\foo.dll", "",
+                @"\??\C:\Program Files\MaNongIme\.trash\tip.dll", "",
+                @"\??\C:\Windows\Temp\other.tmp", @"\??\C:\Windows\Temp\other2.tmp"
+            };
+            string[] scrubbed = Machine.FilterPendingRenameOperations(sampleOps, installRoot);
+            Require(scrubbed.Length == 4 &&
+                scrubbed[0] == @"\??\C:\Program Files\MaNongIme\.trash\tip.dll" &&
+                scrubbed[2] == @"\??\C:\Windows\Temp\other.tmp",
+                "Scrubber must remove non-trash InstallRoot entries while keeping .trash and unrelated entries.");
+            return true;
+        });
     }
 
     [DllImport("user32.dll")]
@@ -577,7 +596,7 @@ internal static class InstallerChecks
             Check("host_shutdown_ends_task", delegate {
                 ProcessResult shutdown = Native.Run(hostPath, new[] { "--shutdown-existing", "true", "--accept-timeout-ms", "500", "--io-timeout-ms", "500", "--test-endpoint-scope", scope }, 30000);
                 Require(shutdown.ExitCode == 0, "Shutdown exited with " + shutdown.ExitCode + ": " + shutdown.Output);
-                Require(WaitFor(delegate { return Hosts.Owned(hostPath).Count == 0 && !Startup.TaskRunning(task); }, 15000), "The host or the launcher did not exit.");
+                Require(WaitFor(delegate { return Hosts.OwnedCount(hostPath) == 0 && !Startup.TaskRunning(task); }, 15000), "The host or the launcher did not exit.");
                 return true;
             });
             Check("restore_removes_new_task", delegate {
@@ -606,10 +625,14 @@ internal static class InstallerChecks
         finally {
             try { Startup.Remove(task); }
             catch (Exception error) { Log.Write("Cleanup of {0} failed: {1}", task, error); passed = false; }
-            foreach (Process leftover in Hosts.Owned(hostPath)) {
-                try { leftover.Kill(); }
-                catch (Exception) { }
+            List<Process> leftovers = Hosts.Owned(hostPath);
+            try {
+                foreach (Process leftover in leftovers) {
+                    try { leftover.Kill(); }
+                    catch (Exception) { }
+                }
             }
+            finally { Hosts.DisposeAll(leftovers); }
         }
     }
 

@@ -5,7 +5,8 @@ use std::rc::Rc;
 use ime_ipc_protocol::{
     CandidateUiPhase, CandidateUiRowPayload, CandidateUiUpdatePayload, CandidateUiWaitingHint,
     DecodeCandidatePayload, MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES,
-    MAX_CANDIDATE_UI_PREEDIT_UTF8_BYTES, RerankPreviewPayload,
+    MAX_CANDIDATE_UI_PREEDIT_UTF8_BYTES, MAX_DECODE_CANDIDATE_CHARS, MAX_DECODE_PINYIN_BYTES,
+    RerankPreviewPayload,
 };
 use ime_types::{CandidateId, CandidateSnapshot, ContextEpoch, ContextId, ContextPreviewState, Key};
 use windows::Win32::Foundation::{
@@ -64,6 +65,14 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> String {
     text[..end].to_owned()
 }
 
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if let Some((byte_idx, _)) = text.char_indices().nth(max_chars) {
+        text[..byte_idx].to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
 fn entry_is_partial(entry: &ime_types::CandidateEntry, input_bytes: usize) -> bool {
     entry.source() != ime_types::CandidateSource::Fallback
         && entry.consumed_input_bytes() > 0
@@ -74,18 +83,20 @@ fn to_rerank_preview_payload(preview: &ime_types::ContextPreview) -> Option<Rera
     if preview.state != ContextPreviewState::Ready || preview.entries.is_empty() {
         return None;
     }
+    let max_consumed = u16::try_from(MAX_DECODE_PINYIN_BYTES).unwrap_or(u16::MAX);
     let mut candidates = Vec::with_capacity(preview.entries.len());
     let mut primary_ranks = Vec::with_capacity(preview.entries.len());
     for (idx, entry) in preview.entries.iter().enumerate() {
-        if entry.text.is_empty() || !entry.score.is_finite() {
+        let text = truncate_chars(&entry.text, MAX_DECODE_CANDIDATE_CHARS);
+        if text.is_empty() || !entry.score.is_finite() {
             return None;
         }
         candidates.push(DecodeCandidatePayload {
             stable_id: u64::try_from(idx + 1).unwrap_or(u64::MAX),
-            text: truncate_utf8(&entry.text, MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES),
+            text,
             score: entry.score,
             base_rank: u8::try_from(idx).unwrap_or(u8::MAX),
-            consumed_input_bytes: 0,
+            consumed_input_bytes: entry.consumed_input_bytes.clamp(1, max_consumed),
         });
         primary_ranks.push(u8::try_from(entry.original_rank).unwrap_or(0));
     }
@@ -436,10 +447,10 @@ impl CandidateUiShared {
     }
 
     fn sync_emergency_strip(&self, physical_anchor: RECT) {
-        let mut strip_ref = self.emergency_window.borrow_mut();
-        if strip_ref.is_none() {
+        let mut strip = self.emergency_window.borrow_mut().take();
+        if strip.is_none() {
             match EmergencyCandidateStrip::create() {
-                Ok(strip) => *strip_ref = Some(strip),
+                Ok(created) => strip = Some(created),
                 Err(error) => {
                     record_bridge_event(
                         "candidate_window_create_failed",
@@ -449,7 +460,7 @@ impl CandidateUiShared {
                 }
             }
         }
-        let Some(strip) = strip_ref.as_mut() else {
+        let Some(mut strip) = strip else {
             return;
         };
         let preedit = self.preedit.borrow().clone();
@@ -473,9 +484,15 @@ impl CandidateUiShared {
             None
         };
         drop(snapshot_ref);
-        strip.update(&preedit, &rows, selected_row, self.waiting_hint.get());
-        strip.request_visibility(self.requested_visible.get());
+        let waiting_hint = self.waiting_hint.get();
+        let visible = self.requested_visible.get();
+        strip.update(&preedit, &rows, selected_row, waiting_hint);
+        strip.request_visibility(visible);
         strip.position(physical_anchor);
+        let mut slot = self.emergency_window.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(strip);
+        }
     }
 
     fn is_window_shown(&self) -> bool {
@@ -1715,5 +1732,49 @@ mod tests {
         assert_eq!(manager_object.get().update_count.get(), 100);
         assert_eq!(manager_object.get().end_count.get(), 100);
         Ok(())
+    }
+
+    #[test]
+    fn ready_rerank_preview_payload_encodes_and_validates_with_bounds() {
+        let mut snap = snapshot();
+        snap.set_rerank_preview(ime_types::ContextPreview {
+            state: ime_types::ContextPreviewState::Ready,
+            entries: vec![ime_types::ContextPreviewEntry {
+                text: "字".repeat(MAX_DECODE_CANDIDATE_CHARS + 12),
+                score: 0.9,
+                original_rank: 1,
+                partial: false,
+                consumed_input_bytes: 0,
+            }],
+        });
+        let payload = to_rerank_preview_payload(&snap.rerank_preview().unwrap()).expect("preview");
+        assert_eq!(
+            payload.candidates[0].text.chars().count(),
+            MAX_DECODE_CANDIDATE_CHARS
+        );
+        assert_eq!(payload.candidates[0].consumed_input_bytes, 1);
+
+        let shared = CandidateUiShared::new(snap);
+        let mut update = shared
+            .build_hosted_update(
+                RECT {
+                    left: 10,
+                    top: 20,
+                    right: 10,
+                    bottom: 40,
+                },
+                None,
+            )
+            .expect("update payload");
+        update.frontend_session_id = 1;
+        update.thread_id = 1;
+        let encoded = update.encode().expect("encode CandidateUiUpdatePayload");
+        let decoded = CandidateUiUpdatePayload::decode(&encoded).expect("decode validates");
+        let rerank = decoded.rerank_preview.expect("rerank present");
+        assert_eq!(
+            rerank.candidates[0].text.chars().count(),
+            MAX_DECODE_CANDIDATE_CHARS
+        );
+        assert_eq!(rerank.candidates[0].consumed_input_bytes, 1);
     }
 }

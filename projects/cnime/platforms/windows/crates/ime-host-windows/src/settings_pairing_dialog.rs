@@ -673,63 +673,7 @@ fn qr_dialog_proc_inner(
         let dlg = unsafe { &*ptr_raw };
         dlg.attached.set(true);
         dlg.hwnd.set(hwnd);
-        let dpi = dlg.dpi.get();
-        let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
-
-        let make_ctrl = |class: PCWSTR,
-                         text: &str,
-                         style: u32,
-                         x: i32,
-                         y: i32,
-                         cw: i32,
-                         ch: i32,
-                         id: u16,
-                         font: HFONT|
-         -> HWND {
-            let w_text = wide(text);
-            let h = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    class,
-                    PCWSTR(w_text.as_ptr()),
-                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | style),
-                    scale(x, dpi),
-                    scale(y, dpi),
-                    scale(cw, dpi),
-                    scale(ch, dpi),
-                    Some(hwnd),
-                    Some(HMENU(id as usize as *mut _)),
-                    Some(HINSTANCE(inst.0)),
-                    None,
-                )
-            }
-            .unwrap_or_default();
-            unsafe {
-                SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-            }
-            h
-        };
-
-        let sas_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_CENTER, 24, 286, 420, 38, IDC_QR_SAS_LBL, dlg.font_sas.get());
-        let status_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_LEFT, 24, 330, 420, 96, IDC_QR_STATUS_LBL, dlg.font_normal.get());
-        let accept_btn = make_ctrl(w!("BUTTON"), "确认配对", BS_PUSHBUTTON as u32, 110, 434, 115, 34, IDC_QR_ACCEPT, dlg.font_normal.get());
-        let reject_btn = make_ctrl(w!("BUTTON"), "拒绝", BS_PUSHBUTTON as u32, 245, 434, 115, 34, IDC_QR_REJECT, dlg.font_normal.get());
-        let copy_btn = make_ctrl(w!("BUTTON"), "复制配对链接", BS_PUSHBUTTON as u32, 24, 492, 146, 36, IDC_QR_COPY, dlg.font_normal.get());
-        let refresh_btn = make_ctrl(w!("BUTTON"), "刷新二维码", BS_PUSHBUTTON as u32, 184, 492, 130, 36, IDC_QR_REFRESH, dlg.font_normal.get());
-        let close_btn = make_ctrl(w!("BUTTON"), "关闭", BS_PUSHBUTTON as u32, 328, 492, 116, 36, IDC_QR_CLOSE, dlg.font_normal.get());
-
-        {
-            let mut st = dlg.mut_state.borrow_mut();
-            st.sas_lbl = sas_lbl;
-            st.status_lbl = status_lbl;
-            st.accept_btn = accept_btn;
-            st.reject_btn = reject_btn;
-            st.copy_btn = copy_btn;
-            st.refresh_btn = refresh_btn;
-            st.close_btn = close_btn;
-        }
-        dlg.start_or_refresh_window();
-        return LRESULT(1);
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
 
     let ptr_raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const QrDialog;
@@ -742,6 +686,65 @@ fn qr_dialog_proc_inner(
     };
 
     match message {
+        WM_CREATE => {
+            let dpi = dlg.dpi.get();
+            let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+
+            let make_ctrl = |class: PCWSTR,
+                             text: &str,
+                             style: u32,
+                             x: i32,
+                             y: i32,
+                             cw: i32,
+                             ch: i32,
+                             id: u16,
+                             font: HFONT|
+             -> HWND {
+                let w_text = wide(text);
+                let h = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        class,
+                        PCWSTR(w_text.as_ptr()),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | style),
+                        scale(x, dpi),
+                        scale(y, dpi),
+                        scale(cw, dpi),
+                        scale(ch, dpi),
+                        Some(hwnd),
+                        Some(HMENU(id as usize as *mut _)),
+                        Some(HINSTANCE(inst.0)),
+                        None,
+                    )
+                }
+                .unwrap_or_default();
+                unsafe {
+                    SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                }
+                h
+            };
+
+            let sas_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_CENTER, 24, 286, 420, 38, IDC_QR_SAS_LBL, dlg.font_sas.get());
+            let status_lbl = make_ctrl(w!("STATIC"), "", STATIC_STYLE_LEFT, 24, 330, 420, 96, IDC_QR_STATUS_LBL, dlg.font_normal.get());
+            let accept_btn = make_ctrl(w!("BUTTON"), "确认配对", BS_PUSHBUTTON as u32, 110, 434, 115, 34, IDC_QR_ACCEPT, dlg.font_normal.get());
+            let reject_btn = make_ctrl(w!("BUTTON"), "拒绝", BS_PUSHBUTTON as u32, 245, 434, 115, 34, IDC_QR_REJECT, dlg.font_normal.get());
+            let copy_btn = make_ctrl(w!("BUTTON"), "复制配对链接", BS_PUSHBUTTON as u32, 24, 492, 146, 36, IDC_QR_COPY, dlg.font_normal.get());
+            let refresh_btn = make_ctrl(w!("BUTTON"), "刷新二维码", BS_PUSHBUTTON as u32, 184, 492, 130, 36, IDC_QR_REFRESH, dlg.font_normal.get());
+            let close_btn = make_ctrl(w!("BUTTON"), "关闭", BS_PUSHBUTTON as u32, 328, 492, 116, 36, IDC_QR_CLOSE, dlg.font_normal.get());
+
+            {
+                let mut st = dlg.mut_state.borrow_mut();
+                st.sas_lbl = sas_lbl;
+                st.status_lbl = status_lbl;
+                st.accept_btn = accept_btn;
+                st.reject_btn = reject_btn;
+                st.copy_btn = copy_btn;
+                st.refresh_btn = refresh_btn;
+                st.close_btn = close_btn;
+            }
+            dlg.start_or_refresh_window();
+            return LRESULT(0);
+        }
         WM_NCDESTROY => {
             let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const QrDialog;
             if !ptr.is_null() {
@@ -1109,56 +1112,7 @@ fn phones_dialog_proc_inner(
         let dlg = unsafe { &*ptr_raw };
         dlg.attached.set(true);
         dlg.hwnd.set(hwnd);
-        let dpi = dlg.dpi.get();
-        let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
-
-        let list = unsafe {
-            CreateWindowExW(
-                WS_EX_CLIENTEDGE,
-                w!("LISTBOX"),
-                w!(""),
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32),
-                scale(20, dpi),
-                scale(18, dpi),
-                scale(404, dpi),
-                scale(210, dpi),
-                Some(hwnd),
-                Some(HMENU(IDC_PHONES_LIST as usize as *mut _)),
-                Some(HINSTANCE(inst.0)),
-                None,
-            )
-        }
-        .unwrap_or_default();
-        unsafe {
-            SendMessageW(list, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
-        }
-        dlg.mut_state.borrow_mut().list_hwnd = list;
-
-        for (id, title, x) in [(IDC_PHONES_UNPAIR, "解除绑定", 20), (IDC_PHONES_CLOSE, "关闭", 314)] {
-            let w_title = wide(title);
-            let btn = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("BUTTON"),
-                    PCWSTR(w_title.as_ptr()),
-                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
-                    scale(x, dpi),
-                    scale(246, dpi),
-                    scale(110, dpi),
-                    scale(34, dpi),
-                    Some(hwnd),
-                    Some(HMENU(id as usize as *mut _)),
-                    Some(HINSTANCE(inst.0)),
-                    None,
-                )
-            }
-            .unwrap_or_default();
-            unsafe {
-                SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
-            }
-        }
-        dlg.reload();
-        return LRESULT(1);
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
 
     let ptr_raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PhonesDialog;
@@ -1171,6 +1125,58 @@ fn phones_dialog_proc_inner(
     };
 
     match message {
+        WM_CREATE => {
+            let dpi = dlg.dpi.get();
+            let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+
+            let list = unsafe {
+                CreateWindowExW(
+                    WS_EX_CLIENTEDGE,
+                    w!("LISTBOX"),
+                    w!(""),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32),
+                    scale(20, dpi),
+                    scale(18, dpi),
+                    scale(404, dpi),
+                    scale(210, dpi),
+                    Some(hwnd),
+                    Some(HMENU(IDC_PHONES_LIST as usize as *mut _)),
+                    Some(HINSTANCE(inst.0)),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            unsafe {
+                SendMessageW(list, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
+            }
+            dlg.mut_state.borrow_mut().list_hwnd = list;
+
+            for (id, title, x) in [(IDC_PHONES_UNPAIR, "解除绑定", 20), (IDC_PHONES_CLOSE, "关闭", 314)] {
+                let w_title = wide(title);
+                let btn = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        w!("BUTTON"),
+                        PCWSTR(w_title.as_ptr()),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                        scale(x, dpi),
+                        scale(246, dpi),
+                        scale(110, dpi),
+                        scale(34, dpi),
+                        Some(hwnd),
+                        Some(HMENU(id as usize as *mut _)),
+                        Some(HINSTANCE(inst.0)),
+                        None,
+                    )
+                }
+                .unwrap_or_default();
+                unsafe {
+                    SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
+                }
+            }
+            dlg.reload();
+            return LRESULT(0);
+        }
         WM_NCDESTROY => {
             let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const PhonesDialog;
             if !ptr.is_null() {
@@ -1438,91 +1444,7 @@ fn lua_review_dialog_proc_inner(
         let dlg = unsafe { &*ptr_raw };
         dlg.attached.set(true);
         dlg.hwnd.set(hwnd);
-        let dpi = dlg.dpi.get();
-        let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
-
-        let w_hdr = wide(&dlg.header_text);
-        let hdr = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                PCWSTR(w_hdr.as_ptr()),
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | STATIC_STYLE_LEFT),
-                scale(20, dpi),
-                scale(14, dpi),
-                scale(584, dpi),
-                scale(68, dpi),
-                Some(hwnd),
-                Some(HMENU(IDC_LUA_HEADER_LBL as usize as *mut _)),
-                Some(HINSTANCE(inst.0)),
-                None,
-            )
-        }
-        .unwrap_or_default();
-        unsafe {
-            SendMessageW(hdr, WM_SETFONT, Some(WPARAM(dlg.font_ui.get().0 as usize)), Some(LPARAM(1)));
-        }
-
-        let edit = unsafe {
-            CreateWindowExW(
-                WS_EX_CLIENTEDGE,
-                w!("EDIT"),
-                w!(""),
-                WINDOW_STYLE(
-                    WS_CHILD.0
-                        | WS_VISIBLE.0
-                        | WS_VSCROLL.0
-                        | WS_HSCROLL.0
-                        | WS_BORDER.0
-                        | EDIT_STYLE_MULTILINE_RO,
-                ),
-                scale(20, dpi),
-                scale(88, dpi),
-                scale(584, dpi),
-                scale(342, dpi),
-                Some(hwnd),
-                Some(HMENU(IDC_LUA_SCRIPT_EDIT as usize as *mut _)),
-                Some(HINSTANCE(inst.0)),
-                None,
-            )
-        }
-        .unwrap_or_default();
-        let w_script = wide(&dlg.script_crlf);
-        unsafe {
-            SendMessageW(edit, WM_SETFONT, Some(WPARAM(dlg.font_mono.get().0 as usize)), Some(LPARAM(1)));
-            // Allow full script lengths well beyond the 32 KiB default EDIT buffer limit.
-            SendMessageW(edit, EM_SETLIMITTEXT_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
-            let _ = SetWindowTextW(edit, PCWSTR(w_script.as_ptr()));
-        }
-
-        for (id, title, x, w_dp) in [
-            (IDC_LUA_APPROVE, "批准并加载", 20, 136),
-            (IDC_LUA_REJECT, "拒绝并丢弃", 168, 136),
-            (IDC_LUA_CANCEL, "暂不处理", 494, 110),
-        ] {
-            let w_title = wide(title);
-            let btn = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("BUTTON"),
-                    PCWSTR(w_title.as_ptr()),
-                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
-                    scale(x, dpi),
-                    scale(446, dpi),
-                    scale(w_dp, dpi),
-                    scale(36, dpi),
-                    Some(hwnd),
-                    Some(HMENU(id as usize as *mut _)),
-                    Some(HINSTANCE(inst.0)),
-                    None,
-                )
-            }
-            .unwrap_or_default();
-            unsafe {
-                SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font_ui.get().0 as usize)), Some(LPARAM(1)));
-            }
-        }
-        return LRESULT(1);
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
 
     let ptr_raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const LuaReviewDialog;
@@ -1535,6 +1457,93 @@ fn lua_review_dialog_proc_inner(
     };
 
     match message {
+        WM_CREATE => {
+            let dpi = dlg.dpi.get();
+            let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+
+            let w_hdr = wide(&dlg.header_text);
+            let hdr = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    PCWSTR(w_hdr.as_ptr()),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | STATIC_STYLE_LEFT),
+                    scale(20, dpi),
+                    scale(14, dpi),
+                    scale(584, dpi),
+                    scale(68, dpi),
+                    Some(hwnd),
+                    Some(HMENU(IDC_LUA_HEADER_LBL as usize as *mut _)),
+                    Some(HINSTANCE(inst.0)),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            unsafe {
+                SendMessageW(hdr, WM_SETFONT, Some(WPARAM(dlg.font_ui.get().0 as usize)), Some(LPARAM(1)));
+            }
+
+            let edit = unsafe {
+                CreateWindowExW(
+                    WS_EX_CLIENTEDGE,
+                    w!("EDIT"),
+                    w!(""),
+                    WINDOW_STYLE(
+                        WS_CHILD.0
+                            | WS_VISIBLE.0
+                            | WS_VSCROLL.0
+                            | WS_HSCROLL.0
+                            | WS_BORDER.0
+                            | EDIT_STYLE_MULTILINE_RO,
+                    ),
+                    scale(20, dpi),
+                    scale(88, dpi),
+                    scale(584, dpi),
+                    scale(342, dpi),
+                    Some(hwnd),
+                    Some(HMENU(IDC_LUA_SCRIPT_EDIT as usize as *mut _)),
+                    Some(HINSTANCE(inst.0)),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            let w_script = wide(&dlg.script_crlf);
+            unsafe {
+                SendMessageW(edit, WM_SETFONT, Some(WPARAM(dlg.font_mono.get().0 as usize)), Some(LPARAM(1)));
+                // Allow full script lengths well beyond the 32 KiB default EDIT buffer limit.
+                SendMessageW(edit, EM_SETLIMITTEXT_MSG, Some(WPARAM(0)), Some(LPARAM(0)));
+                let _ = SetWindowTextW(edit, PCWSTR(w_script.as_ptr()));
+            }
+
+            for (id, title, x, w_dp) in [
+                (IDC_LUA_APPROVE, "批准并加载", 20, 136),
+                (IDC_LUA_REJECT, "拒绝并丢弃", 168, 136),
+                (IDC_LUA_CANCEL, "暂不处理", 494, 110),
+            ] {
+                let w_title = wide(title);
+                let btn = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        w!("BUTTON"),
+                        PCWSTR(w_title.as_ptr()),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                        scale(x, dpi),
+                        scale(446, dpi),
+                        scale(w_dp, dpi),
+                        scale(36, dpi),
+                        Some(hwnd),
+                        Some(HMENU(id as usize as *mut _)),
+                        Some(HINSTANCE(inst.0)),
+                        None,
+                    )
+                }
+                .unwrap_or_default();
+                unsafe {
+                    SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font_ui.get().0 as usize)), Some(LPARAM(1)));
+                }
+            }
+            return LRESULT(0);
+        }
         WM_NCDESTROY => {
             let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const LuaReviewDialog;
             if !ptr.is_null() {
@@ -1927,95 +1936,7 @@ fn hub_dialog_proc_inner(
         let dlg = unsafe { &*ptr_raw };
         dlg.attached.set(true);
         dlg.hwnd.set(hwnd);
-        let dpi = dlg.dpi.get();
-        let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
-
-        let status = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!(""),
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | STATIC_STYLE_LEFT),
-                scale(20, dpi),
-                scale(16, dpi),
-                scale(464, dpi),
-                scale(100, dpi),
-                Some(hwnd),
-                Some(HMENU(IDC_HUB_STATUS_LBL as usize as *mut _)),
-                Some(HINSTANCE(inst.0)),
-                None,
-            )
-        }
-        .unwrap_or_default();
-        unsafe {
-            SendMessageW(status, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
-        }
-
-        let list = unsafe {
-            CreateWindowExW(
-                WS_EX_CLIENTEDGE,
-                w!("LISTBOX"),
-                w!(""),
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32),
-                scale(20, dpi),
-                scale(124, dpi),
-                scale(464, dpi),
-                scale(185, dpi),
-                Some(hwnd),
-                Some(HMENU(IDC_HUB_PEERS_LIST as usize as *mut _)),
-                Some(HINSTANCE(inst.0)),
-                None,
-            )
-        }
-        .unwrap_or_default();
-        unsafe {
-            SendMessageW(list, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
-        }
-
-        let mut link_btn = HWND::default();
-        let mut lua_btn = HWND::default();
-        for (id, title, x, w_dp) in [
-            (IDC_HUB_LINK_OR_UNLINK, "绑定 imehub 账号", 20, 132),
-            (IDC_HUB_OPEN_WEB, "网页控制台", 160, 102),
-            (IDC_HUB_REVIEW_LUA, "审核 Lua 规则", 270, 122),
-            (IDC_HUB_CLOSE, "关闭", 400, 84),
-        ] {
-            let w_title = wide(title);
-            let btn = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("BUTTON"),
-                    PCWSTR(w_title.as_ptr()),
-                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
-                    scale(x, dpi),
-                    scale(326, dpi),
-                    scale(w_dp, dpi),
-                    scale(36, dpi),
-                    Some(hwnd),
-                    Some(HMENU(id as usize as *mut _)),
-                    Some(HINSTANCE(inst.0)),
-                    None,
-                )
-            }
-            .unwrap_or_default();
-            unsafe {
-                SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
-            }
-            if id == IDC_HUB_LINK_OR_UNLINK {
-                link_btn = btn;
-            } else if id == IDC_HUB_REVIEW_LUA {
-                lua_btn = btn;
-            }
-        }
-        {
-            let mut st = dlg.mut_state.borrow_mut();
-            st.status_hwnd = status;
-            st.list_hwnd = list;
-            st.link_btn_hwnd = link_btn;
-            st.lua_btn_hwnd = lua_btn;
-        }
-        dlg.refresh();
-        return LRESULT(1);
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
 
     let ptr_raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const HubDialog;
@@ -2028,6 +1949,97 @@ fn hub_dialog_proc_inner(
     };
 
     match message {
+        WM_CREATE => {
+            let dpi = dlg.dpi.get();
+            let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+
+            let status = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | STATIC_STYLE_LEFT),
+                    scale(20, dpi),
+                    scale(16, dpi),
+                    scale(464, dpi),
+                    scale(100, dpi),
+                    Some(hwnd),
+                    Some(HMENU(IDC_HUB_STATUS_LBL as usize as *mut _)),
+                    Some(HINSTANCE(inst.0)),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            unsafe {
+                SendMessageW(status, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
+            }
+
+            let list = unsafe {
+                CreateWindowExW(
+                    WS_EX_CLIENTEDGE,
+                    w!("LISTBOX"),
+                    w!(""),
+                    WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32),
+                    scale(20, dpi),
+                    scale(124, dpi),
+                    scale(464, dpi),
+                    scale(185, dpi),
+                    Some(hwnd),
+                    Some(HMENU(IDC_HUB_PEERS_LIST as usize as *mut _)),
+                    Some(HINSTANCE(inst.0)),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            unsafe {
+                SendMessageW(list, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
+            }
+
+            let mut link_btn = HWND::default();
+            let mut lua_btn = HWND::default();
+            for (id, title, x, w_dp) in [
+                (IDC_HUB_LINK_OR_UNLINK, "绑定 imehub 账号", 20, 132),
+                (IDC_HUB_OPEN_WEB, "网页控制台", 160, 102),
+                (IDC_HUB_REVIEW_LUA, "审核 Lua 规则", 270, 122),
+                (IDC_HUB_CLOSE, "关闭", 400, 84),
+            ] {
+                let w_title = wide(title);
+                let btn = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        w!("BUTTON"),
+                        PCWSTR(w_title.as_ptr()),
+                        WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
+                        scale(x, dpi),
+                        scale(326, dpi),
+                        scale(w_dp, dpi),
+                        scale(36, dpi),
+                        Some(hwnd),
+                        Some(HMENU(id as usize as *mut _)),
+                        Some(HINSTANCE(inst.0)),
+                        None,
+                    )
+                }
+                .unwrap_or_default();
+                unsafe {
+                    SendMessageW(btn, WM_SETFONT, Some(WPARAM(dlg.font.get().0 as usize)), Some(LPARAM(1)));
+                }
+                if id == IDC_HUB_LINK_OR_UNLINK {
+                    link_btn = btn;
+                } else if id == IDC_HUB_REVIEW_LUA {
+                    lua_btn = btn;
+                }
+            }
+            {
+                let mut st = dlg.mut_state.borrow_mut();
+                st.status_hwnd = status;
+                st.list_hwnd = list;
+                st.link_btn_hwnd = link_btn;
+                st.lua_btn_hwnd = lua_btn;
+            }
+            dlg.refresh();
+            return LRESULT(0);
+        }
         WM_NCDESTROY => {
             unsafe {
                 let _ = KillTimer(Some(hwnd), IDT_HUB_POLL);

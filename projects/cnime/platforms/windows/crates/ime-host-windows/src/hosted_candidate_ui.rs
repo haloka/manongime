@@ -628,6 +628,12 @@ unsafe extern "system" fn host_location_event_proc(
     _event_thread: u32,
     _event_time: u32,
 ) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        host_location_event_proc_inner(hook, event, hwnd, object_id);
+    }));
+}
+
+fn host_location_event_proc_inner(hook: HWINEVENTHOOK, event: u32, hwnd: HWND, object_id: i32) {
     if event != EVENT_OBJECT_LOCATIONCHANGE || object_id != OBJID_WINDOW.0 {
         return;
     }
@@ -1930,14 +1936,29 @@ impl Drop for WindowPtrReset {
     }
 }
 
+thread_local! {
+    static ACTIVE_UI_BORROWED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ActiveUiBorrowGuard;
+impl Drop for ActiveUiBorrowGuard {
+    fn drop(&mut self) {
+        ACTIVE_UI_BORROWED.with(|flag| flag.set(false));
+    }
+}
+
 fn with_active_window(call: impl FnOnce(&mut HostedCandidateWindow)) {
-    ACTIVE_UI_WINDOW.with(|slot| {
-        let ptr = *slot.borrow();
-        if !ptr.is_null() {
-            // SAFETY: only accessed on the owning GUI thread while the window is live.
-            call(unsafe { &mut *ptr });
-        }
-    });
+    let ptr = ACTIVE_UI_WINDOW.with(|slot| *slot.borrow());
+    if ptr.is_null() {
+        return;
+    }
+    let already_borrowed = ACTIVE_UI_BORROWED.with(|flag| flag.replace(true));
+    if already_borrowed {
+        return;
+    }
+    let _guard = ActiveUiBorrowGuard;
+    // SAFETY: only accessed on the owning GUI thread while the window is live and not re-entered.
+    call(unsafe { &mut *ptr });
 }
 
 unsafe extern "system" fn candidate_wnd_proc(

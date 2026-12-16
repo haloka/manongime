@@ -547,8 +547,31 @@ internal static class Native
     // The scripts' quoting, which the host and launcher parse with the MSVC rules.
     internal static string Quote(string value)
     {
+        if (value == null) return "\"\"";
         if (value.Length > 0 && value.IndexOfAny(new[] { ' ', '\t', '\r', '\n', '\v', '\f', '"' }) < 0) return value;
-        return "\"" + value.Replace("\"", "\\\"") + "\"";
+        var builder = new StringBuilder();
+        builder.Append('"');
+        int backslashes = 0;
+        foreach (char ch in value) {
+            if (ch == '\\') {
+                backslashes++;
+            }
+            else if (ch == '"') {
+                builder.Append('\\', backslashes * 2 + 1);
+                builder.Append('"');
+                backslashes = 0;
+            }
+            else {
+                if (backslashes > 0) {
+                    builder.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                builder.Append(ch);
+            }
+        }
+        if (backslashes > 0) builder.Append('\\', backslashes * 2);
+        builder.Append('"');
+        return builder.ToString();
     }
 
     internal static string JoinArguments(IEnumerable<string> arguments)

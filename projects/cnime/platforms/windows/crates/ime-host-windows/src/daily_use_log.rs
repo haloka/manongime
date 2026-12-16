@@ -88,14 +88,7 @@ impl DailyUseRecorder {
                             }
                         }
                         RecorderMessage::Clear(reply) => {
-                            let result = (|| {
-                                file.flush()?;
-                                let mut cleared =
-                                    OpenOptions::new().write(true).truncate(true).open(&path)?;
-                                cleared.write_all(FILE_MAGIC)?;
-                                cleared.flush()?;
-                                cleared.sync_all()
-                            })();
+                            let result = clear_log(&mut file, &path);
                             let _ = reply.send(result);
                         }
                         RecorderMessage::Export(destination, reply) => {
@@ -726,6 +719,31 @@ fn observation_limit_bytes() -> u64 {
     }
 }
 
+fn replace_log_atomically(file: &mut File, path: &Path, tail: &[u8]) -> io::Result<()> {
+    file.flush()?;
+    let tmp = path.with_extension("log.tmp");
+    {
+        let mut temp_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        temp_file.write_all(FILE_MAGIC)?;
+        if !tail.is_empty() {
+            temp_file.write_all(tail)?;
+        }
+        temp_file.flush()?;
+        temp_file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    *file = OpenOptions::new().create(true).append(true).open(path)?;
+    Ok(())
+}
+
+fn clear_log(file: &mut File, path: &Path) -> io::Result<()> {
+    replace_log_atomically(file, path, &[])
+}
+
 fn append_record(
     file: &mut File,
     path: &Path,
@@ -734,14 +752,11 @@ fn append_record(
 ) -> io::Result<()> {
     if file.metadata()?.len() >= limit {
         // A full log keeps the newest records within three quarters of the limit and goes on,
-        // so recent use is never missing. Appends continue at the end of the rewritten file.
+        // so recent use is never missing. Appends continue at the end of the atomically replaced file.
         file.flush()?;
         let bytes = fs::read(path)?;
         let newest = newest_records(&bytes, limit / 4 * 3)?;
-        let mut rolled = OpenOptions::new().write(true).truncate(true).open(path)?;
-        rolled.write_all(FILE_MAGIC)?;
-        rolled.write_all(newest)?;
-        rolled.flush()?;
+        replace_log_atomically(file, path, newest)?;
     }
     let plain = serde_json::to_vec(record).map_err(invalid_json)?;
     let protected = protect(&plain)?;

@@ -15,8 +15,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -114,7 +115,9 @@ fn start_endpoints(
     let control_thread = thread::Builder::new()
         .name("cnime-host-app-container-control".to_owned())
         .spawn(move || {
-            let create = || PipeServer::create_app_containers_control(control_scope.as_deref());
+            let create = || {
+                PipeServer::create_additional_app_containers_control(control_scope.as_deref())
+            };
             if let Err(error) = run_control_listener(control_listener, &create, &control_endpoint) {
                 println!("app_container_endpoint status=stopped role=control reason={error}");
             }
@@ -305,14 +308,64 @@ fn keep_config_copies(source: &Path, containers: &Containers, shutting_down: &At
     }
 }
 
+/// Rejects junctions/symlinks along `path` or at its leaf using `FILE_ATTRIBUTE_REPARSE_POINT`.
+fn ensure_no_reparse_point(path: &Path) -> io::Result<()> {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to traverse reparse point: {}", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_ancestors_safe(folder_root: Option<&Path>, parent: &Path) -> io::Result<()> {
+    let mut ancestors: Vec<&Path> = parent.ancestors().collect();
+    ancestors.reverse();
+    let start_idx = if let Some(root) = folder_root {
+        ancestors
+            .iter()
+            .position(|ancestor| *ancestor == root)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    for ancestor in &ancestors[start_idx..] {
+        ensure_no_reparse_point(ancestor)?;
+    }
+    Ok(())
+}
+
 /// Writes beside the target, then replaces it, so the TIP never reads half a file.
 fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("config copy path has no parent"))?;
+    let folder_root = parent.parent().and_then(|p| p.parent());
+    ensure_ancestors_safe(folder_root, parent)?;
     fs::create_dir_all(parent)?;
+    ensure_ancestors_safe(folder_root, parent)?;
     let temporary = path.with_extension("json.host-tmp");
-    fs::write(&temporary, bytes)?;
+    ensure_no_reparse_point(&temporary)?;
+    ensure_no_reparse_point(path)?;
+    {
+        let mut temp_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&temporary)?;
+        temp_file.write_all(bytes)?;
+        temp_file.sync_all()?;
+    }
     fs::rename(&temporary, path)
 }
 
@@ -430,5 +483,36 @@ mod tests {
             noted,
             BTreeMap::from([(sid, BTreeSet::from([this_program]))])
         );
+    }
+
+    #[test]
+    fn write_replacing_refuses_to_write_through_directory_junction() {
+        let root = std::env::temp_dir().join(format!(
+            "cnime-appc-junction-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let outside = root.join("outside");
+        let container_root = root.join("container");
+        let app_data = container_root.join("AppData");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&app_data).unwrap();
+        let junction_local = app_data.join("Local");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction_local.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke cmd mklink /J");
+        assert!(status.success(), "mklink /J failed");
+        let target = junction_local.join("MaNongIme").join("input-config.json");
+        let err = write_replacing(&target, b"{}").expect_err("must reject junction");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside.join("MaNongIme").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

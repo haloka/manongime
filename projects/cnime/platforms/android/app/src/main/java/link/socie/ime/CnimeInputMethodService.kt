@@ -171,6 +171,8 @@ class CnimeInputMethodService :
                                 runCatching { tmp.close() }
                             }
                         }
+                        clipboardStore.clearAll()
+                        mainHandler.post { clipboardEntries = emptyList() }
                     }.onFailure { Log.w(TAG, "clear user data failed", it) }
                 }
                 if (hasComposition() && !emojiSearch) updateComposition()
@@ -237,6 +239,7 @@ class CnimeInputMethodService :
     private var recommendedRunMode: RunMode = RunMode.SMART_COLLABORATIVE
     @Volatile private var runMode: RunMode = RunMode.SMART_COLLABORATIVE
     @Volatile private var fieldClass: InputFieldClass = InputFieldClass.NORMAL
+    @Volatile private var noPersonalizedLearning: Boolean = false
     @Volatile private var activeMdnsHandle: MdnsPeerDiscovery.DiscoveryHandle? = null
     private var lastMdnsAttemptElapsed = 0L
     private var lastAutoCrdtSyncElapsed = 0L
@@ -592,6 +595,7 @@ class CnimeInputMethodService :
         root?.cancelAllTouches()
         epoch += 1uL
         fieldClass = InputPrivacyClassifier.classify(info)
+        noPersonalizedLearning = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
         clearComposition()
         clearPrediction(clearChain = true)
         if (isPassword) {
@@ -623,7 +627,10 @@ class CnimeInputMethodService :
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        val wasPassword = isPassword
         inputViewVisible = false
+        fieldClass = InputFieldClass.NORMAL
+        noPersonalizedLearning = false
         mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
         dismissClipboardPill()
         clearComposition()
@@ -633,7 +640,7 @@ class CnimeInputMethodService :
         mainHandler.removeCallbacks(flushUserDataRunnable)
         flushUserDataAsync()
         val s = session
-        if (!isPassword && runMode != RunMode.LOCAL_ONLY && s != null && s.hasConfiguredPeer()) {
+        if (!wasPassword && runMode != RunMode.LOCAL_ONLY && s != null && s.hasConfiguredPeer()) {
             val now = SystemClock.elapsedRealtime()
             if (now - lastAutoCrdtSyncElapsed >= CRDT_AUTO_SYNC_INTERVAL_MS && !p2pExecutor.isShutdown) {
                 lastAutoCrdtSyncElapsed = now
@@ -1173,7 +1180,7 @@ class CnimeInputMethodService :
             t9SidebarConsumed = emptyList()
 
             val still = hasComposition()
-            if (learn && !c.extra && !isPassword) {
+            if (learn && !c.extra && !isPassword && !noPersonalizedLearning) {
                 recordPickLearning(rawBefore, leftBefore, c, effectivePinyin, topSameSpan, still)
             } else if (!still) {
                 clearPartialComposition()
@@ -1192,7 +1199,7 @@ class CnimeInputMethodService :
 
         val rawBefore = composing.toString()
         val isPartialBefore = c.consumed > 0 && c.consumed < rawBefore.length
-        val topSameSpan = if (learn && !c.extra && !isPassword) {
+        val topSameSpan = if (learn && !c.extra && !isPassword && !noPersonalizedLearning) {
             candidates.firstOrNull { !it.extra && it.consumed == c.consumed }?.text?.takeIf { it != c.text }
         } else {
             null
@@ -1209,7 +1216,7 @@ class CnimeInputMethodService :
         composing.delete(0, n)
         while (composing.isNotEmpty() && composing[0] == '\'') composing.deleteCharAt(0)
 
-        if (learn && !c.extra && !isPassword) {
+        if (learn && !c.extra && !isPassword && !noPersonalizedLearning) {
             recordPickLearning(rawBefore, leftBefore, c, effectivePinyin, topSameSpan, composing.isNotEmpty())
         } else if (composing.isEmpty()) {
             clearPartialComposition()
@@ -1286,7 +1293,7 @@ class CnimeInputMethodService :
         if (emojiSearch) {
             // A found emoji: typed and remembered; the search stays open for the next one.
             commitText(c.text)
-            if (!isPassword) ImePrefs.pushRecent(this, SymbolFamily.EMOJI, c.text)
+            if (!isPassword && !noPersonalizedLearning) ImePrefs.pushRecent(this, SymbolFamily.EMOJI, c.text)
             clearComposition()
             expanded = false
             render()
@@ -1337,9 +1344,11 @@ class CnimeInputMethodService :
         val cls = fieldClass
         val prev1Before = lastCommittedPrev1
         if (prev1Before.isNotEmpty()) {
-            submitSafe(userDataExecutor) {
-                val dirty = runCatching { s.recordNextWordPair(cls, prev1Before, word) }.getOrDefault(false)
-                if (dirty) mainHandler.post { scheduleUserDataFlush() }
+            if (!noPersonalizedLearning) {
+                submitSafe(userDataExecutor) {
+                    val dirty = runCatching { s.recordNextWordPair(cls, prev1Before, word) }.getOrDefault(false)
+                    if (dirty) mainHandler.post { scheduleUserDataFlush() }
+                }
             }
             lastCommittedPrev2 = prev1Before
             lastCommittedPrev1 = word
@@ -1556,7 +1565,11 @@ class CnimeInputMethodService :
         val g = generation
         val texts = sameSpan.map { it.text }
         val field = fieldClass
-        val pinyin = normalizedPinyin
+        val pinyin = if (targetConsumed > 0) {
+            sameSpan.firstOrNull()?.pinyin?.takeIf { it.isNotEmpty() } ?: normalizedPinyin
+        } else {
+            normalizedPinyin
+        }
         submitSafe(p2pExecutor) {
             // A newer keystroke superseded this one while it waited in the queue.
             if (latestGeneration.get() != g.toLong() || isPassword) return@submitSafe
@@ -1668,9 +1681,9 @@ class CnimeInputMethodService :
         if (from is KeyAction.Pick && from.family == SymbolFamily.EMOJI) {
             // A skin tone picked by long press: typed, and shown on that emoji from now on.
             val base = EmojiData.baseOf(text) ?: text
-            if (!isPassword) ImePrefs.setEmojiTone(this, base, text)
+            if (!isPassword && !noPersonalizedLearning) ImePrefs.setEmojiTone(this, base, text)
             commitSymbol(text)
-            if (!isPassword) ImePrefs.pushRecent(this, SymbolFamily.EMOJI, text)
+            if (!isPassword && !noPersonalizedLearning) ImePrefs.pushRecent(this, SymbolFamily.EMOJI, text)
             refreshSymbolLayout()
             return
         }
@@ -2081,7 +2094,7 @@ class CnimeInputMethodService :
         val cp = hexCodePoint() ?: return
         val text = String(Character.toChars(cp))
         commitSymbol(text)
-        if (!isPassword) ImePrefs.pushRecent(this, SymbolFamily.SYMBOL, text)
+        if (!isPassword && !noPersonalizedLearning) ImePrefs.pushRecent(this, SymbolFamily.SYMBOL, text)
         codeChar = text
     }
 
@@ -2093,7 +2106,7 @@ class CnimeInputMethodService :
                 else -> commitSymbol(text)
             }
         }
-        if (!isPassword) ImePrefs.pushRecent(this, from, text)
+        if (!isPassword && !noPersonalizedLearning) ImePrefs.pushRecent(this, from, text)
         if (from == SymbolFamily.SYMBOL && symbolView == SymbolView.BLOCKS) {
             codeChar = text
             renderTopBar()
@@ -2313,7 +2326,7 @@ class CnimeInputMethodService :
      * calling `primaryClip`.
      */
     private fun onSystemPrimaryClipChanged(cm: ClipboardManager) {
-        if (isPassword) return
+        if (isPassword || noPersonalizedLearning || (!inputViewVisible && !ImePrefs.clipboardSync(this))) return
         val desc = runCatching { cm.primaryClipDescription }.getOrNull() ?: return
         val isText = desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
             desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
@@ -2701,8 +2714,10 @@ class CnimeInputMethodService :
                     val snap = s.exportUserDataSnapshot()
                     svc.userDataStore.save(snap.bytes)
                     s.markUserDataSaved(snap.seq)
+                    svc.clipboardStore.clearAll()
                 }.get()
                 svc.mainHandler.post {
+                    svc.clipboardEntries = emptyList()
                     if (svc.hasComposition() && !svc.emojiSearch) svc.updateComposition()
                 }
             }

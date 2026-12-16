@@ -31,6 +31,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.util.concurrent.atomic.AtomicBoolean
 import uniffi.ime_ffi.decodeQrLuma
 
@@ -58,14 +60,17 @@ class QrScanActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         textureView = TextureView(this)
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val baseBottomMargin = (32 * resources.displayMetrics.density).toInt()
+        lateinit var banner: LinearLayout
+        lateinit var cancelBtn: Button
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(textureView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-            val banner = LinearLayout(this@QrScanActivity).apply {
+            banner = LinearLayout(this@QrScanActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(0x99000000.toInt())
-                val pad = (16 * resources.displayMetrics.density).toInt()
                 setPadding(pad, pad * 2, pad, pad)
                 addView(
                     TextView(this@QrScanActivity).apply {
@@ -81,7 +86,7 @@ class QrScanActivity : Activity() {
                 FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP),
             )
 
-            val cancelBtn = Button(this@QrScanActivity).apply {
+            cancelBtn = Button(this@QrScanActivity).apply {
                 text = "取消"
                 setOnClickListener {
                     setResult(RESULT_CANCELED)
@@ -91,9 +96,17 @@ class QrScanActivity : Activity() {
             addView(
                 cancelBtn,
                 FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
-                    bottomMargin = (32 * resources.displayMetrics.density).toInt()
+                    bottomMargin = baseBottomMargin
                 },
             )
+        }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            banner.setPadding(pad + bars.left, pad * 2 + bars.top, pad + bars.right, pad)
+            val lp = cancelBtn.layoutParams as FrameLayout.LayoutParams
+            lp.bottomMargin = baseBottomMargin + bars.bottom
+            cancelBtn.layoutParams = lp
+            insets
         }
         setContentView(root)
     }

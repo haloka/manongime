@@ -11,16 +11,25 @@ plugins {
 android {
     namespace = "link.socie.ime"
     compileSdk = 35
-    val detectedNdkName = System.getenv("ANDROID_NDK_HOME")
-        ?.takeIf { it.isNotBlank() }
-        ?.let { File(it).name }
-        ?: File(sdkDirectory, "ndk")
+    val existingNdkHome = System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() }
+    if (existingNdkHome != null && File(existingNdkHome).isDirectory) {
+        ndkPath = File(existingNdkHome).absolutePath
+    } else {
+        val detectedNdkName = File(sdkDirectory, "ndk")
             .listFiles()
             ?.filter { it.isDirectory }
-            ?.maxByOrNull { it.name }
+            ?.maxWithOrNull(
+                compareBy<File> { f ->
+                    val parts = f.name.split('.').map { it.toIntOrNull() ?: 0 }
+                    (parts.getOrElse(0) { 0 }.toLong() shl 40) +
+                        (parts.getOrElse(1) { 0 }.toLong() shl 20) +
+                        parts.getOrElse(2) { 0 }.toLong()
+                }
+            )
             ?.name
-    if (detectedNdkName != null) {
-        ndkVersion = detectedNdkName
+        if (detectedNdkName != null) {
+            ndkVersion = detectedNdkName
+        }
     }
 
     defaultConfig {
@@ -192,7 +201,7 @@ val fetchBuildAssets by tasks.registering(Exec::class) {
         val dir = lockedDataDir(readBuildAssetsLock())
         bundledDataFiles.keys.any { !File(dir, it).isFile }
     }
-    commandLine("pwsh", "-NoProfile", "-File", "scripts/fetch-build-assets.ps1", "-SkipOnnxRuntime")
+    commandLine("pwsh", "-NoProfile", "-File", "scripts/fetch-build-assets.ps1", "-SkipOnnxRuntime", "-SkipWindowsFont")
 }
 
 val prepareLexiconAssets by tasks.registering {

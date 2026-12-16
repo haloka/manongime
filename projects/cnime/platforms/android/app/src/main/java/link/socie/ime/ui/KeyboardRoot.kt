@@ -5,6 +5,8 @@ import android.content.Context
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import link.socie.ime.security.ClipboardEntry
 
 /** The whole input view: top bar, then the keys, expanded candidates or clipboard panel, with overlay on top. */
@@ -37,6 +39,11 @@ class KeyboardRoot(
         column.addView(body, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         addView(column, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout())
+            column.setPadding(bars.left, 0, bars.right, bars.bottom)
+            insets
+        }
         keyboard.overlay = overlay
         panel.popups = overlay
         clipboardPanel.popups = overlay

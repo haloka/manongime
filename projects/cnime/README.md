@@ -1,9 +1,11 @@
 # 当码农想要个输入法（MaNongIme）— 核心工程与构建指南
 
-本目录包含 **当码农想要个输入法（MaNongIme）** 的 Rust 核心引擎、Windows 11 TSF 文本服务、进程外模型宿主、单文件安装器及 Android 客户端源码。
+本目录包含 **当码农想要个输入法（MaNongIme）** 的 Rust 核心引擎、Windows 11 TSF 文本服务、进程外模型宿主、单文件安装器、macOS 26 IMK 原生输入法应用与 Swift 设置界面，以及 Android 客户端源码。
 
-- **产品定位**：面向 Windows 11 x64 与 Android 的本地优先开源中文拼音输入法（GPL-3.0-only）。
-- **默认安装与数据路径（Windows）**：程序安装于 `C:\Program Files\MaNongIme`，用户配置与 DPAPI 加密个人词库位于 `%LOCALAPPDATA%\MaNongIme`。
+- **产品定位**：面向 Windows 11 x64、macOS 26（Apple Silicon + Intel）与 Android 的本地优先开源中文拼音输入法（GPL-3.0-only）。
+- **默认安装与数据路径**：
+  - **Windows**：程序安装于 `C:\Program Files\MaNongIme`，用户配置与 DPAPI 加密个人词库位于 `%LOCALAPPDATA%\MaNongIme`。
+  - **macOS**：输入法与设置辅助应用安装于 `/Library/Input Methods/MaNongIme.app`，配置与钥匙串 `AES-256-GCM` 加密数据位于 `~/Library/Application Support/MaNongIme`。
 - **内部兼容标识**：Rust workspace、IPC 协议、清单 schema 与 TSF CLSID/GUID 沿用内部 `CNIME` 兼容命名。
 
 ---
@@ -14,7 +16,9 @@
   - `ime-types` / `ime-pinyin` / `ime-context` / `ime-lexicon` / `ime-core` / `ime-engine`：拼音切分、词典映射、增量整句解码、候选排序与下一词联想
   - `ime-model-api` / `ime-model-ort`：ONNX Runtime 推理封装（动态加载微软官方签名 `onnxruntime.dll`）
   - `ime-user-data`：本地个性化学习（支持敏感框停学、撤回与清空）
-  - `ime-p2p-quic`：可选后量子多端协同通道（`ML-DSA-87` 认证 + `ML-KEM-1024 + AES-256-GCM` QUIC 直连）
+  - `ime-lua`：沙箱化 Lua 扩展规则引擎
+  - `ime-preferences` / `ime-ui-shared` / `ime-desktop-engine`：跨桌面共享偏好模型、皮肤与测速条渲染及桌面会话状态机
+  - `ime-p2p-quic` / `ime-p2p-host`：可选后量子多端协同通道（`ML-DSA-87` 认证 + `ML-KEM-1024 + AES-256-GCM` QUIC 直连）与桌面端协同桥接
   - `ime-ffi`：供 Android 客户端使用的 UniFFI 绑定层
 - `platforms/windows/` — Windows 11 x64 原生实现：
   - `crates/ime-tip-windows`：静态 CRT 链接的轻量 TSF 文本服务（`MaNongImeTip.dll`）与候选窗渲染
@@ -22,6 +26,9 @@
   - `crates/ime-ipc-protocol` / `ime-ipc-windows` / `ime-preferences-windows`：命名管道 IPC 与配置持久化
   - `installer/`：无 PowerShell 依赖的 C# 单文件安装器与卸载器（内置完整引擎与离线词库，可选开源字体按需校验下载）
   - `tools/`：`cnime-tipctl`、`manongime-launcher` 及诊断/压测辅助工具
+- `platforms/macos/` — macOS 26 原生实现：
+  - `crates/ime-macos-ffi`：UniFFI FFI 层、Keychain `AES-256-GCM` 凭据/词库存储与 AF_UNIX 控制通道
+  - `Sources/MaNongImeApp` / `MaNongImeUI` / `MaNongImeSettings` / `MaNongImeShared`：IMK 输入法宿主、AppKit 悬浮条/候选窗与 SwiftUI 设置应用
 - `platforms/android/` — 共用 Rust 引擎的 Android 客户端（详见 [Android 客户端说明](platforms/android/README.md)）
 - `config/` — 数据包与运行时 SHA-256 锁定清单：
   - `build-assets.lock.json`：离线词库与语言模型数据包锁定清单
@@ -41,7 +48,7 @@
 
 ```powershell
 cargo check --workspace
-cargo test -p ime-types -p ime-pinyin -p ime-context -p ime-lexicon -p ime-user-data -p ime-model-api -p ime-model-ort -p ime-core -p ime-engine -p ime-p2p-quic -p ime-preferences-windows -p ime-ipc-protocol -p ime-ipc-windows -p ime-host-windows -p ime-tip-windows
+cargo test -p ime-types -p ime-pinyin -p ime-context -p ime-lexicon -p ime-user-data -p ime-model-api -p ime-model-ort -p ime-core -p ime-engine -p ime-lua -p ime-p2p-quic -p ime-p2p-host -p ime-preferences -p ime-ui-shared -p ime-desktop-engine -p ime-ffi -p ime-macos-ffi -p ime-preferences-windows -p ime-ipc-protocol -p ime-ipc-windows -p ime-host-windows -p ime-tip-windows -- --test-threads=4
 ```
 
 ### 2. 下载并校验离线构建资源

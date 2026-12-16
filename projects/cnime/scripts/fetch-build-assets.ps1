@@ -5,7 +5,7 @@ param(
     [string]$RuntimeOutputRoot = (Join-Path $PSScriptRoot '..\artifacts\m0-5\runtime'),
     # Optional local .7z archive path (verified against archive_sha256 in the lock file).
     [string]$LocalBundlePath,
-    [string]$SevenZipPath = (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
+    [string]$SevenZipPath = $(if ($IsWindows -and $env:ProgramFiles) { Join-Path $env:ProgramFiles '7-Zip\7z.exe' } else { [string](Get-Command 7zz, 7z -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }),
     [switch]$SkipOnnxRuntime,
     [string]$FontOutputRoot = (Join-Path $PSScriptRoot '..\data-local\cache\build-assets\windows-font'),
     [switch]$SkipWindowsFont
@@ -15,7 +15,9 @@ param(
 # for reproducible local and CI builds without storing large data files in Git.
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Run using PowerShell 7.' }
-if (-not (Test-Path -LiteralPath $SevenZipPath -PathType Leaf)) { throw "Missing 7-Zip: $SevenZipPath" }
+if ([string]::IsNullOrWhiteSpace($SevenZipPath) -or -not (Test-Path -LiteralPath $SevenZipPath -PathType Leaf)) {
+    throw "Missing 7-Zip (install 7-Zip / 7zz or pass -SevenZipPath): $SevenZipPath"
+}
 
 $lockFull = [IO.Path]::GetFullPath($LockPath)
 if (-not (Test-Path -LiteralPath $lockFull -PathType Leaf)) {

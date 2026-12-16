@@ -218,21 +218,22 @@ class SettingsActivity : Activity() {
                             .setPositiveButton("清空") { _, _ ->
                                 pairingExecutor.execute {
                                     val learningOn = ImePrefs.learning(applicationContext)
-                                    val activeRes = CnimeInputMethodService.clearUserDataOnActiveService()
-                                    val finalRes = activeRes ?: runCatching {
-                                        val store = KeystoreUserDataStore(applicationContext)
-                                        val existing = store.load()
-                                        val tmp = MobileImeSession(RunMode.LOCAL_ONLY)
-                                        try {
-                                            if (existing != null) tmp.loadUserDataBytes(existing)
-                                            tmp.clearUserData()
-                                            tmp.setLearningEnabled(learningOn)
-                                            store.save(tmp.exportUserDataSnapshot().bytes)
-                                        } finally {
-                                            runCatching { tmp.close() }
+                                        val activeRes = CnimeInputMethodService.clearUserDataOnActiveService()
+                                        val finalRes = activeRes ?: runCatching {
+                                            val store = KeystoreUserDataStore(applicationContext)
+                                            val existing = store.load()
+                                            val tmp = MobileImeSession(RunMode.LOCAL_ONLY)
+                                            try {
+                                                if (existing != null) tmp.loadUserDataBytes(existing)
+                                                tmp.clearUserData()
+                                                tmp.setLearningEnabled(learningOn)
+                                                store.save(tmp.exportUserDataSnapshot().bytes)
+                                            } finally {
+                                                runCatching { tmp.close() }
+                                            }
+                                            KeystoreClipboardStore(applicationContext).clearAll()
+                                            ImePrefs.bumpClearLearningSeq(applicationContext)
                                         }
-                                        ImePrefs.bumpClearLearningSeq(applicationContext)
-                                    }
                                     runOnUiThread {
                                         if (isFinishing || isDestroyed) return@runOnUiThread
                                         finalRes.onSuccess {
@@ -526,18 +527,30 @@ class SettingsActivity : Activity() {
                                     .setTitle("解除绑定")
                                     .setMessage("确定移除「${peer.deviceName}」的信任公钥吗？")
                                     .setPositiveButton("移除") { _, _ ->
-                                        val latestCreds = runCatching { credentialsStore.load() }.getOrNull() ?: return@setPositiveButton
-                                        runCatching {
-                                            val updated = removeTrustedPeer(latestCreds, peer.deviceIdHex)
-                                            credentialsStore.save(updated)
-                                            if (listTrustedPeers(updated).isEmpty()) {
-                                                File(filesDir, "p2p_peer_addr.txt").delete()
+                                        val targetDeviceId = peer.deviceIdHex
+                                        pairingExecutor.execute {
+                                            val res = runCatching {
+                                                val latestCreds = credentialsStore.load() ?: return@runCatching false
+                                                val updated = removeTrustedPeer(latestCreds, targetDeviceId)
+                                                credentialsStore.save(updated)
+                                                if (listTrustedPeers(updated).isEmpty()) {
+                                                    File(filesDir, "p2p_peer_addr.txt").delete()
+                                                }
+                                                ImePrefs.bumpP2pReloadSeq(applicationContext)
+                                                true
                                             }
-                                            ImePrefs.bumpP2pReloadSeq(this@SettingsActivity)
-                                        }.onSuccess {
-                                            refreshHubAndLuaSection()
-                                            refreshPairedPeers()
-                                            Toast.makeText(this@SettingsActivity, "已解除绑定", Toast.LENGTH_SHORT).show()
+                                            runOnUiThread {
+                                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                                res.onSuccess { removed ->
+                                                    if (removed) {
+                                                        refreshHubAndLuaSection()
+                                                        refreshPairedPeers()
+                                                        Toast.makeText(this@SettingsActivity, "已解除绑定", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }.onFailure { err ->
+                                                    Toast.makeText(this@SettingsActivity, "解除绑定失败：${err.message}", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
                                         }
                                     }
                                     .setNegativeButton("取消", null)
@@ -593,17 +606,26 @@ class SettingsActivity : Activity() {
                                 .setTitle("解绑跨网账号")
                                 .setMessage("解绑后将停用跨网 IPv6/打洞连接与跨网心跳，已本地配对的局域网设备仍可保留。确定解绑吗？")
                                 .setPositiveButton("解绑") { _, _ ->
-                                    val latest = runCatching { credentialsStore.load() }.getOrNull() ?: return@setPositiveButton
-                                    runCatching {
-                                        val updated = unlinkHubAccount(latest)
-                                        credentialsStore.save(updated)
-                                        ImePrefs.bumpP2pReloadSeq(this@SettingsActivity)
-                                    }.onSuccess {
-                                        refreshHubAndLuaSection()
-                                        refreshPairedPeers()
-                                        Toast.makeText(this@SettingsActivity, "已解绑跨网账号", Toast.LENGTH_SHORT).show()
-                                    }.onFailure { err ->
-                                        Toast.makeText(this@SettingsActivity, "解绑失败：${err.message}", Toast.LENGTH_SHORT).show()
+                                    pairingExecutor.execute {
+                                        val res = runCatching {
+                                            val latest = credentialsStore.load() ?: return@runCatching false
+                                            val updated = unlinkHubAccount(latest)
+                                            credentialsStore.save(updated)
+                                            ImePrefs.bumpP2pReloadSeq(applicationContext)
+                                            true
+                                        }
+                                        runOnUiThread {
+                                            if (isFinishing || isDestroyed) return@runOnUiThread
+                                            res.onSuccess { unlinked ->
+                                                if (unlinked) {
+                                                    refreshHubAndLuaSection()
+                                                    refreshPairedPeers()
+                                                    Toast.makeText(this@SettingsActivity, "已解绑跨网账号", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }.onFailure { err ->
+                                                Toast.makeText(this@SettingsActivity, "解绑失败：${err.message}", Toast.LENGTH_SHORT).show()
+                                            }
+                                        }
                                     }
                                 }
                                 .setNegativeButton("取消", null)

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       prerelease:
-        description: 'Mark GitHub Release as pre-release'
+        description: 'Mark GitHub Release as pre-release (applies when dispatched on a tag)'
         type: boolean
         default: true
 
@@ -40,6 +40,12 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
+
+      - name: Run core safety & protocol unit tests
+        working-directory: projects/cnime
+        run: |
+          cargo test -p ime-lua -p ime-user-data -p ime-p2p-quic -p ime-p2p-host -p ime-preferences -p ime-ipc-protocol
+          if ($LASTEXITCODE -ne 0) { throw 'Release unit-test gate failed.' }
 
       - name: Build dynamic-CRT first-party Rust binaries
         working-directory: projects/cnime
@@ -276,7 +282,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.build-binaries.outputs.release_tag }}
-          prerelease: ${{ inputs.prerelease == true }}
+          prerelease: ${{ inputs.prerelease == true || contains(needs.build-binaries.outputs.release_tag, '-') }}
           generate_release_notes: false
           body: |
             - **官网首页**：https://ime.socie.link

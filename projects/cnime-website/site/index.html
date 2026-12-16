@@ -209,7 +209,7 @@
           <input class="stage-radio" type="radio" name="hero-stage" id="stage-tab-3">
           <input class="stage-radio" type="radio" name="hero-stage" id="stage-tab-4">
 
-          <div class="mode-switcher" role="tablist" aria-label="4 模式打字演示切换">
+          <div class="mode-switcher" role="group" aria-label="4 模式打字演示切换">
             <label for="stage-tab-1" class="mode-tab tab-1">
               <span class="tab-dot" aria-hidden="true"></span>
               <span>整句输入</span>
@@ -349,25 +349,25 @@
               <aside class="stage-spec-card">
                 <div class="spec-card-head">
                   <span class="tag-pill tag-ok">下一词联想 · 不误触</span>
-                  <h3>需要时按数字续写，空格和回车照常好用</h3>
+                  <h3>需要时按 Tab 续写，空格、回车和数字键照常好用</h3>
                 </div>
-                <p>字上屏后自动给出常用后续词，想用就按数字键 1–5 选；不想用直接敲空格、回车或继续打字，完全不碍事。</p>
+                <p>词上屏后自动给出高置信后续词，想用就按 Tab 或鼠标点击续写；不想用直接按空格、回车、数字键、标点或继续打字，完全不抢键。</p>
                 <dl class="spec-kv-list">
                   <div>
-                    <dt class="mono">空格 / 回车</dt>
-                    <dd class="ok-txt">照常打空格和换行，绝不会误上屏</dd>
+                    <dt class="mono">Tab / 鼠标点击</dt>
+                    <dd>一键续写联想词</dd>
                   </div>
                   <div>
-                    <dt class="mono">数字键 1–5</dt>
-                    <dd>按主键盘数字或鼠标点击续写</dd>
+                    <dt class="mono">空格 / 回车 / 1–5</dt>
+                    <dd class="ok-txt">照常输入空格、换行与数字，绝不误上屏</dd>
                   </div>
                   <div>
-                    <dt class="mono">PageUp / Down</dt>
-                    <dd>翻页查看更多联想词</dd>
+                    <dt class="mono">标点 / 继续打字</dt>
+                    <dd>直接输入并自动收起联想</dd>
                   </div>
                   <div>
-                    <dt class="mono">Esc</dt>
-                    <dd>一键收起联想条</dd>
+                    <dt class="mono">Esc / Backspace</dt>
+                    <dd>立即关闭联想提示</dd>
                   </div>
                 </dl>
               </aside>
@@ -414,13 +414,13 @@
         </div>
 
         <div class="flow-stage-card">
-          <input type="checkbox" id="pqc-mode" class="pqc-toggle-input">
+          <input type="checkbox" id="pqc-mode" class="pqc-toggle-input" role="switch" aria-label="切换预览默认脱机态与可选手机协同态">
           <div class="flow-toolbar">
             <div class="flow-toolbar-left">
               <span class="flow-status-badge status-offline">默认状态：完全脱机（不开端口 · 零上报）</span>
               <span class="flow-status-badge status-pqc">已开启配对：手机与电脑端到端加密直连</span>
             </div>
-            <label for="pqc-mode" class="pqc-switch-label" role="switch" aria-label="切换预览默认脱机态与可选手机协同态">
+            <label for="pqc-mode" class="pqc-switch-label">
               <span class="pqc-switch-track" aria-hidden="true"><span class="pqc-switch-thumb"></span></span>
               <span>看看开启「手机配对电脑」后的连接方式</span>
             </label>
@@ -912,7 +912,7 @@
                   <tr><td>切换中 / 英文</td><td class="mono">短按 Shift</td><td>仅认 ≤300ms 单独短按</td></tr>
                   <tr><td>选词上屏</td><td class="mono">Space / 1–5</td><td>首选或指定候选位</td></tr>
                   <tr><td>单字母出常用字</td><td class="mono">d..w + 空格 / Tab</td><td>d+空格出「的」，Tab 切候选</td></tr>
-                  <tr><td>下一词联想</td><td class="mono">上屏后按 1–5</td><td>按数字续写，空格回车照常用</td></tr>
+                  <tr><td>下一词联想</td><td class="mono">上屏后按 Tab</td><td>按 Tab 续写，空格回车数字照常用</td></tr>
                   <tr><td>顿号 / 音节分词</td><td class="mono">// 或 \ · '</td><td>// → 、；xi'an → 西安</td></tr>
                   <tr><td>/ 符号与表情</td><td class="mono">/alpha /Delta /sum /R</td><td>支持 /xl /sx /bq /u221a</td></tr>
                 </tbody>
@@ -930,7 +930,7 @@
             <div class="utility-body">
               <p class="utility-desc">个人开源项目未购买商业签名证书，首次安装可能弹常规提醒。安装包均由 <a href="https://github.com/haloka/manongime/actions/workflows/release.yml" target="_blank" rel="noopener noreferrer">GitHub Actions</a> 从公开源码自动编译，核对 <span class="mono">SHA256SUMS</span> 后放行即可：</p>
               <pre class="sha-pre mono"># Windows 11 (PowerShell)
-Get-FileHash .\MaNongIme-Setup.exe -Algorithm SHA256
+Get-FileHash .\MaNongIme-*-Windows-x64-Setup.exe -Algorithm SHA256
 
 # macOS 26 (Terminal)
 shasum -a 256 ./MaNongIme-*-macOS.pkg</pre>

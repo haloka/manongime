@@ -138,6 +138,11 @@ class KeystoreClipboardStore(context: Context) {
         kept
     }
 
+    fun clearAll(): List<ClipboardEntry> = synchronized(storeLock) {
+        saveEntriesLocked(emptyList())
+        emptyList()
+    }
+
     private fun pruneEntries(entries: List<ClipboardEntry>, nowMs: Long): List<ClipboardEntry> {
         val cutoff = nowMs - NORMAL_TTL_MS
         val dedup = LinkedHashMap<String, ClipboardEntry>()

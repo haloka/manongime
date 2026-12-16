@@ -310,7 +310,7 @@
                 "id": "sha_cmd",
                 "type": "CodeEditorMock",
                 "props": {
-                  "code": "# Windows 11 (PowerShell)\nGet-FileHash .\\MaNongIme-Setup.exe -Algorithm SHA256\n# 核对 Release 页面附带的 SHA256SUMS.txt 后点「更多信息 → 仍要运行」\n\n# macOS 26 (Terminal)\nshasum -a 256 ./MaNongIme-*-macOS.pkg\n# 核对 SHA256SUMS-macos.txt 后在「隐私与安全性」点「仍要打开」",
+                  "code": "# Windows 11 (PowerShell)\nGet-FileHash .\\MaNongIme-*-Windows-x64-Setup.exe -Algorithm SHA256\n# 核对 Release 页面附带的 SHA256SUMS.txt 后点「更多信息 → 仍要运行」\n\n# macOS 26 (Terminal)\nshasum -a 256 ./MaNongIme-*-macOS.pkg\n# 核对 SHA256SUMS-macos.txt 后在「隐私与安全性」点「仍要打开」",
                   "language": "bash",
                   "readOnlyBadge": true,
                   "rightMeta": "SHA-256 本地校验命令",
@@ -932,28 +932,28 @@
                             "props": {
                               "groups": [
                                 {
-                                  "label": "需要时按数字续写，空格回车照常用",
+                                  "label": "需要时按 Tab 续写，空格回车数字照常用",
                                   "rows": [
                                     {
-                                      "key": "空格 / 回车",
+                                      "key": "Tab / 鼠标点击",
+                                      "mono": true,
+                                      "value": "一键续写联想词"
+                                    },
+                                    {
+                                      "key": "空格 / 回车 / 1–5",
                                       "mono": true,
                                       "tone": "success",
-                                      "value": "照常打空格和换行，绝不误上屏"
+                                      "value": "照常输入空格、换行与数字，绝不误上屏"
                                     },
                                     {
-                                      "key": "数字键 1–5",
+                                      "key": "标点 / 继续打字",
                                       "mono": true,
-                                      "value": "按主键盘数字或鼠标点击续写"
+                                      "value": "直接输入并自动收起联想"
                                     },
                                     {
-                                      "key": "PgUp / PgDn",
+                                      "key": "Esc / Backspace",
                                       "mono": true,
-                                      "value": "翻页查看更多联想词"
-                                    },
-                                    {
-                                      "key": "Esc",
-                                      "mono": true,
-                                      "value": "一键收起联想条"
+                                      "value": "立即关闭联想提示"
                                     }
                                   ]
                                 }

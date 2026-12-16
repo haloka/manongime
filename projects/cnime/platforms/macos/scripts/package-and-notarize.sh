@@ -6,8 +6,8 @@ MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 CNIME_DIR="$(cd "$MACOS_DIR/../.." && pwd)"
 RELEASE_TAG="${CNIME_VERSION:-0.5.1}"
 RAW_VER="${RELEASE_TAG#v}"
-if [[ "$RAW_VER" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
-    BUNDLE_VERSION="$RAW_VER"
+if [[ "$RAW_VER" =~ ^([0-9]+(\.[0-9]+){0,2}) ]]; then
+    BUNDLE_VERSION="${BASH_REMATCH[1]}"
 else
     BUNDLE_VERSION="0.0.0"
 fi
@@ -114,6 +114,8 @@ idx=0
 while /usr/libexec/PlistBuddy -c "Print :${idx}:RootRelativeBundlePath" "$COMP_PLIST" >/dev/null 2>&1; do
     /usr/libexec/PlistBuddy -c "Set :${idx}:BundleIsRelocatable false" "$COMP_PLIST" 2>/dev/null \
         || /usr/libexec/PlistBuddy -c "Add :${idx}:BundleIsRelocatable bool false" "$COMP_PLIST"
+    /usr/libexec/PlistBuddy -c "Set :${idx}:BundleIsVersionChecked false" "$COMP_PLIST" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :${idx}:BundleIsVersionChecked bool false" "$COMP_PLIST"
     idx=$((idx + 1))
 done
 

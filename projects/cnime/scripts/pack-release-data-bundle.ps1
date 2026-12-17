@@ -41,6 +41,8 @@ $sourceManifest = Get-Content -LiteralPath $sourceManifestPath -Raw | ConvertFro
 $excludedExact = @(
     'candidate-skin.json',
     'install-set-manifest.json',
+    'licenses/cldr/LICENSE.txt',
+    'licenses/pinyin-data/LICENSE.txt',
     'model-runtime/licenses/onnxruntime/LICENSE',
     'model-runtime/licenses/onnxruntime/ThirdPartyNotices.txt'
 )

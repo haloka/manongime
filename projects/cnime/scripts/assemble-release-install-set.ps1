@@ -145,6 +145,9 @@ try {
         $dst = Join-Path $staging $rel.Replace('/', '\')
         New-Item -ItemType Directory -Path (Split-Path -Parent $dst) -Force | Out-Null
         Copy-Item -LiteralPath $Source -Destination $dst -Force
+        for ($i = $entries.Count - 1; $i -ge 0; $i--) {
+            if ($entries[$i].path -eq $rel) { $entries.RemoveAt($i) }
+        }
         $entries.Add([pscustomobject][ordered]@{
             path = $rel
             bytes = [int64](Get-Item -LiteralPath $dst).Length

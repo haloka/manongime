@@ -53,7 +53,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result};
 
-use crate::candidate_render::{self, FontSet, PaintRow, PaintView};
+use crate::candidate_render::{
+    self, CLASSICS_FOOTER_LOGICAL_HEIGHT, FontSet, PaintRow, PaintView, active_classics_subtitle,
+};
 use crate::candidate_skin::{CandidateSkin, DecorationPreset};
 use crate::input_config_store::InputConfigStore;
 
@@ -62,6 +64,7 @@ const WM_HOSTED_CANDIDATE_SYNC: u32 = WM_APP + 0x41;
 const WM_HOSTED_CANDIDATE_STOP: u32 = WM_APP + 0x42;
 const WM_CANDIDATE_HOST_LOCATION_IMMEDIATE: u32 = WM_APP + 0x43;
 const WM_CANDIDATE_HOST_LOCATION_TRAILING: u32 = WM_APP + 0x44;
+const WM_HOSTED_CANDIDATE_REFRESH_SKIN: u32 = WM_APP + 0x45;
 const HOST_LOCATION_TIMER_ID: usize = 0x434E_494D;
 const FOREGROUND_WATCH_TIMER_ID: usize = 0x434E_494E;
 const FOREGROUND_WATCH_MS: u32 = 150;
@@ -366,7 +369,32 @@ impl HostedCandidateHub {
             .is_some()
     }
 
-    fn snapshot_for_ui(&self) -> Option<((u32, u64), CandidateUiUpdatePayload, CandidateSkin)> {
+    pub(crate) fn refresh_skin(&self) {
+        self.wake_ui(WM_HOSTED_CANDIDATE_REFRESH_SKIN);
+    }
+
+    fn resolve_current_skin(&self) -> (CandidateSkin, Option<(u8, u8)>) {
+        let (base_skin, store) = {
+            let mut inner = self.inner.0.lock().unwrap_or_else(PoisonError::into_inner);
+            (inner.base_skin(), inner.input_config.clone())
+        };
+        let config = store.map(|store| {
+            store
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .document()
+                .clone()
+        });
+        let pref_pair = config
+            .as_ref()
+            .map(|c| (c.preferences.appearance.skin, c.preferences.appearance.theme));
+        let skin = CandidateSkin::resolve_from_base(&base_skin, config.as_ref());
+        (skin, pref_pair)
+    }
+
+    fn snapshot_for_ui(
+        &self,
+    ) -> Option<((u32, u64), CandidateUiUpdatePayload, CandidateSkin, Option<(u8, u8)>)> {
         // SAFETY: GetCurrentProcessId has no preconditions.
         let host_pid = unsafe { GetCurrentProcessId() };
         let (key, update, base_skin, store) = {
@@ -383,8 +411,11 @@ impl HostedCandidateHub {
                 .document()
                 .clone()
         });
+        let pref_pair = config
+            .as_ref()
+            .map(|c| (c.preferences.appearance.skin, c.preferences.appearance.theme));
         let skin = CandidateSkin::resolve_from_base(&base_skin, config.as_ref());
-        Some((key, update, skin))
+        Some((key, update, skin, pref_pair))
     }
 
     fn set_ui_hwnd(&self, hwnd: isize) {
@@ -721,6 +752,7 @@ pub(crate) struct CandidateMetrics {
     pub(crate) padding: i32,
     pub(crate) header_height: i32,
     pub(crate) content_top: i32,
+    pub(crate) footer_height: i32,
     pub(crate) gap: i32,
 }
 
@@ -750,8 +782,19 @@ impl CandidateMetrics {
             padding,
             header_height,
             content_top: padding.saturating_add(header_height),
+            footer_height: 0,
             gap: scale_metric(skin.gap, eff_dpi),
         }
+    }
+
+    pub(crate) fn with_footer(mut self, has_footer: bool, dpi: u32, skin: &CandidateSkin) -> Self {
+        if has_footer && self.footer_height == 0 {
+            let eff_dpi = skin.effective_dpi(dpi);
+            let footer_h = scale_metric(CLASSICS_FOOTER_LOGICAL_HEIGHT, eff_dpi).max(1);
+            self.footer_height = footer_h;
+            self.client_height = self.client_height.saturating_add(footer_h).max(1);
+        }
+        self
     }
 
     fn for_view(row_count: usize, dpi: u32, skin: &CandidateSkin, preedit: &str) -> Self {
@@ -1101,6 +1144,8 @@ struct WindowState {
     host_location_pending: Arc<AtomicBool>,
     host_refresh_rate_hz: u32,
     active_dpi: u32,
+    last_logged_skin: Option<(String, u32, u32, u32, u8, bool)>,
+    last_paint_fallback: Option<&'static str>,
 }
 
 impl WindowState {
@@ -1133,6 +1178,13 @@ impl WindowState {
                 &self.preedit,
                 self.waiting_hint,
                 self.has_prev_page || self.has_next_page,
+                active_classics_subtitle(
+                    &self.rows,
+                    self.highlight_selection.then_some(self.selected_row),
+                    self.prediction_mode,
+                    &self.skin,
+                )
+                .is_some(),
                 self.prediction_mode,
                 eff_dpi,
                 Some(client.right - client.left),
@@ -1212,6 +1264,8 @@ impl HostedCandidateWindow {
             host_location_pending: Arc::new(AtomicBool::new(false)),
             host_refresh_rate_hz: DEFAULT_REFRESH_RATE_HZ,
             active_dpi: 96,
+            last_logged_skin: None,
+            last_paint_fallback: None,
         }));
         let state_ptr = (&raw const *state).cast::<c_void>();
         let ex_style: WINDOW_EX_STYLE = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
@@ -1248,8 +1302,51 @@ impl HostedCandidateWindow {
         })
     }
 
+    fn refresh_skin_from_hub(&mut self, trigger: &'static str) {
+        crate::diag_log::refresh_override();
+        let (skin, pref_pair) = self.hub.resolve_current_skin();
+        let (corner, corner_radius, border_color) = {
+            let mut state = self.state.borrow_mut();
+            let fp = skin.diag_fingerprint();
+            let changed = state.last_logged_skin.as_ref() != Some(&fp);
+            if changed {
+                state.last_logged_skin = Some(fp);
+            }
+            if changed || crate::diag_log::is_enabled() {
+                let (pref_skin, pref_theme) = pref_pair.unwrap_or((u8::MAX, u8::MAX));
+                crate::diag_log::log_info(
+                    "skin",
+                    "candidate_skin_refreshed",
+                    &format!(
+                        "trigger={trigger} changed={changed} pref_skin={pref_skin} pref_theme={pref_theme} sys_dark={} {}",
+                        crate::candidate_skin::system_dark(),
+                        skin.diag_summary()
+                    ),
+                );
+            }
+            let dpi = state.active_dpi.max(96);
+            let eff_dpi = skin.effective_dpi(dpi);
+            let corner = skin.window_corner;
+            let corner_radius = scale_metric(skin.corner_radius, eff_dpi);
+            let border_color = skin.border;
+            state.skin = skin;
+            state.fonts = None;
+            (corner, corner_radius, border_color)
+        };
+        if self.positioned
+            && let Some(rect) = window_rect(self.hwnd)
+        {
+            let width = rect.right.saturating_sub(rect.left);
+            let height = rect.bottom.saturating_sub(rect.top);
+            if width > 0 && height > 0 {
+                apply_window_shape(self.hwnd, width, height, corner, corner_radius, border_color);
+            }
+        }
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
     fn sync_from_hub(&mut self) {
-        let Some((key, update, skin)) = self.hub.snapshot_for_ui() else {
+        let Some((key, update, skin, pref_pair)) = self.hub.snapshot_for_ui() else {
             self.hide();
             return;
         };
@@ -1264,6 +1361,7 @@ impl HostedCandidateWindow {
                     .annotation
                     .as_deref()
                     .map(|ann| presentation_annotation(ann, &update.preedit)),
+                subtitle: row.subtitle.clone(),
             })
             .collect();
         let candidate_ids: Vec<u64> = update.rows.iter().map(|r| r.candidate_id).collect();
@@ -1291,6 +1389,21 @@ impl HostedCandidateWindow {
                 state.max_rows_seen = 0;
             }
             state.session_key = Some(key);
+            let skin_fp = skin.diag_fingerprint();
+            if state.last_logged_skin.as_ref() != Some(&skin_fp) {
+                let (pref_skin, pref_theme) = pref_pair.unwrap_or((u8::MAX, u8::MAX));
+                crate::diag_log::log_info(
+                    "skin",
+                    "candidate_skin_applied",
+                    &format!(
+                        "pref_skin={pref_skin} pref_theme={pref_theme} sys_dark={} client_pid={} {}",
+                        crate::candidate_skin::system_dark(),
+                        key.0,
+                        skin.diag_summary()
+                    ),
+                );
+                state.last_logged_skin = Some(skin_fp);
+            }
             state.skin = skin;
             state.rows = rows;
             state.candidate_ids = candidate_ids;
@@ -1444,6 +1557,7 @@ impl HostedCandidateWindow {
         let (
             metrics,
             flip_metrics,
+            has_active_footer,
             actual_rows,
             target_display_rows,
             horizontal,
@@ -1453,12 +1567,26 @@ impl HostedCandidateWindow {
         ) = {
             let mut state = self.state.borrow_mut();
             let eff_dpi = state.skin.effective_dpi(dpi);
+            let has_active_footer = active_classics_subtitle(
+                &state.rows,
+                state.highlight_selection.then_some(state.selected_row),
+                state.prediction_mode,
+                &state.skin,
+            )
+            .is_some();
+            let has_any_footer = state.skin.show_classics_subtitle
+                && state
+                    .rows
+                    .iter()
+                    .any(|row| row.subtitle.as_deref().is_some_and(|s| !s.trim().is_empty()));
             let actual_rows = state.rows.len();
             let full_rows = state.page_size.max(actual_rows).max(1);
             let mut metrics =
-                CandidateMetrics::for_comparison(actual_rows, dpi, &state.skin, &state.preedit);
+                CandidateMetrics::for_comparison(actual_rows, dpi, &state.skin, &state.preedit)
+                    .with_footer(has_active_footer, dpi, &state.skin);
             let mut flip_metrics =
-                CandidateMetrics::for_comparison(full_rows, dpi, &state.skin, &state.preedit);
+                CandidateMetrics::for_comparison(full_rows, dpi, &state.skin, &state.preedit)
+                    .with_footer(has_any_footer, dpi, &state.skin);
             let target_display_rows = vertical_display_rows(
                 actual_rows,
                 state.page_size,
@@ -1473,6 +1601,7 @@ impl HostedCandidateWindow {
                         &state.preedit,
                         state.waiting_hint,
                         state.has_prev_page || state.has_next_page,
+                        has_active_footer,
                         state.prediction_mode,
                         eff_dpi,
                         Some(max_client_width),
@@ -1484,6 +1613,7 @@ impl HostedCandidateWindow {
                     metrics.header_height = hlayout.header_height;
                     metrics.content_top = hlayout.content_top;
                     metrics.row_height = hlayout.row_height;
+                    metrics.footer_height = hlayout.footer_height;
                     metrics.gap = hlayout.gap;
                 }
                 metrics.client_width = metrics.client_width.min(max_client_width);
@@ -1504,6 +1634,7 @@ impl HostedCandidateWindow {
             (
                 metrics,
                 flip_metrics,
+                has_active_footer,
                 actual_rows,
                 target_display_rows,
                 state.skin.horizontal,
@@ -1530,7 +1661,8 @@ impl HostedCandidateWindow {
             let chrome_h = flip_height.saturating_sub(flip_metrics.client_height);
             let base_h = chrome_h
                 .saturating_add(metrics.padding.saturating_mul(2))
-                .saturating_add(metrics.header_height);
+                .saturating_add(metrics.header_height)
+                .saturating_add(metrics.footer_height);
             let available_above = anchor
                 .top
                 .saturating_sub(metrics.gap)
@@ -1545,6 +1677,7 @@ impl HostedCandidateWindow {
             let mut above_metrics = {
                 let state = self.state.borrow();
                 CandidateMetrics::for_comparison(capped_rows, dpi, &state.skin, &state.preedit)
+                    .with_footer(has_active_footer, dpi, &state.skin)
             };
             above_metrics.client_width = metrics.client_width;
             above_metrics
@@ -1832,7 +1965,7 @@ fn apply_window_shape(
     };
     if corner_result.is_ok() {
         let border = border_color.0;
-        let _ = unsafe {
+        let border_result = unsafe {
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -1840,8 +1973,22 @@ fn apply_window_shape(
                 u32::try_from(size_of::<u32>()).unwrap_or(u32::MAX),
             )
         };
+        if let Err(error) = border_result {
+            crate::diag_log::log_warn(
+                "paint",
+                "dwm_border_failed",
+                &format!("hresult=0x{:08X}", error.code().0 as u32),
+            );
+        }
         unsafe { SetWindowRgn(hwnd, None, true) };
         return;
+    }
+    if let Err(error) = corner_result {
+        crate::diag_log::log_warn(
+            "paint",
+            "dwm_corner_failed",
+            &format!("hresult=0x{:08X}", error.code().0 as u32),
+        );
     }
     if radius <= 0 {
         unsafe { SetWindowRgn(hwnd, None, true) };
@@ -2011,6 +2158,10 @@ unsafe extern "system" fn candidate_wnd_proc(
             with_active_window(|win| win.sync_from_hub());
             return LRESULT(0);
         }
+        if message == WM_HOSTED_CANDIDATE_REFRESH_SKIN {
+            with_active_window(|win| win.refresh_skin_from_hub("config_changed"));
+            return LRESULT(0);
+        }
         if message == WM_HOSTED_CANDIDATE_STOP {
             with_active_window(|win| win.hide());
             unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
@@ -2052,8 +2203,15 @@ unsafe extern "system" fn candidate_wnd_proc(
                 {
                     state.fonts = None;
                 }
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+            } else {
+                let trigger = match message {
+                    WM_THEMECHANGED => "wm_themechanged",
+                    WM_SYSCOLORCHANGE => "wm_syscolorchange",
+                    _ => "wm_settingchange",
+                };
+                with_active_window(|win| win.refresh_skin_from_hub(trigger));
             }
-            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             return LRESULT(0);
         }
         if message == WM_ERASEBKGND {
@@ -2067,6 +2225,7 @@ unsafe extern "system" fn candidate_wnd_proc(
     })) {
         Ok(result) => result,
         Err(_) => {
+            crate::diag_log::log_error("paint", "wnd_proc_panic", &format!("msg=0x{message:x}"));
             let _ = catch_unwind(AssertUnwindSafe(|| clear_pressed(hwnd, true)));
             LRESULT(0)
         }
@@ -2298,44 +2457,73 @@ impl Drop for PaintSession {
 
 fn paint_window(hwnd: HWND) {
     let Some(paint) = PaintSession::begin(hwnd) else {
+        crate::diag_log::log_warn("paint", "begin_paint_failed", "");
         return;
     };
     let Some(client) = client_rect(hwnd) else {
+        crate::diag_log::log_warn("paint", "client_rect_failed", "");
         return;
     };
     let fallback_dpi = crate::dpi_util::window_dpi(hwnd);
     let state_ptr = window_state_ptr(hwnd);
+    let mut fallback_reason: Option<&'static str> = None;
     let prepared = if state_ptr.is_null() {
+        fallback_reason = Some("null_state_ptr");
         None
     } else {
-        unsafe { (&*state_ptr).try_borrow_mut().ok() }.and_then(|mut state| {
-            let dpi = if state.active_dpi >= 96 {
-                state.active_dpi
-            } else {
-                fallback_dpi
-            };
-            let fonts = match state.fonts.as_ref() {
-                Some(fonts) if fonts.matches(&state.skin, dpi) => Rc::clone(fonts),
-                _ => {
-                    let fonts = Rc::new(FontSet::new(&state.skin, dpi)?);
-                    state.fonts = Some(Rc::clone(&fonts));
-                    fonts
+        match unsafe { (&*state_ptr).try_borrow_mut() } {
+            Err(_) => {
+                fallback_reason = Some("state_borrow_busy");
+                None
+            }
+            Ok(mut state) => {
+                let dpi = if state.active_dpi >= 96 {
+                    state.active_dpi
+                } else {
+                    fallback_dpi
+                };
+                let fonts = match state.fonts.as_ref() {
+                    Some(fonts) if fonts.matches(&state.skin, dpi) => Some(Rc::clone(fonts)),
+                    _ => match FontSet::new(&state.skin, dpi) {
+                        Some(created) => {
+                            let fonts = Rc::new(created);
+                            state.fonts = Some(Rc::clone(&fonts));
+                            Some(fonts)
+                        }
+                        None => {
+                            fallback_reason = Some("font_set_failed");
+                            if state.last_paint_fallback != Some("font_set_failed") {
+                                state.last_paint_fallback = Some("font_set_failed");
+                                crate::diag_log::log_warn(
+                                    "paint",
+                                    "paint_blank_fallback",
+                                    &format!("reason=font_set_failed dpi={dpi} {}", state.skin.diag_summary()),
+                                );
+                            }
+                            None
+                        }
+                    },
+                };
+                if let Some(fonts) = fonts {
+                    state.last_paint_fallback = None;
+                    Some((
+                        dpi,
+                        state.rows.clone(),
+                        state.highlight_selection.then_some(state.selected_row),
+                        state.preedit.clone(),
+                        state.skin.clone(),
+                        state.rerank_preview.clone(),
+                        state.waiting_hint,
+                        state.prediction_mode,
+                        state.has_prev_page,
+                        state.has_next_page,
+                        fonts,
+                    ))
+                } else {
+                    None
                 }
-            };
-            Some((
-                dpi,
-                state.rows.clone(),
-                state.highlight_selection.then_some(state.selected_row),
-                state.preedit.clone(),
-                state.skin.clone(),
-                state.rerank_preview.clone(),
-                state.waiting_hint,
-                state.prediction_mode,
-                state.has_prev_page,
-                state.has_next_page,
-                fonts,
-            ))
-        })
+            }
+        }
     };
     match prepared {
         Some((
@@ -2367,7 +2555,18 @@ fn paint_window(hwnd: HWND) {
             },
             &fonts,
         ),
-        None => candidate_render::paint_blank(paint.target, client, &CandidateSkin::default()),
+        None => {
+            if let Some(reason) = fallback_reason
+                && reason != "font_set_failed"
+            {
+                crate::diag_log::log_warn(
+                    "paint",
+                    "paint_blank_fallback",
+                    &format!("reason={reason} dpi={fallback_dpi}"),
+                );
+            }
+            candidate_render::paint_blank(paint.target, client, &CandidateSkin::default());
+        }
     }
 }
 
@@ -2404,6 +2603,7 @@ mod tests {
                 partial: false,
                 text: "你好".to_owned(),
                 annotation: None,
+                subtitle: None,
             }],
             rerank_preview: None,
         }

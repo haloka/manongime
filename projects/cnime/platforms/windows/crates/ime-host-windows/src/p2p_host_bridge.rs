@@ -194,6 +194,7 @@ mod tests {
                 base_rank: 0,
                 consumed_input_bytes: 2,
             }],
+            candidate_subtitles: Vec::new(),
         };
         ext.apply_to_decode_response("rq", "", &mut resp);
         assert!(resp.candidates.len() >= 2);
@@ -220,6 +221,7 @@ mod tests {
             decoder_schema: ime_ipc_protocol::DECODER_SCHEMA_VERSION,
             consumed_input_bytes: 0,
             candidates: Vec::new(),
+            candidate_subtitles: Vec::new(),
         };
         ext.apply_to_decode_response("uuid", "", &mut empty_resp);
         assert_eq!(empty_resp.status, DecodeStatus::Ready);

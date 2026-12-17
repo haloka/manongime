@@ -13,12 +13,50 @@ static TO_SIMPLIFIED: LazyLock<OpenCC> = LazyLock::new(|| {
     OpenCC::from_config(BuiltinConfig::T2s).expect("compiled-in OpenCC t2s dictionaries")
 });
 
+/// Classical and literary phrase overrides where OpenCC `S2t` picks a homograph
+/// inappropriate for the classical context while `T2s` still round-trips cleanly.
+const CLASSICAL_S2T_OVERRIDES: &[(&str, &str)] = &[
+    ("山重水复疑无路", "山重水復疑無路"),
+    ("钟山风雨起苍黄", "鍾山風雨起蒼黃"),
+    ("不知其几千里也", "不知其幾千里也"),
+    ("气冲斗牛", "氣沖斗牛"),
+    ("气冲霄汉", "氣沖霄漢"),
+    ("几千里", "幾千里"),
+    ("钟山", "鍾山"),
+];
+
 pub fn display(text: &str, traditional: bool) -> String {
-    if traditional && !text.is_ascii() {
+    if !traditional || text.is_ascii() {
+        return text.to_owned();
+    }
+    let mut placeholders: Vec<(char, &str)> = Vec::new();
+    let mut work = String::new();
+    for (idx, &(simp, trad)) in CLASSICAL_S2T_OVERRIDES.iter().enumerate() {
+        let src = if work.is_empty() { text } else { work.as_str() };
+        if src.contains(simp) {
+            let Some(token) = u32::try_from(idx)
+                .ok()
+                .and_then(|n| 0xE000_u32.checked_add(n))
+                .filter(|&cp| cp <= 0xF8FF)
+                .and_then(char::from_u32)
+            else {
+                continue;
+            };
+            let mut buf = [0_u8; 4];
+            let token_str = token.encode_utf8(&mut buf);
+            work = src.replace(simp, token_str);
+            placeholders.push((token, trad));
+        }
+    }
+    let mut out = if work.is_empty() {
         TO_TRADITIONAL.convert(text)
     } else {
-        text.to_owned()
+        TO_TRADITIONAL.convert(&work)
+    };
+    for (token, trad) in placeholders {
+        out = out.replace(token, trad);
     }
+    out
 }
 
 /// S2t changes glyphs, not word count. Include the already selected prefix during phrase
@@ -119,5 +157,21 @@ mod tests {
             document_action(&DocumentActionKind::Cancel, true),
             DocumentActionKind::Cancel
         );
+    }
+
+    #[test]
+    fn classical_s2t_overrides_fix_homographs_and_roundtrip() {
+        for &(simp, expected_trad) in CLASSICAL_S2T_OVERRIDES {
+            let actual = display(simp, true);
+            assert_eq!(actual, expected_trad, "S2t mismatch for {simp}");
+            assert_eq!(model_context(&actual), simp, "T2s roundtrip mismatch for {simp}");
+        }
+        assert_eq!(
+            display("山重水复疑无路，柳暗花明又一村。", true),
+            "山重水復疑無路，柳暗花明又一村。"
+        );
+        assert_eq!(display("钟山风雨起苍黄", true), "鍾山風雨起蒼黃");
+        assert_eq!(display("不知其几千里也", true), "不知其幾千里也");
+        assert_eq!(display("气冲斗牛", true), "氣沖斗牛");
     }
 }

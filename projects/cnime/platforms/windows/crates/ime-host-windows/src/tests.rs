@@ -1077,8 +1077,9 @@ fn choices_count_kept_rows_where_they_compete_and_a_retyped_commit_is_taken_back
     );
     assert_eq!(count(unable), 1.0);
 
-    // The same pinyin typed again after the same text: the user deleted the commit.
-    assert_eq!(decode(&personalization, "明早再说"), "不及");
+    // The same pinyin typed again after the same text within 3s: the user deleted the default
+    // Top-1 commit ("不及"), so Phase 3B (`C2`) immediately demotes it to promote "不急".
+    assert_eq!(decode(&personalization, "明早再说"), "不急");
     let deadline = Instant::now() + Duration::from_secs(5);
     while count(unable) != 0.0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -3431,6 +3432,7 @@ fn interior_recall_preserves_word_anchors_and_rejects_embedded_particles() {
         let mut output = vec![ProductDecodeCandidate {
             candidate: base.clone(),
             consumed_input_bytes: raw.len(),
+            subtitle: None,
         }];
         let resolution = CandidateResolution {
             candidates: std::iter::once(base).chain(alternatives).collect(),
@@ -3521,6 +3523,7 @@ fn decoded_homepage_keeps_three_complete_compositions_then_partial_selection() {
             term_pinyin: ["ti bu ping"].into_iter().map(str::to_owned).collect(),
         },
         consumed_input_bytes: "tibuping".len(),
+        subtitle: None,
     };
     let partial = |text: &str, stable_id: u64| ProductDecodeCandidate {
         candidate: Candidate {
@@ -3538,6 +3541,7 @@ fn decoded_homepage_keeps_three_complete_compositions_then_partial_selection() {
             term_pinyin: ["ti"].into_iter().map(str::to_owned).collect(),
         },
         consumed_input_bytes: 2,
+        subtitle: None,
     };
     let mut candidates = vec![
         complete("提不平", 1),
@@ -4965,10 +4969,12 @@ fn leading_homophone_recall_requires_prefix_evidence_and_preserves_existing_slot
         ProductDecodeCandidate {
             candidate: base,
             consumed_input_bytes: raw.len(),
+            subtitle: None,
         },
         ProductDecodeCandidate {
             candidate: product_candidate("再发", "zai fa", 100.0, 2),
             consumed_input_bytes: 5,
+            subtitle: None,
         },
     ];
     let identity = |choices: &[ProductDecodeCandidate]| {
@@ -5009,6 +5015,7 @@ fn leading_homophone_recall_requires_prefix_evidence_and_preserves_existing_slot
                     ProductDecodeCandidate {
                         candidate: path("载", 19.0),
                         consumed_input_bytes: raw.len(),
+                        subtitle: None,
                     },
                 );
                 choices.insert(
@@ -5016,6 +5023,7 @@ fn leading_homophone_recall_requires_prefix_evidence_and_preserves_existing_slot
                     ProductDecodeCandidate {
                         candidate: path("栽", 18.5),
                         consumed_input_bytes: raw.len(),
+                        subtitle: None,
                     },
                 );
             }
@@ -5771,6 +5779,7 @@ fn partial_rows_follow_the_row_that_is_first_after_promotion() {
             .unwrap()
             .clone(),
         consumed_input_bytes: raw.len(),
+        subtitle: None,
     };
     let singles = lexicon.query_leading_single_characters(raw, 8).unwrap();
     let single = |text: &str| {
@@ -5778,6 +5787,7 @@ fn partial_rows_follow_the_row_that_is_first_after_promotion() {
         ProductDecodeCandidate {
             candidate: row.candidate.clone(),
             consumed_input_bytes: row.consumed_input_bytes,
+            subtitle: None,
         }
     };
     let mut choices = vec![
@@ -5854,6 +5864,7 @@ fn a_prefix_word_a_complete_row_already_gives_yields_its_row_to_the_next_word() 
             .unwrap()
             .clone(),
         consumed_input_bytes: raw.len(),
+        subtitle: None,
     };
     let words = lexicon
         .query_decoded_prefix_terms("实施指标", "shi shi zhi biao", 4, 8)
@@ -5868,6 +5879,7 @@ fn a_prefix_word_a_complete_row_already_gives_yields_its_row_to_the_next_word() 
         ProductDecodeCandidate {
             candidate: row.candidate.clone(),
             consumed_input_bytes: row.consumed_input_bytes,
+            subtitle: None,
         }
     };
     let replace = |rows: &[ProductDecodeCandidate], page_size: usize, kept: Option<&str>| {
@@ -6363,6 +6375,7 @@ fn a_second_reading_of_a_listed_text_is_dropped_before_the_response_is_encoded()
                 term_pinyin: vec![pinyin.into()],
             },
             consumed_input_bytes: consumed,
+            subtitle: None,
         };
     let mut candidates = vec![
         row("包括也得", "bao kuo ye dei", 10),
@@ -6411,6 +6424,7 @@ fn a_second_reading_of_a_listed_text_is_dropped_before_the_response_is_encoded()
                 consumed_input_bytes: c.consumed_input_bytes as u16,
             })
             .collect(),
+        candidate_subtitles: Vec::new(),
     };
     let mut repeated = candidates.clone();
     repeated.push(row("包括也得", "bao kuo ye de", 10));
@@ -7383,4 +7397,136 @@ fn live_installed_assets_desktop_next_word_smoke() {
             "public noise interjection leaked for {ctx:?}: {summary:?}"
         );
     }
+}
+
+#[test]
+fn phase3_ipc_instant_retype_demotion_timeout_and_rmb_slash_work_cleanly() {
+    let lexicon = Lexicon::from_bytes(
+        ime_lexicon::encode(&[
+            ime_lexicon::SourceEntry {
+                term: "好".to_owned(),
+                pinyin: "hao".to_owned(),
+                weight: 450.0,
+            },
+            ime_lexicon::SourceEntry {
+                term: "号".to_owned(),
+                pinyin: "hao".to_owned(),
+                weight: 280.0,
+            },
+        ])
+        .expect("encode lexicon"),
+    )
+    .expect("open lexicon");
+    let generation = [0xC3; 32];
+    let personalization =
+        PersonalizationState::open_in_memory(true).expect("open in-memory personalization");
+    let mut seq = 1_u64;
+
+    let decode = |raw: &str, left: &str, ctx_id: u64, comp_gen: u64, sensitive: bool| -> DecodeResponsePayload {
+        let mut store = ime_desktop_engine::context_session::ContextSessionStore::default();
+        let snap = ime_ipc_protocol::ContextSnapshotPayload {
+            context_epoch: 1,
+            revision: 1,
+            source: if sensitive {
+                ContextSnapshotSource::SensitiveBaseOnly
+            } else {
+                ContextSnapshotSource::DocumentSnapshot
+            },
+            text: if sensitive {
+                String::new()
+            } else {
+                left.to_owned()
+            },
+        };
+        let snap_frame = Frame::new_with_minor(
+            PROTOCOL_MINOR,
+            MessageKind::ContextSnapshotUpdate,
+            snap.encode().unwrap(),
+            9,
+            comp_gen,
+            ctx_id,
+            comp_gen,
+        )
+        .unwrap();
+        let _ = ime_desktop_engine::pipeline::process_context_snapshot_update(
+            &snap_frame,
+            &mut store,
+            None,
+        );
+        let ctx_view = store.view(ctx_id);
+
+        let req = DecodeRequestPayload {
+            context_epoch: 1,
+            deadline_ms: 45,
+            max_candidates: 8,
+            raw_pinyin: raw.to_owned(),
+            left_context: if sensitive { String::new() } else { left.to_owned() },
+            converted_prefix: String::new(),
+            right_context: String::new(),
+            document_right_context: String::new(),
+            expected_engine_generation_id: None,
+        };
+        let frame = Frame::new_with_minor(
+            PROTOCOL_MINOR,
+            MessageKind::DecodeRequest,
+            req.encode().expect("encode request"),
+            9,
+            comp_gen,
+            ctx_id,
+            comp_gen,
+        )
+        .unwrap();
+        let reply = process_decode_request(
+            &frame,
+            9,
+            PROTOCOL_MINOR,
+            &lexicon,
+            None,
+            &mut IncrementalDecoder::default(),
+            DecodeModels {
+                personalization: Some(&personalization),
+                context_session: ctx_view.as_ref(),
+                ..DecodeModels::empty(generation)
+            },
+        )
+        .expect("decode");
+        DecodeResponsePayload::decode(&reply.payload).expect("decode response")
+    };
+
+    // 1. `/rmb1234.56` over full IPC returns exact uppercase RMB Top-1 with subtitle.
+    seq += 1;
+    let rmb = decode("/rmb1234.56", "", 10, seq, false);
+    assert_eq!(rmb.status, DecodeStatus::Ready);
+    assert_eq!(rmb.candidates[0].text, "壹仟贰佰叁拾肆元伍角陆分");
+
+    // 2. Commit Top-1 `好` on `12 + hao`, retype immediately (<3s) -> `号` becomes Top-1.
+    seq += 1;
+    let d1 = decode("hao", "12", 11, seq, false);
+    assert_eq!(d1.candidates[0].text, "好");
+    assert_eq!(
+        personalization.record_candidate_selection(9, 11, seq, d1.candidates[0].stable_id),
+        CandidateFeedbackOutcome::SuppressedDisabled
+    );
+    seq += 1;
+    let d2 = decode("hao", "12", 11, seq, false);
+    assert_eq!(d2.candidates[0].text, "号");
+
+    // 3. After >3s (backdated 6s), Top-1 stays `好`.
+    seq += 1;
+    let d3 = decode("hao", "24", 12, seq, false);
+    assert_eq!(d3.candidates[0].text, "好");
+    let _ = personalization.record_candidate_selection(9, 12, seq, d3.candidates[0].stable_id);
+    personalization.backdate_recent_commits_for_test(Duration::from_secs(6));
+    seq += 1;
+    let d4 = decode("hao", "24", 12, seq, false);
+    assert_eq!(d4.candidates[0].text, "好");
+
+    // 4. SensitiveBaseOnly never applies or records 3s demotion.
+    seq += 1;
+    let ds1 = decode("hao", "", 13, seq, true);
+    assert_eq!(ds1.candidates[0].text, "好");
+    let _ = personalization.record_candidate_selection(9, 13, seq, ds1.candidates[0].stable_id);
+    seq += 1;
+    let ds2 = decode("hao", "", 13, seq, true);
+    assert_eq!(ds2.candidates[0].text, "好");
 }

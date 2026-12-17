@@ -135,6 +135,7 @@ pub struct MacSkinTokens {
     pub show_header: bool,
     pub show_diagnostics: bool,
     pub show_annotations: bool,
+    pub show_classics_subtitle: bool,
     pub show_separators: bool,
     pub selection_gradient: bool,
     pub surface: MacRgb,
@@ -214,11 +215,18 @@ pub struct MacKeyEvent {
 pub struct MacKeyOutcome {
     pub handled: bool,
     pub commit_text: Option<String>,
+    pub delete_backward_chars: u32,
     pub preedit_text: Option<String>,
     pub show_candidates: bool,
     pub chinese_mode_toggled: bool,
     pub status_changed: bool,
     pub config_persisted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct MacReconvertPreview {
+    pub committed_text: String,
+    pub delete_utf16_len: u32,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -227,6 +235,7 @@ pub struct MacCandidateRow {
     pub display_text: String,
     pub raw_text: String,
     pub annotation: Option<String>,
+    pub subtitle: Option<String>,
     pub index_in_page: u32,
 }
 
@@ -606,6 +615,9 @@ impl MacImeEngine {
             *remote_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.to_owned());
             Ok(())
         })));
+        ime_desktop_engine::dynamic_companions::set_local_utc_offset_minutes(
+            MacOsSystemProbe.local_utc_offset_minutes(),
+        );
         let p2p_env = P2pPlatformEnv {
             probe: Arc::new(MacOsSystemProbe),
             credentials: Arc::new(KeychainCredentialsStore::new(Arc::clone(&key_provider))),
@@ -941,6 +953,7 @@ impl MacImeEngine {
             show_header: resolved.show_header,
             show_diagnostics: resolved.show_diagnostics,
             show_annotations: resolved.show_annotations,
+            show_classics_subtitle: resolved.show_classics_subtitle,
             show_separators: resolved.show_separators,
             selection_gradient: resolved.selection_gradient,
             surface: resolved.surface.into(),
@@ -1868,6 +1881,7 @@ impl MacImeSession {
         MacKeyOutcome {
             handled: o.handled,
             commit_text: o.commit_text,
+            delete_backward_chars: u32::try_from(o.delete_backward_chars).unwrap_or(u32::MAX),
             preedit_text: o.preedit_text,
             show_candidates: o.show_candidates,
             chinese_mode_toggled: o.chinese_mode_toggled,
@@ -1976,6 +1990,7 @@ impl MacImeSession {
                 display_text: r.display_text,
                 raw_text: r.raw_text,
                 annotation: r.annotation,
+                subtitle: r.subtitle,
                 index_in_page: r.index_in_page as u32,
             })
             .collect();
@@ -2024,6 +2039,32 @@ impl MacImeSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .cancel_shift_tap();
+    }
+
+    pub fn clear_last_commit_snapshot(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear_last_commit_snapshot();
+    }
+
+    pub fn peek_reconvert_last_commit(&self) -> Option<MacReconvertPreview> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .peek_reconvert_last_commit()
+            .and_then(|(committed_text, delete_utf16_len)| {
+                let delete_utf16_len = u32::try_from(delete_utf16_len).ok()?;
+                Some(MacReconvertPreview {
+                    committed_text,
+                    delete_utf16_len,
+                })
+            })
+    }
+
+    pub fn reconvert_last_commit(&self) -> MacKeyOutcome {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let out = inner.reconvert_last_commit();
+        self.convert_outcome(out, &inner)
     }
 
     pub fn apply_status_field_sync(&self, field: String, value: bool) {
@@ -2628,6 +2669,124 @@ mod tests {
 
         engine.add_typing_units(3, 500);
         assert_eq!(engine.status_bar_snapshot(false).today_units, 3);
+
+        engine.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconvert_two_phase_peek_surrogate_utf16_clear_and_toggle_gate() {
+        let dir = temp_test_dir("reconvert");
+        let engine =
+            MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+
+        // Two phrases on the same code, first containing a non-BMP emoji (UTF-16 surrogate pair:
+        // "码农😀" has 3 Unicode scalars but 4 UTF-16 code units).
+        engine
+            .apply_data_action_json(
+                r#"{"action":"add_phrase","code":"mns","text":"码农😀"}"#.to_owned(),
+            )
+            .unwrap();
+        engine
+            .apply_data_action_json(
+                r#"{"action":"add_phrase","code":"mns","text":"码农输入法"}"#.to_owned(),
+            )
+            .unwrap();
+
+        let session = engine.new_session();
+        let type_mns_and_commit = |s: &MacImeSession| -> MacKeyOutcome {
+            for ch in ["m", "n", "s"] {
+                let out = s.handle_key_event(MacKeyEvent {
+                    kind: MacKeyKind::Char,
+                    character: ch.to_owned(),
+                    shift: false,
+                    control: false,
+                    option: false,
+                    command: false,
+                });
+                assert!(out.handled);
+            }
+            s.handle_key_event(MacKeyEvent {
+                kind: MacKeyKind::Space,
+                character: " ".to_owned(),
+                shift: false,
+                control: false,
+                option: false,
+                command: false,
+            })
+        };
+
+        // 1. No prior commit: peek is None and reconvert is a no-op.
+        assert!(session.peek_reconvert_last_commit().is_none());
+        assert!(!session.reconvert_last_commit().handled);
+
+        // 2. Commit "码农😀": peek reports UTF-16 length 4 (surrogate pair) without mutating state.
+        let committed = type_mns_and_commit(&session);
+        assert_eq!(committed.commit_text.as_deref(), Some("码农😀"));
+        assert_eq!("码农😀".chars().count(), 3);
+        assert_eq!("码农😀".encode_utf16().count(), 4);
+
+        let expected_preview = Some(MacReconvertPreview {
+            committed_text: "码农😀".to_owned(),
+            delete_utf16_len: 4,
+        });
+        assert_eq!(session.peek_reconvert_last_commit(), expected_preview);
+        // Repeated peek is idempotent and does not reopen composition or consume the snapshot.
+        assert_eq!(session.peek_reconvert_last_commit(), expected_preview);
+        let vm_after_peek = session.candidate_view_model();
+        assert!(!vm_after_peek.visible || vm_after_peek.next_word_active);
+
+        // 3. Phase 2 reconvert consumes snapshot, returns UTF-16 delete length 4, and selects alt.
+        let reconverted = session.reconvert_last_commit();
+        assert!(reconverted.handled);
+        assert_eq!(reconverted.delete_backward_chars, 4);
+        assert!(reconverted.preedit_text.is_some());
+        assert!(reconverted.show_candidates);
+        assert!(session.peek_reconvert_last_commit().is_none());
+        let vm = session.candidate_view_model();
+        assert!(vm.visible);
+        assert!(!vm.next_word_active);
+        assert_eq!(vm.selected_in_page, 1);
+
+        // 4. clear_last_commit_snapshot clears a fresh snapshot (e.g. on SecureEventInput or click).
+        session.cancel_composition();
+        let committed2 = type_mns_and_commit(&session);
+        assert_eq!(committed2.commit_text.as_deref(), Some("码农😀"));
+        assert_eq!(session.peek_reconvert_last_commit(), expected_preview);
+        session.clear_last_commit_snapshot();
+        assert!(session.peek_reconvert_last_commit().is_none());
+        assert!(!session.reconvert_last_commit().handled);
+
+        // 5. Disabling `reconvert_shortcut` short-circuits peek, reconvert, and Ctrl+Shift+R.
+        let mut cfg_json: serde_json::Value = serde_json::from_str(&engine.config_json()).unwrap();
+        cfg_json["preferences"]["general"]["reconvert_shortcut"] = serde_json::json!(false);
+        engine.update_config_json(cfg_json.to_string()).unwrap();
+        session.reload_config();
+
+        let committed3 = type_mns_and_commit(&session);
+        assert_eq!(committed3.commit_text.as_deref(), Some("码农😀"));
+        assert!(
+            session.peek_reconvert_last_commit().is_none(),
+            "reconvert_shortcut=false must short-circuit peek_reconvert_last_commit"
+        );
+        let ignored = session.reconvert_last_commit();
+        assert!(
+            !ignored.handled,
+            "reconvert_shortcut=false must short-circuit reconvert_last_commit"
+        );
+        assert_eq!(ignored.delete_backward_chars, 0);
+        let key_ignored = session.handle_key_event(MacKeyEvent {
+            kind: MacKeyKind::Char,
+            character: "R".to_owned(),
+            shift: true,
+            control: true,
+            option: false,
+            command: false,
+        });
+        assert!(
+            !key_ignored.handled,
+            "reconvert_shortcut=false must let Ctrl+Shift+R pass through"
+        );
 
         engine.shutdown();
         let _ = fs::remove_dir_all(&dir);

@@ -27,6 +27,7 @@ $script:CnimeM05OptionalInstallSetFiles = @(
     'model-runtime/primary-neural.onnx',
     'model-runtime/primary-neural-vocab.json',
     'abbreviation.lexicon',
+    'model-runtime/cnime-classics.bin',
     'vcruntime140.dll',
     'model-runtime/vcruntime140.dll',
     'model-runtime/vcruntime140_1.dll',
@@ -254,7 +255,7 @@ function Get-CnimeM05ValidatedInstallSet([string]$Path) {
         throw "M0.5 install-set payload ID is not content-addressed: $root"
     }
 
-    $modelIpcMinorMax = 12
+    $modelIpcMinorMax = 13
 
     $skinPath = Join-Path $root 'candidate-skin.json'
     $skin = Get-Content -LiteralPath $skinPath -Raw | ConvertFrom-Json

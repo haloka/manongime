@@ -30,6 +30,7 @@ const REQUIRED_FILES: [&str; 7] = [
 ];
 const OPTIONAL_ABBREVIATION_LEXICON: &str = "abbreviation.lexicon";
 const OPTIONAL_LATTICE_LM: &str = "model-runtime/lattice-lm.bin";
+const OPTIONAL_CLASSICS: &str = "model-runtime/cnime-classics.bin";
 const PRIMARY_NEURAL_FILES: [&str; 2] = [
     "model-runtime/primary-neural.onnx",
     "model-runtime/primary-neural-vocab.json",
@@ -46,6 +47,7 @@ pub(crate) struct ResolvedEngineGeneration {
     pub(crate) world_names: PathBuf,
     pub(crate) abbreviation_lexicon: Option<PathBuf>,
     pub(crate) lattice_lm: Option<PathBuf>,
+    pub(crate) classics: Option<PathBuf>,
     pub(crate) primary_neural: Option<ResolvedNeuralLanguage>,
     pub(crate) onnx_runtime: PathBuf,
 }
@@ -102,6 +104,7 @@ fn is_allowed_file_key(key: &str) -> bool {
         || key == REQUIRED_HOST_ALIAS
         || key == OPTIONAL_ABBREVIATION_LEXICON
         || key == OPTIONAL_LATTICE_LM
+        || key == OPTIONAL_CLASSICS
         || PRIMARY_NEURAL_FILES.contains(&key)
 }
 
@@ -133,6 +136,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
     }
     let has_abbreviation_lexicon = manifest.files.contains_key(OPTIONAL_ABBREVIATION_LEXICON);
     let has_lattice_lm = manifest.files.contains_key(OPTIONAL_LATTICE_LM);
+    let has_classics = manifest.files.contains_key(OPTIONAL_CLASSICS);
     let primary_neural_count = PRIMARY_NEURAL_FILES
         .iter()
         .filter(|path| manifest.files.contains_key(**path))
@@ -153,6 +157,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
         .chain(has_host_alias.then_some(REQUIRED_HOST_ALIAS))
         .chain(has_abbreviation_lexicon.then_some(OPTIONAL_ABBREVIATION_LEXICON))
         .chain(has_lattice_lm.then_some(OPTIONAL_LATTICE_LM))
+        .chain(has_classics.then_some(OPTIONAL_CLASSICS))
     {
         let identity = manifest
             .files
@@ -216,6 +221,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
             .ok_or("validated world names path is missing")?,
         abbreviation_lexicon: resolved.remove(OPTIONAL_ABBREVIATION_LEXICON),
         lattice_lm: resolved.remove(OPTIONAL_LATTICE_LM),
+        classics: resolved.remove(OPTIONAL_CLASSICS),
         primary_neural,
         onnx_runtime,
     })

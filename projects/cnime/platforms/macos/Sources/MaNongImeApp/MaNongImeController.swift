@@ -120,6 +120,7 @@ public final class MaNongImeController: IMKInputController {
             }
             session?.cancelShiftTap()
             session?.cancelComposition()
+            session?.clearLastCommitSnapshot()
             lastShiftDown = false
             lastCaretRect = nil
             AppDelegate.shared?.candidatePanel?.hide()
@@ -157,11 +158,44 @@ public final class MaNongImeController: IMKInputController {
             dismissNextWordSuggestions()
             return false
         }
-        cancelNextWordTimer()
+
+        let isReconvertShortcut = keyEvent.kind == .char
+            && keyEvent.control
+            && keyEvent.shift
+            && !keyEvent.option
+            && !keyEvent.command
+            && (keyEvent.character == "r" || keyEvent.character == "R")
+
+        var verifiedDeleteRange: NSRange? = nil
         let started = DispatchTime.now().uptimeNanoseconds
-        let outcome = s.handleKeyEvent(event: keyEvent)
+        let outcome: MacKeyOutcome
+        if isReconvertShortcut {
+            guard let preview = s.peekReconvertLastCommit(),
+                  preview.deleteUtf16Len > 0,
+                  let client = client else {
+                return false
+            }
+            let deleteLen = Int(preview.deleteUtf16Len)
+            let sel = client.selectedRange()
+            guard sel.location != NSNotFound,
+                  sel.length == 0,
+                  sel.location >= deleteLen else {
+                return false
+            }
+            let deleteRange = NSRange(location: sel.location - deleteLen, length: deleteLen)
+            guard client.attributedSubstring(from: deleteRange)?.string == preview.committedText else {
+                return false
+            }
+            cancelNextWordTimer()
+            s.cancelShiftTap()
+            verifiedDeleteRange = deleteRange
+            outcome = s.reconvertLastCommit()
+        } else {
+            cancelNextWordTimer()
+            outcome = s.handleKeyEvent(event: keyEvent)
+        }
         let engineMs = Log.elapsedMs(since: started)
-        applyOutcome(outcome, client: client, session: s)
+        applyOutcome(outcome, client: client, session: s, verifiedDeleteRange: verifiedDeleteRange)
         let totalMs = Log.elapsedMs(since: started)
         // Timings and the key's kind only: never the character or any text.
         if totalMs >= Self.slowKeyThresholdMs {
@@ -254,7 +288,27 @@ public final class MaNongImeController: IMKInputController {
         session?.statusBarSnapshot(systemDark: systemDark)
     }
 
-    private func applyOutcome(_ outcome: MacKeyOutcome, client: (any IMKTextInput)?, session: MacImeSession) {
+    private func applyOutcome(
+        _ outcome: MacKeyOutcome,
+        client: (any IMKTextInput)?,
+        session: MacImeSession,
+        verifiedDeleteRange: NSRange? = nil
+    ) {
+        if outcome.deleteBackwardChars > 0 {
+            let deleteCount = Int(outcome.deleteBackwardChars)
+            if let deleteRange = verifiedDeleteRange, deleteRange.length == deleteCount {
+                client?.insertText("", replacementRange: deleteRange)
+                hasMarkedText = false
+                refreshLeftContext(client: client, session: session)
+            } else if let sel = client?.selectedRange(),
+                      sel.location != NSNotFound,
+                      sel.length == 0,
+                      sel.location >= deleteCount {
+                client?.insertText("", replacementRange: NSRange(location: sel.location - deleteCount, length: deleteCount))
+                hasMarkedText = false
+                refreshLeftContext(client: client, session: session)
+            }
+        }
         if let commit = outcome.commitText {
             client?.insertText(commit, replacementRange: NSRange(location: NSNotFound, length: 0))
             hasMarkedText = false
@@ -310,6 +364,7 @@ public final class MaNongImeController: IMKInputController {
     func cancelPendingInteractionsOnClick() {
         lastShiftDown = false
         session?.cancelShiftTap()
+        session?.clearLastCommitSnapshot()
         dismissNextWordSuggestions()
     }
 

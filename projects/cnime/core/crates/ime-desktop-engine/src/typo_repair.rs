@@ -39,6 +39,45 @@ pub fn score(log_probability: f64, edit: Edit) -> f64 {
     log_probability - COST_WEIGHT * f64::from(edit.cost()) / 100.0
 }
 
+#[must_use]
+pub fn is_syllable_nasal_omission(raw: &str, position: usize, edit: Edit) -> bool {
+    if edit != Edit::Missed(b'g') {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if position > bytes.len() {
+        return false;
+    }
+    if position >= 2
+        && bytes[position - 1] == b'n'
+        && matches!(bytes[position - 2], b'a' | b'e' | b'i')
+    {
+        return bytes
+            .get(position)
+            .is_none_or(|&next| !matches!(next, b'a' | b'e' | b'i' | b'o' | b'u' | b'v'));
+    }
+    // Inserting `g` directly after an existing syllable-initial `g` (e.g., `xian|guan` vs
+    // `xiang|uan`) produces the identical repaired spelling.
+    position >= 3
+        && bytes[position - 1] == b'g'
+        && bytes[position - 2] == b'n'
+        && matches!(bytes[position - 3], b'a' | b'e' | b'i')
+}
+
+#[must_use]
+pub fn effective_cost(raw: &str, repair: &Repair) -> u16 {
+    if is_syllable_nasal_omission(raw, repair.position, repair.edit) {
+        95
+    } else {
+        repair.edit.cost()
+    }
+}
+
+#[must_use]
+pub fn contextual_score(raw: &str, log_probability: f64, repair: &Repair) -> f64 {
+    log_probability - COST_WEIGHT * f64::from(effective_cost(raw, repair)) / 100.0
+}
+
 /// The QWERTY neighbours used by the lexicon's own repair (`ime_pinyin`).
 fn keyboard_neighbors(character: u8) -> &'static [u8] {
     match character {
@@ -115,7 +154,46 @@ pub struct Repair {
     pub stop: usize,
 }
 
-fn splits(lexicon: &Lexicon, input: &str) -> bool {
+#[derive(Clone, Copy, Debug)]
+pub struct RepairEnumOptions {
+    pub min_input_bytes: usize,
+    pub min_corrected_bytes: usize,
+    pub allow_missed: bool,
+    pub allow_extra: bool,
+    pub allow_swapped: bool,
+    pub allow_neighbor: bool,
+}
+
+impl RepairEnumOptions {
+    pub const STANDARD: Self = Self {
+        min_input_bytes: MIN_INPUT_BYTES,
+        min_corrected_bytes: MIN_INPUT_BYTES - 1,
+        allow_missed: true,
+        allow_extra: true,
+        allow_swapped: true,
+        allow_neighbor: true,
+    };
+
+    pub const COMPLETION_TAIL: Self = Self {
+        min_input_bytes: 5,
+        min_corrected_bytes: 5,
+        allow_missed: true,
+        allow_extra: false,
+        allow_swapped: true,
+        allow_neighbor: true,
+    };
+
+    pub const SHORT_STRUCTURED: Self = Self {
+        min_input_bytes: 3,
+        min_corrected_bytes: 2,
+        allow_missed: true,
+        allow_extra: true,
+        allow_swapped: true,
+        allow_neighbor: true,
+    };
+}
+
+pub fn splits(lexicon: &Lexicon, input: &str) -> bool {
     lexicon
         .segment(input, 1)
         .is_ok_and(|paths| !paths.is_empty())
@@ -136,8 +214,19 @@ pub fn repairs_in_range(
     first: usize,
     last: usize,
 ) -> Vec<Repair> {
+    repairs_in_range_with_options(lexicon, raw, first, last, RepairEnumOptions::STANDARD)
+}
+
+/// All valid single-key repairs of `raw` across `[first..=last]` under `options`.
+pub fn repairs_in_range_with_options(
+    lexicon: &Lexicon,
+    raw: &str,
+    first: usize,
+    last: usize,
+    options: RepairEnumOptions,
+) -> Vec<Repair> {
     let stop = lexicon.exact_prefix_bytes(raw);
-    repairs_in_range_with_stop(lexicon, raw, first, last, stop)
+    repairs_in_range_with_stop_and_options(lexicon, raw, first, last, stop, options)
 }
 
 /// Every single edit in the window whose result splits, cheapest edit first for each result,
@@ -147,18 +236,28 @@ pub fn repairs(lexicon: &Lexicon, raw: &str) -> Vec<Repair> {
     let stop = lexicon.exact_prefix_bytes(raw);
     let first = stop.saturating_sub(WINDOW_BEFORE);
     let last = (stop + WINDOW_AFTER).min(bytes.len());
-    repairs_in_range_with_stop(lexicon, raw, first, last, stop)
+    repairs_in_range_with_stop_and_options(
+        lexicon,
+        raw,
+        first,
+        last,
+        stop,
+        RepairEnumOptions::STANDARD,
+    )
 }
 
-fn repairs_in_range_with_stop(
+fn repairs_in_range_with_stop_and_options(
     lexicon: &Lexicon,
     raw: &str,
     first: usize,
     last: usize,
     stop: usize,
+    options: RepairEnumOptions,
 ) -> Vec<Repair> {
     let bytes = raw.as_bytes();
-    if bytes.len() < MIN_INPUT_BYTES || !bytes.iter().all(|byte| byte.is_ascii_lowercase()) {
+    if bytes.len() < options.min_input_bytes
+        || !bytes.iter().all(|byte| byte.is_ascii_lowercase())
+    {
         return Vec::new();
     }
     let first = first.min(bytes.len());
@@ -168,26 +267,35 @@ fn repairs_in_range_with_stop(
     }
     let mut edits = Vec::<(Vec<u8>, Edit, usize)>::new();
     for position in first..=last {
-        for letter in b'a'..=b'z' {
-            let mut corrected = bytes.to_vec();
-            corrected.insert(position, letter);
-            edits.push((corrected, Edit::Missed(letter), position));
+        if options.allow_missed {
+            for letter in b'a'..=b'z' {
+                let mut corrected = bytes.to_vec();
+                corrected.insert(position, letter);
+                edits.push((corrected, Edit::Missed(letter), position));
+            }
         }
         if position >= bytes.len() {
             continue;
         }
-        let mut corrected = bytes.to_vec();
-        corrected.remove(position);
-        edits.push((corrected, Edit::Extra, position));
-        if position + 1 < bytes.len() && bytes[position] != bytes[position + 1] {
+        if options.allow_extra {
+            let mut corrected = bytes.to_vec();
+            corrected.remove(position);
+            edits.push((corrected, Edit::Extra, position));
+        }
+        if options.allow_swapped
+            && position + 1 < bytes.len()
+            && bytes[position] != bytes[position + 1]
+        {
             let mut corrected = bytes.to_vec();
             corrected.swap(position, position + 1);
             edits.push((corrected, Edit::Swapped, position));
         }
-        for &neighbor in keyboard_neighbors(bytes[position]) {
-            let mut corrected = bytes.to_vec();
-            corrected[position] = neighbor;
-            edits.push((corrected, Edit::Neighbor(neighbor), position));
+        if options.allow_neighbor {
+            for &neighbor in keyboard_neighbors(bytes[position]) {
+                let mut corrected = bytes.to_vec();
+                corrected[position] = neighbor;
+                edits.push((corrected, Edit::Neighbor(neighbor), position));
+            }
         }
     }
     edits.sort_by_key(|(_, edit, position)| (edit.cost(), position.abs_diff(stop), *position));
@@ -196,7 +304,7 @@ fn repairs_in_range_with_stop(
         let Ok(corrected) = String::from_utf8(corrected) else {
             continue;
         };
-        if corrected.len() < MIN_INPUT_BYTES - 1
+        if corrected.len() < options.min_corrected_bytes
             || found.iter().any(|repair| repair.corrected == corrected)
             || !splits(lexicon, &corrected)
         {
@@ -654,6 +762,7 @@ mod tests {
             decoder_schema: DECODER_SCHEMA_VERSION,
             consumed_input_bytes: bytes,
             candidates,
+            candidate_subtitles: Vec::new(),
         }
     }
 
@@ -930,5 +1039,66 @@ mod tests {
         for (i, c) in resp.candidates.iter().enumerate() {
             assert_eq!(usize::from(c.base_rank), i);
         }
+    }
+
+    #[test]
+    fn phase3c_enum_options_and_nasal_omission_cost_work_without_truncating_completions() {
+        let entries = [
+            ("月", "yue", 500.0),
+            ("一", "yi", 400.0),
+            ("饿", "e", 300.0),
+            ("泄漏", "xie lou", 400.0),
+            ("咯", "lo", 50.0),
+            ("学校", "xue xiao", 400.0),
+            ("相关", "xiang guan", 500.0),
+            ("县官", "xian guan", 200.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).expect("encode"))
+            .expect("open lexicon");
+        // Path 3: short 3-byte input `yie` -> `yue` allowed under SHORT_STRUCTURED.
+        let short_reps = repairs_in_range_with_options(
+            &lex,
+            "yie",
+            0,
+            3,
+            RepairEnumOptions::SHORT_STRUCTURED,
+        );
+        assert!(short_reps.iter().any(|r| r.corrected == "yue"));
+        assert!(repairs_in_range(&lex, "yie", 0, 3).is_empty());
+
+        // Path 1: completion tail `xieloy` -> `xielou`, while `xuexiaow` never drops trailing `w`.
+        let tail_reps = repairs_in_range_with_options(
+            &lex,
+            "xieloy",
+            3,
+            6,
+            RepairEnumOptions::COMPLETION_TAIL,
+        );
+        assert!(tail_reps.iter().any(|r| r.corrected == "xielou"));
+        let unfinished_reps = repairs_in_range_with_options(
+            &lex,
+            "xuexiaow",
+            5,
+            8,
+            RepairEnumOptions::COMPLETION_TAIL,
+        );
+        assert!(
+            unfinished_reps.iter().all(|r| r.corrected != "xuexiao"),
+            "COMPLETION_TAIL must never delete an unfinished next-syllable consonant"
+        );
+
+        // Path 2: nasal omission `xianguan` -> `xiangguan` at pos 4 costs 95.
+        let exact_reps = repairs_in_range(&lex, "xianguan", 0, 8);
+        let xg = exact_reps
+            .iter()
+            .find(|r| r.corrected == "xiangguan")
+            .expect("xiangguan missed g repair");
+        assert!(is_syllable_nasal_omission("xianguan", xg.position, xg.edit));
+        assert_eq!(effective_cost("xianguan", xg), 95);
     }
 }

@@ -1107,6 +1107,7 @@ fn generate_mixed_english_candidates(
                 choice: ProductDecodeCandidate {
                     candidate,
                     consumed_input_bytes: raw_input.len(),
+                    subtitle: None,
                 },
                 prefix_choice: None,
                 token: matched.token.clone(),
@@ -1283,6 +1284,7 @@ fn generate_mixed_english_candidates(
                     term_pinyin: term_pinyin[..term_pinyin.len() - 1].to_vec(),
                 },
                 consumed_input_bytes: matched.end,
+                subtitle: None,
             })
         } else {
             None
@@ -1306,6 +1308,7 @@ fn generate_mixed_english_candidates(
             choice: ProductDecodeCandidate {
                 candidate,
                 consumed_input_bytes: raw_input.len(),
+                subtitle: None,
             },
             prefix_choice,
             context_repeated: matched.context_repeated,
@@ -1479,6 +1482,7 @@ fn generate_mixed_english_candidates(
                         term_pinyin: term_pinyin[..prefix_term_count].to_vec(),
                     },
                     consumed_input_bytes: left_tok.end,
+                    subtitle: None,
                 });
                 let candidate = Candidate {
                     stable_id: stable_candidate_id(&surface, &stable_reading),
@@ -1498,6 +1502,7 @@ fn generate_mixed_english_candidates(
                     choice: ProductDecodeCandidate {
                         candidate,
                         consumed_input_bytes: raw_input.len(),
+                        subtitle: None,
                     },
                     prefix_choice,
                     context_repeated: left_tok.context_repeated || right_tok.context_repeated,
@@ -1614,6 +1619,7 @@ fn generate_cased_continuations(
                 choice: ProductDecodeCandidate {
                     candidate,
                     consumed_input_bytes: raw_input.len(),
+                    subtitle: None,
                 },
                 prefix_choice: None,
                 token: token.clone(),
@@ -1655,6 +1661,7 @@ fn generate_cased_continuations(
             choice: ProductDecodeCandidate {
                 candidate,
                 consumed_input_bytes: raw_input.len(),
+                subtitle: None,
             },
             prefix_choice: None,
             token: EnglishToken {
@@ -2051,6 +2058,7 @@ mod tests {
                 term_pinyin: vec![raw.to_owned()],
             },
             consumed_input_bytes: raw.len(),
+            subtitle: None,
         }
     }
 

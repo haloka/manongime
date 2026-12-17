@@ -53,15 +53,20 @@ impl WinHeldKeysExt for HeldKeys {
 
 pub(crate) trait WinShiftStrokeExt {
     fn read(lparam: LPARAM) -> ShiftStroke;
+    fn from_lparam(lparam: LPARAM, at: Instant, held: HeldKeys) -> ShiftStroke;
 }
 
 impl WinShiftStrokeExt for ShiftStroke {
     fn read(lparam: LPARAM) -> ShiftStroke {
+        Self::from_lparam(lparam, Instant::now(), HeldKeys::now())
+    }
+
+    fn from_lparam(lparam: LPARAM, at: Instant, held: HeldKeys) -> ShiftStroke {
         ShiftStroke {
             repeat: (lparam.0 >> 30) & 1 == 1,
             scan: ((lparam.0 >> 16) & 0xff) as u16,
-            at: Instant::now(),
-            held: HeldKeys::now(),
+            at,
+            held,
         }
     }
 }

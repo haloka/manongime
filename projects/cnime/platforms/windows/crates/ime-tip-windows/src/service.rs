@@ -21,7 +21,8 @@ use ime_ipc_protocol::{
     FRONTEND_STATUS_FLAG_CHINESE_MODE, FRONTEND_STATUS_FLAG_FOCUSED,
     FRONTEND_STATUS_FLAG_FULL_WIDTH_PUNCTUATION, FRONTEND_STATUS_FLAG_SHIFT_TOGGLE,
     FrontendCommandKind, FrontendCommandPayload, FrontendStatusPayload, MAX_NEXT_WORD_CONTEXT_CHARS,
-    NEXT_WORD_FLAG_RECORD_PAIR, NextWordRequestPayload, TypingCounters,
+    NEXT_WORD_FLAG_CLASSICS_ONLY, NEXT_WORD_FLAG_RECORD_PAIR, NEXT_WORD_RESULT_FLAG_CLASSICS,
+    NextWordRequestPayload, TypingCounters,
 };
 use ime_model_api::{MAX_RANK_CONTEXT_CHARS, MAX_RANK_DEADLINE_MS};
 use ime_types::{
@@ -61,7 +62,7 @@ use crate::counter::{
 };
 use crate::edit_session::{
     erase_terminated_composition, request_candidate_layout_refresh, request_composition_cleanup,
-    request_document_action,
+    request_context_scope_probe, request_document_action, request_reconvert_action,
 };
 use crate::emergency_candidate_strip::requires_inproc_topmost_fallback;
 use crate::input_settings::InputSettings;
@@ -121,6 +122,8 @@ impl LayoutRefreshGate {
 }
 
 const PREDICTION_HEADER_LABEL: &str = "联想 · Tab";
+const CLASSICS_PREDICTION_HEADER_LABEL: &str = "续句 · Tab";
+const ARITHMETIC_PREDICTION_HEADER_LABEL: &str = "算式 · Tab";
 const PREDICTION_DEADLINE_MS: u16 = 45;
 const PREDICTION_MAX_CANDIDATES: u8 = 1;
 
@@ -139,11 +142,20 @@ fn trailing_han_word(text: &str, max_chars: usize) -> String {
     text[start..].to_owned()
 }
 
+#[derive(Clone, Debug)]
+struct WinLastCommitSnapshot {
+    committed_text: String,
+    raw_pinyin: String,
+    context_id: ContextId,
+    rejected_id: Option<CandidateId>,
+}
+
 /// Active desktop next-word prediction popup (no active `ITfComposition`, orthogonal to `ImeCore`).
 struct PredictionSession {
     snapshot: CandidateSnapshot,
     /// Canonical simplified strings indexed identically to `snapshot.entries()`.
     canonical_texts: Vec<String>,
+    header_label: &'static str,
     /// Selection pill stays hidden until an explicit UI/mouse selection so Space/Enter never look
     /// armed to commit.
     highlight_selection: bool,
@@ -189,10 +201,13 @@ fn classify_prediction_key(
     }
     // Bare digits 0-9, Alt+digits, Space, Enter, paging keys, and punctuation always pass through cleanly.
     // Lowercase pinyin letter starting the next word keeps `(prev2, prev1)` chain alive so
-    // contiguous desktop typing still teaches personal bigrams without clicking predictions.
+    // contiguous desktop typing still teaches personal bigrams without clicking predictions;
+    // unshifted comma/semicolon keeps the last word alive long enough for classics continuation.
     let keep_chain = !has_sys
         && !event.modifiers.shift
-        && matches!(event.key, Key::Letter(ch) if ch.is_ascii_lowercase());
+        && (matches!(event.key, Key::Letter(ch) if ch.is_ascii_lowercase())
+            || matches!(event.identity.virtual_key, 0xBC | 0xBA)
+            || matches!(event.key, Key::Literal("，" | "；" | "," | ";")));
     PredictionKeyDecision::DismissAndPassThrough { keep_chain }
 }
 
@@ -251,6 +266,14 @@ struct ActivationState {
     prediction_chain: Option<(String, String)>,
     /// Caret anchor captured right inside the triggering `Commit`/`Insert` edit session.
     pending_prediction_anchor: Option<(RECT, Option<HWND>)>,
+    /// Rolling bounded ASCII tail tracked while idle in Chinese mode for `=` inline arithmetic.
+    idle_left_ascii_tail: String,
+    /// Immediately preceding committed Chinese word eligible for `Ctrl+Shift+R` reconvert.
+    last_commit_snapshot: Option<WinLastCommitSnapshot>,
+    /// Optional generation + rejected candidate ID to advance away from once host decode returns.
+    reconvert_rejected_target: Option<(ime_types::Generation, CandidateId)>,
+    /// Whether the currently focused TSF context is known to be a sensitive (password/PIN) scope.
+    context_sensitive: bool,
 }
 
 /// The document text on both sides of the open composition, as the text store last gave it.
@@ -477,10 +500,76 @@ fn lone_consonant_operator_key(
     }
 }
 
+fn maybe_advance_reconvert_selection(
+    state: &mut ActivationState,
+    generation: ime_types::Generation,
+) -> bool {
+    let Some((target_gen, rejected_id)) = state.reconvert_rejected_target else {
+        return false;
+    };
+    if generation != target_gen {
+        return false;
+    }
+    state.reconvert_rejected_target = None;
+    let Some(snapshot) = state.core.candidate_snapshot() else {
+        return false;
+    };
+    if snapshot.selected_id() != rejected_id || snapshot.entries().len() < 2 {
+        return false;
+    }
+    let Some(alt_id) = snapshot
+        .entries()
+        .iter()
+        .find(|entry| entry.id() != rejected_id)
+        .map(ime_types::CandidateEntry::id)
+    else {
+        return false;
+    };
+    let rev = snapshot.revision();
+    state.core.select_candidate(alt_id, rev)
+}
+
+fn push_idle_ascii_tail_str(tail: &mut String, text: &str) {
+    for ch in text.chars() {
+        if tail.chars().count() >= 48 {
+            if let Some((idx, _)) = tail.char_indices().nth(1) {
+                tail.drain(..idx);
+            }
+        }
+        tail.push(ch);
+    }
+}
+
+fn idle_passed_ascii_char(event: ime_types::KeyEvent) -> Option<char> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_ADD, VK_DECIMAL, VK_DIVIDE, VK_MULTIPLY, VK_OEM_2, VK_OEM_MINUS, VK_OEM_PERIOD,
+        VK_OEM_PLUS, VK_SPACE, VK_SUBTRACT,
+    };
+    if event.modifiers.has_system_modifier() {
+        return None;
+    }
+    let vk = event.identity.virtual_key;
+    match (vk, event.modifiers.shift) {
+        (0x30..=0x39, false) => char::from_u32(u32::from(vk)),
+        (0x60..=0x69, false) => char::from_u32(u32::from(vk - 0x60 + b'0' as u16)),
+        (v, false) if v == VK_OEM_PERIOD.0 || v == VK_DECIMAL.0 => Some('.'),
+        (v, false) if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => Some('-'),
+        (v, true) if v == VK_OEM_PLUS.0 => Some('+'),
+        (v, false) if v == VK_ADD.0 => Some('+'),
+        (0x38, true) => Some('*'),
+        (v, false) if v == VK_MULTIPLY.0 => Some('*'),
+        (v, false) if v == VK_OEM_2.0 || v == VK_DIVIDE.0 => Some('/'),
+        (0x36, true) => Some('^'),
+        (v, false) if v == VK_SPACE.0 => Some(' '),
+        _ => None,
+    }
+}
+
 impl TextService {
     pub fn new() -> Self {
         if !cfg!(test) {
             ime_preferences_windows::refresh_profile_on_activation();
+            crate::diag_log::refresh_from_preferences();
         }
         let input_settings = Rc::new(InputSettings::default());
         Self {
@@ -566,6 +655,15 @@ impl TextService {
                     .is_ok_and(|state| state.core.is_slash_composition())
             {
                 event.key = Key::Literal("_");
+            } else if !event.modifiers.shift
+                && matches!(event.identity.virtual_key, vk if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_PERIOD.0
+                    || vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_DECIMAL.0)
+                && self
+                    .state
+                    .try_borrow()
+                    .is_ok_and(|state| state.core.slash_accepts_dot())
+            {
+                event.key = Key::Literal(".");
             } else if !event.modifiers.shift
                 && event.identity.virtual_key
                     == windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_MINUS.0
@@ -687,6 +785,15 @@ impl TextService {
         event: ime_types::KeyEvent,
         lparam: LPARAM,
     ) {
+        self.observe_key_while_off_with_stroke(switches, event, || ShiftStroke::read(lparam));
+    }
+
+    fn observe_key_while_off_with_stroke(
+        &self,
+        switches: KeyboardSwitches,
+        event: ime_types::KeyEvent,
+        stroke: impl FnOnce() -> ShiftStroke,
+    ) {
         if switches.shift_tap_effect() != ShiftTapEffect::Reopen {
             self.shift_tap.borrow_mut().cancel();
             return;
@@ -696,7 +803,7 @@ impl TextService {
             event.identity.virtual_key,
             event.modifiers,
             enabled,
-            || ShiftStroke::read(lparam),
+            stroke,
         );
     }
 
@@ -771,10 +878,18 @@ impl TextService {
     /// Ends the Shift press a release belongs to and says whether it switches the mode
     /// (docs/157). How long lone presses lasted goes to the log once per batch, as counts only.
     fn finish_shift_press(&self, virtual_key: u16, lparam: LPARAM, enabled: bool) -> bool {
+        self.finish_shift_press_with_stroke(virtual_key, enabled, || ShiftStroke::read(lparam))
+    }
+
+    fn finish_shift_press_with_stroke(
+        &self,
+        virtual_key: u16,
+        enabled: bool,
+        release: impl FnOnce() -> ShiftStroke,
+    ) -> bool {
         let (release, line) = {
             let mut shift_tap = self.shift_tap.borrow_mut();
-            let release =
-                shift_tap.complete_key_up(virtual_key, enabled, || ShiftStroke::read(lparam));
+            let release = shift_tap.complete_key_up(virtual_key, enabled, release);
             (release, shift_tap.take_tally_line(true))
         };
         if let Some(line) = line {
@@ -1055,20 +1170,147 @@ impl TextService {
 
     pub(crate) fn on_ordinary_text_committed(
         &self,
+        owner: ComObject<TextService>,
         action: &DocumentAction,
         committed_text: &str,
         anchor: Option<(RECT, Option<HWND>)>,
         pre_left: Option<String>,
     ) {
+        if committed_text == "=" {
+            let expr_left = {
+                let Ok(mut state) = self.state.try_borrow_mut() else {
+                    return;
+                };
+                let fallback_tail = std::mem::take(&mut state.idle_left_ascii_tail);
+                state.prediction_chain = None;
+                match pre_left.as_deref() {
+                    Some(left) if !left.is_empty() => left.to_owned(),
+                    _ => fallback_tail,
+                }
+            };
+            let prefs = ime_preferences_windows::current();
+            if self.input_settings.mode() != InputMode::Chinese
+                || !prefs.preferences.general.next_word_prediction
+            {
+                self.dismiss_prediction(true);
+                return;
+            }
+            if let Some(result) =
+                ime_desktop_engine::dynamic_companions::evaluate_idle_inline_arithmetic(&expr_left)
+                && let Ok(entry) = CandidateEntry::new(
+                    CandidateId(1),
+                    result.clone(),
+                    None,
+                    0,
+                    CandidateSource::Model,
+                    0.0,
+                    None,
+                )
+            {
+                let entry = entry.with_subtitle(Some("算式结果".to_owned()));
+                self.show_prediction_popup(
+                    owner,
+                    action.context_id,
+                    action.context_epoch,
+                    action.generation,
+                    ARITHMETIC_PREDICTION_HEADER_LABEL,
+                    vec![result],
+                    vec![entry],
+                    anchor,
+                );
+            } else {
+                self.dismiss_prediction(true);
+            }
+            return;
+        }
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            push_idle_ascii_tail_str(&mut state.idle_left_ascii_tail, committed_text);
+        }
         let simplified = crate::output_script::model_context(committed_text);
+        let prefs = ime_preferences_windows::current();
+        if let Some(before_punct) = simplified
+            .strip_suffix('，')
+            .or_else(|| simplified.strip_suffix('；'))
+        {
+            if self.input_settings.mode() != InputMode::Chinese
+                || !prefs.preferences.general.next_word_prediction
+                || !prefs.preferences.general.classics_candidates
+            {
+                self.dismiss_prediction(true);
+                return;
+            }
+            let req = {
+                let Ok(mut state) = self.state.try_borrow_mut() else {
+                    return;
+                };
+                if !state.active || state.deactivating || state.core.state() != ImeState::Idle {
+                    return;
+                }
+                let flow_a_word =
+                    trailing_han_word(before_punct, ime_ipc_protocol::MAX_NEXT_WORD_PREV_CHARS);
+                let prev1 = if !flow_a_word.is_empty() {
+                    flow_a_word
+                } else if let Some((_, ref chain_prev1)) = state.prediction_chain {
+                    chain_prev1.clone()
+                } else if let Some(ref left) = pre_left {
+                    let left_simp = crate::output_script::model_context(left);
+                    if left_simp.ends_with(['，', '；']) {
+                        String::new()
+                    } else {
+                        trailing_han_word(&left_simp, ime_ipc_protocol::MAX_NEXT_WORD_PREV_CHARS)
+                    }
+                } else {
+                    String::new()
+                };
+                state.prediction_chain = None;
+                if prev1.is_empty() {
+                    None
+                } else {
+                    state.pending_prediction_anchor = anchor;
+                    let raw_left = match pre_left {
+                        Some(ref l) if !l.is_empty() => {
+                            format!("{}{}", crate::output_script::model_context(l), simplified)
+                        }
+                        _ => format!("{prev1}{simplified}"),
+                    };
+                    let left_context =
+                        bounded_tail_chars(&raw_left, MAX_NEXT_WORD_CONTEXT_CHARS).to_owned();
+                    Some(NextWordRequestPayload {
+                        context_epoch: action.context_epoch.0,
+                        pool_revision: action.generation.0,
+                        deadline_ms: PREDICTION_DEADLINE_MS,
+                        max_candidates: PREDICTION_MAX_CANDIDATES,
+                        flags: NEXT_WORD_FLAG_CLASSICS_ONLY,
+                        prev2: String::new(),
+                        prev1,
+                        left_context,
+                        candidates: Vec::new(),
+                    })
+                }
+            };
+            let Some(req) = req else {
+                self.dismiss_prediction(true);
+                return;
+            };
+            self.prediction_origin_edit_pending.set(true);
+            if let Ok(mut state) = self.state.try_borrow_mut()
+                && let Some(bridge) = state.ipc_bridge.as_mut()
+            {
+                bridge.request_next_word(
+                    action.context_id,
+                    action.context_epoch,
+                    action.generation,
+                    req,
+                );
+            }
+            return;
+        }
+
         let word = trailing_han_word(&simplified, ime_ipc_protocol::MAX_NEXT_WORD_PREV_CHARS);
         if word.is_empty()
             || !simplified.chars().next_back().is_some_and(is_han_char)
             || self.input_settings.mode() != InputMode::Chinese
-            || !ime_preferences_windows::current()
-                .preferences
-                .general
-                .next_word_prediction
+            || !prefs.preferences.general.next_word_prediction
         {
             self.dismiss_prediction(true);
             return;
@@ -1167,6 +1409,10 @@ impl TextService {
                 continue;
             }
             let display_text = crate::output_script::display(&item.text, traditional);
+            let display_subtitle = item
+                .subtitle
+                .as_deref()
+                .map(|sub| crate::output_script::display(sub, traditional));
             let Ok(entry) = CandidateEntry::new(
                 CandidateId((idx as u64) + 1),
                 display_text,
@@ -1178,17 +1424,109 @@ impl TextService {
             ) else {
                 continue;
             };
+            let entry = entry.with_subtitle(display_subtitle);
             canonical_texts.push(item.text.clone());
             entries.push(entry);
         }
         if entries.is_empty() {
             return;
         }
-        let first_id = entries[0].id();
-        let Ok(snapshot) = CandidateSnapshot::new(
+        let header_label = if nw
+            .response
+            .entries
+            .first()
+            .is_some_and(|e| e.flags & NEXT_WORD_RESULT_FLAG_CLASSICS != 0)
+        {
+            CLASSICS_PREDICTION_HEADER_LABEL
+        } else {
+            PREDICTION_HEADER_LABEL
+        };
+        self.install_prediction_popup(
+            owner,
+            &context,
+            &thread_mgr,
             nw.context_id,
             nw.context_epoch,
             nw.generation,
+            page_size,
+            header_label,
+            canonical_texts,
+            entries,
+            anchor,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_prediction_popup(
+        &self,
+        owner: ComObject<TextService>,
+        context_id: ContextId,
+        context_epoch: ContextEpoch,
+        generation: ime_types::Generation,
+        header_label: &'static str,
+        canonical_texts: Vec<String>,
+        entries: Vec<CandidateEntry>,
+        anchor: Option<(RECT, Option<HWND>)>,
+    ) {
+        let (thread_mgr, context, page_size, existing_ui) = {
+            let Ok(mut state) = self.state.try_borrow_mut() else {
+                return;
+            };
+            if !state.active
+                || state.deactivating
+                || state.composition.is_some()
+                || state.core.state() != ImeState::Idle
+            {
+                return;
+            }
+            (
+                state.thread_mgr.clone(),
+                state.current_context.clone(),
+                state.core.candidate_page_size(),
+                state.candidate_ui.take(),
+            )
+        };
+        if let Some(mut old) = existing_ui {
+            let _ = old.end();
+        }
+        let (Some(thread_mgr), Some(context)) = (thread_mgr, context) else {
+            return;
+        };
+        self.install_prediction_popup(
+            owner,
+            &context,
+            &thread_mgr,
+            context_id,
+            context_epoch,
+            generation,
+            page_size,
+            header_label,
+            canonical_texts,
+            entries,
+            anchor,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_prediction_popup(
+        &self,
+        owner: ComObject<TextService>,
+        context: &ITfContext,
+        thread_mgr: &ITfThreadMgr,
+        context_id: ContextId,
+        context_epoch: ContextEpoch,
+        generation: ime_types::Generation,
+        page_size: usize,
+        header_label: &'static str,
+        canonical_texts: Vec<String>,
+        entries: Vec<CandidateEntry>,
+        anchor: Option<(RECT, Option<HWND>)>,
+    ) {
+        let first_id = entries[0].id();
+        let Ok(snapshot) = CandidateSnapshot::new(
+            context_id,
+            context_epoch,
+            generation,
             1,
             entries,
             first_id,
@@ -1204,12 +1542,12 @@ impl TextService {
         };
         let host_window = anchor
             .and_then(|(_, w)| w)
-            .or_else(|| candidate_host_window(&context));
+            .or_else(|| candidate_host_window(context));
         let Ok(mut lifecycle) = CandidateUiLifecycle::begin(
-            &thread_mgr,
+            thread_mgr,
             document_mgr,
             snapshot.clone(),
-            PREDICTION_HEADER_LABEL.to_owned(),
+            header_label.to_owned(),
             0,
             owner.clone(),
             host_window,
@@ -1230,15 +1568,16 @@ impl TextService {
             && !state.deactivating
             && state.composition.is_none()
             && state.core.state() == ImeState::Idle
-            && state.core.context_id() == Some(nw.context_id)
-            && state.core.context_epoch() == nw.context_epoch
-            && state.core.generation() == nw.generation
+            && state.core.context_id() == Some(context_id)
+            && state.core.context_epoch() == context_epoch
+            && state.core.generation() == generation
             && state.candidate_ui.is_none()
         {
             state.candidate_ui = Some(lifecycle);
             state.prediction = Some(PredictionSession {
                 snapshot,
                 canonical_texts,
+                header_label,
                 highlight_selection: false,
             });
             true
@@ -1247,7 +1586,7 @@ impl TextService {
             false
         };
         if installed && anchor.is_none() {
-            self.schedule_candidate_layout_refresh(owner, context);
+            self.schedule_candidate_layout_refresh(owner, context.clone());
         }
     }
 
@@ -1301,7 +1640,7 @@ impl TextService {
         };
         let _ = lifecycle.update_with_preedit(
             pred.snapshot.clone(),
-            PREDICTION_HEADER_LABEL.to_owned(),
+            pred.header_label.to_owned(),
             0,
         );
         lifecycle.set_prediction_style(true, pred.highlight_selection);
@@ -1475,6 +1814,12 @@ impl TextService {
                             decode.response.elapsed_us,
                             decode.total_elapsed.as_micros()
                         ),
+                    );
+                }
+                if outcome.accepted() {
+                    changed |= maybe_advance_reconvert_selection(
+                        &mut state,
+                        decode.request.composition_generation(),
                     );
                 }
                 let after_revision = state
@@ -1664,41 +2009,64 @@ impl TextService {
         let _ = lifecycle.end();
     }
 
-    pub(crate) fn can_use_hosted_candidate_ui(&self, host_window: Option<HWND>) -> bool {
+    pub(crate) fn hosted_candidate_ui_unavailable_reason(
+        &self,
+        host_window: Option<HWND>,
+    ) -> Option<&'static str> {
         if requires_inproc_topmost_fallback(host_window) {
-            return false;
+            return Some("elevated_topmost");
         }
-        self.state.try_borrow().is_ok_and(|state| {
-            state.active
-                && !state.deactivating
-                && state.frontend_session_id != 0
-                && state
-                    .ipc_bridge
-                    .as_ref()
-                    .is_some_and(IpcBridge::supports_hosted_candidate_ui)
-        })
-    }
-
-    pub(crate) fn publish_hosted_candidate_ui(&self, mut payload: CandidateUiUpdatePayload) -> bool {
         let Ok(state) = self.state.try_borrow() else {
-            return false;
+            return Some("state_borrow_busy");
         };
-        if !state.active || state.deactivating || state.frontend_session_id == 0 {
-            return false;
+        if !state.active || state.deactivating {
+            return Some("inactive_or_deactivating");
+        }
+        if state.frontend_session_id == 0 {
+            return Some("no_frontend_session");
         }
         let Some(bridge) = state.ipc_bridge.as_ref() else {
-            return false;
+            return Some("no_ipc_bridge");
+        };
+        if !bridge.supports_hosted_candidate_ui() {
+            return Some("bridge_no_hosted_ui_cap");
+        }
+        None
+    }
+
+    pub(crate) fn can_use_hosted_candidate_ui(&self, host_window: Option<HWND>) -> bool {
+        self.hosted_candidate_ui_unavailable_reason(host_window)
+            .is_none()
+    }
+
+    pub(crate) fn publish_hosted_candidate_ui_checked(
+        &self,
+        mut payload: CandidateUiUpdatePayload,
+    ) -> std::result::Result<(), &'static str> {
+        let Ok(state) = self.state.try_borrow() else {
+            return Err("state_borrow_busy");
+        };
+        if !state.active || state.deactivating {
+            return Err("inactive_or_deactivating");
+        }
+        if state.frontend_session_id == 0 {
+            return Err("no_frontend_session");
+        }
+        let Some(bridge) = state.ipc_bridge.as_ref() else {
+            return Err("no_ipc_bridge");
         };
         payload.frontend_session_id = state.frontend_session_id;
         payload.thread_id = state.thread_id;
         if payload.validate().is_err() {
-            return false;
+            return Err("payload_invalid");
         }
         let sent = bridge.send_candidate_ui_update(payload);
         if sent {
             bridge.set_candidate_ui_action_watch(Some((state.frontend_session_id, state.thread_id)));
+            Ok(())
+        } else {
+            Err("ipc_send_failed")
         }
-        sent
     }
 
     pub(crate) fn hide_hosted_candidate_ui(
@@ -2097,11 +2465,47 @@ impl TextService {
         if let Ok(mut state) = self.state.try_borrow_mut() {
             state.surroundings = DocumentSurroundings::default();
             state.commit_record.reset();
+            state.idle_left_ascii_tail.clear();
+            state.last_commit_snapshot = None;
+            state.reconvert_rejected_target = None;
             let tally = &mut state.surroundings_tally;
             tally.compositions += u32::from(composition_start);
             tally.scope_withheld += u32::from(composition_start);
         } else {
             self.commit_record_missed.set(true);
+        }
+    }
+
+    pub(crate) fn clear_idle_left_ascii_tail(&self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.idle_left_ascii_tail.clear();
+        }
+    }
+
+    pub(crate) fn set_context_sensitive(&self, sensitive: bool) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.context_sensitive = sensitive;
+            if sensitive {
+                state.idle_left_ascii_tail.clear();
+                state.last_commit_snapshot = None;
+                state.reconvert_rejected_target = None;
+                state.prediction_chain = None;
+            }
+        }
+        if sensitive {
+            self.dismiss_prediction(true);
+        }
+    }
+
+    pub(crate) fn update_context_sensitivity(&self, context: &ITfContext, sensitive: bool) {
+        let matches_current = self
+            .state
+            .try_borrow()
+            .ok()
+            .and_then(|state| state.current_context.as_ref().map(|cur| cur == context))
+            .unwrap_or(false);
+        if matches_current {
+            self.set_context_sensitive(sensitive);
         }
     }
 
@@ -2135,6 +2539,18 @@ impl TextService {
             && let Ok(mut state) = self.state.try_borrow_mut()
         {
             state.core.key_passed_through(event.key);
+            if !from_test && state.core.state() == ImeState::Idle {
+                state.last_commit_snapshot = None;
+                if state.context_sensitive {
+                    state.idle_left_ascii_tail.clear();
+                } else if let Some(ch) = idle_passed_ascii_char(event) {
+                    push_idle_ascii_tail_str(&mut state.idle_left_ascii_tail, &ch.to_string());
+                } else if matches!(key, PassedKey::Backspace) {
+                    state.idle_left_ascii_tail.pop();
+                } else {
+                    state.idle_left_ascii_tail.clear();
+                }
+            }
         }
         let stamp = KeyStamp {
             virtual_key: event.identity.virtual_key,
@@ -2296,6 +2712,12 @@ impl TextService {
                     record_decode_rejection("foreground", outcome);
                     foreground_applied = outcome.accepted();
                     foreground_final = outcome.is_final_rejection();
+                    if foreground_applied {
+                        let _ = maybe_advance_reconvert_selection(
+                            &mut state,
+                            sent.composition_generation(),
+                        );
+                    }
                 }
                 Err(
                     crate::ipc_worker::WorkerFailure::DeadlineExpired
@@ -3386,12 +3808,14 @@ impl TextService {
                 state.core.focus_changed(context_id);
             }
         }
-        state.current_context = Some(context);
+        state.current_context = Some(context.clone());
         state.context_sink_cookie = Some(edit_cookie);
         state.layout_sink_cookie = Some(layout_cookie);
         state.context_disabled = context_disabled;
         state.context_empty = context_empty;
+        state.context_sensitive = false;
         drop(state);
+        request_context_scope_probe(owner.to_object(), context);
         self.refresh_keyboard_switches(owner.to_object());
         Ok(())
     }
@@ -3432,6 +3856,10 @@ impl TextService {
             state.core.focus_lost();
             // What was typed belongs to the context that is going away.
             state.commit_record.detach();
+            state.idle_left_ascii_tail.clear();
+            state.last_commit_snapshot = None;
+            state.reconvert_rejected_target = None;
+            state.context_sensitive = false;
             // So do the switches it held; with no context bound, keys pass anyway.
             state.context_disabled = None;
             state.context_empty = None;
@@ -3558,6 +3986,25 @@ impl TextService {
             }
         }
 
+        if let Some(action) = self.try_take_idle_arithmetic_action(event) {
+            self.prediction_eaten_vk.set(Some(event.identity.virtual_key));
+            request_document_action(owner.to_object(), context, action)?;
+            return Ok(BOOL(1));
+        }
+
+        if let Some(snap) = self.take_idle_reconvert_snapshot(event) {
+            self.prediction_eaten_vk.set(Some(event.identity.virtual_key));
+            self.dismiss_prediction(true);
+            request_reconvert_action(
+                owner.to_object(),
+                context,
+                snap.committed_text,
+                snap.raw_pinyin,
+                snap.rejected_id,
+            )?;
+            return Ok(BOOL(1));
+        }
+
         let queued_before = self
             .state
             .try_borrow()
@@ -3578,8 +4025,12 @@ impl TextService {
                         Key::SlashLeader => state.core.raw() != "/",
                         Key::Digit(1..=9) => {
                             !ime_types::is_unicode_hex_slash_query(state.core.raw())
+                                && !ime_types::is_rmb_slash_digit_extensible(state.core.raw())
                         }
-                        Key::Literal(text) => !matches!(text, "_" | "-"),
+                        Key::Literal(text) => {
+                            !matches!(text, "_" | "-")
+                                && !(text == "." && state.core.slash_accepts_dot())
+                        }
                         _ => false,
                     }
                 } else {
@@ -3610,6 +4061,178 @@ impl TextService {
         };
         self.refresh_waiting_hint();
         Ok(eaten)
+    }
+
+    fn can_handle_idle_arithmetic(&self, event: ime_types::KeyEvent) -> bool {
+        let next_word_enabled = ime_preferences_windows::current()
+            .preferences
+            .general
+            .next_word_prediction;
+        self.can_handle_idle_arithmetic_with_pref(event, next_word_enabled)
+    }
+
+    fn can_handle_idle_arithmetic_with_pref(
+        &self,
+        event: ime_types::KeyEvent,
+        next_word_prediction: bool,
+    ) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_OEM_PLUS;
+        if !next_word_prediction
+            || self.replaying_queued_keys.get()
+            || self.input_settings.mode() != InputMode::Chinese
+            || event.modifiers.shift
+            || event.modifiers.has_system_modifier()
+            || event.identity.virtual_key != VK_OEM_PLUS.0
+        {
+            return false;
+        }
+        let Ok(state) = self.state.try_borrow() else {
+            return false;
+        };
+        state.active
+            && !state.deactivating
+            && !state.context_sensitive
+            && state.composition.is_none()
+            && state.core.state() == ImeState::Idle
+            && ime_desktop_engine::dynamic_companions::evaluate_idle_inline_arithmetic(
+                &state.idle_left_ascii_tail,
+            )
+            .is_some()
+    }
+
+    fn try_take_idle_arithmetic_action(&self, event: ime_types::KeyEvent) -> Option<DocumentAction> {
+        if !self.can_handle_idle_arithmetic(event) {
+            return None;
+        }
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return None;
+        };
+        state.last_commit_snapshot = None;
+        state.core.insert_predicted_text("=".to_owned())
+    }
+
+    pub(crate) fn note_commit_reconvert_snapshot(
+        &self,
+        context_id: ContextId,
+        committed_text: &str,
+    ) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return;
+        };
+        let Some((raw_pinyin, rejected_id)) = state.core.take_last_commit_reconvert_source() else {
+            state.last_commit_snapshot = None;
+            return;
+        };
+        if committed_text.is_empty()
+            || raw_pinyin.is_empty()
+            || !committed_text.chars().any(is_han_char)
+        {
+            state.last_commit_snapshot = None;
+            return;
+        }
+        state.last_commit_snapshot = Some(WinLastCommitSnapshot {
+            committed_text: committed_text.to_owned(),
+            raw_pinyin,
+            context_id,
+            rejected_id,
+        });
+    }
+
+    pub(crate) fn clear_reconvert_snapshot(&self) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.last_commit_snapshot = None;
+            state.reconvert_rejected_target = None;
+        }
+    }
+
+    pub(crate) fn prepare_reconvert_start(
+        &self,
+        raw_pinyin: &str,
+        rejected_id: Option<CandidateId>,
+    ) -> Option<DocumentAction> {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return None;
+        };
+        if !state.active
+            || state.deactivating
+            || state.composition.is_some()
+            || state.core.state() != ImeState::Idle
+        {
+            return None;
+        }
+        let action = state.core.start_reconvert_composition(raw_pinyin)?;
+        state.reconvert_rejected_target = rejected_id.map(|id| (action.generation, id));
+        Some(action)
+    }
+
+    pub(crate) fn rollback_failed_reconvert(&self, generation: ime_types::Generation) {
+        if let Ok(mut state) = self.state.try_borrow_mut()
+            && state.core.state() != ImeState::Idle
+            && state.core.generation() == generation
+        {
+            let _ = state.core.cancel_composition();
+            state.reconvert_rejected_target = None;
+        }
+    }
+
+    fn can_handle_idle_reconvert(&self, event: ime_types::KeyEvent) -> bool {
+        let reconvert_enabled = ime_preferences_windows::current()
+            .preferences
+            .general
+            .reconvert_shortcut;
+        self.can_handle_idle_reconvert_with_pref(event, reconvert_enabled)
+    }
+
+    fn can_handle_idle_reconvert_with_pref(
+        &self,
+        event: ime_types::KeyEvent,
+        reconvert_shortcut: bool,
+    ) -> bool {
+        if !reconvert_shortcut
+            || self.replaying_queued_keys.get()
+            || self.input_settings.mode() != InputMode::Chinese
+            || !event.modifiers.control
+            || !event.modifiers.shift
+            || event.modifiers.alt
+            || event.modifiers.windows
+            || event.identity.virtual_key != 0x52
+        {
+            return false;
+        }
+        let Ok(state) = self.state.try_borrow() else {
+            return false;
+        };
+        state.active
+            && !state.deactivating
+            && !state.context_sensitive
+            && state.composition.is_none()
+            && state.core.state() == ImeState::Idle
+            && state.last_commit_snapshot.as_ref().is_some_and(|snap| {
+                Some(snap.context_id) == state.core.context_id() && !snap.committed_text.is_empty()
+            })
+    }
+
+    fn note_mouse_selection_changed(&self) {
+        if let Ok(mut shift_tap) = self.shift_tap.try_borrow_mut() {
+            shift_tap.selection_changed();
+        }
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.last_commit_snapshot = None;
+            state.idle_left_ascii_tail.clear();
+        }
+    }
+
+    fn take_idle_reconvert_snapshot(
+        &self,
+        event: ime_types::KeyEvent,
+    ) -> Option<WinLastCommitSnapshot> {
+        if !self.can_handle_idle_reconvert(event) {
+            return None;
+        }
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return None;
+        };
+        state.last_commit_snapshot.take()
     }
 
     /// Records the moment a pick is queued because the host has not answered (docs/134).
@@ -3796,6 +4419,13 @@ fn candidate_snapshot_for_output(
                 entry.base_score(),
                 entry.annotation().map(str::to_owned),
             )
+            .map(|converted| {
+                converted.with_subtitle(
+                    entry
+                        .subtitle()
+                        .map(|sub| crate::output_script::display(sub, traditional)),
+                )
+            })
         })
         .collect::<std::result::Result<Vec<_>, _>>()
         .ok()?;
@@ -3976,7 +4606,10 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                         return Ok(BOOL(0));
                     }
                     PredictionKeyDecision::DismissAndPassThrough { keep_chain } => {
-                        let eaten = self.state.borrow().core.test_key_down(event);
+                        if self.can_handle_idle_arithmetic(event) || self.can_handle_idle_reconvert(event) {
+                return Ok(BOOL(1));
+            }
+            let eaten = self.state.borrow().core.test_key_down(event);
                         if !eaten {
                             self.dismiss_prediction(!keep_chain);
                             self.note_passed_key(lparam, event, true);
@@ -3986,6 +4619,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     PredictionKeyDecision::DismissConsumed
                     | PredictionKeyDecision::CommitPageSlot(_) => return Ok(BOOL(1)),
                 }
+            }
+            if self.can_handle_idle_arithmetic(event) || self.can_handle_idle_reconvert(event) {
+                return Ok(BOOL(1));
             }
             let eaten = self.state.borrow().core.test_key_down(event);
             if !eaten {
@@ -4210,9 +4846,8 @@ impl ITfTextEditSink_Impl for TextService_Impl {
                 // SAFETY: TSF supplied the edit record for the duration of this notification.
                 && unsafe { record.GetSelectionStatus() }.is_ok_and(|changed| changed.as_bool())
                 && held_mouse
-                && let Ok(mut shift_tap) = self.shift_tap.try_borrow_mut()
             {
-                shift_tap.selection_changed();
+                self.note_mouse_selection_changed();
             }
             Ok(())
         })
@@ -4584,7 +5219,12 @@ fn apply_engine_decode_response_to_core(
         ) else {
             return DecodeApplyOutcome::Rejected(DecodeRejectReason::InvalidPayload);
         };
-        entries.push(entry);
+        let subtitle = response
+            .candidate_subtitles
+            .iter()
+            .find(|(sid, _)| *sid == candidate.stable_id)
+            .map(|(_, sub)| sub.clone());
+        entries.push(entry.with_subtitle(subtitle));
     }
     let Some(selected_id) = entries.first().map(CandidateEntry::id) else {
         return DecodeApplyOutcome::Rejected(DecodeRejectReason::InvalidPayload);
@@ -5067,6 +5707,7 @@ mod tests {
                     consumed_input_bytes: 5,
                 },
             ],
+            candidate_subtitles: Vec::new(),
         }
     }
 
@@ -5673,6 +6314,7 @@ mod tests {
                     consumed_input_bytes: 3,
                 },
             ],
+            candidate_subtitles: Vec::new(),
         };
         let mut pinned = None;
         assert!(apply_engine_decode_response(
@@ -5729,6 +6371,7 @@ mod tests {
                     consumed_input_bytes: 2,
                 },
             ],
+            candidate_subtitles: Vec::new(),
         };
         let mut pinned = None;
         assert!(apply_engine_decode_response(
@@ -5788,6 +6431,7 @@ mod tests {
             decoder_schema: DECODER_SCHEMA_VERSION,
             consumed_input_bytes: 10,
             candidates: vec![candidate.clone()],
+            candidate_subtitles: Vec::new(),
         };
 
         let annotation = candidate_diagnostic_annotation(&request, &response, &candidate);
@@ -5862,6 +6506,7 @@ mod tests {
             decoder_schema: DECODER_SCHEMA_VERSION,
             consumed_input_bytes: 0,
             candidates: Vec::new(),
+            candidate_subtitles: Vec::new(),
         };
         let mut pinned = Some(pinned_generation);
         assert!(!apply_engine_decode_response(
@@ -6109,12 +6754,33 @@ mod tests {
             ..key(Key::Other, VK_SHIFT.0)
         };
         // Down and up as one quick, lone press; the key itself still goes to the application.
-        service.observe_key_while_off(closed, shift, LPARAM(0x002A_0001));
-        assert!(service.finish_shift_press(VK_SHIFT.0, LPARAM(0xC02A_0001_u32 as isize), true));
+        // Inject deterministic timestamps and HeldKeys snapshots so the test does not depend on
+        // live host keyboard/mouse state or thread scheduling jitter.
+        let down_at = Instant::now();
+        let up_at = down_at + Duration::from_millis(50);
+        let clear = crate::key::HeldKeys::default();
+        service.observe_key_while_off_with_stroke(closed, shift, || {
+            ShiftStroke::from_lparam(LPARAM(0x002A_0001), down_at, clear)
+        });
+        assert!(service.finish_shift_press_with_stroke(VK_SHIFT.0, true, || {
+            ShiftStroke::from_lparam(LPARAM(0xC02A_0001_u32 as isize), up_at, clear)
+        }));
         // With no compartment to write (no thread manager here), the tap still means 中.
         service.apply_shift_tap(closed.shift_tap_effect(), owner.clone(), None);
         assert_eq!(service.input_settings.mode(), InputMode::Chinese);
         assert_eq!(service.state.borrow().core.input_mode(), InputMode::Chinese);
+
+        // With another key or mouse button held in the snapshot, Shift is not treated as a lone tap.
+        let held_other = crate::key::HeldKeys {
+            other_key: true,
+            mouse_button: false,
+        };
+        service.observe_key_while_off_with_stroke(closed, shift, || {
+            ShiftStroke::from_lparam(LPARAM(0x002A_0001), down_at, held_other)
+        });
+        assert!(!service.finish_shift_press_with_stroke(VK_SHIFT.0, true, || {
+            ShiftStroke::from_lparam(LPARAM(0xC02A_0001_u32 as isize), up_at, clear)
+        }));
 
         // In a context that takes no keyboard input the press is not even watched.
         let blank = KeyboardSwitches {
@@ -6122,8 +6788,12 @@ mod tests {
             empty: true,
             ..KeyboardSwitches::default()
         };
-        service.observe_key_while_off(blank, shift, LPARAM(0x002A_0001));
-        assert!(!service.finish_shift_press(VK_SHIFT.0, LPARAM(0xC02A_0001_u32 as isize), true));
+        service.observe_key_while_off_with_stroke(blank, shift, || {
+            ShiftStroke::from_lparam(LPARAM(0x002A_0001), down_at, clear)
+        });
+        assert!(!service.finish_shift_press_with_stroke(VK_SHIFT.0, true, || {
+            ShiftStroke::from_lparam(LPARAM(0xC02A_0001_u32 as isize), up_at, clear)
+        }));
     }
 
     #[test]
@@ -6251,12 +6921,20 @@ mod tests {
             key(Key::Enter, 0x0D),
             key(Key::ArrowUp, 0x26),
             key(Key::ArrowDown, 0x28),
-            key(Key::Literal("，"), 0xBC),
+            key(Key::Literal("。"), 0xBE),
+            with_mods(Key::Literal("《"), 0xBC, true, false, false),
         ] {
             assert_eq!(
                 classify_prediction_key(3, ev),
                 PredictionKeyDecision::DismissAndPassThrough { keep_chain: false },
                 "key {ev:?} must dismiss and pass through cleanly"
+            );
+        }
+        // Unshifted comma and semicolon preserve the prediction chain for Flow B continuation.
+        for comma_ev in [key(Key::Literal("，"), 0xBC), key(Key::Literal("；"), 0xBA)] {
+            assert_eq!(
+                classify_prediction_key(3, comma_ev),
+                PredictionKeyDecision::DismissAndPassThrough { keep_chain: true }
             );
         }
 
@@ -6436,5 +7114,188 @@ mod tests {
                 .candidate_snapshot()
                 .is_some_and(CandidateSnapshot::slash_digit_continuation)
         );
+    }
+
+    #[test]
+    fn decode_subtitles_and_traditional_presentation_map_cleanly() {
+        let mut core = active_fixture();
+        let request = current_decode_request(&core, None);
+        let mut resp = ready_response(&request, [0xA1; 32]);
+        resp.candidate_subtitles = vec![(0x9001, "杜甫·春望".to_owned())];
+        let mut pinned = None;
+        assert!(apply_engine_decode_response(
+            &mut core,
+            &mut pinned,
+            &request,
+            &resp,
+            std::time::Duration::from_millis(1),
+        ));
+        let snap = core.candidate_snapshot().expect("snapshot");
+        assert_eq!(snap.entries()[0].subtitle(), Some("杜甫·春望"));
+        assert_eq!(snap.entries()[1].subtitle(), None);
+
+        let trad = candidate_snapshot_for_output(
+            snap,
+            "",
+            false,
+            CandidateSuffix {
+                text: "",
+                whole_input_bytes: 5,
+            },
+            true,
+        )
+        .expect("traditional presentation");
+        assert_eq!(trad.entries()[0].subtitle(), Some("杜甫·春望"));
+
+        let mut resp_simplified_only = resp.clone();
+        resp_simplified_only.candidate_subtitles = vec![(0x9001, "北朝民歌·木兰诗".to_owned())];
+        let mut core2 = active_fixture();
+        let req2 = current_decode_request(&core2, None);
+        resp_simplified_only.context_epoch = req2.context_epoch().0;
+        let mut pinned2 = None;
+        assert!(apply_engine_decode_response(
+            &mut core2,
+            &mut pinned2,
+            &req2,
+            &resp_simplified_only,
+            std::time::Duration::from_millis(1),
+        ));
+        let trad2 = candidate_snapshot_for_output(
+            core2.candidate_snapshot().expect("snap2"),
+            "",
+            false,
+            CandidateSuffix {
+                text: "",
+                whole_input_bytes: 5,
+            },
+            true,
+        )
+        .expect("traditional presentation 2");
+        assert_eq!(trad2.entries()[0].subtitle(), Some("北朝民歌·木蘭詩"));
+    }
+
+    #[test]
+    fn idle_arithmetic_respects_sensitive_scope_preference_and_mouse_jump() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ADD, VK_OEM_PLUS};
+        let _counter_guard = crate::counter::test_counter_guard();
+        let service = TextService::new();
+        {
+            let mut state = service.state.borrow_mut();
+            state.active = true;
+            state.core = ImeCore::new();
+            state.core.activate(ContextId(91));
+        }
+
+        let eq = key(Key::Literal("="), VK_OEM_PLUS.0);
+        let k1 = key(Key::Digit(1), 0x31);
+        let kplus = key(Key::Literal("+"), VK_ADD.0);
+        let k2 = key(Key::Digit(2), 0x32);
+
+        // Ordinary idle ASCII expression is tracked and eligible when next_word_prediction = true.
+        for ev in [k1, kplus, k2] {
+            service.note_passed_key(LPARAM(0), ev, false);
+        }
+        assert_eq!(service.state.borrow().idle_left_ascii_tail, "1+2");
+        assert!(service.can_handle_idle_arithmetic_with_pref(eq, true));
+        // Disabling next_word_prediction must prevent intercepting `=`.
+        assert!(!service.can_handle_idle_arithmetic_with_pref(eq, false));
+
+        // Mouse cursor jump clears idle_left_ascii_tail so `=` elsewhere cannot trigger stale math.
+        service.note_mouse_selection_changed();
+        assert!(service.state.borrow().idle_left_ascii_tail.is_empty());
+        assert!(!service.can_handle_idle_arithmetic_with_pref(eq, true));
+
+        // Sensitive context clears and blocks idle ASCII buffering and arithmetic interception.
+        for ev in [k1, kplus, k2] {
+            service.note_passed_key(LPARAM(0), ev, false);
+        }
+        assert_eq!(service.state.borrow().idle_left_ascii_tail, "1+2");
+        service.set_context_sensitive(true);
+        assert!(service.state.borrow().idle_left_ascii_tail.is_empty());
+        for ev in [k1, kplus, k2] {
+            service.note_passed_key(LPARAM(0), ev, false);
+        }
+        assert!(service.state.borrow().idle_left_ascii_tail.is_empty());
+        assert!(!service.can_handle_idle_arithmetic_with_pref(eq, true));
+    }
+
+    #[test]
+    fn traditional_reconvert_snapshot_matches_converted_text_and_respects_shortcut_toggle() {
+        let _counter_guard = crate::counter::test_counter_guard();
+        let service = TextService::new();
+        assert!(service.input_settings.toggle_traditional());
+        let ctx = ContextId(92);
+        {
+            let mut state = service.state.borrow_mut();
+            state.active = true;
+            state.core = ImeCore::with_test_fixture();
+            state.core.activate(ctx);
+            type_raw(&mut state.core, "ceshi");
+            let request = current_decode_request(&state.core, None);
+            let mut resp = ready_response(&request, [0x92; 32]);
+            resp.candidates = vec![DecodeCandidatePayload {
+                stable_id: 0x9201,
+                text: "测试".to_owned(),
+                score: 9.0,
+                base_rank: 0,
+                consumed_input_bytes: 5,
+            }];
+            let mut pinned = None;
+            assert!(apply_engine_decode_response(
+                &mut state.core,
+                &mut pinned,
+                &request,
+                &resp,
+                Duration::from_millis(1),
+            ));
+            let outcome = state.core.handle_key_down(key(Key::Space, 0x20));
+            let KeyOutcome::Consumed {
+                action: Some(action),
+            } = outcome
+            else {
+                panic!("expected commit action");
+            };
+            let output_kind = service.output_action_kind(&action.kind);
+            let output_committed = crate::edit_session::committed_text_for_reconvert(
+                &action.kind,
+                &output_kind,
+                action.selected_candidate_id,
+            )
+            .expect("traditional commit eligible for reconvert");
+            assert_eq!(output_committed, "測試");
+            drop(state);
+            service.note_commit_reconvert_snapshot(ctx, output_committed);
+        }
+
+        let ctrl_shift_r = KeyEvent {
+            key: Key::Other,
+            modifiers: Modifiers {
+                control: true,
+                alt: false,
+                windows: false,
+                shift: true,
+            },
+            identity: KeyIdentity {
+                virtual_key: 0x52,
+                scan_code: 0,
+            },
+        };
+        // When reconvert_shortcut is disabled, Ctrl+Shift+R must pass through untouched.
+        assert!(!service.can_handle_idle_reconvert_with_pref(ctrl_shift_r, false));
+        // When enabled, the stored snapshot holds the Traditional document text ("測試").
+        assert!(service.can_handle_idle_reconvert_with_pref(ctrl_shift_r, true));
+        assert_eq!(
+            service
+                .state
+                .borrow()
+                .last_commit_snapshot
+                .as_ref()
+                .map(|s| s.committed_text.as_str()),
+            Some("測試")
+        );
+        // Entering sensitive mode clears the reconvert snapshot and blocks Ctrl+Shift+R.
+        service.set_context_sensitive(true);
+        assert!(service.state.borrow().last_commit_snapshot.is_none());
+        assert!(!service.can_handle_idle_reconvert_with_pref(ctrl_shift_r, true));
     }
 }

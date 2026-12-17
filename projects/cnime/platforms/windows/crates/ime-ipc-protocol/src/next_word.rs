@@ -13,13 +13,25 @@ pub const MAX_NEXT_WORD_CANDIDATE_UTF8_BYTES: usize = MAX_NEXT_WORD_CANDIDATE_CH
 /// `NextWordRequestPayload.flags`: allows Host to record `(prev2, prev1)` in `ime-user-data`
 /// when both words came from a contiguous, non-sensitive Chinese commit.
 pub const NEXT_WORD_FLAG_RECORD_PAIR: u8 = 1 << 0;
-pub const NEXT_WORD_KNOWN_REQUEST_FLAGS: u8 = NEXT_WORD_FLAG_RECORD_PAIR;
+/// `NextWordRequestPayload.flags`: comma/semicolon continuation query that hits classics/folk
+/// clauses exclusively without falling back to modern LM or recording personal bigram pairs.
+pub const NEXT_WORD_FLAG_CLASSICS_ONLY: u8 = 1 << 1;
+pub const NEXT_WORD_KNOWN_REQUEST_FLAGS: u8 =
+    NEXT_WORD_FLAG_RECORD_PAIR | NEXT_WORD_FLAG_CLASSICS_ONLY;
 
 /// `NextWordResultEntryPayload.flags`: entry was boosted/recalled from personal bigram history.
 pub const NEXT_WORD_RESULT_FLAG_PERSONAL: u8 = 1 << 0;
 /// `NextWordResultEntryPayload.flags`: entry was scored by the neural language model.
 pub const NEXT_WORD_RESULT_FLAG_NEURAL: u8 = 1 << 1;
-pub const NEXT_WORD_KNOWN_RESULT_FLAGS: u8 =
+/// `NextWordResultEntryPayload.flags`: entry is a classics/folk continuation (`续句 · Tab`).
+pub const NEXT_WORD_RESULT_FLAG_CLASSICS: u8 = 1 << 2;
+/// `NextWordResultEntryPayload.flags`: entry carries a trailing `(u8 len, utf8)` attribution subtitle.
+pub const NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE: u8 = 1 << 3;
+pub const NEXT_WORD_KNOWN_RESULT_FLAGS: u8 = NEXT_WORD_RESULT_FLAG_PERSONAL
+    | NEXT_WORD_RESULT_FLAG_NEURAL
+    | NEXT_WORD_RESULT_FLAG_CLASSICS
+    | NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE;
+pub const NEXT_WORD_LEGACY_RESULT_FLAGS: u8 =
     NEXT_WORD_RESULT_FLAG_PERSONAL | NEXT_WORD_RESULT_FLAG_NEURAL;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +67,7 @@ pub struct NextWordResultEntryPayload {
     pub text: String,
     pub score: f32,
     pub flags: u8,
+    pub subtitle: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -257,29 +270,76 @@ impl NextWordRequestPayload {
 
 impl NextWordResponsePayload {
     pub fn validate(&self) -> Result<(), ProtocolError> {
+        self.validate_for_minor(PROTOCOL_MINOR)
+    }
+
+    pub fn validate_for_minor(&self, protocol_minor: u16) -> Result<(), ProtocolError> {
         if self.context_epoch == 0
             || self.pool_revision == 0
             || self.entries.len() > MAX_NEXT_WORD_CANDIDATES
         {
             return Err(ProtocolError::InvalidDecodeResponse("next-word response header"));
         }
+        let allowed_flags = if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+            NEXT_WORD_KNOWN_RESULT_FLAGS
+        } else {
+            NEXT_WORD_LEGACY_RESULT_FLAGS
+        };
         let mut seen = BTreeSet::new();
         for entry in &self.entries {
             if entry.stable_id == 0
                 || !entry.score.is_finite()
-                || entry.flags & !NEXT_WORD_KNOWN_RESULT_FLAGS != 0
+                || entry.flags & !allowed_flags != 0
                 || !seen.insert(entry.stable_id)
                 || entry.text.len() > MAX_NEXT_WORD_CANDIDATE_UTF8_BYTES
                 || entry.text.chars().count() > MAX_NEXT_WORD_CANDIDATE_CHARS
             {
                 return Err(ProtocolError::InvalidDecodeResponse("next-word response entry"));
             }
+            if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+                let has_sub_flag = entry.flags & NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE != 0;
+                match &entry.subtitle {
+                    Some(sub) => {
+                        if !has_sub_flag
+                            || sub.is_empty()
+                            || sub.len() > MAX_CANDIDATE_SUBTITLE_UTF8_BYTES
+                            || sub.chars().any(char::is_control)
+                        {
+                            return Err(ProtocolError::InvalidDecodeResponse(
+                                "next-word response subtitle",
+                            ));
+                        }
+                    }
+                    None if has_sub_flag => {
+                        return Err(ProtocolError::InvalidDecodeResponse(
+                            "next-word response subtitle flag",
+                        ));
+                    }
+                    None => {}
+                }
+            }
         }
         Ok(())
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
-        self.validate()?;
+        self.encode_for_minor(PROTOCOL_MINOR)
+    }
+
+    pub fn encode_for_minor(&self, protocol_minor: u16) -> Result<Vec<u8>, ProtocolError> {
+        validate_protocol_minor(protocol_minor)?;
+        let supports_subtitle = protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR;
+        if supports_subtitle {
+            self.validate_for_minor(protocol_minor)?;
+        } else {
+            // Strip v13 flags/subtitles when downgrading cleanly to minor < 13.
+            let mut downgraded = self.clone();
+            for entry in &mut downgraded.entries {
+                entry.flags &= NEXT_WORD_LEGACY_RESULT_FLAGS;
+                entry.subtitle = None;
+            }
+            downgraded.validate_for_minor(protocol_minor)?;
+        }
         let mut out = Vec::with_capacity(28 + self.entries.len() * 24);
         out.extend_from_slice(&NEXT_WORD_SCHEMA_VERSION.to_le_bytes());
         out.push(self.entries.len() as u8);
@@ -290,15 +350,39 @@ impl NextWordResponsePayload {
         for entry in &self.entries {
             out.extend_from_slice(&entry.stable_id.to_le_bytes());
             out.extend_from_slice(&entry.score.to_le_bytes());
-            out.push(entry.flags);
+            let mut flags = if supports_subtitle {
+                entry.flags
+            } else {
+                entry.flags & NEXT_WORD_LEGACY_RESULT_FLAGS
+            };
+            let subtitle_bytes = if supports_subtitle {
+                entry.subtitle.as_deref().filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if subtitle_bytes.is_some() {
+                flags |= NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE;
+            } else {
+                flags &= !NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE;
+            }
+            out.push(flags);
             out.push(entry.text.len() as u8);
             out.extend_from_slice(entry.text.as_bytes());
+            if let Some(sub) = subtitle_bytes {
+                out.push(sub.len() as u8);
+                out.extend_from_slice(sub.as_bytes());
+            }
         }
         validate_payload_len(out.len())?;
         Ok(out)
     }
 
     pub fn decode(input: &[u8]) -> Result<Self, ProtocolError> {
+        Self::decode_for_minor(input, PROTOCOL_MINOR)
+    }
+
+    pub fn decode_for_minor(input: &[u8], protocol_minor: u16) -> Result<Self, ProtocolError> {
+        validate_protocol_minor(protocol_minor)?;
         if input.len() < 28 {
             return Err(ProtocolError::InvalidDecodeResponse("next-word response truncated"));
         }
@@ -313,6 +397,7 @@ impl NextWordResponsePayload {
         let context_epoch = get_u64(input, 4);
         let pool_revision = get_u64(input, 12);
         let inference_us = get_u64(input, 20);
+        let supports_subtitle = protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR;
         let mut cursor = 28_usize;
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
@@ -331,11 +416,29 @@ impl NextWordResponsePayload {
                 .map_err(|_| ProtocolError::InvalidDecodeResponse("next-word entry utf8"))?
                 .to_owned();
             cursor += text_len;
+            let subtitle = if supports_subtitle && flags & NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE != 0 {
+                if cursor + 1 > input.len() {
+                    return Err(ProtocolError::InvalidDecodeResponse("next-word entry subtitle len"));
+                }
+                let sub_len = usize::from(input[cursor]);
+                cursor += 1;
+                if sub_len == 0 || cursor + sub_len > input.len() {
+                    return Err(ProtocolError::InvalidDecodeResponse("next-word entry subtitle eof"));
+                }
+                let sub = std::str::from_utf8(&input[cursor..cursor + sub_len])
+                    .map_err(|_| ProtocolError::InvalidDecodeResponse("next-word subtitle utf8"))?
+                    .to_owned();
+                cursor += sub_len;
+                Some(sub)
+            } else {
+                None
+            };
             entries.push(NextWordResultEntryPayload {
                 stable_id,
                 text,
                 score,
                 flags,
+                subtitle,
             });
         }
         if cursor != input.len() {
@@ -347,7 +450,7 @@ impl NextWordResponsePayload {
             inference_us,
             entries,
         };
-        resp.validate()?;
+        resp.validate_for_minor(protocol_minor)?;
         Ok(resp)
     }
 }
@@ -413,17 +516,44 @@ mod tests {
                     text: "开发".to_owned(),
                     score: -0.95,
                     flags: NEXT_WORD_RESULT_FLAG_PERSONAL | NEXT_WORD_RESULT_FLAG_NEURAL,
+                    subtitle: None,
                 },
                 NextWordResultEntryPayload {
                     stable_id: 2,
                     text: String::new(),
                     score: -1.45,
                     flags: NEXT_WORD_RESULT_FLAG_NEURAL,
+                    subtitle: None,
                 },
             ],
         };
         let resp_bytes = resp.encode().expect("encode resp");
         assert_eq!(NextWordResponsePayload::decode(&resp_bytes).unwrap(), resp);
+        assert_eq!(resp.encode_for_minor(12).unwrap(), resp_bytes);
+        assert_eq!(resp.encode_for_minor(11).unwrap(), resp_bytes);
+
+        let classics_resp = NextWordResponsePayload {
+            context_epoch: 3,
+            pool_revision: 9,
+            inference_us: 180,
+            entries: vec![NextWordResultEntryPayload {
+                stable_id: 42,
+                text: "上山打老虎".to_owned(),
+                score: 12.0,
+                flags: NEXT_WORD_RESULT_FLAG_CLASSICS | NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE,
+                subtitle: Some("传统童谣".to_owned()),
+            }],
+        };
+        let v13_bytes = classics_resp.encode_for_minor(13).expect("v13");
+        assert_eq!(
+            NextWordResponsePayload::decode_for_minor(&v13_bytes, 13).unwrap(),
+            classics_resp
+        );
+        let v12_bytes = classics_resp.encode_for_minor(12).expect("v12 downgrade");
+        let v12_decoded = NextWordResponsePayload::decode_for_minor(&v12_bytes, 12).unwrap();
+        assert_eq!(v12_decoded.entries[0].flags, 0);
+        assert_eq!(v12_decoded.entries[0].subtitle, None);
+        assert_eq!(v12_decoded.entries[0].text, "上山打老虎");
     }
 
     #[test]

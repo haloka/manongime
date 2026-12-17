@@ -5,7 +5,14 @@ pub const CANDIDATE_UI_FLAG_HIGHLIGHT_SELECTION: u16 = 1 << 1;
 pub const CANDIDATE_UI_FLAG_HAS_PREV_PAGE: u16 = 1 << 2;
 pub const CANDIDATE_UI_FLAG_HAS_NEXT_PAGE: u16 = 1 << 3;
 pub const CANDIDATE_UI_FLAG_SELECTED_PRESENT: u16 = 1 << 4;
+pub const CANDIDATE_UI_FLAG_HAS_SUBTITLES: u16 = 1 << 5;
 pub const CANDIDATE_UI_KNOWN_FLAGS: u16 = CANDIDATE_UI_FLAG_PREDICTION_MODE
+    | CANDIDATE_UI_FLAG_HIGHLIGHT_SELECTION
+    | CANDIDATE_UI_FLAG_HAS_PREV_PAGE
+    | CANDIDATE_UI_FLAG_HAS_NEXT_PAGE
+    | CANDIDATE_UI_FLAG_SELECTED_PRESENT
+    | CANDIDATE_UI_FLAG_HAS_SUBTITLES;
+pub const CANDIDATE_UI_LEGACY_FLAGS: u16 = CANDIDATE_UI_FLAG_PREDICTION_MODE
     | CANDIDATE_UI_FLAG_HIGHLIGHT_SELECTION
     | CANDIDATE_UI_FLAG_HAS_PREV_PAGE
     | CANDIDATE_UI_FLAG_HAS_NEXT_PAGE
@@ -70,6 +77,7 @@ pub struct CandidateUiRowPayload {
     pub partial: bool,
     pub text: String,
     pub annotation: Option<String>,
+    pub subtitle: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -162,6 +170,11 @@ impl CandidateUiUpdatePayload {
                     .annotation
                     .as_ref()
                     .is_some_and(|a| a.is_empty() || a.len() > MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES)
+                || row.subtitle.as_ref().is_some_and(|s| {
+                    s.is_empty()
+                        || s.len() > MAX_CANDIDATE_SUBTITLE_UTF8_BYTES
+                        || s.chars().any(char::is_control)
+                })
             {
                 return Err(ProtocolError::InvalidCandidateUi("update row"));
             }
@@ -173,6 +186,11 @@ impl CandidateUiUpdatePayload {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        self.encode_for_minor(PROTOCOL_MINOR)
+    }
+
+    pub fn encode_for_minor(&self, protocol_minor: u16) -> Result<Vec<u8>, ProtocolError> {
+        validate_protocol_minor(protocol_minor)?;
         self.validate()?;
         let rerank_bytes = match &self.rerank_preview {
             Some(preview) => preview.encode()?,
@@ -197,8 +215,28 @@ impl CandidateUiUpdatePayload {
         } else {
             0
         };
+        let emit_subtitles = protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR
+            && self
+                .rows
+                .iter()
+                .any(|row| row.subtitle.as_deref().is_some_and(|s| !s.is_empty()));
+        if emit_subtitles {
+            flags |= CANDIDATE_UI_FLAG_HAS_SUBTITLES;
+        }
+        let subtitle_bytes = if emit_subtitles {
+            self.rows
+                .iter()
+                .map(|r| 1 + r.subtitle.as_deref().map_or(0, str::len))
+                .sum()
+        } else {
+            0
+        };
         let mut out = Vec::with_capacity(
-            UPDATE_FIXED_BYTES + self.preedit.len() + self.rows.len() * 32 + rerank_bytes.len(),
+            UPDATE_FIXED_BYTES
+                + self.preedit.len()
+                + self.rows.len() * 32
+                + rerank_bytes.len()
+                + subtitle_bytes,
         );
         out.resize(UPDATE_FIXED_BYTES, 0);
         put_u64(&mut out, 0, self.frontend_session_id);
@@ -236,11 +274,27 @@ impl CandidateUiUpdatePayload {
             }
         }
         out.extend_from_slice(&rerank_bytes);
+        if emit_subtitles {
+            for row in &self.rows {
+                match row.subtitle.as_deref().filter(|s| !s.is_empty()) {
+                    Some(sub) => {
+                        out.push(sub.len() as u8);
+                        out.extend_from_slice(sub.as_bytes());
+                    }
+                    None => out.push(0),
+                }
+            }
+        }
         validate_payload_len(out.len())?;
         Ok(out)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        Self::decode_for_minor(bytes, PROTOCOL_MINOR)
+    }
+
+    pub fn decode_for_minor(bytes: &[u8], protocol_minor: u16) -> Result<Self, ProtocolError> {
+        validate_protocol_minor(protocol_minor)?;
         let mut offset = 0;
         let fixed = take_bytes(bytes, &mut offset, UPDATE_FIXED_BYTES, "candidate ui update")?;
         let frontend_session_id = get_u64(fixed, 0);
@@ -259,7 +313,12 @@ impl CandidateUiUpdatePayload {
         let phase = CandidateUiPhase::try_from(fixed[68])?;
         let waiting_hint = CandidateUiWaitingHint::try_from(fixed[69])?;
         let flags = get_u16(fixed, 70);
-        if flags & !CANDIDATE_UI_KNOWN_FLAGS != 0 {
+        let allowed_flags = if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+            CANDIDATE_UI_KNOWN_FLAGS
+        } else {
+            CANDIDATE_UI_LEGACY_FLAGS
+        };
+        if flags & !allowed_flags != 0 {
             return Err(ProtocolError::InvalidCandidateUi("unknown flags"));
         }
         let selected_row = if flags & CANDIDATE_UI_FLAG_SELECTED_PRESENT != 0 {
@@ -302,6 +361,7 @@ impl CandidateUiUpdatePayload {
                 partial,
                 text,
                 annotation,
+                subtitle: None,
             });
         }
         let rerank_preview = if rerank_len == 0 {
@@ -311,6 +371,19 @@ impl CandidateUiUpdatePayload {
                 take_bytes(bytes, &mut offset, rerank_len, "candidate ui rerank preview")?;
             Some(RerankPreviewPayload::decode(rerank_slice)?)
         };
+        if flags & CANDIDATE_UI_FLAG_HAS_SUBTITLES != 0 {
+            for row in &mut rows {
+                let sub_len = usize::from(
+                    take_bytes(bytes, &mut offset, 1, "candidate ui row subtitle len")?[0],
+                );
+                if sub_len > 0 {
+                    row.subtitle = Some(
+                        take_utf8(bytes, &mut offset, sub_len, "candidate ui row subtitle")?
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         if offset != bytes.len() {
             return Err(ProtocolError::InvalidCandidateUi("trailing bytes"));
         }
@@ -497,6 +570,7 @@ mod tests {
                     partial: false,
                     text: "你好".to_owned(),
                     annotation: Some("主候选".to_owned()),
+                    subtitle: Some("杜甫·春望".to_owned()),
                 },
                 CandidateUiRowPayload {
                     number: 2,
@@ -504,6 +578,7 @@ mod tests {
                     partial: true,
                     text: "你".to_owned(),
                     annotation: None,
+                    subtitle: None,
                 },
             ],
             rerank_preview: Some(RerankPreviewPayload {
@@ -520,6 +595,11 @@ mod tests {
         let encoded = payload.encode().expect("encode");
         let decoded = CandidateUiUpdatePayload::decode(&encoded).expect("decode");
         assert_eq!(decoded, payload);
+
+        let encoded_12 = payload.encode_for_minor(12).expect("encode 12");
+        let decoded_12 =
+            CandidateUiUpdatePayload::decode_for_minor(&encoded_12, 12).expect("decode 12");
+        assert!(decoded_12.rows.iter().all(|r| r.subtitle.is_none()));
     }
 
     #[test]

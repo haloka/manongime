@@ -63,6 +63,7 @@ pub struct CandidateSkinSpec {
     pub show_header: bool,
     pub show_diagnostics: bool,
     pub show_annotations: bool,
+    pub show_classics_subtitle: bool,
     pub show_segmented_preview: bool,
     pub show_separators: bool,
     pub selection_gradient: bool,
@@ -115,6 +116,7 @@ impl Default for CandidateSkinSpec {
             show_header: true,
             show_diagnostics: false,
             show_annotations: false,
+            show_classics_subtitle: true,
             show_segmented_preview: false,
             show_separators: false,
             selection_gradient: true,
@@ -181,6 +183,7 @@ impl CandidateSkinSpec {
         };
         self.show_diagnostics = p.diagnostics;
         self.show_annotations = p.annotations && p.diagnostics;
+        self.show_classics_subtitle = p.classics_subtitle;
         self.horizontal = p.orientation == 1 && !p.diagnostics;
         if p.header_height < 48 || p.candidate_size < 18 {
             let by_header = (self.width * i32::from(p.header_height)) / 48;
@@ -536,6 +539,7 @@ impl SkinDocument {
         Ok(CandidateSkinSpec {
             show_diagnostics: false,
             show_annotations: false,
+            show_classics_subtitle: true,
             generation_id,
             width: self.layout.width,
             max_width,

@@ -362,6 +362,7 @@ pub fn apply(
             term_pinyin: vec![entry.pinyin.to_owned()],
         },
         consumed_input_bytes: raw_pinyin.len(),
+        subtitle: None,
     };
 
     let raw_len = raw_pinyin.len();
@@ -572,6 +573,7 @@ mod tests {
                 term_pinyin: vec!["lai hui yuan".into()],
             },
             consumed_input_bytes: consumed,
+            subtitle: None,
         };
         let run = |kind: CandidateResolutionKind,
                    learned: &dyn Fn(&Candidate) -> bool,

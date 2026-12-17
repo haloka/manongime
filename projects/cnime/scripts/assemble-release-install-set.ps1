@@ -11,6 +11,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$OnnxRuntimeRoot,
     [string]$SkinPath = (Join-Path $PSScriptRoot '..\assets\skins\candidate-skin.json'),
+    [string]$ClassicsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-classics.bin'),
     # Auto-discovered from Visual Studio 2022 Redist when omitted.
     [string]$VcRuntimeDirectory,
     [string]$OutputRoot = (Join-Path $PSScriptRoot '..\artifacts\m0-5\release-install-sets'),
@@ -162,6 +163,14 @@ try {
             throw "Data bundle must not contain executable binaries: $rel"
         }
         Add-StagedFile $rel $file.FullName
+    }
+    if (@($entries | Where-Object path -eq 'model-runtime/cnime-classics.bin').Count -eq 0) {
+        if (-not [string]::IsNullOrWhiteSpace($ClassicsPath) -and (Test-Path -LiteralPath $ClassicsPath -PathType Leaf)) {
+            Add-StagedFile 'model-runtime/cnime-classics.bin' ([IO.Path]::GetFullPath($ClassicsPath))
+        }
+        else {
+            Write-Warning "model-runtime/cnime-classics.bin not found in DataDirectory ($DataDirectory) or ClassicsPath ($ClassicsPath); classics literature layer will be inactive in this install set."
+        }
     }
 
     # 2. Candidate skin from the source repo.

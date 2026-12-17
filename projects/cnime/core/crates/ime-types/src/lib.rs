@@ -49,6 +49,7 @@ pub struct CandidateEntry {
     source: CandidateSource,
     base_score: f32,
     annotation: Option<String>,
+    subtitle: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -97,7 +98,19 @@ impl CandidateEntry {
             source,
             base_score,
             annotation,
+            subtitle: None,
         })
+    }
+
+    #[must_use]
+    pub fn with_subtitle(mut self, subtitle: Option<String>) -> Self {
+        self.subtitle = subtitle.filter(|value| !value.is_empty());
+        self
+    }
+
+    #[must_use]
+    pub fn subtitle(&self) -> Option<&str> {
+        self.subtitle.as_deref()
     }
 
     #[must_use]
@@ -516,13 +529,56 @@ pub fn is_ascii_code_operator_literal(lit: &str) -> bool {
 }
 
 #[must_use]
+pub fn is_rmb_slash_query(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 5 || bytes.len() > 64 || !bytes[..4].eq_ignore_ascii_case(b"/rmb") {
+        return false;
+    }
+    let rest = &bytes[4..];
+    if let Some(dot_pos) = rest.iter().position(|b| *b == b'.') {
+        let int_part = &rest[..dot_pos];
+        let frac_part = &rest[dot_pos + 1..];
+        (1..=12).contains(&int_part.len())
+            && int_part.iter().all(u8::is_ascii_digit)
+            && frac_part.len() <= 2
+            && frac_part.iter().all(u8::is_ascii_digit)
+    } else {
+        (1..=12).contains(&rest.len()) && rest.iter().all(u8::is_ascii_digit)
+    }
+}
+
+/// Returns `true` while typing ASCII digits extends an active `/rmb` amount query.
+#[must_use]
+pub fn is_rmb_slash_digit_extensible(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 4 || bytes.len() >= 64 || !bytes[..4].eq_ignore_ascii_case(b"/rmb") {
+        return false;
+    }
+    let rest = &bytes[4..];
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(dot_pos) = rest.iter().position(|b| *b == b'.') {
+        let int_part = &rest[..dot_pos];
+        let frac_part = &rest[dot_pos + 1..];
+        (1..=12).contains(&int_part.len())
+            && int_part.iter().all(u8::is_ascii_digit)
+            && frac_part.len() < 2
+            && frac_part.iter().all(u8::is_ascii_digit)
+    } else {
+        rest.len() < 12 && rest.iter().all(u8::is_ascii_digit)
+    }
+}
+
+#[must_use]
 pub fn is_valid_slash_query(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= 64
         && raw.as_bytes()[0] == b'/'
-        && raw.as_bytes()[1..]
+        && (raw.as_bytes()[1..]
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+            || is_rmb_slash_query(raw))
 }
 
 #[must_use]
@@ -745,6 +801,32 @@ mod tests {
         .expect("candidate body is valid");
         assert_eq!(candidate.reading(), None);
         assert_eq!(candidate.annotation(), None);
+    }
+
+    #[test]
+    fn rmb_slash_query_validation_allows_single_dot_only_inside_amount() {
+        assert!(is_rmb_slash_query("/rmb0"));
+        assert!(is_rmb_slash_query("/rmb1234"));
+        assert!(is_rmb_slash_query("/rmb1234."));
+        assert!(is_rmb_slash_query("/rmb1234.56"));
+        assert!(is_rmb_slash_query("/RMB999999999999.99"));
+        assert!(is_valid_slash_query("/rmb1234.56"));
+        assert!(is_valid_slash_query("/rmb12."));
+
+        assert!(!is_rmb_slash_query("/rmb"));
+        assert!(is_rmb_slash_digit_extensible("/rmb"));
+        assert!(is_rmb_slash_digit_extensible("/rmb12"));
+        assert!(is_rmb_slash_digit_extensible("/rmb12.5"));
+        assert!(!is_rmb_slash_digit_extensible("/rmb12.56"));
+
+        assert!(!is_rmb_slash_query("/rmb."));
+        assert!(!is_rmb_slash_query("/rmb1234.567"));
+        assert!(!is_rmb_slash_query("/rmb1.2.3"));
+        assert!(!is_rmb_slash_query("/rmb1234567890123"));
+        assert!(!is_valid_slash_query("/foo.txt"));
+        assert!(!is_valid_slash_query("/rmb.5"));
+        assert!(!is_valid_slash_query("/rmb1234.567"));
+        assert!(!is_valid_slash_query("/rmb1.2.3"));
     }
 
     #[test]

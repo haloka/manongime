@@ -8,6 +8,7 @@ param(
     [string]$EnglishAssociationsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-english-token-associations.tsv'),
     [string]$AsciiAdjacencyPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-ascii-adjacency.tsv'),
     [string]$WorldNamesPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-world-names.bin'),
+    [string]$ClassicsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-classics.bin'),
     [switch]$SkipBuild
 )
 
@@ -78,7 +79,7 @@ if (-not (Test-CnimeLexiconSourceManifest $lexiconManifest $LexiconPath)) {
 
 $runtime = & (Join-Path $PSScriptRoot 'fetch-m0-5-runtime.ps1') | ConvertFrom-Json
 
-$sourceFiles = [System.Collections.Generic.List[object]]::new()
+$sourceInputs = [System.Collections.Generic.List[object]]::new()
 foreach ($item in @(
     @{ relative = 'ime_tip_windows.dll'; source = $tipSource },
     @{ relative = 'cnime-tipctl.exe'; source = $tipctlSource },
@@ -94,6 +95,13 @@ foreach ($item in @(
     @{ relative = 'model-runtime/cnime-ascii-adjacency.tsv'; source = [IO.Path]::GetFullPath($AsciiAdjacencyPath) },
     @{ relative = 'model-runtime/cnime-world-names.bin'; source = [IO.Path]::GetFullPath($WorldNamesPath) }
 )) {
+    $sourceInputs.Add($item)
+}
+if (-not [string]::IsNullOrWhiteSpace($ClassicsPath) -and (Test-Path -LiteralPath $ClassicsPath -PathType Leaf)) {
+    $sourceInputs.Add(@{ relative = 'model-runtime/cnime-classics.bin'; source = [IO.Path]::GetFullPath($ClassicsPath) })
+}
+$sourceFiles = [System.Collections.Generic.List[object]]::new()
+foreach ($item in $sourceInputs) {
     $sourceFiles.Add([pscustomobject][ordered]@{
         path = [string]$item.relative
         source = [string]$item.source

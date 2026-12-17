@@ -119,7 +119,8 @@ public final class CandidateCanvasView: NSView {
             let maxW = max(CGFloat(tok.maxWidthPt), 480 * uiScale)
             let w = min(max(max(preW, rowW), minW), maxW)
             let verticalPad = tok.showHeader ? (pad + 4 * uiScale) : (pad * 2 + 2 * uiScale)
-            let h = headerH + CGFloat(tok.rowHeightPt) + verticalPad
+            let footerH: CGFloat = activeSubtitle(vm: vm, tok: tok) != nil ? ceil(20 * uiScale) : 0
+            let h = headerH + CGFloat(tok.rowHeightPt) + verticalPad + footerH
             return NSSize(width: ceil(w), height: ceil(h))
         } else {
             // Vertical list (default)
@@ -147,7 +148,7 @@ public final class CandidateCanvasView: NSView {
             let maxW = CGFloat(tok.maxWidthPt)
             let w = min(max(max(minW, preW), maxRowW), maxW)
             let rowsH = CGFloat(max(vm.rows.count, 1)) * CGFloat(tok.rowHeightPt)
-            let footerH: CGFloat = vm.totalPages > 1 ? ceil(22 * uiScale) : 0
+            let footerH: CGFloat = (vm.totalPages > 1 || activeSubtitle(vm: vm, tok: tok) != nil) ? ceil(22 * uiScale) : 0
             let topBottomPad = tok.showHeader ? (pad + 2 * uiScale) : (pad * 2)
             let h = headerH + rowsH + footerH + topBottomPad
             return NSSize(width: ceil(w), height: ceil(h))
@@ -301,6 +302,17 @@ public final class CandidateCanvasView: NSView {
             if vm.totalPages > 1 {
                 drawPagerChevrons(ctx: ctx, rightX: rect.maxX - 8 * uiScale, centerY: cursorY + rowH / 2.0, vm: vm, tokens: tok, uiScale: uiScale)
             }
+            if let sub = activeSubtitle(vm: vm, tok: tok) {
+                let footerTop = cursorY + rowH + 2 * uiScale
+                drawClassicsFooter(
+                    ctx: ctx,
+                    subtitle: sub,
+                    rect: NSRect(x: rect.minX, y: footerTop, width: rect.width, height: max(16 * uiScale, rect.maxY - footerTop)),
+                    rightInset: pad + 4 * uiScale,
+                    tokens: tok,
+                    uiScale: uiScale
+                )
+            }
         } else {
             // Vertical list
             let rowH = CGFloat(tok.rowHeightPt)
@@ -393,6 +405,17 @@ public final class CandidateCanvasView: NSView {
                 cursorY += rowH
             }
 
+            if let sub = activeSubtitle(vm: vm, tok: tok) {
+                let rightReserve = vm.totalPages > 1 ? (54 * uiScale) : (10 * uiScale)
+                drawClassicsFooter(
+                    ctx: ctx,
+                    subtitle: sub,
+                    rect: NSRect(x: rect.minX, y: cursorY, width: rect.width, height: 22 * uiScale),
+                    rightInset: rightReserve,
+                    tokens: tok,
+                    uiScale: uiScale
+                )
+            }
             if vm.totalPages > 1 {
                 drawPagerChevrons(ctx: ctx, rightX: rect.maxX - 10 * uiScale, centerY: cursorY + 10 * uiScale, vm: vm, tokens: tok, uiScale: uiScale)
             }
@@ -526,6 +549,41 @@ public final class CandidateCanvasView: NSView {
             ctx.fill(sealRect)
             ctx.restoreGState()
         }
+    }
+
+    private func activeSubtitle(vm: MacCandidateViewModel, tok: MacSkinTokens) -> String? {
+        guard tok.showClassicsSubtitle else { return nil }
+        let targetIndex: UInt32 = vm.nextWordActive ? 0 : vm.selectedInPage
+        guard let row = vm.rows.first(where: { $0.indexInPage == targetIndex }) ?? (vm.nextWordActive ? vm.rows.first : nil),
+              let raw = row.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    private func drawClassicsFooter(ctx: CGContext, subtitle: String, rect: NSRect, rightInset: CGFloat, tokens: MacSkinTokens, uiScale: CGFloat) {
+        let ruleInset = 6 * uiScale
+        ctx.setFillColor(tokens.rowSeparator.nsColor.cgColor)
+        ctx.fill(NSRect(x: rect.minX + ruleInset, y: rect.minY, width: max(0, rect.width - ruleInset * 2), height: 0.5))
+
+        let subFont = FontCatalog.resolveFont(
+            family: tokens.fontFamily,
+            size: max(9 * uiScale, CGFloat(tokens.annotationFontPt) - 2 * uiScale)
+        )
+        let subAttrs: [NSAttributedString.Key: Any] = [
+            .font: subFont,
+            .foregroundColor: tokens.mutedText.nsColor,
+        ]
+        let subSize = (subtitle as NSString).size(withAttributes: subAttrs)
+        let textX = rect.minX + CGFloat(tokens.textLeftPt)
+        let textW = max(12, rect.maxX - rightInset - textX)
+        let textY = rect.minY + max(1, (rect.height - subSize.height) / 2.0)
+        (subtitle as NSString).draw(
+            with: NSRect(x: textX, y: textY, width: textW, height: subSize.height),
+            options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
+            attributes: subAttrs
+        )
     }
 
     private func measureTextWidth(_ text: String, font: NSFont) -> CGFloat {

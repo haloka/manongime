@@ -176,6 +176,7 @@ fn gallery_rows(rows: &[(&str, usize, Option<&str>)]) -> Vec<CandidateUiRowPaylo
             partial: false,
             text: (*text).to_owned(),
             annotation: annotation.map(str::to_owned),
+            subtitle: None,
         })
         .collect()
 }
@@ -327,6 +328,7 @@ fn candidate_window_gallery() -> Result<()> {
                     text: r.text,
                     partial: r.partial,
                     annotation: r.annotation,
+                    subtitle: r.subtitle,
                 })
                 .collect();
             state.candidate_ids = (1..=rows.len() as u64).collect();
@@ -539,6 +541,7 @@ fn candidate_window_offscreen_gallery() -> Result<()> {
                 text: (*text).to_owned(),
                 partial: *consumed < preedit.len(),
                 annotation: annotation.map(str::to_owned),
+                subtitle: None,
             })
             .collect();
         let fonts = FontSet::new(&skin, dpi).ok_or_else(Error::from_thread)?;
@@ -549,6 +552,7 @@ fn candidate_window_offscreen_gallery() -> Result<()> {
                 preedit,
                 None,
                 true,
+                false,
                 false,
                 eff_dpi,
                 Some(900),

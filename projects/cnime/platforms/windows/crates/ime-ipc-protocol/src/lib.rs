@@ -9,10 +9,11 @@ mod next_word;
 mod rerank_preview;
 pub use candidate_ui::{
     CANDIDATE_UI_FLAG_HAS_NEXT_PAGE, CANDIDATE_UI_FLAG_HAS_PREV_PAGE,
-    CANDIDATE_UI_FLAG_HIGHLIGHT_SELECTION, CANDIDATE_UI_FLAG_PREDICTION_MODE,
-    CANDIDATE_UI_FLAG_SELECTED_PRESENT, CANDIDATE_UI_KNOWN_FLAGS, CandidateUiAckPayload,
-    CandidateUiActionKind, CandidateUiActionPayload, CandidateUiActionWaitPayload,
-    CandidateUiPhase, CandidateUiRowPayload, CandidateUiUpdatePayload, CandidateUiWaitingHint,
+    CANDIDATE_UI_FLAG_HAS_SUBTITLES, CANDIDATE_UI_FLAG_HIGHLIGHT_SELECTION,
+    CANDIDATE_UI_FLAG_PREDICTION_MODE, CANDIDATE_UI_FLAG_SELECTED_PRESENT,
+    CANDIDATE_UI_KNOWN_FLAGS, CandidateUiAckPayload, CandidateUiActionKind,
+    CandidateUiActionPayload, CandidateUiActionWaitPayload, CandidateUiPhase,
+    CandidateUiRowPayload, CandidateUiUpdatePayload, CandidateUiWaitingHint,
     MAX_CANDIDATE_UI_ACTION_WAIT_MS, MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES,
     MAX_CANDIDATE_UI_PREEDIT_UTF8_BYTES,
 };
@@ -20,10 +21,12 @@ pub use context_rank::{ContextRankRequestPayload, ContextRankResponsePayload, Co
 pub use next_word::{
     MAX_NEXT_WORD_CANDIDATE_CHARS, MAX_NEXT_WORD_CANDIDATE_UTF8_BYTES, MAX_NEXT_WORD_CANDIDATES,
     MAX_NEXT_WORD_CONTEXT_CHARS, MAX_NEXT_WORD_CONTEXT_UTF8_BYTES, MAX_NEXT_WORD_DEADLINE_MS,
-    MAX_NEXT_WORD_PREV_CHARS, MAX_NEXT_WORD_PREV_UTF8_BYTES, NEXT_WORD_FLAG_RECORD_PAIR,
-    NEXT_WORD_KNOWN_REQUEST_FLAGS, NEXT_WORD_KNOWN_RESULT_FLAGS, NEXT_WORD_RESULT_FLAG_NEURAL,
-    NEXT_WORD_RESULT_FLAG_PERSONAL, NEXT_WORD_SCHEMA_VERSION, NextWordCandidatePayload,
-    NextWordRequestPayload, NextWordResponsePayload, NextWordResultEntryPayload,
+    MAX_NEXT_WORD_PREV_CHARS, MAX_NEXT_WORD_PREV_UTF8_BYTES, NEXT_WORD_FLAG_CLASSICS_ONLY,
+    NEXT_WORD_FLAG_RECORD_PAIR, NEXT_WORD_KNOWN_REQUEST_FLAGS, NEXT_WORD_KNOWN_RESULT_FLAGS,
+    NEXT_WORD_RESULT_FLAG_CLASSICS, NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE,
+    NEXT_WORD_RESULT_FLAG_NEURAL, NEXT_WORD_RESULT_FLAG_PERSONAL, NEXT_WORD_SCHEMA_VERSION,
+    NextWordCandidatePayload, NextWordRequestPayload, NextWordResponsePayload,
+    NextWordResultEntryPayload,
 };
 pub use rerank_preview::RerankPreviewPayload;
 
@@ -36,7 +39,8 @@ pub const MAX_CONTEXT_UTF8_BYTES: usize = 4_096;
 pub const MAX_CANDIDATES: usize = 64;
 pub const MAX_CANDIDATE_UTF8_BYTES: usize = 256;
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 12;
+pub const PROTOCOL_MINOR: u16 = 13;
+pub const CANDIDATE_SUBTITLE_PROTOCOL_MINOR: u16 = 13;
 pub const HOSTED_CANDIDATE_UI_PROTOCOL_MINOR: u16 = 12;
 pub const NEXT_WORD_PROTOCOL_MINOR: u16 = 11;
 pub const OUTPUT_SCRIPT_PROTOCOL_MINOR: u16 = 10;
@@ -68,6 +72,9 @@ pub const CAPABILITY_DOCUMENT_RIGHT_CONTEXT: u64 = 1 << 11;
 pub const CAPABILITY_NEXT_WORD: u64 = 1 << 12;
 /// Data & CandidateUi pipes: Host renders and hosts the candidate popup out-of-process.
 pub const CAPABILITY_HOSTED_CANDIDATE_UI: u64 = 1 << 13;
+/// Data, NextWord & CandidateUi pipes: carries classics/literature attribution subtitles.
+pub const CAPABILITY_CANDIDATE_SUBTITLE: u64 = 1 << 14;
+pub const MAX_CANDIDATE_SUBTITLE_UTF8_BYTES: usize = 64;
 pub const INPUT_CONFIG_SCHEMA_VERSION: u16 = 1;
 pub const INPUT_CONFIG_FLAG_CHINESE_MODE: u16 = 1 << 0;
 pub const INPUT_CONFIG_FLAG_FULL_WIDTH_PUNCTUATION: u16 = 1 << 1;
@@ -1645,13 +1652,59 @@ pub struct DecodeRequestPayload {
     pub expected_engine_generation_id: Option<[u8; 32]>,
 }
 
+pub fn is_rmb_slash_query(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 5
+        || bytes.len() > MAX_DECODE_PINYIN_BYTES
+        || !bytes[..4].eq_ignore_ascii_case(b"/rmb")
+    {
+        return false;
+    }
+    let rest = &bytes[4..];
+    if let Some(dot_pos) = rest.iter().position(|b| *b == b'.') {
+        let int_part = &rest[..dot_pos];
+        let frac_part = &rest[dot_pos + 1..];
+        (1..=12).contains(&int_part.len())
+            && int_part.iter().all(u8::is_ascii_digit)
+            && frac_part.len() <= 2
+            && frac_part.iter().all(u8::is_ascii_digit)
+    } else {
+        (1..=12).contains(&rest.len()) && rest.iter().all(u8::is_ascii_digit)
+    }
+}
+
+pub fn is_rmb_slash_digit_extensible(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 4
+        || bytes.len() >= MAX_DECODE_PINYIN_BYTES
+        || !bytes[..4].eq_ignore_ascii_case(b"/rmb")
+    {
+        return false;
+    }
+    let rest = &bytes[4..];
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(dot_pos) = rest.iter().position(|b| *b == b'.') {
+        let int_part = &rest[..dot_pos];
+        let frac_part = &rest[dot_pos + 1..];
+        (1..=12).contains(&int_part.len())
+            && int_part.iter().all(u8::is_ascii_digit)
+            && frac_part.len() < 2
+            && frac_part.iter().all(u8::is_ascii_digit)
+    } else {
+        rest.len() < 12 && rest.iter().all(u8::is_ascii_digit)
+    }
+}
+
 pub fn is_valid_slash_query(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= MAX_DECODE_PINYIN_BYTES
         && raw.as_bytes()[0] == b'/'
-        && raw.as_bytes()[1..]
+        && (raw.as_bytes()[1..]
             .iter()
             .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+            || is_rmb_slash_query(raw))
 }
 
 pub fn is_unicode_hex_slash_query(raw: &str) -> bool {
@@ -1892,6 +1945,7 @@ pub struct DecodeResponsePayload {
     pub decoder_schema: u16,
     pub consumed_input_bytes: u16,
     pub candidates: Vec<DecodeCandidatePayload>,
+    pub candidate_subtitles: Vec<(u64, String)>,
 }
 
 impl DecodeResponsePayload {
@@ -1930,12 +1984,24 @@ impl DecodeResponsePayload {
                 })
             })
             .ok_or(ProtocolError::PayloadTooLarge(usize::MAX))?;
+        let subtitle_bytes = if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+            self.candidate_subtitles
+                .iter()
+                .try_fold(1_usize, |total, (_, subtitle)| {
+                    total
+                        .checked_add(9 + subtitle.len())
+                        .ok_or(ProtocolError::PayloadTooLarge(usize::MAX))
+                })?
+        } else {
+            0
+        };
         let payload_len = payload_len
             .checked_add(if protocol_minor >= RERANK_PREVIEW_PROTOCOL_MINOR {
                 4 + rerank_bytes.len()
             } else {
                 0
             })
+            .and_then(|value| value.checked_add(subtitle_bytes))
             .ok_or(ProtocolError::PayloadTooLarge(usize::MAX))?;
         validate_payload_len(payload_len)?;
         let mut output = vec![0_u8; DECODE_RESPONSE_FIXED_BYTES];
@@ -1981,6 +2047,19 @@ impl DecodeResponsePayload {
         if protocol_minor >= RERANK_PREVIEW_PROTOCOL_MINOR {
             output.extend_from_slice(&(rerank_bytes.len() as u32).to_le_bytes());
             output.extend_from_slice(&rerank_bytes);
+        }
+        if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+            let count = u8::try_from(self.candidate_subtitles.len())
+                .map_err(|_| ProtocolError::InvalidDecodeResponse("candidate subtitle count"))?;
+            output.push(count);
+            for (stable_id, subtitle) in &self.candidate_subtitles {
+                output.extend_from_slice(&stable_id.to_le_bytes());
+                let len = u8::try_from(subtitle.len()).map_err(|_| {
+                    ProtocolError::InvalidDecodeResponse("candidate subtitle length")
+                })?;
+                output.push(len);
+                output.extend_from_slice(subtitle.as_bytes());
+            }
         }
         Ok(output)
     }
@@ -2069,6 +2148,28 @@ impl DecodeResponsePayload {
         } else {
             None
         };
+        let candidate_subtitles = if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+            let count_byte = take_bytes(input, &mut offset, 1, "candidate subtitles count")?[0];
+            let sub_count = usize::from(count_byte);
+            if sub_count > MAX_DECODE_CANDIDATES {
+                return Err(ProtocolError::InvalidDecodeResponse(
+                    "candidate subtitles count",
+                ));
+            }
+            let mut entries = Vec::with_capacity(sub_count);
+            for _ in 0..sub_count {
+                let header =
+                    take_bytes(input, &mut offset, 9, "candidate subtitle header")?;
+                let stable_id = get_u64(header, 0);
+                let sub_len = usize::from(header[8]);
+                let subtitle = take_utf8(input, &mut offset, sub_len, "candidate subtitle text")?
+                    .to_owned();
+                entries.push((stable_id, subtitle));
+            }
+            entries
+        } else {
+            Vec::new()
+        };
         if offset != input.len() {
             return Err(ProtocolError::InvalidDecodeResponse("trailing bytes"));
         }
@@ -2088,6 +2189,7 @@ impl DecodeResponsePayload {
             decoder_schema: get_u16(input, 8),
             consumed_input_bytes: get_u16(input, 10),
             candidates,
+            candidate_subtitles,
         };
         value.validate_for_minor(protocol_minor)?;
         Ok(value)
@@ -2189,6 +2291,29 @@ impl DecodeResponsePayload {
                     && candidate.consumed_input_bytes != self.consumed_input_bytes)
             {
                 return Err(ProtocolError::InvalidDecodeResponse("candidate"));
+            }
+        }
+        if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+            if self.candidate_subtitles.len() > MAX_DECODE_CANDIDATES {
+                return Err(ProtocolError::InvalidDecodeResponse(
+                    "candidate subtitles count",
+                ));
+            }
+            if self.status != DecodeStatus::Ready && !self.candidate_subtitles.is_empty() {
+                return Err(ProtocolError::InvalidDecodeResponse(
+                    "candidate subtitles non-ready",
+                ));
+            }
+            let mut seen_sub_ids = BTreeSet::new();
+            for (stable_id, subtitle) in &self.candidate_subtitles {
+                if *stable_id == 0
+                    || !seen_sub_ids.insert(*stable_id)
+                    || subtitle.is_empty()
+                    || subtitle.len() > MAX_CANDIDATE_SUBTITLE_UTF8_BYTES
+                    || subtitle.chars().any(char::is_control)
+                {
+                    return Err(ProtocolError::InvalidDecodeResponse("candidate subtitle"));
+                }
             }
         }
         Ok(())
@@ -2799,12 +2924,64 @@ mod tests {
                     consumed_input_bytes: 5,
                 },
             ],
+            candidate_subtitles: Vec::new(),
         };
         let payload = response.encode().expect("decode response encodes");
         assert_eq!(
             DecodeResponsePayload::decode(&payload).expect("decode response decodes"),
             response
         );
+    }
+
+    #[test]
+    fn decode_response_carries_sparse_subtitles_at_minor_13_and_preserves_minor_12() {
+        let mut response = DecodeResponsePayload {
+            rerank_preview: None,
+            context_rank_ticket: 0,
+            status: DecodeStatus::Ready,
+            resolution: DecodeResolutionKind::Decoded,
+            correction: DecodeCorrectionKind::None,
+            correction_start: 0,
+            correction_end: 0,
+            corrected_syllable: String::new(),
+            context_epoch: 2,
+            elapsed_us: 500,
+            engine_generation_id: [0xAB; 32],
+            lexicon_schema: LEXICON_SCHEMA_VERSION,
+            decoder_schema: DECODER_SCHEMA_VERSION,
+            consumed_input_bytes: 12,
+            candidates: vec![
+                DecodeCandidatePayload {
+                    stable_id: 11,
+                    text: "落霞与孤鹜齐飞".to_owned(),
+                    score: 300.0,
+                    base_rank: 0,
+                    consumed_input_bytes: 12,
+                },
+                DecodeCandidatePayload {
+                    stable_id: 12,
+                    text: "其他候选".to_owned(),
+                    score: 200.0,
+                    base_rank: 1,
+                    consumed_input_bytes: 12,
+                },
+            ],
+            candidate_subtitles: vec![(11, "王勃·滕王阁序".to_owned())],
+        };
+        let encoded_13 = response.encode_for_minor(13).expect("minor 13 encodes");
+        assert_eq!(
+            DecodeResponsePayload::decode_for_minor(&encoded_13, 13).expect("minor 13 decodes"),
+            response
+        );
+        let encoded_12 = response.encode_for_minor(12).expect("minor 12 encodes");
+        let decoded_12 =
+            DecodeResponsePayload::decode_for_minor(&encoded_12, 12).expect("minor 12 decodes");
+        assert!(decoded_12.candidate_subtitles.is_empty());
+
+        response.candidate_subtitles = vec![(11, String::new())];
+        assert!(response.encode_for_minor(13).is_err());
+        response.candidate_subtitles = vec![(11, "dup1".to_owned()), (11, "dup2".to_owned())];
+        assert!(response.encode_for_minor(13).is_err());
     }
 
     #[test]
@@ -2840,6 +3017,7 @@ mod tests {
                     consumed_input_bytes: 3,
                 },
             ],
+            candidate_subtitles: Vec::new(),
         };
 
         let payload = response
@@ -2881,6 +3059,7 @@ mod tests {
             decoder_schema: DECODER_SCHEMA_VERSION,
             consumed_input_bytes: 0,
             candidates: Vec::new(),
+            candidate_subtitles: Vec::new(),
         };
         let payload = response.encode().expect("unavailable response encodes");
         assert_eq!(
@@ -3317,5 +3496,31 @@ mod tests {
             ContextSnapshotPayload::decode(&encoded),
             Err(ProtocolError::InvalidContextSnapshot("unknown source"))
         );
+    }
+
+    #[test]
+    fn rmb_slash_query_validates_and_encodes_without_opening_arbitrary_dots() {
+        assert!(is_rmb_slash_query("/rmb1234.56"));
+        assert!(is_valid_slash_query("/rmb1234.56"));
+        assert!(is_valid_slash_query("/rmb0."));
+        assert!(is_valid_raw_pinyin("/rmb1234.56"));
+        assert!(!is_valid_slash_query("/foo.txt"));
+        assert!(!is_valid_raw_pinyin("/foo.txt"));
+        assert!(!is_valid_slash_query("/rmb.5"));
+        assert!(!is_valid_slash_query("/rmb1234.567"));
+
+        let req = DecodeRequestPayload {
+            context_epoch: 3,
+            deadline_ms: 45,
+            max_candidates: 8,
+            raw_pinyin: "/rmb1234.56".to_owned(),
+            left_context: String::new(),
+            converted_prefix: String::new(),
+            right_context: String::new(),
+            document_right_context: String::new(),
+            expected_engine_generation_id: None,
+        };
+        let bytes = req.encode().expect("rmb slash decode request encodes");
+        assert_eq!(DecodeRequestPayload::decode(&bytes), Ok(req));
     }
 }

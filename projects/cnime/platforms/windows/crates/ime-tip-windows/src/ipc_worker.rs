@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ime_ipc_protocol::{
-    CANDIDATE_FEEDBACK_PROTOCOL_MINOR, CAPABILITY_CANDIDATE_FEEDBACK, CAPABILITY_CONTEXT_SESSION,
-    CAPABILITY_DECODE, CAPABILITY_FRONTEND_STATUS, CAPABILITY_HEALTH,
+    CANDIDATE_FEEDBACK_PROTOCOL_MINOR, CAPABILITY_CANDIDATE_FEEDBACK, CAPABILITY_CANDIDATE_SUBTITLE,
+    CAPABILITY_CONTEXT_SESSION, CAPABILITY_DECODE, CAPABILITY_FRONTEND_STATUS, CAPABILITY_HEALTH,
     CAPABILITY_HOSTED_CANDIDATE_UI, CAPABILITY_INPUT_CONFIG, CAPABILITY_NEXT_WORD, CAPABILITY_RANK,
     CAPABILITY_TYPING_STATS, CONTEXT_SESSION_PROTOCOL_MINOR, CandidateFeedbackRequestPayload,
     CandidateFeedbackResponsePayload, CandidateUiAckPayload, CandidateUiActionKind,
@@ -1756,6 +1756,7 @@ fn control_worker_loop(
             WorkerCommand::InputConfigGet { token, deadline } => {
                 if !cfg!(test) && config.endpoint_scope.is_none() {
                     ime_preferences_windows::refresh_profile();
+                    crate::diag_log::refresh_from_preferences();
                 }
                 let _request = RequestGuard::new(stats, observer);
                 let result = process_input_config(queue, token, deadline, None, config);
@@ -1790,6 +1791,7 @@ fn control_worker_loop(
             } => {
                 if !cfg!(test) && config.endpoint_scope.is_none() {
                     ime_preferences_windows::refresh_profile();
+                    crate::diag_log::refresh_from_preferences();
                 }
                 let _request = RequestGuard::new(stats, observer);
                 let result = process_frontend_status(
@@ -2521,12 +2523,28 @@ fn process_candidate_ui_update(
     allow_stopping: bool,
 ) {
     if Instant::now() >= deadline || connection.circuit_open {
+        crate::diag_log::log_throttled(
+            "candidate_ui_update_dropped_circuit",
+            Duration::from_secs(2),
+            crate::diag_log::Level::Warn,
+            "ipc",
+            "candidate_ui_update_skipped",
+            &format!("circuit_open={} expired={}", connection.circuit_open, Instant::now() >= deadline),
+        );
         return;
     }
     if connection
         .retry_at
         .is_some_and(|retry_at| Instant::now() < retry_at)
     {
+        crate::diag_log::log_throttled(
+            "candidate_ui_update_dropped_backoff",
+            Duration::from_secs(2),
+            crate::diag_log::Level::Warn,
+            "ipc",
+            "candidate_ui_update_skipped",
+            "reason=retry_backoff",
+        );
         return;
     }
     if connection.session.is_none() {
@@ -2563,12 +2581,23 @@ fn process_candidate_ui_update(
     };
     if !session_supports_hosted_candidate_ui(session) {
         stats.hosted_candidate_ui.store(false, Ordering::Release);
+        crate::diag_log::log_throttled(
+            "candidate_ui_no_cap",
+            Duration::from_secs(5),
+            crate::diag_log::Level::Warn,
+            "ipc",
+            "candidate_ui_update_skipped",
+            &format!(
+                "reason=no_hosted_cap minor={} caps=0x{:x}",
+                session.protocol_minor, session.capabilities
+            ),
+        );
         return;
     }
     let server_process_id = session.server_process_id;
     let request_id = session.next_request_id;
     session.next_request_id = session.next_request_id.saturating_add(1).max(1);
-    let encoded = match payload.encode() {
+    let encoded = match payload.encode_for_minor(session.protocol_minor) {
         Ok(bytes) => bytes,
         Err(_) => return,
     };
@@ -3506,7 +3535,8 @@ fn process_next_word(
             return Err(OperationError::Protocol);
         }
         let decoded =
-            NextWordResponsePayload::decode(&response.payload).map_err(|_| OperationError::Protocol)?;
+            NextWordResponsePayload::decode_for_minor(&response.payload, session.protocol_minor)
+                .map_err(|_| OperationError::Protocol)?;
         if decoded.context_epoch != request.context_epoch
             || decoded.pool_revision != request.pool_revision
         {
@@ -3913,6 +3943,17 @@ fn connect_and_handshake(
                 let hosted = session_supports_hosted_candidate_ui(&session);
                 stats.hosted_candidate_ui.store(hosted, Ordering::Release);
                 shared_flags.mark_connected(hosted);
+                crate::diag_log::log_info(
+                    "ipc",
+                    "connected",
+                    &format!(
+                        "minor={} caps=0x{:x} hosted_ui={} server_pid={}",
+                        session.protocol_minor,
+                        session.capabilities,
+                        hosted,
+                        session.server_process_id
+                    ),
+                );
                 return Ok(session);
             }
             Err(failure) => {
@@ -4043,7 +4084,8 @@ fn make_hello(endpoint: &EndpointIdentity) -> Hello {
             | CAPABILITY_CANDIDATE_FEEDBACK
             | CAPABILITY_NEXT_WORD
             | ime_ipc_protocol::CAPABILITY_DOCUMENT_RIGHT_CONTEXT
-            | CAPABILITY_HOSTED_CANDIDATE_UI,
+            | CAPABILITY_HOSTED_CANDIDATE_UI
+            | CAPABILITY_CANDIDATE_SUBTITLE,
         // SAFETY: this Win32 function has no pointer preconditions.
         process_id: unsafe { GetCurrentProcessId() },
         session_id: endpoint.session_id,
@@ -4125,6 +4167,17 @@ fn register_failure(
     stats
         .hosted_candidate_ui
         .store(false, Ordering::Release);
+    crate::diag_log::log_throttled(
+        "ipc_register_failure",
+        Duration::from_secs(2),
+        crate::diag_log::Level::Warn,
+        "ipc",
+        "connection_failed",
+        &format!(
+            "error={error:?} server_pid={server_process_id:?} retry_idx={}",
+            connection.retry_index
+        ),
+    );
     if error == OperationError::Deadline {
         // The timed-out pipe is discarded because a late frame may still arrive on it, but a
         // deadline miss does not indicate that the host is unhealthy. Reconnect immediately for

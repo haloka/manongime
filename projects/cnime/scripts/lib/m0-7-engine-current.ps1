@@ -73,6 +73,9 @@ function Get-CnimeM071EngineFiles([object]$Version) {
     if ($null -ne $version.abbreviation_lexicon) {
         $engineFiles.Add('abbreviation.lexicon')
     }
+    if ('model-runtime/cnime-classics.bin' -in $versionPaths) {
+        $engineFiles.Add('model-runtime/cnime-classics.bin')
+    }
     return $engineFiles
 }
 
@@ -161,7 +164,7 @@ function Get-CnimeM071ValidatedEngineCurrent(
             [string]$manifest.previous_generation_id -notmatch '^[0-9A-F]{64}$') -or
         [string]$manifest.compatibility.windows_arch -ne 'x86_64' -or
         [int]$manifest.compatibility.bridge_protocol_major -ne 1 -or
-        [int]$manifest.compatibility.bridge_protocol_minor -notin @(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12) -or
+        [int]$manifest.compatibility.bridge_protocol_minor -notin @(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13) -or
         [int]$manifest.compatibility.minimum_bridge_protocol_minor -ne 0 -or
         [int]$manifest.compatibility.lexicon_schema -ne 2 -or
         [int]$manifest.compatibility.decoder_schema -ne 1 -or

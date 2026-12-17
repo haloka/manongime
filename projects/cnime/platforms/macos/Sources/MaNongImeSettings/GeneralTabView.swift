@@ -54,6 +54,9 @@ public struct GeneralTabView: View {
                         .frame(width: 260)
                         .onChange(of: store.config.preferences.general.page_keys) { store.saveConfig() }
                     }
+
+                    Toggle("Ctrl+Shift+R 回退重选刚上屏词", isOn: $store.config.preferences.general.reconvert_shortcut)
+                        .onChange(of: store.config.preferences.general.reconvert_shortcut) { store.saveConfig() }
                 }
                 .padding(8)
             }
@@ -74,6 +77,10 @@ public struct GeneralTabView: View {
                         .onChange(of: store.config.preferences.general.symbol_candidates) { store.saveConfig() }
                     Toggle("斜杠 / 快捷输入理科符号与表情", isOn: $store.config.preferences.general.slash_symbols)
                         .onChange(of: store.config.preferences.general.slash_symbols) { store.saveConfig() }
+                    Toggle("诗词名著与民俗候选", isOn: $store.config.preferences.general.classics_candidates)
+                        .onChange(of: store.config.preferences.general.classics_candidates) { store.saveConfig() }
+                    Toggle("候选底部出处脚标", isOn: $store.config.preferences.appearance.classics_subtitle)
+                        .onChange(of: store.config.preferences.appearance.classics_subtitle) { store.saveConfig() }
                 }
                 .padding(8)
             }

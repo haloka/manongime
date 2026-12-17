@@ -5,6 +5,7 @@ mod candidate_skin;
 mod candidate_window;
 mod clipboard_watcher;
 mod daily_use_log;
+mod diag_log;
 #[allow(dead_code)]
 mod dpi_util;
 mod engine_current;
@@ -19,7 +20,7 @@ mod typing_speed;
 pub use ime_desktop_engine::{
     abbreviation_order, ascii_adjacency, candidate_path, completion_policy, context_session,
     mixed_abbreviation, mixed_english, primary_personalization, product_candidates, repeated_key,
-    standalone_characters, typo_repair, world_names,
+    standalone_characters, typo_repair, world_names, classics,
 };
 pub use ime_desktop_engine::*;
 
@@ -42,9 +43,10 @@ use std::time::{Duration, Instant};
 use context_session::ContextSessionStore;
 use daily_use_log::DailyUseRecorder;
 use ime_ipc_protocol::{
-    CAPABILITY_CANDIDATE_FEEDBACK, CAPABILITY_CONTEXT_SESSION, CAPABILITY_DECODE,
-    CAPABILITY_FRONTEND_STATUS, CAPABILITY_HEALTH, CAPABILITY_HOSTED_CANDIDATE_UI,
-    CAPABILITY_INPUT_CONFIG, CAPABILITY_NEXT_WORD, CAPABILITY_PARTIAL_DECODE_CANDIDATES,
+    CAPABILITY_CANDIDATE_FEEDBACK, CAPABILITY_CANDIDATE_SUBTITLE, CAPABILITY_CONTEXT_SESSION,
+    CAPABILITY_DECODE, CAPABILITY_FRONTEND_STATUS, CAPABILITY_HEALTH,
+    CAPABILITY_HOSTED_CANDIDATE_UI, CAPABILITY_INPUT_CONFIG, CAPABILITY_NEXT_WORD,
+    CAPABILITY_PARTIAL_DECODE_CANDIDATES,
     CAPABILITY_SHUTDOWN, CAPABILITY_TYPING_STATS, CandidateFeedbackRequestPayload,
     CandidateUiAckPayload, CandidateUiActionWaitPayload, CandidateUiUpdatePayload,
     FRONTEND_STATUS_PROTOCOL_MINOR, Frame, FrontendCommandPayload, FrontendStatusPayload, Health,
@@ -471,6 +473,9 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
         mixed_english::initialize_from_paths(&engine.english_tokens, &engine.english_associations)?;
         ascii_adjacency::initialize_from_path(&engine.ascii_adjacency)?;
         world_names::initialize_from_path(&engine.world_names)?;
+        if let Some(classics_path) = engine.classics.as_deref() {
+            classics::initialize_from_path(classics_path)?;
+        }
     }
     trace_startup("validated-assets");
     if let Some(path) = resolved_engine
@@ -596,6 +601,22 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             }
             Arc::new(Mutex::new(store))
         });
+    {
+        let data_dir = options
+            .input_config
+            .as_deref()
+            .and_then(|p| p.parent());
+        let diag_enabled = input_config.as_ref().is_some_and(|store| {
+            store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .document()
+                .preferences
+                .privacy
+                .diagnostic_log
+        });
+        diag_log::init(data_dir, diag_enabled);
+    }
     let engine_generation = resolved_engine
         .as_ref()
         .map(|engine| engine.generation_id.clone());
@@ -741,6 +762,11 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             && std::env::var_os("CNIME_TEST_WORLD_NAMES_TOP1_OFF").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
+    classics::CLASSICS_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_CLASSICS_OFF").is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     SERVED_PREFIX_WORDS_OFF.store(
         options.endpoint_scope.is_some()
             && std::env::var_os("CNIME_TEST_SERVED_PREFIX_WORDS_OFF").is_some(),
@@ -767,7 +793,8 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             | CAPABILITY_PARTIAL_DECODE_CANDIDATES
             | CAPABILITY_CONTEXT_SESSION
             | ime_ipc_protocol::CAPABILITY_DOCUMENT_RIGHT_CONTEXT
-            | CAPABILITY_NEXT_WORD;
+            | CAPABILITY_NEXT_WORD
+            | CAPABILITY_CANDIDATE_SUBTITLE;
     }
     if personalization.is_some() {
         supported_capabilities |= CAPABILITY_CANDIDATE_FEEDBACK;
@@ -994,6 +1021,33 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
     let shutting_down = Arc::new(AtomicBool::new(false));
     let mut frontend_registry = status_bar::FrontendRegistry::default();
     let desktop_surface = options.endpoint_scope.is_none();
+    let enable_hosted_candidate_ui = desktop_surface
+        || (options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_HOSTED_CANDIDATE_UI").is_some());
+    let mut hosted_candidate_handle = None;
+    let hosted_candidate_hub = if enable_hosted_candidate_ui {
+        let hub = candidate_window::HostedCandidateHub::new(
+            options.engine_current.clone(),
+            input_config.clone(),
+        );
+        match candidate_window::HostedCandidateHandle::start(hub.clone()) {
+            Ok(handle) => {
+                hosted_candidate_handle = Some(handle);
+                Some(hub)
+            }
+            Err(error) => {
+                eprintln!("hosted candidate UI unavailable; falling back: {error}");
+                diag_log::log_warn(
+                    "lifecycle",
+                    "hosted_candidate_ui_start_failed",
+                    &format!("err={error}"),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut phone_link: Option<Arc<p2p_host_bridge::P2pSwitch>> = None;
     if desktop_surface && let Some(store) = &input_config {
         let directory = options
@@ -1062,6 +1116,8 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
         ));
         frontend_registry.attach_typing_speed(speed.clone());
         let settings_personalization = personalization.clone();
+        let diag_directory = directory.clone();
+        let hosted_ui_ready = hosted_candidate_hub.is_some();
         let actions: Arc<settings_window::ActionHandler> = Arc::new(move |action| {
             use settings_window::DataAction;
             match action {
@@ -1106,14 +1162,28 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
                 }
                 DataAction::TypingStatsSummary => Ok(speed.summary().settings_line()),
                 DataAction::Diagnostics => {
+                    diag_log::refresh_override();
                     let config = ime_preferences_windows::current();
+                    let skin_id = config.preferences.appearance.skin;
+                    let skin_name = ime_preferences_windows::SKIN_NAMES
+                        .get(usize::from(skin_id))
+                        .copied()
+                        .unwrap_or("未知");
+                    let sys_dark = candidate_skin::system_dark();
+                    let recent = diag_log::recent_logs_for_summary(&diag_directory, 120);
                     Ok(format!(
-                        "宿主进程：{}\n配置版本：{}\n个性化学习：{}\n观察记录：{}\n{}\n",
+                        "宿主进程：{}\n配置版本：{}\n皮肤：{} ({})\n系统深色：{}\n宿主候选窗：{}\n个性化学习：{}\n观察记录：{}\n故障诊断日志开关：{}\n{}\n{}\n",
                         std::process::id(),
                         config.revision,
+                        skin_name,
+                        skin_id,
+                        sys_dark,
+                        hosted_ui_ready,
                         config.preferences.privacy.learning,
                         config.preferences.privacy.observations,
+                        config.preferences.privacy.diagnostic_log,
                         switch_for_actions.status_line(),
+                        recent,
                     ))
                 }
                 DataAction::PhoneLinkStatus => Ok(switch_for_actions.status_line()),
@@ -1168,17 +1238,23 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
                 }
             }
         });
+        let hub_for_settings = hosted_candidate_hub.clone();
         let service = Arc::new(settings_window::SettingsService {
             config: Arc::clone(store),
             actions: Some(actions),
             generation: engine_generation.clone().unwrap_or_else(|| "开发版".into()),
             directory,
-            // The switch takes effect at once: saving it starts or stops the listener.
+            // The switch takes effect at once: saving it starts or stops the listener,
+            // toggles diagnostic logging, and refreshes the hosted candidate window skin.
             on_change: Some(Arc::new(move |config: &ime_preferences_windows::Configuration| {
                 switch.apply_collaboration_config(
                     config.preferences.collaboration.listen,
                     config.preferences.collaboration.clipboard_sync,
                 );
+                diag_log::set_config_enabled(config.preferences.privacy.diagnostic_log);
+                if let Some(hub) = &hub_for_settings {
+                    hub.refresh_skin();
+                }
             })),
         });
         frontend_registry.attach_settings(
@@ -1190,28 +1266,6 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
             Arc::new(settings_window::translate_message),
         );
     }
-    let enable_hosted_candidate_ui = desktop_surface
-        || (options.endpoint_scope.is_some()
-            && std::env::var_os("CNIME_TEST_HOSTED_CANDIDATE_UI").is_some());
-    let mut hosted_candidate_handle = None;
-    let hosted_candidate_hub = if enable_hosted_candidate_ui {
-        let hub = candidate_window::HostedCandidateHub::new(
-            options.engine_current.clone(),
-            input_config.clone(),
-        );
-        match candidate_window::HostedCandidateHandle::start(hub.clone()) {
-            Ok(handle) => {
-                hosted_candidate_handle = Some(handle);
-                Some(hub)
-            }
-            Err(error) => {
-                eprintln!("hosted candidate UI unavailable; falling back: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
     let effective_capabilities = if hosted_candidate_hub.is_some() {
         supported_capabilities | CAPABILITY_HOSTED_CANDIDATE_UI
     } else {
@@ -1222,6 +1276,11 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
             Ok(handle) => Some(handle),
             Err(error) => {
                 eprintln!("status bar unavailable; input remains active: {error}");
+                diag_log::log_warn(
+                    "lifecycle",
+                    "status_bar_start_failed",
+                    &format!("err={error}"),
+                );
                 None
             }
         }
@@ -1318,6 +1377,18 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
         },
     );
 
+    diag_log::log_info(
+        "lifecycle",
+        "host_ready",
+        &format!(
+            "gen={} hosted_ui={} status_bar={} caps=0x{:x} sys_dark={}",
+            engine_generation.as_deref().unwrap_or("none"),
+            hosted_candidate_hub.is_some(),
+            status_bar.is_some(),
+            effective_capabilities,
+            candidate_skin::system_dark()
+        ),
+    );
     let data_scope = options.endpoint_scope.clone();
     let data_result = run_data_listener(
         &data_shared,
@@ -1356,6 +1427,8 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
     }
     data_result?;
     control_result.map_err(Box::<dyn Error>::from)?;
+    diag_log::log_info("lifecycle", "host_shutdown", "clean=true");
+    diag_log::flush();
     println!("status=shutdown");
     Ok(())
 }
@@ -2318,7 +2391,7 @@ fn serve_persistent_connection(
             MessageKind::CandidateUiUpdate
                 if ack.capabilities & CAPABILITY_HOSTED_CANDIDATE_UI != 0 =>
             {
-                let update = CandidateUiUpdatePayload::decode(&frame.payload)?;
+                let update = CandidateUiUpdatePayload::decode_for_minor(&frame.payload, selected_minor)?;
                 if let Some(hub) = hosted_candidate_hub {
                     hub.apply_update(client.process_id, update);
                 }

@@ -15,6 +15,7 @@ param(
     [string]$EnglishAssociationsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-english-token-associations.tsv'),
     [string]$AsciiAdjacencyPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-ascii-adjacency.tsv'),
     [string]$WorldNamesPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-world-names.bin'),
+    [string]$ClassicsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-classics.bin'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\release-data-bundles'),
     [string]$LockPath = (Join-Path $PSScriptRoot '..\config\build-assets.lock.json'),
     [string]$SevenZipPath = (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
@@ -22,7 +23,7 @@ param(
 )
 
 # Packages all non-executable data assets (lexicons, primary-neural model, lattice LM, and
-# the four runtime lexicon tables) into a single .7z archive for GitHub Releases, and writes
+# the five runtime lexicon/table files) into a single .7z archive for GitHub Releases, and writes
 # config/build-assets.lock.json with exact byte counts and SHA-256 hashes.
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion.Major -lt 7) { throw 'Run using PowerShell 7.' }
@@ -59,12 +60,13 @@ foreach ($entry in @($sourceManifest.files)) {
     $dataEntries[$relative] = $full
 }
 
-# Always include the four runtime lexicon/table files (overriding if already present).
+# Always include the five runtime lexicon/table files (overriding if already present).
 $runtimeTables = [ordered]@{
     'model-runtime/cnime-english-tokens.tsv' = $EnglishTokensPath
     'model-runtime/cnime-english-token-associations.tsv' = $EnglishAssociationsPath
     'model-runtime/cnime-ascii-adjacency.tsv' = $AsciiAdjacencyPath
     'model-runtime/cnime-world-names.bin' = $WorldNamesPath
+    'model-runtime/cnime-classics.bin' = $ClassicsPath
 }
 foreach ($relative in $runtimeTables.Keys) {
     $full = [IO.Path]::GetFullPath($runtimeTables[$relative])
@@ -83,7 +85,8 @@ $requiredDataFiles = @(
     'model-runtime/cnime-english-tokens.tsv',
     'model-runtime/cnime-english-token-associations.tsv',
     'model-runtime/cnime-ascii-adjacency.tsv',
-    'model-runtime/cnime-world-names.bin'
+    'model-runtime/cnime-world-names.bin',
+    'model-runtime/cnime-classics.bin'
 )
 foreach ($req in $requiredDataFiles) {
     if (-not $dataEntries.Contains($req)) {

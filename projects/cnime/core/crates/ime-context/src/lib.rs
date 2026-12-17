@@ -4,6 +4,11 @@
 //! authorized in-memory context window into a versioned representation that downstream statistical
 //! and shadow models can evaluate consistently.
 
+pub mod structured;
+pub use structured::{
+    AntiTriggerGuard, SlotSide, StructuredBoundaryExtractor, StructuredContextSlots, StructuredSlot,
+};
+
 pub const CONTEXT_FEATURE_SCHEMA_V2: &str = "cnime-context-features-v2";
 pub const MAX_CONTEXT_FEATURE_CHARS: usize = 128;
 pub const MAX_CONTEXT_UNITS: usize = 64;

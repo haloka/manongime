@@ -60,6 +60,7 @@ pub(crate) fn start_delayed_fixture(
                     base_rank: 0,
                     consumed_input_bytes: request.raw_pinyin.len() as u16,
                 }],
+                candidate_subtitles: Vec::new(),
             };
             let response = Frame::new_with_minor(
                 minor,
@@ -243,6 +244,7 @@ pub(crate) fn start_decode_fixture(scope: &str) -> thread::JoinHandle<()> {
                             base_rank: 0,
                             consumed_input_bytes: 12,
                         }],
+                        candidate_subtitles: Vec::new(),
                     };
                     (
                         MessageKind::DecodeResponse,

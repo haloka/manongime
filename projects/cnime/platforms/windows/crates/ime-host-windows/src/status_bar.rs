@@ -1050,9 +1050,10 @@ impl Palette {
 
 impl Theme {
     fn system() -> Self {
+        use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
         let mut light = 1_u32;
         let mut bytes = size_of::<u32>() as u32;
-        let _ = unsafe {
+        let status = unsafe {
             RegGetValueW(
                 HKEY_CURRENT_USER,
                 w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
@@ -1063,6 +1064,13 @@ impl Theme {
                 Some(&raw mut bytes),
             )
         };
+        if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+            crate::diag_log::log_warn(
+                "skin",
+                "toolbar_system_dark_reg_err",
+                &format!("win32_error={}", status.0),
+            );
+        }
         if light == 0 { Self::Dark } else { Self::Light }
     }
 }
@@ -1975,7 +1983,15 @@ fn relayout(hwnd: HWND, state: &WindowState) {
 }
 
 fn follow_system_theme(hwnd: HWND, state: &mut WindowState) {
+    let prev = state.theme;
     let theme = state.theme_preference.resolve(Theme::system());
+    if prev != theme {
+        crate::diag_log::log_info(
+            "skin",
+            "toolbar_system_theme_changed",
+            &format!("skin={} prev={prev:?} next={theme:?}", state.skin),
+        );
+    }
     set_theme(hwnd, state, theme);
     repaint(hwnd);
 }
@@ -3062,9 +3078,21 @@ fn apply_runtime_preferences(hwnd: HWND, state: &mut WindowState) {
     // Keep the previous release's theme store in sync for rollback; the JSON
     // document remains authoritative for this release.
     let _ = state.theme_preference.save_to(APPEARANCE_KEY);
+    let prev_skin = state.skin;
+    let prev_theme = state.theme;
     state.theme = state.theme_preference.resolve(Theme::system());
     let appearance = &doc.preferences.appearance;
     state.skin = appearance.skin;
+    if prev_skin != state.skin || prev_theme != state.theme {
+        crate::diag_log::log_info(
+            "skin",
+            "toolbar_skin_applied",
+            &format!(
+                "skin={} theme_pref={} effective_theme={:?}",
+                state.skin, doc.preferences.appearance.theme, state.theme
+            ),
+        );
+    }
     state.font = appearance.font.clone();
     state.ui_scale = appearance.ui_scale.clamp(
         ime_preferences_windows::UI_SCALE_MIN,

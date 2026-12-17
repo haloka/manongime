@@ -315,6 +315,7 @@ mod tests {
                 term_pinyin: vec!["test".to_owned()],
             },
             consumed_input_bytes,
+            subtitle: None,
         }
     }
 

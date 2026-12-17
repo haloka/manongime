@@ -29,7 +29,7 @@ pub struct RecentDialogueMemory {
 impl RecentDialogueMemory {
     pub fn observe_served_candidates(&mut self, candidates: &[(u64, String)]) {
         for (stable_id, text) in candidates.iter().take(16) {
-            if !text.chars().any(is_cjk) {
+            if !is_dialogue_carry_worthy(text) {
                 continue;
             }
             if let Some(pos) = self
@@ -56,7 +56,7 @@ impl RecentDialogueMemory {
             return;
         }
         let trimmed = text.trim_end();
-        if trimmed.is_empty() || !trimmed.chars().any(is_cjk) {
+        if trimmed.is_empty() || !is_dialogue_carry_worthy(trimmed) {
             return;
         }
         self.last_clause = tail_chars(trimmed, MAX_RECENT_CLAUSE_CHARS);
@@ -73,7 +73,7 @@ impl RecentDialogueMemory {
         else {
             return;
         };
-        if !text.chars().any(is_cjk) {
+        if !is_dialogue_carry_worthy(text) {
             return;
         }
         let expired = self
@@ -377,6 +377,25 @@ fn is_cjk(character: char) -> bool {
     matches!(character as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
 }
 
+fn is_dialogue_carry_worthy(text: &str) -> bool {
+    if text.chars().any(is_cjk) {
+        return true;
+    }
+    let trimmed = text.trim();
+    if trimmed.len() < 3 || trimmed.len() > 24 || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if matches!(
+        trimmed,
+        "400" | "401" | "403" | "404" | "500" | "502" | "503" | "504"
+    ) {
+        return true;
+    }
+    let mut bytes = trimmed.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+}
+
 fn add_hashed_feature(sketch: &mut BTreeMap<u64, f32>, bytes: &[u8]) {
     let mut hash = 0xCBF2_9CE4_8422_2325_u64;
     for byte in bytes {
@@ -611,5 +630,20 @@ mod tests {
         let (clause2, w2) = mem.active_carry(t0 + Duration::from_secs(660)).expect("commit refreshed");
         assert_eq!(clause2, "我们再试试");
         assert!((w2 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn recent_dialogue_memory_carries_technical_tokens_and_http_errors_only() {
+        let mut mem = RecentDialogueMemory::default();
+        let t0 = Instant::now();
+        mem.record_document_snapshot(ContextSnapshotSource::DocumentSnapshot, "502", t0);
+        assert_eq!(mem.active_carry(t0).expect("502 carried").0, "502");
+
+        mem.record_document_snapshot(ContextSnapshotSource::DocumentSnapshot, "Redis", t0);
+        assert_eq!(mem.active_carry(t0).expect("Redis carried").0, "Redis");
+
+        // Ordinary numbers like "12" must NOT overwrite technical carry across Enter.
+        mem.record_document_snapshot(ContextSnapshotSource::DocumentSnapshot, "12", t0);
+        assert_eq!(mem.active_carry(t0).expect("12 ignored").0, "Redis");
     }
 }

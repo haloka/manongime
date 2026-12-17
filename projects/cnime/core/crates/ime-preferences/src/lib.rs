@@ -114,6 +114,10 @@ pub struct General {
     pub symbol_candidates: bool,
     /// Enter `/` slash symbol & LaTeX mode on main-keyboard `/` at idle in Chinese mode.
     pub slash_symbols: bool,
+    /// Enable classical poetry, literary works, and story allusions supplement & continuations.
+    pub classics_candidates: bool,
+    /// Enable `Ctrl+Shift+R` idle shortcut to reopen the immediately preceding Chinese commit for reconversion.
+    pub reconvert_shortcut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -139,6 +143,7 @@ pub struct Appearance {
     pub page_size: u8,
     pub diagnostics: bool,
     pub annotations: bool,
+    pub classics_subtitle: bool,
     /// Toolbar speed panel colours on a light and on a dark toolbar (docs/122).
     pub speed_light: SpeedPanel,
     pub speed_dark: SpeedPanel,
@@ -165,6 +170,7 @@ struct StoredAppearance {
     page_size: u8,
     diagnostics: bool,
     annotations: bool,
+    classics_subtitle: bool,
     speed_light: SpeedPanel,
     speed_dark: SpeedPanel,
 }
@@ -188,6 +194,7 @@ impl Default for StoredAppearance {
             page_size: known.page_size,
             diagnostics: known.diagnostics,
             annotations: known.annotations,
+            classics_subtitle: known.classics_subtitle,
             speed_light: known.speed_light,
             speed_dark: known.speed_dark,
         }
@@ -220,6 +227,7 @@ impl From<StoredAppearance> for Appearance {
             page_size: stored.page_size,
             diagnostics: stored.diagnostics,
             annotations: stored.annotations,
+            classics_subtitle: stored.classics_subtitle,
             speed_light: stored.speed_light,
             speed_dark: stored.speed_dark,
         }
@@ -382,6 +390,9 @@ pub struct Privacy {
     pub learning: bool,
     pub observations: bool,
     pub observation_limit_mb: u16,
+    /// Opt-in local runtime diagnostic log (skin/paint/UI-routing/IPC/lifecycle). Off by default,
+    /// never records user input text (SAFE-001).
+    pub diagnostic_log: bool,
 }
 
 /// Phone collaboration (docs/mobile-p2p, M3 / Batch 5C).
@@ -430,6 +441,8 @@ impl Default for General {
             next_word_prediction: true,
             symbol_candidates: true,
             slash_symbols: true,
+            classics_candidates: true,
+            reconvert_shortcut: true,
         }
     }
 }
@@ -497,6 +510,7 @@ impl Default for Appearance {
             // 日常 (daily) mode; 调试对照 adds the rerank comparison column and annotations.
             diagnostics: false,
             annotations: true,
+            classics_subtitle: true,
             // The light toolbar's panel takes a wash of the tier colour; the dark one keeps the
             // black LED sign.
             speed_light: SpeedPanel::preset(0),
@@ -528,6 +542,7 @@ impl Default for Privacy {
             learning: true,
             observations: true,
             observation_limit_mb: 100,
+            diagnostic_log: false,
         }
     }
 }
@@ -1033,6 +1048,30 @@ mod tests {
         assert!(debug.preferences.appearance.diagnostics);
     }
     #[test]
+    fn runtime_diagnostic_log_defaults_off_and_toggles_cleanly() {
+        let config = Configuration::default();
+        assert!(!config.preferences.privacy.diagnostic_log);
+        let enabled = config
+            .changed("preferences.privacy.diagnostic_log", true.into())
+            .unwrap();
+        assert!(enabled.preferences.privacy.diagnostic_log);
+        let disabled = enabled
+            .changed("preferences.privacy.diagnostic_log", false.into())
+            .unwrap();
+        assert!(!disabled.preferences.privacy.diagnostic_log);
+        assert!(
+            config
+                .changed("preferences.privacy.diagnostic_log", "yes".into())
+                .is_err()
+        );
+        // Legacy configs without `diagnostic_log` deserialize with it off.
+        let legacy: Configuration = serde_json::from_str(
+            r#"{"schema_version":1,"revision":2,"chinese_mode":true,"full_width_punctuation":true,"shift_toggle":true,"preferences":{"privacy":{"learning":true,"observations":true,"observation_limit_mb":100}}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.preferences.privacy.diagnostic_log);
+    }
+    #[test]
     fn configuration_rejects_invalid_edits_before_publication() {
         let config = Configuration::default();
         assert!(
@@ -1281,14 +1320,26 @@ mod tests {
         parsed.validate().unwrap();
         assert!(parsed.preferences.general.symbol_candidates);
         assert!(parsed.preferences.general.slash_symbols);
+        assert!(parsed.preferences.general.classics_candidates);
+        assert!(parsed.preferences.general.reconvert_shortcut);
+        assert!(parsed.preferences.appearance.classics_subtitle);
 
         let toggled = parsed
             .changed("preferences.general.symbol_candidates", false.into())
             .unwrap()
             .changed("preferences.general.slash_symbols", false.into())
+            .unwrap()
+            .changed("preferences.general.classics_candidates", false.into())
+            .unwrap()
+            .changed("preferences.general.reconvert_shortcut", false.into())
+            .unwrap()
+            .changed("preferences.appearance.classics_subtitle", false.into())
             .unwrap();
         assert!(!toggled.preferences.general.symbol_candidates);
         assert!(!toggled.preferences.general.slash_symbols);
+        assert!(!toggled.preferences.general.classics_candidates);
+        assert!(!toggled.preferences.general.reconvert_shortcut);
+        assert!(!toggled.preferences.appearance.classics_subtitle);
 
         assert!(is_valid_phrase_code("cnpm"));
         assert!(is_valid_phrase_code("xi'an"));

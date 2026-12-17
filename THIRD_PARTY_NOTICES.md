@@ -9,6 +9,7 @@
 | **rime-ice（雾凇拼音）** | GPL-3.0 | <https://github.com/iDvel/rime-ice> — 上游中英文基础词库素材 |
 | **ECDICT** | MIT | <https://github.com/skywind3000/ECDICT> — 英汉词汇关联数据 |
 | **Wikidata 标签与维基媒体中文浏览量** | CC0-1.0 | <https://www.wikidata.org/> · <https://dumps.wikimedia.org/> — 专有名词补充词层（`cnime-world-names.bin`） |
+| **chinese-poetry（中华古诗词数据库）** | MIT | <https://github.com/chinese-poetry/chinese-poetry> — 古诗词与蒙学补充层加工来源（`cnime-classics.bin`） |
 | **ONNX Runtime（`onnxruntime.dll`）** | MIT | <https://github.com/microsoft/onnxruntime> — 来自 Microsoft 官方 NuGet 分发包，保留原微软 Authenticode 数字签名 |
 | **Microsoft Visual C++ App-Local 运行时** | Microsoft Visual Studio Redistributable Terms（适用 GPL-3.0 系统库例外） | `vcruntime140.dll`、`vcruntime140_1.dll`、`msvcp140.dll`、`msvcp140_1.dll`，随安装包本地携带并保留原微软数字签名 |
 | **霞鹜文楷（LXGW WenKai）** | SIL Open Font License 1.1 | <https://github.com/lxgw/LxgwWenKai> — Windows 客户端默认候选窗与悬浮状态栏可选字体（`LXGWWenKai-Regular.ttf`；若用户安装时选择且系统未安装，由安装器按锁定 SHA-256 自动下载并部署许可全文至 `licenses/lxgw-wenkai/OFL.txt`） |

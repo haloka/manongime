@@ -58,10 +58,7 @@ pub(super) fn run(
         let generation_id = case["generation"].as_u64().unwrap_or(1);
         let mut row = json!({"case_id":id, "generation":hex(generation), "status":"unsupported_input",
                              "primary":[], "reranked":[], "context":[]});
-        if !raw.is_empty()
-            && raw.len() <= ime_ipc_protocol::MAX_DECODE_PINYIN_BYTES
-            && raw.bytes().all(|b| b.is_ascii_lowercase())
-        {
+        if ime_ipc_protocol::is_valid_raw_pinyin(raw) {
             let snapshot = ime_ipc_protocol::ContextSnapshotPayload {
                 context_epoch: 1,
                 revision: generation_id,

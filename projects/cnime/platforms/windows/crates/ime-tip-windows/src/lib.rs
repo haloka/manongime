@@ -3,6 +3,7 @@
 mod candidate_ui;
 mod commit_record;
 mod counter;
+mod diag_log;
 mod diagnostics;
 mod display;
 mod edit_session;
@@ -73,6 +74,7 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
     let can_unload = can_unload_now();
     publish_snapshot();
     if can_unload {
+        diag_log::shutdown();
         diagnostics::detach();
         S_OK
     } else {

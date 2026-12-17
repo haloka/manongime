@@ -24,13 +24,22 @@ const RETRY_BACKOFF: [Duration; 4] = [
 
 pub fn requested(arguments: &[String]) -> bool {
     arguments
-        .chunks_exact(2)
+        .windows(2)
         .any(|pair| pair[0] == SUPERVISE_ARGUMENT && pair[1] == "true")
+}
+
+fn input_config_data_dir(arguments: &[String]) -> Option<std::path::PathBuf> {
+    arguments
+        .windows(2)
+        .find(|pair| pair[0] == "--input-config")
+        .and_then(|pair| std::path::Path::new(&pair[1]).parent())
+        .map(std::path::Path::to_path_buf)
 }
 
 pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let _lease = SupervisorLease::acquire()?;
     let child_arguments = strip_supervise(arguments)?;
+    let data_dir = input_config_data_dir(&child_arguments);
     let executable = std::env::current_exe()?;
     let mut policy = RestartPolicy::default();
 
@@ -48,8 +57,20 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         }
         if let Err(error) = &status {
             eprintln!("ime-host-windows supervisor child launch/wait error: {error}");
+            crate::diag_log::write_supervisor_event(
+                data_dir.as_deref(),
+                crate::diag_log::Level::Error,
+                "supervisor_child_launch_error",
+                &format!("err={error}"),
+            );
         } else if let Ok(status) = &status {
             eprintln!("ime-host-windows supervisor observed child exit: {status}");
+            crate::diag_log::write_supervisor_event(
+                data_dir.as_deref(),
+                crate::diag_log::Level::Warn,
+                "supervisor_child_exit",
+                &format!("status={status}"),
+            );
         }
 
         match policy.after_failure(now, now.saturating_duration_since(started)) {
@@ -58,12 +79,24 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                     "ime-host-windows supervisor restart_backoff_ms={}",
                     delay.as_millis()
                 );
+                crate::diag_log::write_supervisor_event(
+                    data_dir.as_deref(),
+                    crate::diag_log::Level::Warn,
+                    "supervisor_restart_backoff",
+                    &format!("delay_ms={}", delay.as_millis()),
+                );
                 thread::sleep(delay);
             }
             RestartDecision::CircuitOpen(delay) => {
                 eprintln!(
                     "ime-host-windows supervisor circuit_open cooldown_ms={}",
                     delay.as_millis()
+                );
+                crate::diag_log::write_supervisor_event(
+                    data_dir.as_deref(),
+                    crate::diag_log::Level::Error,
+                    "supervisor_circuit_open",
+                    &format!("cooldown_ms={}", delay.as_millis()),
                 );
                 thread::sleep(delay);
                 policy.half_open();
@@ -209,5 +242,23 @@ mod tests {
             RestartDecision::Backoff(RETRY_BACKOFF[0])
         );
         assert_eq!(policy.failures.len(), 1);
+    }
+
+    #[test]
+    fn input_config_data_dir_parses_even_with_odd_prefix_arguments() {
+        let args = vec![
+            "--verbose".to_owned(),
+            "--input-config".to_owned(),
+            r"C:\Users\demo\AppData\Local\MaNongIme\input-config.json".to_owned(),
+            "--persistent".to_owned(),
+            "true".to_owned(),
+        ];
+        assert_eq!(
+            input_config_data_dir(&args),
+            Some(std::path::PathBuf::from(
+                r"C:\Users\demo\AppData\Local\MaNongIme"
+            ))
+        );
+        assert_eq!(input_config_data_dir(&["--input-config".to_owned()]), None);
     }
 }

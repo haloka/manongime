@@ -72,6 +72,7 @@ coverage.xml
 
 # Runtime lexicon tables (fetched via scripts/fetch-build-assets.ps1)
 /projects/cnime/assets/lexicon/cnime-world-names.bin
+/projects/cnime/assets/lexicon/cnime-classics.bin
 /projects/cnime/assets/lexicon/cnime-english-tokens.tsv
 /projects/cnime/assets/lexicon/cnime-english-token-associations.tsv
 /projects/cnime/assets/lexicon/cnime-ascii-adjacency.tsv

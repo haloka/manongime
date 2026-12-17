@@ -1,0 +1,29 @@
+{
+  "schema": "cnime-classics-v2",
+  "license": "MIT AND CC0-1.0 AND Public-Domain",
+  "sources": [
+    "chinese-poetry/chinese-poetry (MIT: 唐诗/宋诗/宋词/元曲/诗经/楚辞/论语/四书/蒙学/幽梦影/古文观止)",
+    "platforms/android/app/src/main/assets/pinyin/readings.txt (MIT)",
+    "first-party system.lexicon / curated public-domain classics & modern authors (death_year <= 1975)",
+    "curated public-domain Han-Wei Yuefu, compulsory classics, traditional folk rhymes, xiehouyu, oral proverbs & story allusions (CC0/PD)"
+  ],
+  "entry_count": 69311,
+  "tier_counts": {
+    "tier1": 38495,
+    "tier2": 30000,
+    "tier3": 816
+  },
+  "source_count": 14956,
+  "pinyin_key_count": 69215,
+  "pinyin_ref_count": 69382,
+  "continuation_key_count": 26912,
+  "continuation_edge_count": 27900,
+  "abbr_key_count": 23249,
+  "abbr_ref_count": 23440,
+  "slash_key_count": 2875,
+  "slash_ref_count": 52965,
+  "bytes": 7785602,
+  "crc32": "c83a8650",
+  "sha256": "1d5f72935fccfe14e2b4056abf83e1e610af70570680cccc6c5fdc3aa2c3a257",
+  "baseline_pinyin_overlap_count": 0
+}

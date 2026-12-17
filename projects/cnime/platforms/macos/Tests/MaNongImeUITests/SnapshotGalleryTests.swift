@@ -379,8 +379,8 @@ final class SnapshotGalleryTests: XCTestCase {
             hasPrevPage: false,
             hasNextPage: true,
             rows: [
-                MacCandidateRow(stableId: 1, displayText: "码农输入法", rawText: "码农输入法", annotation: "组合 #1", indexInPage: 0),
-                MacCandidateRow(stableId: 2, displayText: "测试", rawText: "测试", annotation: nil, indexInPage: 1),
+                MacCandidateRow(stableId: 1, displayText: "码农输入法", rawText: "码农输入法", annotation: "组合 #1", subtitle: nil, indexInPage: 0),
+                MacCandidateRow(stableId: 2, displayText: "测试", rawText: "测试", annotation: nil, subtitle: nil, indexInPage: 1),
             ]
         )
         let size = view.preferredPanelSize()

@@ -35,6 +35,8 @@ public struct GeneralModel: Codable, Equatable {
     public var next_word_prediction: Bool = true
     public var symbol_candidates: Bool = true
     public var slash_symbols: Bool = true
+    public var classics_candidates: Bool = true
+    public var reconvert_shortcut: Bool = true
     public init() {}
 
     public init(from decoder: Decoder) throws {
@@ -50,6 +52,8 @@ public struct GeneralModel: Codable, Equatable {
         self.next_word_prediction = try c.decodeIfPresent(Bool.self, forKey: .next_word_prediction) ?? true
         self.symbol_candidates = try c.decodeIfPresent(Bool.self, forKey: .symbol_candidates) ?? true
         self.slash_symbols = try c.decodeIfPresent(Bool.self, forKey: .slash_symbols) ?? true
+        self.classics_candidates = try c.decodeIfPresent(Bool.self, forKey: .classics_candidates) ?? true
+        self.reconvert_shortcut = try c.decodeIfPresent(Bool.self, forKey: .reconvert_shortcut) ?? true
     }
 }
 
@@ -68,6 +72,7 @@ public struct AppearanceModel: Codable, Equatable {
     public var page_size: UInt8 = 5
     public var diagnostics: Bool = false
     public var annotations: Bool = true
+    public var classics_subtitle: Bool = true
     public var speed_light: SpeedPanelModel = SpeedPanelModel(style: 0, base: 0)
     public var speed_dark: SpeedPanelModel = SpeedPanelModel(style: 3, base: 3)
     public init() {}
@@ -88,6 +93,7 @@ public struct AppearanceModel: Codable, Equatable {
         self.page_size = try c.decodeIfPresent(UInt8.self, forKey: .page_size) ?? 5
         self.diagnostics = try c.decodeIfPresent(Bool.self, forKey: .diagnostics) ?? false
         self.annotations = try c.decodeIfPresent(Bool.self, forKey: .annotations) ?? true
+        self.classics_subtitle = try c.decodeIfPresent(Bool.self, forKey: .classics_subtitle) ?? true
         self.speed_light = try c.decodeIfPresent(SpeedPanelModel.self, forKey: .speed_light) ?? SpeedPanelModel(style: 0, base: 0)
         self.speed_dark = try c.decodeIfPresent(SpeedPanelModel.self, forKey: .speed_dark) ?? SpeedPanelModel(style: 3, base: 3)
     }
@@ -149,6 +155,7 @@ public struct PrivacyModel: Codable, Equatable {
     public var learning: Bool = true
     public var observations: Bool = true
     public var observation_limit_mb: UInt16 = 100
+    public var diagnostic_log: Bool = false
     public init() {}
 
     public init(from decoder: Decoder) throws {
@@ -156,6 +163,7 @@ public struct PrivacyModel: Codable, Equatable {
         self.learning = try c.decodeIfPresent(Bool.self, forKey: .learning) ?? true
         self.observations = try c.decodeIfPresent(Bool.self, forKey: .observations) ?? true
         self.observation_limit_mb = try c.decodeIfPresent(UInt16.self, forKey: .observation_limit_mb) ?? 100
+        self.diagnostic_log = try c.decodeIfPresent(Bool.self, forKey: .diagnostic_log) ?? false
     }
 }
 

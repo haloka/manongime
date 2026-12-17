@@ -4,6 +4,7 @@ use super::*;
 pub struct ProductDecodeCandidate {
     pub candidate: Candidate,
     pub consumed_input_bytes: usize,
+    pub subtitle: Option<String>,
 }
 
 pub fn push_product_decode_candidate(
@@ -33,6 +34,7 @@ pub fn push_product_decode_candidate(
     output.push(ProductDecodeCandidate {
         candidate,
         consumed_input_bytes,
+        subtitle: None,
     });
 }
 
@@ -494,6 +496,7 @@ fn append_attested_attributive_alternatives(
                 ProductDecodeCandidate {
                     candidate: candidate.clone(),
                     consumed_input_bytes: raw.len(),
+                    subtitle: None,
                 },
             );
             slots -= 1;
@@ -607,6 +610,7 @@ fn baseline_product_candidates_base(
                 candidates.push(ProductDecodeCandidate {
                     candidate: cand.clone(),
                     consumed_input_bytes: resolution.consumed_input_bytes,
+                    subtitle: None,
                 });
             }
         }
@@ -637,6 +641,7 @@ fn baseline_product_candidates_base(
                 ProductDecodeCandidate {
                     candidate: winner,
                     consumed_input_bytes: reading.len(),
+                    subtitle: None,
                 },
             );
             organize_decoded_product_homepage(&mut candidates, reading.len(), &[]);
@@ -920,6 +925,7 @@ pub fn refresh_partial_rows_for_new_first(
                 raw,
                 prefix.consumed_input_bytes,
             ),
+            subtitle: None,
         })
         .collect::<Vec<_>>();
     fresh.extend(semantic_leading_character(lexicon, raw, &first)?);
@@ -1035,6 +1041,7 @@ pub fn replace_served_prefix_words(
                     raw,
                     fresh.consumed_input_bytes,
                 ),
+                subtitle: None,
             };
             replaced += 1;
         }
@@ -1109,6 +1116,7 @@ pub fn append_product_leading_homophones(
         candidates.push(ProductDecodeCandidate {
             candidate: single.candidate,
             consumed_input_bytes: single.consumed_input_bytes,
+            subtitle: None,
         });
         if candidates.len() == limit {
             break;
@@ -1205,6 +1213,7 @@ pub fn append_supported_leading_homophone(
                 ProductDecodeCandidate {
                     candidate: candidate.clone(),
                     consumed_input_bytes: raw.len(),
+                    subtitle: None,
                 },
             );
             break;
@@ -2012,6 +2021,7 @@ pub fn semantic_leading_character(
                 raw_pinyin,
                 first_syllable.len(),
             ),
+            subtitle: None,
         }))
 }
 

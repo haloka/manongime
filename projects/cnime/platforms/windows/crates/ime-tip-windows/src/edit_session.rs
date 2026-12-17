@@ -3,7 +3,6 @@ use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ime_ipc_protocol::{MAX_CONTEXT_SNAPSHOT_CHARS, MAX_DECODE_DOCUMENT_RIGHT_CONTEXT_CHARS};
-use ime_types::{ActionAck, DocumentAction, DocumentActionKind, FaultReason};
 use windows::Win32::Foundation::{E_FAIL, E_UNEXPECTED, HWND, RECT};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
@@ -12,10 +11,11 @@ use windows::Win32::UI::TextServices::{
     IS_ALPHANUMERIC_PIN_SET, IS_NUMERIC_PASSWORD, IS_NUMERIC_PIN, IS_PASSWORD, ITfComposition,
     ITfCompositionSink, ITfContext, ITfContextComposition, ITfEditSession, ITfEditSession_Impl,
     ITfInputScope, ITfInsertAtSelection, ITfRange, InputScope, TF_AE_END, TF_ANCHOR_END,
-    TF_ANCHOR_START, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
-    TF_IAS_NO_DEFAULT_COMPOSITION, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
+    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE,
+    TF_ES_SYNC, TF_IAS_NO_DEFAULT_COMPOSITION, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
     TF_ST_CORRECTION,
 };
+use ime_types::{ActionAck, CandidateId, DocumentAction, DocumentActionKind, FaultReason};
 use windows::core::{BOOL, ComObject, Error, IUnknown, Interface, Result, implement};
 
 use crate::commit_record::{ActionId, Landed};
@@ -182,6 +182,210 @@ pub fn request_composition_cleanup(
 }
 
 #[implement(ITfEditSession)]
+struct ReconvertEditSession {
+    _counter: ObjectCounter,
+    owner: ComObject<TextService>,
+    context: ITfContext,
+    expected_text: String,
+    raw_pinyin: String,
+    rejected_id: Option<CandidateId>,
+}
+
+pub fn request_reconvert_action(
+    owner: ComObject<TextService>,
+    context: ITfContext,
+    expected_text: String,
+    raw_pinyin: String,
+    rejected_id: Option<CandidateId>,
+) -> Result<()> {
+    let client_id = active_client_id(owner.get())?;
+    let session: ITfEditSession = ReconvertEditSession {
+        _counter: ObjectCounter::new(),
+        owner,
+        context: context.clone(),
+        expected_text,
+        raw_pinyin,
+        rejected_id,
+    }
+    .into();
+    let flags = TF_ES_SYNC | TF_ES_READWRITE;
+    // SAFETY: the session/context are owned references and the client id belongs to this TIP.
+    let session_hr = unsafe { context.RequestEditSession(client_id, &session, flags)? };
+    session_hr.ok()
+}
+
+impl ITfEditSession_Impl for ReconvertEditSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> Result<()> {
+        match catch_unwind(AssertUnwindSafe(|| self.do_reconvert(ec))) {
+            Ok(result) => result,
+            Err(_) => {
+                self.owner.get().mark_fatal_inert(FaultReason::PanicCaught);
+                Err(Error::from_hresult(E_FAIL))
+            }
+        }
+    }
+}
+
+impl ReconvertEditSession {
+    fn do_reconvert(&self, ec: u32) -> Result<()> {
+        let service = self.owner.get();
+        ensure_owner_thread(service)?;
+        if service.is_fatal_inert() || current_composition(service).is_some() {
+            return Ok(());
+        }
+        let expected_utf16: Vec<u16> = self.expected_text.encode_utf16().collect();
+        if expected_utf16.is_empty() || expected_utf16.len() > 256 {
+            return Ok(());
+        }
+        let mut selection = [TF_SELECTION::default()];
+        let mut fetched = 0_u32;
+        // SAFETY: `selection` and `fetched` are valid writable buffers and `ec` is a write cookie.
+        let sel_res = unsafe {
+            self.context
+                .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
+        };
+        let sel_range = unsafe { ManuallyDrop::take(&mut selection[0].range) };
+        if sel_res.is_err() || fetched != 1 {
+            return Ok(());
+        }
+        let Some(sel_range) = sel_range else {
+            return Ok(());
+        };
+        // SAFETY: `sel_range` belongs to this edit session context.
+        if unsafe { sel_range.IsEmpty(ec) }.map(BOOL::as_bool) != Ok(true) {
+            return Ok(());
+        }
+        if !matches!(input_scope_is_sensitive(&self.context, &sel_range, ec), Ok(false)) {
+            return Ok(());
+        }
+        // SAFETY: `sel_range` is valid in this edit cookie.
+        let check_range = unsafe { sel_range.Clone()? };
+        let wanted = -(expected_utf16.len() as i32);
+        let mut shifted = 0_i32;
+        // SAFETY: null halt condition performs a bounded character shift inside the context.
+        if unsafe { check_range.ShiftStart(ec, wanted, &mut shifted, std::ptr::null()) }.is_err()
+            || shifted != wanted
+        {
+            return Ok(());
+        }
+        let mut buf = vec![0_u16; expected_utf16.len()];
+        let mut read = 0_u32;
+        // SAFETY: `buf` matches `expected_utf16.len()` and `read` receives written count.
+        if unsafe { check_range.GetText(ec, 0, &mut buf, &mut read) }.is_err()
+            || read as usize != expected_utf16.len()
+            || buf != expected_utf16
+        {
+            return Ok(());
+        }
+
+        let (enhancement_context, right_context) =
+            surroundings_for_range(&self.context, &check_range, ec);
+        if matches!(
+            enhancement_context,
+            EnhancementContext::SensitiveBaseOnly | EnhancementContext::UnknownScope
+        ) {
+            return Ok(());
+        }
+        let Some(action) = service.prepare_reconvert_start(&self.raw_pinyin, self.rejected_id)
+        else {
+            return Ok(());
+        };
+
+        service.note_own_edit();
+        let raw_utf16: Vec<u16> = self.raw_pinyin.encode_utf16().collect();
+        // SAFETY: `check_range` exactly spans the verified committed text in this write session.
+        if let Err(err) = unsafe { check_range.SetText(ec, COMPOSITION_CORRECTION_FLAGS, &raw_utf16) }
+        {
+            service.rollback_failed_reconvert(action.generation);
+            return Err(err);
+        }
+        let composition_context: ITfContextComposition = self.context.cast()?;
+        let sink: ITfCompositionSink = self.owner.to_interface();
+        // SAFETY: interfaces belong to this context and write edit session.
+        let composition = match unsafe { composition_context.StartComposition(ec, &check_range, &sink) } {
+            Ok(comp) => comp,
+            Err(err) => {
+                // SAFETY: revert to exact pre-reconvert text if host refuses composition.
+                let _ = unsafe { check_range.SetText(ec, COMPOSITION_CORRECTION_FLAGS, &expected_utf16) };
+                let _ = set_caret_after_range(&self.context, ec, &check_range);
+                service.rollback_failed_reconvert(action.generation);
+                return Err(err);
+            }
+        };
+        apply_display_attribute_to_range(service, &self.context, ec, &check_range);
+        set_composition(service, Some(composition));
+        let _ = set_caret_after_range(&self.context, ec, &check_range);
+        let _ = acknowledge_action(service, &action);
+        service.note_composition_started();
+        dispatch_surroundings_and_ui(
+            self.owner.clone(),
+            &self.context,
+            ec,
+            true,
+            enhancement_context,
+            right_context,
+        );
+        Ok(())
+    }
+}
+
+#[implement(ITfEditSession)]
+struct ContextScopeProbeEditSession {
+    _counter: ObjectCounter,
+    owner: ComObject<TextService>,
+    context: ITfContext,
+}
+
+pub fn request_context_scope_probe(owner: ComObject<TextService>, context: ITfContext) {
+    let Ok(client_id) = active_client_id(owner.get()) else {
+        return;
+    };
+    let session: ITfEditSession = ContextScopeProbeEditSession {
+        _counter: ObjectCounter::new(),
+        owner,
+        context: context.clone(),
+    }
+    .into();
+    let flags = TF_ES_ASYNCDONTCARE | TF_ES_READ;
+    // SAFETY: best-effort read-only probe of the newly focused context's InputScope.
+    let _ = unsafe { context.RequestEditSession(client_id, &session, flags) };
+}
+
+impl ITfEditSession_Impl for ContextScopeProbeEditSession_Impl {
+    fn DoEditSession(&self, ec: u32) -> Result<()> {
+        match catch_unwind(AssertUnwindSafe(|| {
+            let service = self.owner.get();
+            ensure_owner_thread(service)?;
+            if service.is_fatal_inert() {
+                return Ok(());
+            }
+            let mut selection = [TF_SELECTION::default()];
+            let mut fetched = 0_u32;
+            // SAFETY: `selection` and `fetched` are valid writable buffers and `ec` is a read cookie.
+            let sel_res = unsafe {
+                self.context
+                    .GetSelection(ec, TF_DEFAULT_SELECTION, &mut selection, &mut fetched)
+            };
+            let sel_range = unsafe { ManuallyDrop::take(&mut selection[0].range) };
+            if sel_res.is_ok()
+                && fetched == 1
+                && let Some(range) = sel_range
+                && let Ok(sensitive) = input_scope_is_sensitive(&self.context, &range, ec)
+            {
+                service.update_context_sensitivity(&self.context, sensitive);
+            }
+            Ok(())
+        })) {
+            Ok(result) => result,
+            Err(_) => {
+                self.owner.get().mark_fatal_inert(FaultReason::PanicCaught);
+                Err(Error::from_hresult(E_FAIL))
+            }
+        }
+    }
+}
+
+#[implement(ITfEditSession)]
 struct LayoutRefreshEditSession {
     _counter: ObjectCounter,
     owner: ComObject<TextService>,
@@ -311,6 +515,12 @@ impl EditSession_Impl {
             }
             _ => false,
         };
+        let output_scope_sensitive = matches!(
+            self.action.kind,
+            DocumentActionKind::Commit { .. } | DocumentActionKind::Insert { .. }
+        )
+        .then(|| self.output_scope_sensitivity(ec))
+        .flatten();
         // What this IME typed is kept in memory (docs/140) on the same terms, whatever the
         // speedometer setting: only where the scope is known to be ordinary.
         let output_kept = matches!(
@@ -318,7 +528,7 @@ impl EditSession_Impl {
             DocumentActionKind::Commit { .. } | DocumentActionKind::Insert { .. }
         ) && (selection_learning_allowed
             || typing_counted
-            || self.output_scope_is_ordinary(ec));
+            || output_scope_sensitive == Some(false));
 
         // Read surrounding text before the first preedit character mutates the document. Some
         // Chromium/Electron text stores allow a query-only insertion range to move into preceding
@@ -337,9 +547,11 @@ impl EditSession_Impl {
         let capture_post_commit = output_kept
             && match &output_kind {
                 DocumentActionKind::Commit { text } | DocumentActionKind::Insert { text } => {
-                    text.chars()
-                        .next_back()
-                        .is_some_and(crate::service::is_han_char)
+                    text == "="
+                        || text
+                            .chars()
+                            .next_back()
+                            .is_some_and(crate::service::is_han_char)
                 }
                 _ => false,
             };
@@ -421,55 +633,47 @@ impl EditSession_Impl {
                         (context, right_context)
                     },
                 );
-                let left_context = match enhancement_context {
-                    EnhancementContext::SensitiveBaseOnly | EnhancementContext::UnknownScope => {
-                        None
-                    }
-                    EnhancementContext::WithoutContext => Some(None),
-                    EnhancementContext::WithContext(left_context) => Some(Some(left_context)),
-                };
-                match left_context {
-                    None => {
-                        service.forget_document_surroundings(matches!(
-                            self.action.kind,
-                            DocumentActionKind::Start { .. }
-                        ));
-                        service.request_current_enhancements(None, "", true);
-                    }
-                    Some(left_context) => {
-                        // The document around an open composition stays as it was when the
-                        // composition started, even where the text store stops answering once
-                        // the composition is live (docs/139).
-                        let (left_context, right_context) = service.settle_document_surroundings(
-                            matches!(self.action.kind, DocumentActionKind::Start { .. }),
-                            left_context,
-                            right_context,
-                        );
-                        service.request_current_enhancements(left_context, &right_context, false);
-                    }
-                }
-                service.sync_candidate_ui(self.owner.clone());
-                service.refresh_candidate_window(&self.context, ec);
-                // A foreground answer that just landed may free keys queued behind it (docs/134);
-                // they replay from the message loop, never inside this edit session.
-                service.nudge_queued_replay();
+                dispatch_surroundings_and_ui(
+                    self.owner.clone(),
+                    &self.context,
+                    ec,
+                    matches!(self.action.kind, DocumentActionKind::Start { .. }),
+                    enhancement_context,
+                    right_context,
+                );
             }
             DocumentActionKind::Commit { .. } | DocumentActionKind::Insert { .. } => {
                 service.cancel_current_enhancements();
                 service.sync_candidate_ui(self.owner.clone());
+                if let Some(sensitive) = output_scope_sensitive {
+                    service.update_context_sensitivity(&self.context, sensitive);
+                }
                 if output_kept {
                     let committed = match &self.action.kind {
                         DocumentActionKind::Commit { text }
                         | DocumentActionKind::Insert { text } => text.as_str(),
                         _ => "",
                     };
+                    if let Some(output_committed) = committed_text_for_reconvert(
+                        &self.action.kind,
+                        &output_kind,
+                        self.action.selected_candidate_id,
+                    ) {
+                        service.note_commit_reconvert_snapshot(
+                            self.action.context_id,
+                            output_committed,
+                        );
+                    }
                     service.on_ordinary_text_committed(
+                        self.owner.clone(),
                         &self.action,
                         committed,
                         post_commit_anchor,
                         post_commit_left,
                     );
                 } else {
+                    service.clear_reconvert_snapshot();
+                    service.clear_idle_left_ascii_tail();
                     service.dismiss_prediction(true);
                 }
             }
@@ -497,23 +701,21 @@ impl EditSession_Impl {
     }
 
     /// Commit reads the scope of the live composition, Insert the scope at the selection.
-    fn output_scope_is_ordinary(&self, ec: u32) -> bool {
-        if current_composition(self.owner.get()).is_some() {
-            return self.selection_learning_allowed(ec);
+    fn output_scope_sensitivity(&self, ec: u32) -> Option<bool> {
+        if let Some(composition) = current_composition(self.owner.get()) {
+            // SAFETY: the service owns this live composition for the current edit session.
+            let range = unsafe { composition.GetRange() }.ok()?;
+            return input_scope_is_sensitive(&self.context, &range, ec).ok();
         }
-        let Ok(insert) = self.context.cast::<ITfInsertAtSelection>() else {
-            return false;
-        };
+        let insert = self.context.cast::<ITfInsertAtSelection>().ok()?;
         let empty = [];
         // SAFETY: QUERYONLY does not mutate the document; the range belongs to this edit cookie.
-        let Ok(range) = (unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &empty) })
-        else {
-            return false;
-        };
-        matches!(
-            input_scope_is_sensitive(&self.context, &range, ec),
-            Ok(false)
-        )
+        let range = unsafe { insert.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &empty) }.ok()?;
+        input_scope_is_sensitive(&self.context, &range, ec).ok()
+    }
+
+    fn output_scope_is_ordinary(&self, ec: u32) -> bool {
+        self.output_scope_sensitivity(ec) == Some(false)
     }
 
     /// The text before the open composition and the few characters after it.
@@ -544,22 +746,96 @@ impl EditSession_Impl {
     }
 
     fn surroundings(&self, range: &ITfRange, ec: u32) -> (EnhancementContext, String) {
-        let context =
-            resolve_enhancement_context(input_scope_is_sensitive(&self.context, range, ec), || {
-                read_left_context(range, ec)
-            });
-        // Only a scope known to be ordinary is read on its other side as well. A text store that
-        // refuses the read leaves the request as it was before the right side was read at all.
-        let right_context = match context {
-            EnhancementContext::WithContext(_) | EnhancementContext::WithoutContext => {
-                read_right_context(range, ec).unwrap_or_default()
-            }
-            EnhancementContext::SensitiveBaseOnly | EnhancementContext::UnknownScope => {
-                String::new()
-            }
-        };
-        (context, right_context)
+        surroundings_for_range(&self.context, range, ec)
     }
+}
+
+fn surroundings_for_range(
+    context_obj: &ITfContext,
+    range: &ITfRange,
+    ec: u32,
+) -> (EnhancementContext, String) {
+    let context =
+        resolve_enhancement_context(input_scope_is_sensitive(context_obj, range, ec), || {
+            read_left_context(range, ec)
+        });
+    // Only a scope known to be ordinary is read on its other side as well. A text store that
+    // refuses the read leaves the request as it was before the right side was read at all.
+    let right_context = match context {
+        EnhancementContext::WithContext(_) | EnhancementContext::WithoutContext => {
+            read_right_context(range, ec).unwrap_or_default()
+        }
+        EnhancementContext::SensitiveBaseOnly | EnhancementContext::UnknownScope => String::new(),
+    };
+    (context, right_context)
+}
+
+fn apply_display_attribute_to_range(
+    service: &TextService,
+    context: &ITfContext,
+    ec: u32,
+    range: &ITfRange,
+) {
+    let Some(atom) = display_attribute_atom(service) else {
+        return;
+    };
+    // SAFETY: the context and property identifier belong to this write edit session.
+    if let Ok(property) = unsafe { context.GetProperty(&GUID_PROP_ATTRIBUTE) } {
+        let value = VARIANT::from(atom as i32);
+        // SAFETY: range belongs to this context and value lives for the call.
+        let _ = unsafe { property.SetValue(ec, range, &value) };
+    }
+}
+
+pub(crate) fn committed_text_for_reconvert<'a>(
+    raw_kind: &DocumentActionKind,
+    output_kind: &'a DocumentActionKind,
+    selected_candidate_id: Option<CandidateId>,
+) -> Option<&'a str> {
+    if !matches!(raw_kind, DocumentActionKind::Commit { .. }) || selected_candidate_id.is_none() {
+        return None;
+    }
+    match output_kind {
+        DocumentActionKind::Commit { text } | DocumentActionKind::Insert { text } => {
+            Some(text.as_str())
+        }
+        _ => None,
+    }
+}
+
+fn dispatch_surroundings_and_ui(
+    owner: ComObject<TextService>,
+    context: &ITfContext,
+    ec: u32,
+    starts_composition: bool,
+    enhancement_context: EnhancementContext,
+    right_context: String,
+) {
+    let service = owner.get();
+    let explicit_sensitive = matches!(enhancement_context, EnhancementContext::SensitiveBaseOnly);
+    let left_context = match enhancement_context {
+        EnhancementContext::SensitiveBaseOnly | EnhancementContext::UnknownScope => None,
+        EnhancementContext::WithoutContext => Some(None),
+        EnhancementContext::WithContext(left_context) => Some(Some(left_context)),
+    };
+    match left_context {
+        None => {
+            if explicit_sensitive {
+                service.update_context_sensitivity(context, true);
+            }
+            service.forget_document_surroundings(starts_composition);
+            service.request_current_enhancements(None, "", true);
+        }
+        Some(left_context) => {
+            service.update_context_sensitivity(context, false);
+            let (left_context, right_context) =
+                service.settle_document_surroundings(starts_composition, left_context, right_context);
+            service.request_current_enhancements(left_context, &right_context, false);
+        }
+    }
+    service.sync_candidate_ui(owner.clone());
+    service.refresh_candidate_window(context, ec);
+    service.nudge_queued_replay();
 }
 
 fn retry_enhancement_context_without_context(
@@ -1062,5 +1338,26 @@ mod tests {
             });
         assert_eq!(known_ordinary, EnhancementContext::WithoutContext);
         assert_eq!(fallback_calls, 3);
+    }
+
+    #[test]
+    fn committed_text_for_reconvert_uses_converted_traditional_output() {
+        let raw = DocumentActionKind::Commit {
+            text: "测试".to_owned(),
+        };
+        let converted = crate::output_script::document_action(&raw, true);
+        assert_eq!(
+            committed_text_for_reconvert(&raw, &converted, Some(CandidateId(7))),
+            Some("測試")
+        );
+        // Inserts or commits without a selected candidate are not eligible for reconvert.
+        assert_eq!(committed_text_for_reconvert(&raw, &converted, None), None);
+        let insert = DocumentActionKind::Insert {
+            text: "=".to_owned(),
+        };
+        assert_eq!(
+            committed_text_for_reconvert(&insert, &insert, Some(CandidateId(1))),
+            None
+        );
     }
 }

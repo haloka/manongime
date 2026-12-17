@@ -296,6 +296,7 @@ pub fn rank_t9_and_format(req: T9EngineRequest<'_>) -> io::Result<Vec<(Candidate
             unknown_chars,
             covered_syllables,
             stage1_score: stage1,
+            struct_bonus: 0.0,
             neural_score: 0.0,
             user_score: 0.0,
             final_score: stage1,
@@ -376,6 +377,7 @@ pub fn rank_t9_and_format(req: T9EngineRequest<'_>) -> io::Result<Vec<(Candidate
         locks_homepage: false,
         association_scorer: None,
         explicit_literal_in_context: false,
+        ephemeral_penalties: None,
     };
     let top_idx = select_top_candidate(
         &dummy_req,

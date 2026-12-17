@@ -239,6 +239,7 @@ mod tests {
                 term_pinyin: vec!["jia yi".into()],
             },
             consumed_input_bytes: 4,
+            subtitle: None,
         };
         assert_eq!(
             input_match("jiay", &choice),
@@ -280,6 +281,7 @@ mod tests {
                 term_pinyin: vec![pinyin.into()],
             },
             consumed_input_bytes: "jisuanjixit".len(),
+            subtitle: None,
         };
         let mut choices = vec![
             lex_cand(1, "计算机系统", "ji suan ji xi tong", 1_000.0),

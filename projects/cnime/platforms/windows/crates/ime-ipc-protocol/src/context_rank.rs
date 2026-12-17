@@ -32,6 +32,7 @@ mod tests {
                 base_rank: 0,
                 consumed_input_bytes: 5,
             }],
+            candidate_subtitles: Vec::new(),
         }
     }
     #[test]
@@ -156,6 +157,7 @@ impl ContextRankResponsePayload {
                 decoder_schema: DECODER_SCHEMA_VERSION,
                 consumed_input_bytes: 0,
                 candidates: Vec::new(),
+                candidate_subtitles: Vec::new(),
             },
         }
     }

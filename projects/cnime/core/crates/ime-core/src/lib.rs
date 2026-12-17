@@ -94,6 +94,7 @@ pub struct ImeCore {
     /// shown after the pinyin and replayed in order once it answers, so a slow host never
     /// swallows a key (docs/134).
     queued_keys: VecDeque<Key>,
+    last_commit_reconvert_source: Option<(String, Option<CandidateId>)>,
 }
 
 impl Default for ImeCore {
@@ -133,6 +134,7 @@ impl Default for ImeCore {
             fixture_candidates: false,
             awaiting_host_candidates: false,
             queued_keys: VecDeque::new(),
+            last_commit_reconvert_source: None,
         }
     }
 }
@@ -242,6 +244,7 @@ impl ImeCore {
         self.recovery_attempted = false;
         self.last_fault = None;
         self.eaten_keydowns.fill(0);
+        self.last_commit_reconvert_source = None;
         // A quote left open in another activation does not belong to this document (docs/157).
         self.reset_quote_pairing();
     }
@@ -259,6 +262,7 @@ impl ImeCore {
         self.clear_candidates();
         self.queued_keys.clear();
         self.eaten_keydowns.fill(0);
+        self.last_commit_reconvert_source = None;
         self.reset_quote_pairing();
         self.system_lexicon = None;
     }
@@ -301,6 +305,7 @@ impl ImeCore {
         self.clear_candidates();
         self.queued_keys.clear();
         self.eaten_keydowns.fill(0);
+        self.last_commit_reconvert_source = None;
         self.reset_quote_pairing();
         if self.state != ImeState::Faulted {
             self.state = self.resting_state();
@@ -925,6 +930,7 @@ impl ImeCore {
                 Key::Space => true,
                 Key::SlashLeader => self.raw != "/" && self.state == ImeState::Selecting,
                 Key::Literal("_" | "-") => false,
+                Key::Literal(".") if self.slash_accepts_dot() => false,
                 Key::Literal(_) => true,
                 Key::Digit(digit) => {
                     !self.slash_digit_extends_query() && self.digit_selects_candidate(digit)
@@ -1025,8 +1031,10 @@ impl ImeCore {
                     Key::Letter(letter) if letter.is_ascii_alphabetic() => Some(letter),
                     Key::Literal("_") => Some('_'),
                     Key::Literal("-") => Some('-'),
+                    Key::Literal(".") if self.slash_accepts_dot() => Some('.'),
                     Key::Digit(digit) | Key::KeypadDigit(digit)
-                        if ime_types::is_unicode_hex_slash_query(&self.raw) =>
+                        if ime_types::is_unicode_hex_slash_query(&self.raw)
+                            || ime_types::is_rmb_slash_digit_extensible(&self.raw) =>
                     {
                         char::from_digit(u32::from(digit), 10)
                     }
@@ -1133,6 +1141,35 @@ impl ImeCore {
 
     /// Commits a next-word prediction from `ImeState::Idle` without opening an active composition,
     /// advancing `generation` and `OperationSequence` identically to atomic punctuation insertion.
+    /// Returns and clears the `(raw_pinyin, candidate_id)` recorded by the most recent whole
+    /// composition commit so `ReconvertLastCommit` can reopen it if still valid.
+    pub fn take_last_commit_reconvert_source(&mut self) -> Option<(String, Option<CandidateId>)> {
+        self.last_commit_reconvert_source.take()
+    }
+
+    /// Reopens a previously committed whole pinyin string as an active composition from `Idle`.
+    pub fn start_reconvert_composition(&mut self, raw_pinyin: &str) -> Option<DocumentAction> {
+        if self.state != ImeState::Idle
+            || raw_pinyin.is_empty()
+            || raw_pinyin.len() > MAX_RAW_KEYS
+            || !raw_pinyin
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'\'')
+        {
+            return None;
+        }
+        self.last_commit_reconvert_source = None;
+        self.original_composition = raw_pinyin.to_owned();
+        self.raw = raw_pinyin.to_owned();
+        self.bump_generation();
+        self.rebuild_candidates();
+        let preedit = self.preedit_text();
+        match self.action(DocumentActionKind::Start { preedit }) {
+            KeyOutcome::Consumed { action } => action,
+            KeyOutcome::PassedThrough => None,
+        }
+    }
+
     pub fn insert_predicted_text(&mut self, text: impl Into<String>) -> Option<DocumentAction> {
         if self.state != ImeState::Idle {
             return None;
@@ -1154,9 +1191,11 @@ impl ImeCore {
         }
         match (self.state, key) {
             (ImeState::Idle, Key::Letter(letter)) if letter.is_ascii_uppercase() => {
+                self.last_commit_reconvert_source = None;
                 self.append_inline_ascii(letter, true)
             }
             (ImeState::Idle, Key::Letter(letter)) if letter.is_ascii_lowercase() => {
+                self.last_commit_reconvert_source = None;
                 self.original_composition.push(letter);
                 self.raw.push(letter);
                 self.bump_generation();
@@ -1165,6 +1204,7 @@ impl ImeCore {
                 self.action(DocumentActionKind::Start { preedit })
             }
             (ImeState::Idle, Key::SlashLeader) => {
+                self.last_commit_reconvert_source = None;
                 self.original_composition.push('/');
                 self.raw.push('/');
                 self.bump_generation();
@@ -1173,6 +1213,7 @@ impl ImeCore {
                 self.action(DocumentActionKind::Start { preedit })
             }
             (ImeState::Idle, Key::Literal(literal)) => {
+                self.last_commit_reconvert_source = None;
                 if let Some(separator) = digit_separator(literal) {
                     return self.hold_separator(separator);
                 }
@@ -1243,8 +1284,10 @@ impl ImeCore {
             }
             (
                 ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
-                Key::Literal(lit @ ("_" | "-")),
-            ) if self.is_slash_composition() => {
+                Key::Literal(lit @ ("_" | "-" | ".")),
+            ) if self.is_slash_composition()
+                && (*lit != *"." || self.slash_accepts_dot()) =>
+            {
                 if self.raw.len() >= MAX_RAW_KEYS {
                     return KeyOutcome::Consumed { action: None };
                 }
@@ -1260,7 +1303,10 @@ impl ImeCore {
                 ImeState::Composing | ImeState::Candidates | ImeState::Selecting,
                 Key::KeypadDigit(digit),
             ) if self.is_slash_composition() => {
-                if ime_types::is_unicode_hex_slash_query(&self.raw) && self.raw.len() >= 8 {
+                if (ime_types::is_unicode_hex_slash_query(&self.raw) && self.raw.len() >= 8)
+                    || (self.is_rmb_slash_composition()
+                        && !ime_types::is_rmb_slash_digit_extensible(&self.raw))
+                {
                     return KeyOutcome::Consumed { action: None };
                 }
                 let Some(ch) = char::from_digit(u32::from(digit), 10) else {
@@ -1291,7 +1337,10 @@ impl ImeCore {
                         .apply_selected_candidate()
                         .unwrap_or(KeyOutcome::Consumed { action: None });
                 }
-                if ime_types::is_unicode_hex_slash_query(&self.raw) && self.raw.len() >= 8 {
+                if (ime_types::is_unicode_hex_slash_query(&self.raw) && self.raw.len() >= 8)
+                    || (self.is_rmb_slash_composition()
+                        && !ime_types::is_rmb_slash_digit_extensible(&self.raw))
+                {
                     return KeyOutcome::Consumed { action: None };
                 }
                 let Some(ch) = char::from_digit(u32::from(digit), 10) else {
@@ -1847,12 +1896,32 @@ impl ImeCore {
             })
     }
 
+    pub fn slash_accepts_dot(&self) -> bool {
+        if !self.is_slash_composition() {
+            return false;
+        }
+        let bytes = self.raw.as_bytes();
+        bytes.len() >= 5
+            && bytes[..4].eq_ignore_ascii_case(b"/rmb")
+            && !bytes[4..].contains(&b'.')
+            && (1..=12).contains(&(bytes.len() - 4))
+            && bytes[4..].iter().all(u8::is_ascii_digit)
+    }
+
+    fn is_rmb_slash_composition(&self) -> bool {
+        let bytes = self.raw.as_bytes();
+        bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"/rmb")
+    }
+
     fn slash_digit_extends_query(&self) -> bool {
         if !self.is_slash_composition() {
             return false;
         }
         if ime_types::is_unicode_hex_slash_query(&self.raw) {
             return self.raw.len() < 8;
+        }
+        if ime_types::is_rmb_slash_digit_extensible(&self.raw) {
+            return true;
         }
         if self.state == ImeState::Selecting
             || self
@@ -1872,7 +1941,9 @@ impl ImeCore {
     fn digit_selects_candidate(&self, digit: u8) -> bool {
         let allow_after_digit = self.is_slash_composition()
             && (self.state == ImeState::Selecting
-                || (ime_types::is_unicode_hex_slash_query(&self.raw) && self.raw.len() == 8));
+                || (ime_types::is_unicode_hex_slash_query(&self.raw) && self.raw.len() == 8)
+                || (ime_types::is_rmb_slash_query(&self.raw)
+                    && !ime_types::is_rmb_slash_digit_extensible(&self.raw)));
         if !(1..=9).contains(&digit) || (!allow_after_digit && self.composition_ends_with_digit()) {
             return false;
         }
@@ -1993,6 +2064,13 @@ impl ImeCore {
                 self.selected_action(kind, candidate_id)
             });
         }
+
+        self.last_commit_reconvert_source = (self.converted.is_empty()
+            && self.trailing_ascii.is_empty()
+            && !self.raw.is_empty()
+            && !self.raw.starts_with('/')
+            && candidate_source != CandidateSource::Fallback)
+            .then(|| (self.raw.clone(), Some(candidate_id)));
 
         let mut text = std::mem::take(&mut self.converted);
         text.push_str(&candidate_text);
@@ -5674,5 +5752,79 @@ mod tests {
             committed(core.handle_key_down(key(Key::Digit(1), 0x31))).as_deref(),
             Some("🚀")
         );
+
+        // 5. `/rmb1234.56` accepts single `.` and extends digits, capping after two decimal digits.
+        action(core.handle_key_down(key(Key::SlashLeader, 0xBF)));
+        for ch in ['r', 'm', 'b'] {
+            action(core.handle_key_down(letter(ch)));
+        }
+        assert!(!core.slash_accepts_dot(), "integer digits required before dot");
+        for d in [1_u8, 2, 3, 4] {
+            action(core.handle_key_down(key(Key::Digit(d), 0x30 + u16::from(d))));
+        }
+        assert_eq!(core.raw(), "/rmb1234");
+        assert!(core.slash_accepts_dot());
+        action(core.handle_key_down(key(Key::Literal("."), 0xBE)));
+        assert_eq!(core.raw(), "/rmb1234.");
+        assert!(!core.slash_accepts_dot(), "second dot must be refused");
+        action(core.handle_key_down(key(Key::Digit(5), 0x35)));
+        action(core.handle_key_down(key(Key::Digit(6), 0x36)));
+        assert_eq!(core.raw(), "/rmb1234.56");
+        let rmb_snap = CandidateSnapshot::new(
+            ContextId(94),
+            core.context_epoch(),
+            core.generation(),
+            core.next_candidate_revision + 1,
+            vec![
+                CandidateEntry::new(
+                    CandidateId(41),
+                    "壹仟贰佰叁拾肆元伍角陆分",
+                    None,
+                    11,
+                    CandidateSource::Model,
+                    9.0,
+                    None,
+                )
+                .unwrap(),
+            ],
+            CandidateId(41),
+            0,
+            5,
+            false,
+        )
+        .unwrap();
+        assert!(core.accept_candidate_snapshot(rmb_snap));
+        let _ = core.handle_key_down(key(Key::Digit(7), 0x37));
+        assert_eq!(core.raw(), "/rmb1234.56");
+        assert_eq!(
+            committed(core.handle_key_down(key(Key::Space, 0x20))).as_deref(),
+            Some("壹仟贰佰叁拾肆元伍角陆分")
+        );
+
+        // 6. Whole-composition commit captures reconvert source and can reopen cleanly.
+        let mut reconv = ImeCore::new();
+        reconv.activate(ContextId(95));
+        type_raw(&mut reconv, "hao");
+        let hao_snap = CandidateSnapshot::new(
+            ContextId(95),
+            reconv.context_epoch(),
+            reconv.generation(),
+            reconv.next_candidate_revision + 1,
+            vec![
+                CandidateEntry::new(CandidateId(51), "好", None, 3, CandidateSource::Model, 8.0, None).unwrap(),
+                CandidateEntry::new(CandidateId(52), "号", None, 3, CandidateSource::Model, 6.0, None).unwrap(),
+            ],
+            CandidateId(51),
+            0,
+            5,
+            false,
+        )
+        .unwrap();
+        assert!(reconv.accept_candidate_snapshot(hao_snap));
+        assert_eq!(committed(reconv.handle_key_down(key(Key::Space, 0x20))).as_deref(), Some("好"));
+        assert_eq!(reconv.take_last_commit_reconvert_source(), Some(("hao".to_owned(), Some(CandidateId(51)))));
+        let reopen = reconv.start_reconvert_composition("hao").expect("reconvert starts");
+        assert_eq!(reopen.kind, DocumentActionKind::Start { preedit: "hao".to_owned() });
+        assert_eq!(reconv.raw(), "hao");
     }
 }

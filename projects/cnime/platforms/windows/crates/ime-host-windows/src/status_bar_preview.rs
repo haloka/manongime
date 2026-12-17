@@ -1,5 +1,7 @@
 //! Standalone native preview; no engine, installed configuration, or user applications.
 #[allow(dead_code)]
+mod diag_log;
+#[allow(dead_code)]
 mod dpi_util;
 #[allow(dead_code)]
 mod input_config_store;

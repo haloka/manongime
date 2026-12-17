@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+CNIME_DIR="$(cd "$MACOS_DIR/../.." && pwd)"
 DIST_DIR="$MACOS_DIR/build/dist"
 APP_BUNDLE="$DIST_DIR/MaNongIme.app"
 SETTINGS_BUNDLE="$APP_BUNDLE/Contents/Helpers/MaNongImeSettings.app"
@@ -34,6 +35,10 @@ cp -f "$MACOS_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp -f "$MACOS_DIR/Resources/MaNongIme.icns" "$APP_BUNDLE/Contents/Resources/MaNongIme.icns"
 cp -f "$MACOS_DIR/Resources/MaNongImeMenu.pdf" "$APP_BUNDLE/Contents/Resources/MaNongImeMenu.pdf"
 cp -R "$MACOS_DIR/build/assets/Engine/." "$APP_BUNDLE/Contents/Resources/Engine/"
+if [ -f "$CNIME_DIR/assets/lexicon/cnime-classics.bin" ] && [ ! -f "$APP_BUNDLE/Contents/Resources/Engine/model-runtime/cnime-classics.bin" ]; then
+    mkdir -p "$APP_BUNDLE/Contents/Resources/Engine/model-runtime"
+    cp -f "$CNIME_DIR/assets/lexicon/cnime-classics.bin" "$APP_BUNDLE/Contents/Resources/Engine/model-runtime/cnime-classics.bin"
+fi
 cp -R "$MACOS_DIR/build/assets/Licenses/." "$APP_BUNDLE/Contents/Resources/Licenses/"
 cp -R "$MACOS_DIR/build/assets/Frameworks/." "$APP_BUNDLE/Contents/Frameworks/"
 

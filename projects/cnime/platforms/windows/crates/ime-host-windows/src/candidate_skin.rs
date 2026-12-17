@@ -70,6 +70,7 @@ pub(crate) struct CandidateSkin {
     pub(crate) show_header: bool,
     pub(crate) show_diagnostics: bool,
     pub(crate) show_annotations: bool,
+    pub(crate) show_classics_subtitle: bool,
     pub(crate) show_segmented_preview: bool,
     pub(crate) show_separators: bool,
     pub(crate) selection_gradient: bool,
@@ -123,6 +124,7 @@ impl Default for CandidateSkin {
             // Daily mode unless the user preferences select the debug comparison view.
             show_diagnostics: false,
             show_annotations: false,
+            show_classics_subtitle: true,
             show_segmented_preview: false,
             show_separators: false,
             selection_gradient: true,
@@ -137,9 +139,68 @@ impl Default for CandidateSkin {
 impl CandidateSkin {
     /// Loads and validates the host's base skin manifest once per asset generation.
     pub(crate) fn load_base_for_host(engine_current_path: Option<&Path>) -> Self {
-        engine_current_path
-            .and_then(|path| Self::load(path).ok())
-            .unwrap_or_default()
+        match engine_current_path {
+            Some(path) => match Self::load(path) {
+                Ok(skin) => {
+                    crate::diag_log::log_info(
+                        "skin",
+                        "manifest_loaded",
+                        &format!(
+                            "gen={} surface={} deco={:?}",
+                            skin.generation_id,
+                            format_colorref(skin.surface),
+                            skin.decoration
+                        ),
+                    );
+                    skin
+                }
+                Err(error) => {
+                    crate::diag_log::log_warn(
+                        "skin",
+                        "manifest_load_fallback",
+                        &format!("path={} err={error}", path.display()),
+                    );
+                    Self::default()
+                }
+            },
+            None => {
+                crate::diag_log::log_info(
+                    "skin",
+                    "manifest_path_none",
+                    "source=builtin-safe-default",
+                );
+                Self::default()
+            }
+        }
+    }
+
+    pub(crate) fn diag_fingerprint(&self) -> (String, u32, u32, u32, u8, bool) {
+        let deco = match self.decoration {
+            DecorationPreset::None => 0,
+            DecorationPreset::Cosmic => 1,
+        };
+        (
+            self.generation_id.clone(),
+            self.surface.0,
+            self.header_surface.0,
+            self.text.0,
+            deco,
+            self.horizontal,
+        )
+    }
+
+    pub(crate) fn diag_summary(&self) -> String {
+        format!(
+            "gen={} deco={:?} surface={} header={} text={} horiz={} scale={} hidpi_scale={}",
+            self.generation_id,
+            self.decoration,
+            format_colorref(self.surface),
+            format_colorref(self.header_surface),
+            format_colorref(self.text),
+            self.horizontal,
+            self.ui_scale,
+            self.high_dpi_ui_scale
+        )
     }
 
     /// Clones a cached base skin and overlays the live user preferences without re-reading disk.
@@ -194,6 +255,7 @@ impl CandidateSkin {
         };
         self.show_diagnostics = p.diagnostics;
         self.show_annotations = p.annotations && p.diagnostics;
+        self.show_classics_subtitle = p.classics_subtitle;
         self.horizontal = p.orientation == 1 && !p.diagnostics;
         if p.header_height < 48 || p.candidate_size < 18 {
             let by_header = (self.width * i32::from(p.header_height)) / 48;
@@ -560,6 +622,7 @@ impl SkinDocument {
         Ok(CandidateSkin {
             show_diagnostics: false,
             show_annotations: false,
+            show_classics_subtitle: true,
             generation_id,
             width: self.layout.width,
             max_width,
@@ -694,11 +757,19 @@ const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
     COLORREF((red as u32) | ((green as u32) << 8) | ((blue as u32) << 16))
 }
 
-fn system_dark() -> bool {
+pub(crate) fn format_colorref(color: COLORREF) -> String {
+    let r = color.0 & 0xFF;
+    let g = (color.0 >> 8) & 0xFF;
+    let b = (color.0 >> 16) & 0xFF;
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+pub(crate) fn system_dark() -> bool {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     let mut light = 1_u32;
     let mut bytes = 4_u32;
-    let _ = unsafe {
+    let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
@@ -709,6 +780,13 @@ fn system_dark() -> bool {
             Some(&raw mut bytes),
         )
     };
+    if status != ERROR_SUCCESS && status != ERROR_FILE_NOT_FOUND {
+        crate::diag_log::log_warn(
+            "skin",
+            "system_dark_reg_err",
+            &format!("win32_error={}", status.0),
+        );
+    }
     light == 0
 }
 

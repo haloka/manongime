@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod t9;
+pub mod structured_adjacency;
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -8,7 +9,9 @@ use std::sync::Mutex;
 
 pub use t9::{T9EngineRequest, rank_t9_and_format};
 
-use ime_context::ContextFeaturesV2;
+use ime_context::{
+    ContextFeaturesV2, StructuredBoundaryExtractor, StructuredContextSlots,
+};
 use ime_lexicon::hybrid_lm::HybridLanguageModel;
 use ime_lexicon::{
     Candidate, CandidateResolution, CandidateResolutionKind, CandidateScoreKind, DecodeResult,
@@ -91,6 +94,7 @@ pub(crate) struct RankedCandidate {
     pub(crate) unknown_chars: bool,
     pub(crate) covered_syllables: usize,
     pub(crate) stage1_score: f32,
+    pub(crate) struct_bonus: f32,
     pub(crate) neural_score: f32,
     pub(crate) user_score: f32,
     pub(crate) final_score: f32,
@@ -122,6 +126,7 @@ pub struct EngineRequest<'a> {
     pub locks_homepage: bool,
     pub association_scorer: Option<AssociationScorer<'a>>,
     pub explicit_literal_in_context: bool,
+    pub ephemeral_penalties: Option<&'a HashMap<u64, f32>>,
 }
 
 /// Executes the unified 3-stage IME decoding and ranking pipeline:
@@ -130,6 +135,15 @@ pub struct EngineRequest<'a> {
 /// 3. Deterministic unified-score tiered candidate window formatting
 pub fn rank_and_format(req: EngineRequest<'_>) -> io::Result<Vec<(Candidate, usize)>> {
     rank_and_format_with_soft_carry(req, "", 0.0)
+}
+
+fn structured_adjacency_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var_os("CNIME_TEST_STRUCTURED_ADJACENCY_OFF")
+            .as_deref()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
 }
 
 /// Executes the unified 3-stage IME decoding and ranking pipeline with optional soft dialogue
@@ -163,10 +177,15 @@ pub fn rank_and_format_with_soft_carry(
         .max(1);
     let combined_ctx = format!("{}{}", req.context, req.converted_prefix);
     let han_ctx = context_has_han_tail(&combined_ctx);
-
-    if syllables < 2 {
-        return rank_single_syllable(&req, &complete_rows, &combined_ctx, han_ctx);
-    }
+    let mut structured_slots = if !req.locks_first
+        && !req.locks_homepage
+        && !req.explicit_literal_in_context
+        && !structured_adjacency_disabled()
+    {
+        StructuredBoundaryExtractor::extract(&combined_ctx, req.document_right_context)
+    } else {
+        StructuredContextSlots::default()
+    };
 
     let soft_clause = if req.context.is_empty()
         && req.converted_prefix.is_empty()
@@ -194,6 +213,32 @@ pub fn rank_and_format_with_soft_carry(
         0.0
     };
 
+    if req.context.is_empty()
+        && req.converted_prefix.is_empty()
+        && req.document_right_context.is_empty()
+        && !soft_clause.is_empty()
+        && !soft_clause.chars().any(han)
+        && structured_slots.active_slots.is_empty()
+        && !req.locks_first
+        && !req.locks_homepage
+        && !req.explicit_literal_in_context
+        && !structured_adjacency_disabled()
+    {
+        let carry_probe = format!("{soft_clause} ");
+        structured_slots = StructuredBoundaryExtractor::extract(&carry_probe, "");
+        structured_slots.scale_weights(0.6 * soft_weight.clamp(0.35, 1.0));
+    }
+
+    if syllables < 2 {
+        return rank_single_syllable(
+            &req,
+            &complete_rows,
+            &combined_ctx,
+            han_ctx,
+            &structured_slots,
+        );
+    }
+
     let (mut ranked, whole_trusted) = stage1_collect_and_score(
         &req,
         &complete_rows,
@@ -201,6 +246,7 @@ pub fn rank_and_format_with_soft_carry(
         han_ctx,
         soft_active,
         syllables,
+        &structured_slots,
     )?;
     if ranked.is_empty() {
         return Ok(req.baseline_rows.iter().take(req.limit).cloned().collect());
@@ -214,6 +260,7 @@ pub fn rank_and_format_with_soft_carry(
         soft_weight,
         syllables,
         han_ctx,
+        &structured_slots,
     );
     let top_idx = select_top_candidate_with_soft_carry(
         &req,
@@ -223,6 +270,7 @@ pub fn rank_and_format_with_soft_carry(
         han_ctx,
         soft_weight,
         syllables,
+        &structured_slots,
     );
     let top_idx = apply_document_right_context(
         &req,
@@ -580,8 +628,14 @@ fn rank_single_syllable(
     complete_rows: &[(usize, &Candidate)],
     combined_ctx: &str,
     han_ctx: bool,
+    structured_slots: &StructuredContextSlots,
 ) -> io::Result<Vec<(Candidate, usize)>> {
-    if !han_ctx
+    let rank0_penalized = complete_rows
+        .first()
+        .is_some_and(|(_, c)| ephemeral_penalty(req, c.stable_id) > 0.0);
+    let has_structured =
+        structured_slots.has_non_han_boundary || !structured_slots.active_slots.is_empty();
+    if (!han_ctx && !has_structured && !rank0_penalized)
         || req.locks_first
         || req.locks_homepage
         || req.explicit_literal_in_context
@@ -592,7 +646,7 @@ fn rank_single_syllable(
 
     let first_cand = complete_rows[0].1;
     let first_is_personal = req.personal_term_ids.contains(&first_cand.stable_id);
-    if is_lone_pronoun(&first_cand.term) && !first_is_personal {
+    if is_lone_pronoun(&first_cand.term) && !first_is_personal && !rank0_penalized {
         return Ok(req.baseline_rows.iter().take(req.limit).cloned().collect());
     }
 
@@ -605,12 +659,17 @@ fn rank_single_syllable(
     };
 
     let mut scored = Vec::<RankedCandidate>::with_capacity(complete_rows.len());
+    let mut pos_structs = Vec::<f32>::with_capacity(complete_rows.len());
     for (rank, cand) in complete_rows {
         let lex = representation_score(req.lexicon, cand, 1)?.unwrap_or(0.0);
         let (char_lp, unknown) = req.hybrid_lm.score_char_with_state(c1, c2, &cand.term);
         let assoc = req
             .association_scorer
             .map_or(0.0, |scorer| scorer(&cand.term, &clause));
+        let struct_bonus =
+            structured_adjacency::score_candidate(structured_slots, &cand.term, &cand.terms);
+        let pos_struct =
+            structured_adjacency::positive_only_score(structured_slots, &cand.term, &cand.terms);
         let user_boost = req.user_data.map_or(0.0, |ud| {
             let g = ud.candidate_boost(cand.stable_id, false);
             let c = ud.contextual_candidate_boost_with_tokens(
@@ -623,7 +682,14 @@ fn rank_single_syllable(
             );
             (g + c).clamp(-4.0, 4.0)
         });
-        let stage1 = lex + req.weights.lm_weight * char_lp + req.weights.association_weight * assoc;
+        let stage1 = if han_ctx {
+            lex + req.weights.lm_weight * char_lp
+                + req.weights.association_weight * assoc
+                + struct_bonus
+        } else {
+            lex + struct_bonus
+        };
+        pos_structs.push(pos_struct);
         scored.push(RankedCandidate {
             candidate: (*cand).clone(),
             source: CandidateSource::Primary,
@@ -633,6 +699,7 @@ fn rank_single_syllable(
             unknown_chars: unknown,
             covered_syllables: 0,
             stage1_score: stage1,
+            struct_bonus,
             neural_score: 0.0,
             user_score: user_boost,
             final_score: stage1,
@@ -649,7 +716,7 @@ fn rank_single_syllable(
             .total_cmp(&scored[a].stage1_score)
             .then_with(|| a.cmp(&b))
     });
-    if req.weights.neural_weight > 0.0 {
+    if han_ctx && req.weights.neural_weight > 0.0 {
         run_neural_tree(
             req.neural,
             combined_ctx,
@@ -662,14 +729,19 @@ fn rank_single_syllable(
     }
 
     for rc in &mut scored {
-        rc.final_score = rc.stage1_score
-            + req.weights.neural_weight * rc.neural_score
-            + req.weights.user_weight * rc.user_score;
+        let base_final = if han_ctx {
+            rc.stage1_score
+                + req.weights.neural_weight * rc.neural_score
+                + req.weights.user_weight * rc.user_score
+        } else {
+            rc.stage1_score + req.weights.user_weight * rc.user_score
+        };
+        rc.final_score = base_final - ephemeral_penalty(req, rc.candidate.stable_id);
     }
 
     let rank0_unknown = scored[0].unknown_chars;
     let rank0_score = scored[0].final_score;
-    let promoted_pos = if !rank0_unknown && !first_is_personal {
+    let promoted_pos = if !rank0_unknown && (!first_is_personal || rank0_penalized) {
         (1..scored.len())
             .filter(|&i| !scored[i].unknown_chars)
             .max_by(|&a, &b| {
@@ -679,8 +751,23 @@ fn rank_single_syllable(
                     .then_with(|| b.cmp(&a))
             })
             .filter(|&i| {
-                scored[i].is_personal
-                    || (scored[i].final_score - rank0_score) >= req.weights.single_syllable_margin
+                if scored[i].is_personal && ephemeral_penalty(req, scored[i].candidate.stable_id) <= 0.0 {
+                    return true;
+                }
+                let lead = scored[i].final_score - rank0_score;
+                if rank0_penalized {
+                    return lead > 0.0;
+                }
+                if !han_ctx {
+                    pos_structs[i] >= 1.2 && lead >= 1.2
+                } else {
+                    let req_margin = if pos_structs[i] >= 2.5 {
+                        2.2
+                    } else {
+                        req.weights.single_syllable_margin
+                    };
+                    lead >= req_margin
+                }
             })
     } else {
         None
@@ -775,6 +862,56 @@ fn insert_pool_cand(
     Ok(())
 }
 
+fn query_engages_non_han_struct(
+    req: &EngineRequest<'_>,
+    complete_rows: &[(usize, &Candidate)],
+    dict_entries_for_key: Option<&[Candidate]>,
+    syllables: usize,
+    structured_slots: &StructuredContextSlots,
+) -> bool {
+    if !structured_slots.has_non_han_boundary
+        || !structured_adjacency::has_any_slot(structured_slots)
+    {
+        return false;
+    }
+    let engages = |cand: &Candidate| {
+        let s = structured_adjacency::score_candidate(structured_slots, &cand.term, &cand.terms);
+        s >= 1.5 || s <= -1.5
+    };
+    if complete_rows.iter().any(|(_, c)| engages(c))
+        || req.recall_candidates.iter().any(engages)
+        || dict_entries_for_key.is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| candidate_matches_raw_pinyin(e, req.raw_pinyin) && engages(e))
+        })
+    {
+        return true;
+    }
+    if syllables == 2
+        && !req.locks_homepage
+        && let Some((_, primary_cand)) = complete_rows.first()
+    {
+        let syls: Vec<&str> = primary_cand.pinyin.split_ascii_whitespace().collect();
+        if syls.len() == 2 {
+            let readings = [syls[0].to_owned(), syls[1].to_owned()];
+            for term in structured_adjacency::positive_two_char_terms(structured_slots, 2.5) {
+                let chars: Vec<char> = term.chars().collect();
+                if chars.len() == 2 {
+                    let sub_terms = [chars[0].to_string(), chars[1].to_string()];
+                    if matches!(
+                        req.lexicon.compose_exact_path(&sub_terms, &readings),
+                        Ok(Some(_))
+                    ) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn stage1_collect_and_score(
     req: &EngineRequest<'_>,
     complete_rows: &[(usize, &Candidate)],
@@ -782,6 +919,7 @@ fn stage1_collect_and_score(
     han_ctx: bool,
     soft_active: bool,
     syllables: usize,
+    structured_slots: &StructuredContextSlots,
 ) -> io::Result<(Vec<RankedCandidate>, HashMap<String, bool>)> {
     let seg_paths = req
         .lexicon
@@ -793,8 +931,6 @@ fn stage1_collect_and_score(
         .unwrap_or(syllables);
 
     let exact_res = req.baseline.kind == CandidateResolutionKind::Exact;
-    let held_by_dictionary = exact_res && !han_ctx && syllables < 3;
-    let use_pools = !held_by_dictionary && !exact_res && !req.locks_homepage;
 
     let mut dict_entries_for_key: Option<Vec<Candidate>> = None;
     let mut whole_trusted = HashMap::<String, bool>::new();
@@ -814,6 +950,17 @@ fn stage1_collect_and_score(
         }
         dict_entries_for_key = Some(entries);
     }
+
+    let non_han_struct = query_engages_non_han_struct(
+        req,
+        complete_rows,
+        dict_entries_for_key.as_deref(),
+        syllables,
+        structured_slots,
+    );
+    let effective_ctx = han_ctx || non_han_struct;
+    let held_by_dictionary = exact_res && !effective_ctx && syllables < 3;
+    let use_pools = !held_by_dictionary && !exact_res && !req.locks_homepage;
 
     let mut pool = Vec::<(Candidate, CandidateSource, Option<usize>, f32, bool)>::new();
     let mut best_idx_by_term = HashMap::<String, usize>::new();
@@ -847,7 +994,7 @@ fn stage1_collect_and_score(
     }
     if !held_by_dictionary
         && !req.locks_homepage
-        && (han_ctx || soft_active)
+        && (effective_ctx || soft_active)
         && let Some(entries) = dict_entries_for_key
     {
         let mut inserted_dict = 0_usize;
@@ -879,7 +1026,7 @@ fn stage1_collect_and_score(
         || (exact_res
             && !held_by_dictionary
             && !req.locks_homepage
-            && (han_ctx
+            && (effective_ctx
                 || soft_active
                 || !whole_trusted.values().any(|&t| t)
                 || (syllables == 3 && complete_rows.len() == 1))))
@@ -931,6 +1078,46 @@ fn stage1_collect_and_score(
                         CandidateSource::Guided,
                         None,
                     )?;
+                }
+            }
+        }
+    }
+
+    // Recall 2-char syntactic compositions (e.g. `分之`) when structured boundary slots expect them.
+    if syllables == 2
+        && non_han_struct
+        && !req.locks_homepage
+        && let Some((_, primary_cand)) = complete_rows.first()
+    {
+        let syls: Vec<&str> = primary_cand.pinyin.split_ascii_whitespace().collect();
+        if syls.len() == 2 {
+            let readings = [syls[0].to_owned(), syls[1].to_owned()];
+            for term in structured_adjacency::positive_two_char_terms(structured_slots, 2.5) {
+                if best_idx_by_term.contains_key(term) {
+                    continue;
+                }
+                let chars: Vec<char> = term.chars().collect();
+                if chars.len() != 2 {
+                    continue;
+                }
+                let sub_terms = [chars[0].to_string(), chars[1].to_string()];
+                if let Ok(Some(rebuilt)) = req.lexicon.compose_exact_path(&sub_terms, &readings) {
+                    let prev_len = pool.len();
+                    insert_pool_cand(
+                        req.lexicon,
+                        req.raw_pinyin,
+                        min_syls,
+                        &mut pool,
+                        &mut best_idx_by_term,
+                        rebuilt,
+                        CandidateSource::Recall,
+                        None,
+                    )?;
+                    if pool.len() > prev_len {
+                        let idx = pool.len() - 1;
+                        pool[idx].4 = true;
+                        whole_trusted.insert(term.to_owned(), true);
+                    }
                 }
             }
         }
@@ -1110,10 +1297,16 @@ fn stage1_collect_and_score(
                 syl_offset += u_syls;
             }
         }
+        let struct_bonus = structured_adjacency::score_candidate(
+            structured_slots,
+            &cand.term,
+            &cand.terms,
+        );
         let stage1 = lex_score
             + req.weights.lm_weight * char_lp
             + req.weights.collocation_weight * word_pmi
             + req.weights.association_weight * assoc
+            + struct_bonus
             - chimera_penalty;
         let is_personal = req.personal_term_ids.contains(&cand.stable_id);
         let covered_syllables = cand.lexical_coverage.covered_syllables;
@@ -1127,6 +1320,7 @@ fn stage1_collect_and_score(
             unknown_chars,
             covered_syllables,
             stage1_score: stage1,
+            struct_bonus,
             neural_score: 0.0,
             user_score: 0.0,
             final_score: stage1,
@@ -1139,6 +1333,23 @@ fn stage1_collect_and_score(
     Ok((ranked, whole_trusted))
 }
 
+fn ephemeral_penalty(req: &EngineRequest<'_>, stable_id: u64) -> f32 {
+    req.ephemeral_penalties
+        .and_then(|map| map.get(&stable_id).copied())
+        .filter(|penalty| penalty.is_finite() && *penalty > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn has_engaged_non_han_struct(
+    structured_slots: &StructuredContextSlots,
+    candidates: &[RankedCandidate],
+) -> bool {
+    structured_slots.has_non_han_boundary
+        && candidates
+            .iter()
+            .any(|c| c.struct_bonus >= 1.5 || c.struct_bonus <= -1.5)
+}
+
 fn stage2_score_contextual(
     req: &EngineRequest<'_>,
     candidates: &mut [RankedCandidate],
@@ -1147,6 +1358,7 @@ fn stage2_score_contextual(
     soft_weight: f32,
     syllables: usize,
     han_ctx: bool,
+    structured_slots: &StructuredContextSlots,
 ) {
     let mut stage1_order: Vec<usize> = (0..candidates.len()).collect();
     stage1_order.sort_by(|&a, &b| {
@@ -1164,7 +1376,10 @@ fn stage2_score_contextual(
         req.weights.neural_weight
     };
 
-    if effective_neural_weight > 0.0 {
+    let non_han_struct = has_engaged_non_han_struct(structured_slots, candidates);
+    let skip_unk_boundary_neural =
+        !han_ctx && !soft_active && non_han_struct && syllables <= 2;
+    if effective_neural_weight > 0.0 && !skip_unk_boundary_neural {
         run_neural_tree(
             req.neural,
             neural_ctx,
@@ -1182,8 +1397,9 @@ fn stage2_score_contextual(
         Vec::new()
     };
 
+    let effective_ctx = han_ctx || non_han_struct;
     let held_by_dictionary =
-        req.baseline.kind == CandidateResolutionKind::Exact && !han_ctx && syllables < 3;
+        req.baseline.kind == CandidateResolutionKind::Exact && !effective_ctx && syllables < 3;
 
     for rc in candidates.iter_mut() {
         let user_boost = if let Some(ud) = req.user_data {
@@ -1206,7 +1422,8 @@ fn stage2_score_contextual(
         } else {
             rc.stage1_score + effective_neural_weight * rc.neural_score
         };
-        rc.final_score = base_score + req.weights.user_weight * user_boost;
+        rc.final_score =
+            base_score + req.weights.user_weight * user_boost - ephemeral_penalty(req, rc.candidate.stable_id);
     }
 }
 
@@ -1270,6 +1487,7 @@ pub(crate) fn select_top_candidate(
         han_ctx,
         0.0,
         syllables,
+        &StructuredContextSlots::default(),
     )
 }
 
@@ -1281,12 +1499,14 @@ pub(crate) fn select_top_candidate_with_soft_carry(
     han_ctx: bool,
     soft_weight: f32,
     syllables: usize,
+    structured_slots: &StructuredContextSlots,
 ) -> usize {
     let rank0_idx = candidates
         .iter()
         .position(|c| c.primary_rank == Some(0))
         .unwrap_or(0);
 
+    let rank0_penalized = ephemeral_penalty(req, candidates[rank0_idx].candidate.stable_id) > 0.0;
     if req.locks_first {
         return rank0_idx;
     }
@@ -1294,14 +1514,14 @@ pub(crate) fn select_top_candidate_with_soft_carry(
     if let Some(personal_idx) = candidates
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.is_personal)
+        .filter(|(_, c)| c.is_personal && ephemeral_penalty(req, c.candidate.stable_id) <= 0.0)
         .max_by(|(ia, a), (ib, b)| a.final_score.total_cmp(&b.final_score).then_with(|| ib.cmp(ia)))
         .map(|(i, _)| i)
     {
         return personal_idx;
     }
 
-    if req.locks_homepage || req.explicit_literal_in_context {
+    if (req.locks_homepage || req.explicit_literal_in_context) && !rank0_penalized {
         return rank0_idx;
     }
 
@@ -1310,8 +1530,10 @@ pub(crate) fn select_top_candidate_with_soft_carry(
         return rank0_idx;
     }
 
+    let non_han_struct = has_engaged_non_han_struct(structured_slots, candidates);
+    let effective_ctx = han_ctx || non_han_struct;
     let exact_res = req.baseline.kind == CandidateResolutionKind::Exact;
-    let held_by_dictionary = exact_res && !han_ctx && syllables < 3;
+    let held_by_dictionary = exact_res && !effective_ctx && syllables < 3;
 
     let mut order: Vec<usize> = (0..candidates.len()).collect();
     order.sort_by(|&a, &b| {
@@ -1321,6 +1543,29 @@ pub(crate) fn select_top_candidate_with_soft_carry(
             .then_with(|| a.cmp(&b))
     });
 
+    if rank0_penalized {
+        if let Some(challenger_idx) = order.iter().copied().find(|&idx| {
+            let cand = &candidates[idx];
+            idx != rank0_idx
+                && !cand.unknown_chars
+                && cand.final_score > rank0.final_score
+                && (!exact_res
+                    || cand.source == CandidateSource::Primary
+                    || cand.has_whole_entry
+                    || whole_entry(&cand.candidate))
+        }) {
+            return challenger_idx;
+        }
+        return order
+            .into_iter()
+            .find(|&idx| {
+                idx != rank0_idx
+                    && !candidates[idx].unknown_chars
+                    && candidates[idx].final_score > rank0.final_score
+            })
+            .unwrap_or(rank0_idx);
+    }
+
     if held_by_dictionary {
         for idx in order {
             if idx == rank0_idx {
@@ -1328,7 +1573,7 @@ pub(crate) fn select_top_candidate_with_soft_carry(
             }
             let cand = &candidates[idx];
             if cand.source == CandidateSource::Primary
-                && whole_entry(&cand.candidate)
+                && (cand.has_whole_entry || whole_entry(&cand.candidate))
                 && !cand.unknown_chars
                 && (cand.final_score - rank0.final_score) >= req.weights.held_exact_margin
             {
@@ -1380,13 +1625,13 @@ pub(crate) fn select_top_candidate_with_soft_carry(
         } else {
             req.weights.promotion_margin
         };
-        if cand.covered_syllables < rank0.covered_syllables {
+        if !cand.has_whole_entry && cand.covered_syllables < rank0.covered_syllables {
             required += req.weights.fragmentation_margin;
         }
         let rank0_trusted = is_trusted_whole(whole_trusted, &rank0.candidate.term);
         let lex_deficit = rank0.lexical_score - cand.lexical_score;
         if exact_res && syllables >= 3 && rank0_trusted && lex_deficit >= 3.0 {
-            if !han_ctx && !soft_active {
+            if !effective_ctx && !soft_active {
                 continue;
             }
             let strong_req = if soft_active {
@@ -1409,6 +1654,10 @@ pub(crate) fn select_top_candidate_with_soft_carry(
                 };
                 lead >= req.weights.exact_yield_margin
                     && (cand.final_score - max_primary_whole) >= whole_req
+            } else if non_han_struct
+                && (cand.has_whole_entry || is_trusted_whole(whole_trusted, &cand.candidate.term))
+            {
+                lead >= 2.0 && (cand.final_score - max_primary_whole) >= 2.0
             } else if soft_active {
                 if cand.has_whole_entry || is_trusted_whole(whole_trusted, &cand.candidate.term) {
                     true
@@ -1442,7 +1691,7 @@ pub(crate) fn select_top_candidate_with_soft_carry(
         }
 
         if entry_holds(
-            han_ctx,
+            effective_ctx,
             soft_weight,
             rank0,
             cand,
@@ -1531,6 +1780,7 @@ fn apply_document_right_context(
         return current_top;
     }
 
+    #[cfg_attr(not(feature = "ort"), allow(unused_mut))]
     let mut neural_right_lp = HashMap::<usize, f32>::new();
     #[cfg(feature = "ort")]
     if let Some(neural_mutex) = req.neural
@@ -2121,6 +2371,7 @@ mod tests {
             locks_homepage: false,
             association_scorer: None,
             explicit_literal_in_context: false,
+            ephemeral_penalties: None,
         }
     }
 
@@ -3020,6 +3271,257 @@ mod tests {
         assert_eq!(
             out_gei_right[0].0.term, "给补齐",
             "right context 差额 should promote peer trusted 给补齐 over 给不起: {out_gei_right:?}"
+        );
+    }
+
+    #[test]
+    fn structured_numeric_right_and_list_guards_rank_consistently() {
+        let entries = vec![
+            SourceEntry { term: "越".into(), pinyin: "yue".into(), weight: 1_069_000.0 },
+            SourceEntry { term: "月".into(), pinyin: "yue".into(), weight: 546_000.0 },
+            SourceEntry { term: "约".into(), pinyin: "yue".into(), weight: 526_000.0 },
+            SourceEntry { term: "这".into(), pinyin: "zhe".into(), weight: 17_600_000.0 },
+            SourceEntry { term: "折".into(), pinyin: "zhe".into(), weight: 248_000.0 },
+            SourceEntry { term: "分支".into(), pinyin: "fen zhi".into(), weight: 109_000.0 },
+            SourceEntry { term: "分".into(), pinyin: "fen".into(), weight: 4_500_000.0 },
+            SourceEntry { term: "之".into(), pinyin: "zhi".into(), weight: 1_170_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("分支".into(), 0.01, 0.5),
+                ("分".into(), 0.02, 0.5),
+                ("之".into(), 0.02, 0.5),
+            ],
+            chars: vec![
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('越', 0.02, 0.5),
+                ('月', 0.01, 0.5),
+                ('约', 0.01, 0.5),
+                ('这', 0.03, 0.5),
+                ('折', 0.005, 0.5),
+                ('分', 0.02, 0.5),
+                ('之', 0.02, 0.5),
+                ('支', 0.01, 0.5),
+            ],
+            word_bigrams: vec![],
+            word_trigrams: vec![],
+            char_bigrams: vec![(7, 8, 0.25, 0.4)],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let personal = HashSet::new();
+        let mut dec = IncrementalDecoder::default();
+
+        // 1. "12" + yue -> 月, while "" | "100人" + yue -> 约
+        let base_yue = dec
+            .resolve_with_policy(&lexicon, "yue", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_yue: Vec<(Candidate, usize)> = base_yue
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), base_yue.consumed_input_bytes))
+            .collect();
+        let mut req_month = base_request(&lexicon, &lm, &personal, "yue", &base_yue, &rows_yue);
+        req_month.context = "12";
+        assert_eq!(rank_and_format(req_month).unwrap()[0].0.term, "月");
+
+        let mut req_approx = base_request(&lexicon, &lm, &personal, "yue", &base_yue, &rows_yue);
+        req_approx.document_right_context = "100人";
+        assert_eq!(rank_and_format(req_approx).unwrap()[0].0.term, "约");
+
+        // 2. "\n1. " + zhe MUST stay 这 (list marker guard), while "打8" + zhe -> 折
+        let base_zhe = dec
+            .resolve_with_policy(&lexicon, "zhe", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_zhe: Vec<(Candidate, usize)> = base_zhe
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), base_zhe.consumed_input_bytes))
+            .collect();
+        let mut req_list = base_request(&lexicon, &lm, &personal, "zhe", &base_zhe, &rows_zhe);
+        req_list.context = "\n1. ";
+        assert_eq!(rank_and_format(req_list).unwrap()[0].0.term, "这");
+
+        let mut req_disc = base_request(&lexicon, &lm, &personal, "zhe", &base_zhe, &rows_zhe);
+        req_disc.context = "打8";
+        assert_eq!(rank_and_format(req_disc).unwrap()[0].0.term, "折");
+
+        // 3. "3" + fenzhi recalls and promotes 分之 over 分支
+        let base_fz = dec
+            .resolve_with_policy(&lexicon, "fenzhi", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_fz: Vec<(Candidate, usize)> = base_fz
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), base_fz.consumed_input_bytes))
+            .collect();
+        let mut req_fz = base_request(&lexicon, &lm, &personal, "fenzhi", &base_fz, &rows_fz);
+        req_fz.context = "3";
+        assert_eq!(rank_and_format(req_fz).unwrap()[0].0.term, "分之");
+    }
+
+    #[test]
+    fn ephemeral_penalties_demote_rejected_top1_in_single_and_held_two_syllable_inputs() {
+        let lex_bytes = ime_lexicon::encode(&[
+            SourceEntry {
+                term: "好".to_owned(),
+                pinyin: "hao".to_owned(),
+                weight: 400.0,
+            },
+            SourceEntry {
+                term: "号".to_owned(),
+                pinyin: "hao".to_owned(),
+                weight: 280.0,
+            },
+            SourceEntry {
+                term: "不及".to_owned(),
+                pinyin: "bu ji".to_owned(),
+                weight: 300.0,
+            },
+            SourceEntry {
+                term: "不急".to_owned(),
+                pinyin: "bu ji".to_owned(),
+                weight: 200.0,
+            },
+        ])
+        .unwrap();
+        let lexicon = Lexicon::from_bytes(lex_bytes).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("好".into(), 0.30, 0.5),
+                ("号".into(), 0.15, 0.5),
+                ("不及".into(), 0.25, 0.5),
+                ("不急".into(), 0.15, 0.5),
+            ],
+            chars: vec![
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('好', 0.3, 0.5),
+                ('号', 0.2, 0.5),
+                ('不', 0.3, 0.5),
+                ('及', 0.2, 0.5),
+                ('急', 0.1, 0.5),
+            ],
+            word_bigrams: Vec::new(),
+            word_trigrams: Vec::new(),
+            char_bigrams: Vec::new(),
+            char_trigrams: Vec::new(),
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let personal = HashSet::new();
+        let mut dec = IncrementalDecoder::default();
+
+        // 1. Single-syllable retype within 3s even in empty/structured context flips Top-1 from 好 -> 号.
+        let base_hao = dec
+            .resolve_with_policy(&lexicon, "hao", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_hao: Vec<(Candidate, usize)> = base_hao
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), base_hao.consumed_input_bytes))
+            .collect();
+        let hao_id = rows_hao[0].0.stable_id;
+        assert_eq!(rows_hao[0].0.term, "好");
+
+        let mut penalties = HashMap::new();
+        penalties.insert(hao_id, 4.5);
+        let mut req_hao = base_request(&lexicon, &lm, &personal, "hao", &base_hao, &rows_hao);
+        req_hao.context = "12";
+        req_hao.ephemeral_penalties = Some(&penalties);
+        assert_eq!(rank_and_format(req_hao).unwrap()[0].0.term, "号");
+
+        // 2. Two-syllable exact match (held_by_dictionary at empty context) yields 不及 -> 不急 when penalized.
+        let base_buji = dec
+            .resolve_with_policy(&lexicon, "buji", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_buji: Vec<(Candidate, usize)> = base_buji
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), base_buji.consumed_input_bytes))
+            .collect();
+        assert_eq!(rows_buji[0].0.term, "不及");
+        let buji_penalties: HashMap<u64, f32> = [(rows_buji[0].0.stable_id, 4.5)].into_iter().collect();
+        let mut req_buji = base_request(&lexicon, &lm, &personal, "buji", &base_buji, &rows_buji);
+        req_buji.ephemeral_penalties = Some(&buji_penalties);
+        assert_eq!(rank_and_format(req_buji).unwrap()[0].0.term, "不急");
+    }
+
+    #[test]
+    fn non_han_soft_carry_promotes_single_syllable_structured_candidate() {
+        let lex_bytes = ime_lexicon::encode(&[
+            SourceEntry {
+                term: "段".to_owned(),
+                pinyin: "duan".to_owned(),
+                weight: 300.0,
+            },
+            SourceEntry {
+                term: "端".to_owned(),
+                pinyin: "duan".to_owned(),
+                weight: 220.0,
+            },
+        ])
+        .unwrap();
+        let lexicon = Lexicon::from_bytes(lex_bytes).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("段".into(), 0.25, 0.5),
+                ("端".into(), 0.15, 0.5),
+            ],
+            chars: vec![
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('段', 0.25, 0.5),
+                ('端', 0.15, 0.5),
+            ],
+            word_bigrams: Vec::new(),
+            word_trigrams: Vec::new(),
+            char_bigrams: Vec::new(),
+            char_trigrams: Vec::new(),
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let personal = HashSet::new();
+        let mut dec = IncrementalDecoder::default();
+
+        let base_duan = dec
+            .resolve_with_policy(&lexicon, "duan", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_duan: Vec<(Candidate, usize)> = base_duan
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), base_duan.consumed_input_bytes))
+            .collect();
+        assert_eq!(rows_duan[0].0.term, "段");
+
+        // Without soft carry, empty context keeps lexical Top-1 ("段").
+        let req_empty = base_request(&lexicon, &lm, &personal, "duan", &base_duan, &rows_duan);
+        assert_eq!(
+            rank_and_format_with_soft_carry(req_empty, "", 0.0).unwrap()[0].0.term,
+            "段"
+        );
+
+        // With cross-Enter non-Han soft carry "Web", single-syllable "duan" inherits `ascii:web`
+        // structured slot and promotes "端" over "段".
+        let req_soft = base_request(&lexicon, &lm, &personal, "duan", &base_duan, &rows_duan);
+        assert_eq!(
+            rank_and_format_with_soft_carry(req_soft, "Web", 1.0).unwrap()[0].0.term,
+            "端"
         );
     }
 }

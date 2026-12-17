@@ -812,6 +812,7 @@ impl Model {
             .filter(|panel| panel.style == SPEED_STYLE_CUSTOM)
             .count() as i32;
         match self.page {
+            0 if self.advanced => 710,
             1 => 696 + 44 * custom,
             _ => 640,
         }
@@ -971,7 +972,7 @@ impl Model {
                 let col_w = (inner_w - col_gap) / 2;
                 let col2_x = left + col_w + col_gap;
 
-                self.card(rect(left, 80, right_edge, 282), 10, CardTone::Surface);
+                self.card(rect(left, 80, right_edge, 318), 10, CardTone::Surface);
                 self.label("输入模式与简繁输出", rect(left + 18, 92, right_edge - 18, 114), 14, true);
                 self.toggle_row("默认中文输入", "chinese_mode", left + 18, 120, col_w - 18);
                 self.toggle_row("中文全角标点", "full_width_punctuation", left + 18, 156, col_w - 18);
@@ -980,6 +981,13 @@ impl Model {
                     "preferences.general.symbol_candidates",
                     left + 18,
                     192,
+                    col_w - 18,
+                );
+                self.toggle_row(
+                    "诗词名著与民俗候选",
+                    "preferences.general.classics_candidates",
+                    left + 18,
+                    228,
                     col_w - 18,
                 );
                 self.toggle_row(
@@ -1003,28 +1011,35 @@ impl Model {
                     192,
                     col_w - 18,
                 );
-                self.label("输出文字", rect(left + 18, 238, left + 90, 268), 14, false);
+                self.toggle_row(
+                    "候选底部出处脚标",
+                    "preferences.appearance.classics_subtitle",
+                    col2_x,
+                    228,
+                    col_w - 18,
+                );
+                self.label("输出文字", rect(left + 18, 274, left + 90, 304), 14, false);
                 self.button(
                     "简体中文",
-                    rect(left + 96, 238, left + 206, 270),
+                    rect(left + 96, 274, left + 206, 306),
                     BindingKind::Radio(false),
                 );
                 self.button(
                     "繁體中文",
-                    rect(left + 214, 238, left + 324, 270),
+                    rect(left + 214, 274, left + 324, 306),
                     BindingKind::Radio(true),
                 );
-                let sample_box = rect(right_edge - 216, 240, right_edge - 18, 268);
+                let sample_box = rect(right_edge - 216, 276, right_edge - 18, 304);
                 self.card(sample_box, 6, CardTone::Recessed);
 
-                self.card(rect(left, 296, right_edge, 406), 10, CardTone::Surface);
-                self.label("快捷键与翻页习惯", rect(left + 18, 308, right_edge - 18, 330), 14, true);
+                self.card(rect(left, 332, right_edge, 480), 10, CardTone::Surface);
+                self.label("快捷键与翻页习惯", rect(left + 18, 344, right_edge - 18, 366), 14, true);
                 let key_w = (inner_w - 36 - 24) / 3;
                 self.labeled_choice(
                     "Shift 切换",
                     "shift_choice",
                     left + 18,
-                    338,
+                    374,
                     key_w,
                     Self::choices(&[
                         ("左右 Shift", 0),
@@ -1037,7 +1052,7 @@ impl Model {
                     "翻页方式",
                     "preferences.general.page_keys",
                     left + 18 + key_w + 12,
-                    338,
+                    374,
                     key_w,
                     Self::choices(&[
                         ("- / = 与 PageUp / PageDown", 0),
@@ -1049,44 +1064,51 @@ impl Model {
                     "输入中按 Shift",
                     "preferences.general.shift_raw",
                     left + 18 + (key_w + 12) * 2,
-                    338,
+                    374,
                     key_w,
                     vec![
                         ("原样提交拼音", json!(true)),
                         ("提交当前候选", json!(false)),
                     ],
                 );
+                self.toggle_row(
+                    "Ctrl+Shift+R 回退重选刚上屏词",
+                    "preferences.general.reconvert_shortcut",
+                    left + 18,
+                    436,
+                    inner_w - 36,
+                );
 
-                let adv_bottom = if self.advanced { 612 } else { 512 };
-                self.card(rect(left, 420, right_edge, adv_bottom), 10, CardTone::Surface);
+                let adv_bottom = if self.advanced { 686 } else { 586 };
+                self.card(rect(left, 494, right_edge, adv_bottom), 10, CardTone::Surface);
                 self.label(
                     "高级输入选项：拼写纠错、模糊音、增强语言模型",
-                    rect(left + 18, 432, right_edge - 150, 458),
+                    rect(left + 18, 506, right_edge - 150, 532),
                     14,
                     true,
                 );
                 self.action(
                     if self.advanced { "收起选项 ▲" } else { "展开选项 ▼" },
                     right_edge - 134,
-                    431,
+                    505,
                     116,
                     28,
                     1,
                 );
                 if self.advanced {
-                    self.toggle_row("错拼纠正", "preferences.general.correction", left + 18, 476, col_w - 18);
-                    self.toggle_row("模糊声母", "preferences.general.fuzzy_initials", col2_x, 476, col_w - 18);
+                    self.toggle_row("错拼纠正", "preferences.general.correction", left + 18, 550, col_w - 18);
+                    self.toggle_row("模糊声母", "preferences.general.fuzzy_initials", col2_x, 550, col_w - 18);
                     self.toggle_row(
                         "增强语言模型",
                         "preferences.general.enhanced_model",
                         left + 18,
-                        518,
+                        592,
                         col_w - 18,
                     );
-                    self.toggle_row("模糊韵母", "preferences.general.fuzzy_finals", col2_x, 518, col_w - 18);
+                    self.toggle_row("模糊韵母", "preferences.general.fuzzy_finals", col2_x, 592, col_w - 18);
                     self.label_toned(
                         "增强语言模型：整句候选更准确，会稍增内存与首次启动耗时，可随时关闭。",
-                        rect(left + 18, 566, right_edge - 18, 596),
+                        rect(left + 18, 640, right_edge - 18, 670),
                         12,
                         false,
                         LabelTone::Secondary,
@@ -1094,7 +1116,7 @@ impl Model {
                 } else {
                     self.label_toned(
                         "当前配置包含拼音纠错、模糊音容错与整句增强模型，点击右上角即可展开调整。",
-                        rect(left + 18, 470, right_edge - 18, 496),
+                        rect(left + 18, 544, right_edge - 18, 570),
                         12,
                         false,
                         LabelTone::Secondary,
@@ -1623,7 +1645,7 @@ impl Model {
                 self.action("恢复全部默认设置", left + 22, 400, 184, 36, 12);
             }
             _ => {
-                self.card(rect(left, 82, right_edge, 272), 10, CardTone::Surface);
+                self.card(rect(left, 82, right_edge, 308), 10, CardTone::Surface);
                 self.label("当码农想要个输入法", rect(left + 84, 102, right_edge - 246, 130), 19, true);
                 self.label_toned(
                     "本地中文拼音输入法 · 原生 Windows 设置 · 零云端上传",
@@ -1652,37 +1674,45 @@ impl Model {
                     false,
                     LabelTone::Muted,
                 );
-                self.action("打开配置目录", left + 20, 192, 152, 34, 13);
-                self.action("导出诊断摘要", left + 184, 192, 152, 34, 14);
+                self.action("打开配置目录", left + 20, 186, 140, 34, 13);
+                self.action("打开日志目录", left + 170, 186, 140, 34, 26);
+                self.action("导出诊断摘要", left + 320, 186, 140, 34, 14);
+                self.toggle_row(
+                    "启用本地故障诊断日志（默认关闭，不含输入内容）",
+                    "preferences.privacy.diagnostic_log",
+                    left + 20,
+                    232,
+                    inner_w - 40,
+                );
                 self.label_toned(
-                    "诊断摘要仅包含版本与设置状态，不包含短语文字或实际输入内容。",
-                    rect(left + 20, 234, right_edge - 20, 258),
+                    "诊断日志与摘要仅记录皮肤、渲染与连接状态，不包含短语文字或实际输入内容。",
+                    rect(left + 20, 272, right_edge - 20, 296),
                     12,
                     false,
                     LabelTone::Muted,
                 );
 
-                self.card(rect(left, 288, right_edge, 548), 10, CardTone::Surface);
-                self.label("手机协同与跨端剪贴板", rect(left + 20, 304, right_edge - 340, 328), 15, true);
+                self.card(rect(left, 324, right_edge, 584), 10, CardTone::Surface);
+                self.label("手机协同与跨端剪贴板", rect(left + 20, 340, right_edge - 340, 364), 15, true);
                 let phone_copy = self.phone_link_status.clone();
                 self.label_toned(
                     &phone_copy,
-                    rect(left + 20, 330, right_edge - 20, 352),
+                    rect(left + 20, 366, right_edge - 20, 388),
                     12,
                     false,
                     LabelTone::Secondary,
                 );
-                self.toggle_row("启用局域网手机协同", PHONE_LINK_KEY, left + 20, 366, inner_w - 40);
+                self.toggle_row("启用局域网手机协同", PHONE_LINK_KEY, left + 20, 402, inner_w - 40);
                 self.toggle_row(
                     "跨端加密剪贴板同步（自动跳过密码管理器）",
                     PHONE_CLIPBOARD_KEY,
                     left + 20,
-                    408,
+                    444,
                     inner_w - 40,
                 );
-                self.action("配对新手机", left + 20, 476, 148, 34, 21);
-                self.action("已配对手机", left + 180, 476, 148, 34, 22);
-                self.action("多端协同中心", left + 340, 476, 156, 34, 20);
+                self.action("配对新手机", left + 20, 512, 148, 34, 21);
+                self.action("已配对手机", left + 180, 512, 148, 34, 22);
+                self.action("多端协同中心", left + 340, 512, 156, 34, 20);
             }
         }
         for control in self.reusable_controls.drain(..) {
@@ -3130,7 +3160,7 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
         text(
             dc,
             sample_text,
-            physical(rect(right_edge - 206, 240, right_edge - 28, 268), state.dpi),
+            physical(rect(right_edge - 206, 276, right_edge - 28, 304), state.dpi),
             state.secondary(),
             12,
             false,
@@ -3139,12 +3169,12 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
         let divider_x = SIDEBAR_W + 26 + (right_edge - (SIDEBAR_W + 26)) / 2;
         fill(
             dc,
-            physical(rect(divider_x, 118, divider_x + 1, 224), state.dpi),
+            physical(rect(divider_x, 118, divider_x + 1, 260), state.dpi),
             state.border(),
         );
         fill(
             dc,
-            physical(rect(SIDEBAR_W + 44, 230, state.width - 44, 231), state.dpi),
+            physical(rect(SIDEBAR_W + 44, 266, state.width - 44, 267), state.dpi),
             state.border(),
         );
     } else if state.page == 1 {
@@ -4065,6 +4095,22 @@ fn execute_command(owner: &Rc<ModelCell>, binding: Binding, notification: u16) -
                     }
                     return Ok(());
                 }
+                26 => {
+                    let logs_dir = service.directory.join("logs");
+                    let _ = std::fs::create_dir_all(&logs_dir);
+                    let path = wide(&logs_dir.to_string_lossy());
+                    unsafe {
+                        ShellExecuteW(
+                            Some(hwnd),
+                            w!("open"),
+                            PCWSTR(path.as_ptr()),
+                            None,
+                            None,
+                            SW_SHOWNORMAL,
+                        );
+                    }
+                    return Ok(());
+                }
                 20 => {
                     if service.actions.is_none() {
                         let url = wide("https://imehub.socie.link");
@@ -4425,7 +4471,7 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
                 state.service.save(config)?;
             }
         }
-        13 | 20 | 21 | 22 => {} // Opened outside the controller borrow by execute_command.
+        13 | 20 | 21 | 22 | 26 => {} // Opened outside the controller borrow by execute_command.
         14 => {
             if let Some(path) = input.path.clone() {
                 let summary = if let Some(handler) = &state.service.actions {
@@ -4465,6 +4511,8 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
                         config.shift_toggle = true;
                         config.traditional = false;
                         config.preferences.general = defaults.general;
+                        config.preferences.appearance.classics_subtitle =
+                            defaults.appearance.classics_subtitle;
                     }
                     1 => config.preferences.appearance = defaults.appearance,
                     2 => config.preferences.toolbar = defaults.toolbar,
@@ -4671,6 +4719,32 @@ mod tests {
             active_screen_preset(&saved.preferences.appearance),
             Some(25)
         );
+
+        // Verify General reconvert_shortcut toggle persists and resets with General defaults.
+        assert!(service.snapshot().preferences.general.reconvert_shortcut);
+        service
+            .change("preferences.general.reconvert_shortcut", json!(false))
+            .unwrap();
+        assert!(!service.snapshot().preferences.general.reconvert_shortcut);
+        {
+            let mut st = owner.borrow_mut();
+            st.page = 0;
+            st.config = service.snapshot();
+            assert_eq!(
+                st.value("preferences.general.reconvert_shortcut"),
+                json!(false)
+            );
+            action_command(
+                &mut st,
+                15,
+                &CommandInput {
+                    confirmed: true,
+                    ..CommandInput::default()
+                },
+            )
+            .unwrap();
+        }
+        assert!(service.snapshot().preferences.general.reconvert_shortcut);
         assert_eq!(UI_FAULTS.load(Ordering::Relaxed), faults_before);
 
         unsafe {

@@ -75,7 +75,18 @@ static CATALOG: LazyLock<SymbolCatalog> = LazyLock::new(|| SymbolCatalog::parse(
 /// Returns true when `stable_id` belongs to a built-in symbol/Emoji/kaomoji entry.
 #[must_use]
 pub fn is_known_builtin_symbol_id(stable_id: u64) -> bool {
-    CATALOG.known_ids.contains(&stable_id)
+    !crate::dynamic_companions::is_dynamic_companion_id(stable_id)
+        && CATALOG.known_ids.contains(&stable_id)
+}
+
+#[must_use]
+pub fn slash_accepts_dot(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    bytes.len() >= 5
+        && bytes[..4].eq_ignore_ascii_case(b"/rmb")
+        && !bytes[4..].contains(&b'.')
+        && (1..=12).contains(&(bytes.len() - 4))
+        && bytes[4..].iter().all(u8::is_ascii_digit)
 }
 
 impl SymbolCatalog {
@@ -284,40 +295,162 @@ pub fn query_slash_candidates(
     user_data: Option<&UserData>,
     bucket: u32,
 ) -> Vec<DecodeCandidatePayload> {
-    let cap = limit.min(MAX_DECODE_CANDIDATES);
-    if cap == 0 || !raw.starts_with('/') || raw.len() > ime_ipc_protocol::MAX_DECODE_PINYIN_BYTES {
-        return Vec::new();
+    query_slash_candidates_with_subtitles_at(
+        raw,
+        limit,
+        full_width_punctuation,
+        phrases,
+        user_data,
+        bucket,
+        true,
+        crate::dynamic_companions::LocalDateTimeSnapshot::now(),
+    )
+    .0
+}
+
+#[must_use]
+pub fn query_slash_candidates_at(
+    raw: &str,
+    limit: usize,
+    full_width_punctuation: bool,
+    phrases: &[Phrase],
+    user_data: Option<&UserData>,
+    bucket: u32,
+    clock: crate::dynamic_companions::LocalDateTimeSnapshot,
+) -> Vec<DecodeCandidatePayload> {
+    query_slash_candidates_with_subtitles_at(
+        raw,
+        limit,
+        full_width_punctuation,
+        phrases,
+        user_data,
+        bucket,
+        true,
+        clock,
+    )
+    .0
+}
+
+/// Returns `true` when `raw` (starting with `/`) has an exact or prefix match in either
+/// user custom slash phrases or the built-in symbol/Emoji/kaomoji catalog.
+#[must_use]
+pub fn has_slash_symbol_or_phrase_match(raw: &str, phrases: &[Phrase]) -> bool {
+    let Some(query) = raw.strip_prefix('/') else {
+        return false;
+    };
+    if query.is_empty() {
+        return false;
     }
-
-    let consumed = u16::try_from(raw.len()).unwrap_or(0);
-    let mut out: Vec<DecodeCandidatePayload> = Vec::new();
-    let mut seen_texts: HashSet<String> = HashSet::new();
-    let mut seen_ids: HashSet<u64> = HashSet::new();
-
-    let mut push_item_with_id = |stable_id: u64, text: &str, score: f32| -> bool {
-        if out.len() >= cap {
-            return false;
-        }
-        if text.is_empty()
-            || text.chars().count() > MAX_DECODE_CANDIDATE_CHARS
-            || text.len() > MAX_DECODE_CANDIDATE_UTF8_BYTES
-            || !seen_texts.insert(text.to_owned())
+    for phrase in phrases {
+        if phrase.code.starts_with('/')
+            && phrase.code.len() >= raw.len()
+            && phrase
+                .code
+                .as_bytes()
+                .get(..raw.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(raw.as_bytes()))
         {
             return true;
         }
-        let mut id = stable_id.max(1);
-        while !seen_ids.insert(id) {
-            id = id.wrapping_add(1).max(1);
+    }
+    let query_lower = query.to_ascii_lowercase();
+    let catalog = &*CATALOG;
+    if catalog.exact_slash_ci.contains_key(&query_lower) {
+        return true;
+    }
+    if query.len() >= 2 {
+        if catalog.exact_pinyin.contains_key(&query_lower) {
+            return true;
         }
-        out.push(DecodeCandidatePayload {
-            stable_id: id,
-            text: text.to_owned(),
-            score,
-            base_rank: out.len() as u8,
-            consumed_input_bytes: consumed,
-        });
-        out.len() < cap
+        for entry in &catalog.entries {
+            for code in &entry.slash_codes {
+                if code.len() > query.len()
+                    && code
+                        .as_bytes()
+                        .get(..query.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(query.as_bytes()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if query.len() >= 3
+        && catalog
+            .exact_pinyin
+            .keys()
+            .any(|py| py.len() > query_lower.len() && py.starts_with(&query_lower))
+    {
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn query_slash_candidates_with_subtitles_at(
+    raw: &str,
+    limit: usize,
+    full_width_punctuation: bool,
+    phrases: &[Phrase],
+    user_data: Option<&UserData>,
+    bucket: u32,
+    allow_dynamic: bool,
+    clock: crate::dynamic_companions::LocalDateTimeSnapshot,
+) -> (Vec<DecodeCandidatePayload>, Vec<(u64, String)>) {
+    let cap = limit.min(MAX_DECODE_CANDIDATES);
+    if cap == 0 || !raw.starts_with('/') || raw.len() > ime_ipc_protocol::MAX_DECODE_PINYIN_BYTES {
+        return (Vec::new(), Vec::new());
+    }
+
+    struct SlashCandidateCollector {
+        out: Vec<DecodeCandidatePayload>,
+        seen_texts: HashSet<String>,
+        seen_ids: HashSet<u64>,
+        cap: usize,
+        consumed: u16,
+    }
+
+    impl SlashCandidateCollector {
+        fn is_full(&self) -> bool {
+            self.out.len() >= self.cap
+        }
+
+        fn push_item_with_id(&mut self, stable_id: u64, text: &str, score: f32) -> Option<u64> {
+            if self.is_full() {
+                return None;
+            }
+            if text.is_empty()
+                || text.chars().count() > MAX_DECODE_CANDIDATE_CHARS
+                || text.len() > MAX_DECODE_CANDIDATE_UTF8_BYTES
+                || !self.seen_texts.insert(text.to_owned())
+            {
+                return None;
+            }
+            let mut id = stable_id.max(1);
+            while !self.seen_ids.insert(id) {
+                id = id.wrapping_add(1).max(1);
+            }
+            self.out.push(DecodeCandidatePayload {
+                stable_id: id,
+                text: text.to_owned(),
+                score,
+                base_rank: self.out.len() as u8,
+                consumed_input_bytes: self.consumed,
+            });
+            Some(id)
+        }
+    }
+
+    let consumed = u16::try_from(raw.len()).unwrap_or(0);
+    let mut collector = SlashCandidateCollector {
+        out: Vec::new(),
+        seen_texts: HashSet::new(),
+        seen_ids: HashSet::new(),
+        cap,
+        consumed,
     };
+    let mut subtitles: Vec<(u64, String)> = Vec::new();
 
     if raw == "/" {
         let (first, second) = if full_width_punctuation {
@@ -325,27 +458,35 @@ pub fn query_slash_candidates(
         } else {
             ("/", "、")
         };
-        push_item_with_id(stable_symbol_id("/", first), first, 2.0);
-        push_item_with_id(stable_symbol_id("/", second), second, 1.0);
-        return out;
+        let _ = collector.push_item_with_id(stable_symbol_id("/", first), first, 2.0);
+        let _ = collector.push_item_with_id(stable_symbol_id("/", second), second, 1.0);
+        return (collector.out, subtitles);
     }
 
     let query = &raw[1..];
     if query.is_empty() {
-        return out;
+        return (collector.out, subtitles);
     }
     let query_lower = query.to_ascii_lowercase();
 
     // 1. Custom slash phrases: exact match first (case-sensitive, then case-insensitive).
     for phrase in phrases {
         if phrase.code == raw {
-            push_item_with_id(stable_symbol_id(raw, &phrase.text), &phrase.text, 2000.0);
+            let _ = collector.push_item_with_id(
+                stable_symbol_id(raw, &phrase.text),
+                &phrase.text,
+                2000.0,
+            );
         }
     }
     if query.len() >= 2 {
         for phrase in phrases {
             if phrase.code.starts_with('/') && phrase.code.eq_ignore_ascii_case(raw) {
-                push_item_with_id(stable_symbol_id(raw, &phrase.text), &phrase.text, 1950.0);
+                let _ = collector.push_item_with_id(
+                    stable_symbol_id(raw, &phrase.text),
+                    &phrase.text,
+                    1950.0,
+                );
             }
         }
     }
@@ -353,9 +494,30 @@ pub fn query_slash_candidates(
     // 2. Unicode hex submode (`/u221a` -> `√`, `/u1f680` -> `🚀`, `/Uff0c` -> `，`).
     if ime_ipc_protocol::is_unicode_hex_slash_query(raw) {
         if let Some(ch) = decode_unicode_hex_slash(raw) {
-            push_item_with_id(stable_symbol_id(raw, &ch), &ch, 1900.0);
+            let _ = collector.push_item_with_id(stable_symbol_id(raw, &ch), &ch, 1900.0);
         }
-        return out;
+        return (collector.out, subtitles);
+    }
+
+    // 2b. Channel B dynamic bypass companions (`/date`, `/time`, `/week`, `/rmb<amount>`).
+    if allow_dynamic {
+        let dyn_items = crate::dynamic_companions::query_dynamic_slash_entries(raw, clock);
+        if !dyn_items.is_empty() {
+            for (idx, item) in dyn_items.into_iter().enumerate() {
+                if let Some(inserted_id) =
+                    collector.push_item_with_id(item.stable_id, &item.text, 1850.0 - idx as f32)
+                {
+                    subtitles.push((inserted_id, item.subtitle.to_owned()));
+                }
+                if collector.is_full() {
+                    break;
+                }
+            }
+            return (collector.out, subtitles);
+        }
+        if raw.eq_ignore_ascii_case("/rmb") {
+            return (collector.out, subtitles);
+        }
     }
 
     let catalog = &*CATALOG;
@@ -375,11 +537,16 @@ pub fn query_slash_candidates(
                 .then_with(|| b.priority.cmp(&a.priority))
         });
         for entry in matches {
-            if !push_item_with_id(entry.stable_id, &entry.symbol, f32::from(entry.priority)) {
+            let _ = collector.push_item_with_id(
+                entry.stable_id,
+                &entry.symbol,
+                f32::from(entry.priority),
+            );
+            if collector.is_full() {
                 break;
             }
         }
-        return out;
+        return (collector.out, subtitles);
     }
 
     // 4. Built-in exact slash code matches.
@@ -399,7 +566,7 @@ pub fn query_slash_candidates(
                 .then_with(|| b.2.priority.cmp(&a.2.priority))
         });
         for (_, _, entry) in exact_matches {
-            push_item_with_id(
+            let _ = collector.push_item_with_id(
                 entry.stable_id,
                 &entry.symbol,
                 1500.0 + f32::from(entry.priority),
@@ -413,7 +580,7 @@ pub fn query_slash_candidates(
     {
         for comp in companions {
             let entry = &catalog.entries[comp.entry_idx];
-            push_item_with_id(
+            let _ = collector.push_item_with_id(
                 entry.stable_id,
                 &entry.symbol,
                 1200.0 + f32::from(entry.priority),
@@ -428,7 +595,7 @@ pub fn query_slash_candidates(
                 && phrase.code.len() > raw.len()
                 && phrase.code.as_bytes().get(..raw.len()).is_some_and(|p| p.eq_ignore_ascii_case(raw.as_bytes()))
             {
-                push_item_with_id(
+                let _ = collector.push_item_with_id(
                     stable_symbol_id(&phrase.code, &phrase.text),
                     &phrase.text,
                     1100.0,
@@ -461,15 +628,18 @@ pub fn query_slash_candidates(
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| b.3.priority.cmp(&a.3.priority))
         });
-        let mut room_left = true;
         for (_, _, _, entry) in prefix_hits {
-            room_left = push_item_with_id(entry.stable_id, &entry.symbol, f32::from(entry.priority));
-            if !room_left {
+            let _ = collector.push_item_with_id(
+                entry.stable_id,
+                &entry.symbol,
+                f32::from(entry.priority),
+            );
+            if collector.is_full() {
                 break;
             }
         }
 
-        if query.len() >= 3 && room_left {
+        if query.len() >= 3 && !collector.is_full() {
             let mut py_prefix: Vec<&SymbolEntry> = Vec::new();
             for (py, list) in &catalog.exact_pinyin {
                 if py.len() > query_lower.len() && py.starts_with(&query_lower) {
@@ -480,18 +650,19 @@ pub fn query_slash_candidates(
             }
             py_prefix.sort_by(|a, b| b.priority.cmp(&a.priority));
             for entry in py_prefix {
-                if !push_item_with_id(
+                let _ = collector.push_item_with_id(
                     entry.stable_id,
                     &entry.symbol,
                     f32::from(entry.priority) * 0.8,
-                ) {
+                );
+                if collector.is_full() {
                     break;
                 }
             }
         }
     }
 
-    out
+    (collector.out, subtitles)
 }
 
 /// Returns true when a `/` slash query can be extended by typing an ASCII digit (`0`-`9`)
@@ -501,7 +672,10 @@ pub fn slash_query_has_digit_continuation(raw: &str, phrases: &[Phrase]) -> bool
     if !raw.starts_with('/') {
         return false;
     }
-    if raw == "/" || (ime_ipc_protocol::is_unicode_hex_slash_query(raw) && raw.len() < 8) {
+    if raw == "/"
+        || (ime_ipc_protocol::is_unicode_hex_slash_query(raw) && raw.len() < 8)
+        || ime_ipc_protocol::is_rmb_slash_digit_extensible(raw)
+    {
         return true;
     }
     let query = &raw[1..];
@@ -531,6 +705,26 @@ pub fn inject_pinyin_symbol_companions(
     user_data: Option<&UserData>,
     bucket: u32,
 ) {
+    let _ = inject_pinyin_symbol_companions_with_subtitles_at(
+        raw_pinyin,
+        limit,
+        response,
+        user_data,
+        bucket,
+        true,
+        crate::dynamic_companions::LocalDateTimeSnapshot::now(),
+    );
+}
+
+pub fn inject_pinyin_symbol_companions_with_subtitles_at(
+    raw_pinyin: &str,
+    limit: usize,
+    response: &mut DecodeResponsePayload,
+    user_data: Option<&UserData>,
+    bucket: u32,
+    allow_dynamic: bool,
+    clock: crate::dynamic_companions::LocalDateTimeSnapshot,
+) -> Vec<(u64, String)> {
     if response.status != DecodeStatus::Ready
         || response.correction != DecodeCorrectionKind::None
         || response.candidates.is_empty()
@@ -539,88 +733,92 @@ pub fn inject_pinyin_symbol_companions(
         || raw_pinyin.starts_with('/')
         || ime_types::is_single_consonant_initial_query(raw_pinyin)
     {
-        return;
+        return Vec::new();
     }
     let Ok(raw_consumed) = u16::try_from(raw_pinyin.len()) else {
-        return;
+        return Vec::new();
     };
     let cap = limit.clamp(1, MAX_DECODE_CANDIDATES);
     let normalized: String = raw_pinyin.chars().filter(|&c| c != '\'').collect();
     if normalized.is_empty() {
-        return;
+        return Vec::new();
     }
     let catalog = &*CATALOG;
-    let Some(companions) = catalog.exact_pinyin.get(&normalized) else {
-        return;
-    };
-
-    let whole_count = response
-        .candidates
-        .iter()
-        .filter(|c| usize::from(c.consumed_input_bytes) == raw_pinyin.len())
-        .count();
-
-    let mut inserted = 0_usize;
-    for comp in companions {
-        if inserted >= MAX_CHANNEL_A_COMPANIONS {
-            break;
-        }
-        let entry = &catalog.entries[comp.entry_idx];
-        let stable_id = entry.stable_id;
-        if response
+    if let Some(companions) = catalog.exact_pinyin.get(&normalized) {
+        let whole_count = response
             .candidates
             .iter()
-            .any(|c| c.text == entry.symbol || c.stable_id == stable_id)
-        {
-            continue;
-        }
+            .filter(|c| usize::from(c.consumed_input_bytes) == raw_pinyin.len())
+            .count();
 
-        let boosted = personal_boost(user_data, bucket, stable_id) > 0;
-        let target_idx = if boosted {
-            1.min(response.candidates.len())
-        } else if response.candidates.len() < 3 {
-            response.candidates.len()
-        } else {
-            let base_slot = if comp.dedicated { 3 } else { 4 };
-            whole_count.clamp(3, base_slot).min(response.candidates.len())
-        };
-        let insert_idx = target_idx.saturating_add(inserted).min(response.candidates.len());
-        if insert_idx >= cap {
-            break;
-        }
-
-        let payload = DecodeCandidatePayload {
-            stable_id,
-            text: entry.symbol.clone(),
-            score: -10.0 + f32::from(entry.priority) * 0.001,
-            base_rank: insert_idx as u8,
-            consumed_input_bytes: raw_consumed,
-        };
-        response.candidates.insert(insert_idx, payload);
-        inserted += 1;
-    }
-
-    if inserted == 0 {
-        return;
-    }
-
-    response.consumed_input_bytes = response.consumed_input_bytes.max(raw_consumed);
-    response.candidates.truncate(cap);
-    for (idx, cand) in response.candidates.iter_mut().enumerate() {
-        cand.base_rank = idx as u8;
-    }
-
-    if let Some(preview) = response.rerank_preview.as_mut() {
-        for (idx, preview_cand) in preview.candidates.iter().enumerate() {
-            let new_rank = response
+        let mut inserted = 0_usize;
+        for comp in companions {
+            if inserted >= MAX_CHANNEL_A_COMPANIONS {
+                break;
+            }
+            let entry = &catalog.entries[comp.entry_idx];
+            let stable_id = entry.stable_id;
+            if response
                 .candidates
                 .iter()
-                .position(|c| c.stable_id == preview_cand.stable_id)
-                .map_or(0, |pos| (pos + 1) as u8);
-            if let Some(slot) = preview.primary_ranks.get_mut(idx) {
-                *slot = new_rank;
+                .any(|c| c.text == entry.symbol || c.stable_id == stable_id)
+            {
+                continue;
+            }
+
+            let boosted = personal_boost(user_data, bucket, stable_id) > 0;
+            let target_idx = if boosted {
+                1.min(response.candidates.len())
+            } else if response.candidates.len() < 3 {
+                response.candidates.len()
+            } else {
+                let base_slot = if comp.dedicated { 3 } else { 4 };
+                whole_count.clamp(3, base_slot).min(response.candidates.len())
+            };
+            let insert_idx = target_idx.saturating_add(inserted).min(response.candidates.len());
+            if insert_idx >= cap {
+                break;
+            }
+
+            let payload = DecodeCandidatePayload {
+                stable_id,
+                text: entry.symbol.clone(),
+                score: -10.0 + f32::from(entry.priority) * 0.001,
+                base_rank: insert_idx as u8,
+                consumed_input_bytes: raw_consumed,
+            };
+            response.candidates.insert(insert_idx, payload);
+            inserted += 1;
+        }
+
+        if inserted > 0 {
+            response.consumed_input_bytes = response.consumed_input_bytes.max(raw_consumed);
+            response.candidates.truncate(cap);
+            for (idx, cand) in response.candidates.iter_mut().enumerate() {
+                cand.base_rank = idx as u8;
+            }
+
+            if let Some(preview) = response.rerank_preview.as_mut() {
+                for (idx, preview_cand) in preview.candidates.iter().enumerate() {
+                    let new_rank = response
+                        .candidates
+                        .iter()
+                        .position(|c| c.stable_id == preview_cand.stable_id)
+                        .map_or(0, |pos| (pos + 1) as u8);
+                    if let Some(slot) = preview.primary_ranks.get_mut(idx) {
+                        *slot = new_rank;
+                    }
+                }
             }
         }
+    }
+
+    if allow_dynamic {
+        crate::dynamic_companions::inject_dynamic_pinyin_companions_at(
+            raw_pinyin, limit, response, clock,
+        )
+    } else {
+        Vec::new()
     }
 }
 
@@ -817,6 +1015,7 @@ mod tests {
             decoder_schema: DECODER_SCHEMA_VERSION,
             consumed_input_bytes: 6,
             candidates: primary,
+            candidate_subtitles: Vec::new(),
         };
 
         inject_pinyin_symbol_companions("xiaoku", 5, &mut resp, None, 0);
@@ -890,6 +1089,7 @@ mod tests {
                 decoder_schema: DECODER_SCHEMA_VERSION,
                 consumed_input_bytes: prefix_bytes,
                 candidates: primary,
+                candidate_subtitles: Vec::new(),
             };
 
             inject_pinyin_symbol_companions(raw, 8, &mut resp, None, 0);
@@ -910,6 +1110,59 @@ mod tests {
                 .unwrap_or_else(|e| panic!("decode failed for {raw}: {e:?}"));
             assert_eq!(decoded.consumed_input_bytes, expected_consumed);
             assert!(decoded.candidates.iter().any(|c| c.text == expected_symbol));
+        }
+    }
+
+    #[test]
+    fn dynamic_slash_subtitles_align_at_exact_cap_and_skip_duplicate_custom_phrases() {
+        let clock = crate::dynamic_companions::LocalDateTimeSnapshot::from_unix_secs(
+            1_797_469_530,
+            480,
+        );
+        // 1. Exact cap == 3 for `/date`: all 3 dynamic candidates must keep their subtitles.
+        let (cands, subs) = query_slash_candidates_with_subtitles_at(
+            "/date",
+            3,
+            true,
+            &[],
+            None,
+            0,
+            true,
+            clock,
+        );
+        assert_eq!(cands.len(), 3);
+        assert_eq!(subs.len(), 3);
+        for cand in &cands {
+            assert!(
+                subs.iter().any(|(id, _)| *id == cand.stable_id),
+                "missing subtitle for {}",
+                cand.text
+            );
+        }
+
+        // 2. Duplicate custom phrase matching the first dynamic `/date` text must NOT emit an
+        //    orphan subtitle ID that has no matching candidate in `cands`.
+        let custom = [Phrase {
+            code: "/date".to_owned(),
+            text: clock.date_iso(),
+        }];
+        let (cands_dup, subs_dup) = query_slash_candidates_with_subtitles_at(
+            "/date",
+            8,
+            true,
+            &custom,
+            None,
+            0,
+            true,
+            clock,
+        );
+        assert_eq!(cands_dup.len(), 3);
+        assert_eq!(subs_dup.len(), 2);
+        for (sub_id, _) in &subs_dup {
+            assert!(
+                cands_dup.iter().any(|c| c.stable_id == *sub_id),
+                "orphan subtitle id {sub_id}"
+            );
         }
     }
 }

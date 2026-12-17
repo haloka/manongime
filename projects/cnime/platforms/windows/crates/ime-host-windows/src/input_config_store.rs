@@ -98,6 +98,13 @@ impl InputConfigStore {
             .ok_or_else(|| invalid_input("input config path has no parent"))?;
         fs::create_dir_all(parent)?;
         let (mut config, recovered_corruption) = load_with_recovery(&path)?;
+        if recovered_corruption {
+            crate::diag_log::log_warn(
+                "config",
+                "config_recovered_corruption",
+                &format!("path={}", path.display()),
+            );
+        }
         let raw_doc = if !recovered_corruption {
             fs::read(&path)
                 .ok()

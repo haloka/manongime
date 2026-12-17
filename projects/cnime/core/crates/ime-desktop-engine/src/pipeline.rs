@@ -37,6 +37,7 @@ use crate::standalone_characters;
 #[cfg(feature = "neural-ort")]
 use crate::telemetry::HOST_COMPUTE_TELEMETRY;
 use crate::typo_repair;
+use crate::classics;
 use crate::world_names;
 
 /// Storage backend abstraction for `PersonalizationState`: DPAPI on Windows, Keychain+AES-GCM on
@@ -555,7 +556,20 @@ pub struct PersonalizationState {
     pub recent_decodes: Arc<Mutex<VecDeque<ObservedDecode>>>,
     composition_chains: Mutex<VecDeque<CompositionChain>>,
     recent_commits: Mutex<VecDeque<CommitTrace>>,
+    ephemeral_demotions: Mutex<VecDeque<EphemeralDemotion>>,
     recent_symbol_decodes: Mutex<VecDeque<(u64, u64, u64, Vec<u64>)>>,
+    recent_classics_decodes: Mutex<VecDeque<(u64, u64, u64, Vec<u64>)>>,
+}
+
+struct EphemeralDemotion {
+    learning_epoch: u64,
+    session_nonce: u64,
+    context_id: u64,
+    raw_pinyin: String,
+    document_context: String,
+    rejected_stable_id: u64,
+    penalty: f32,
+    created_at: Instant,
 }
 
 /// One decode of one composition, as feedback names it.
@@ -575,6 +589,8 @@ pub struct CommitTrace {
     raw_pinyin: String,
     document_context: String,
     committed: Instant,
+    chosen_stable_id: u64,
+    chosen_shown_rank: usize,
     /// The learning the commit was chosen with, to rank its retype as if it never happened.
     before: Arc<UserData>,
 }
@@ -600,6 +616,12 @@ impl CommitTrace {
 }
 
 pub const RETYPE_WINDOW: Duration = Duration::from_secs(30);
+/// Retyping a just-committed default Top-1 in the same context within this window demotes the
+/// rejected choice for the active session without permanently altering global preferences.
+pub const INSTANT_RETYPE_DEMOTION_WINDOW: Duration = Duration::from_secs(3);
+pub const INSTANT_RETYPE_DEMOTION_PENALTY: f32 = 4.5;
+pub const EPHEMERAL_DEMOTION_TTL: Duration = Duration::from_secs(30);
+const MAX_EPHEMERAL_DEMOTIONS: usize = 16;
 /// How long learning may stay only in memory before it is written (see the writer thread).
 pub const LEARNING_SAVE_INTERVAL: Duration = Duration::from_secs(30);
 /// Requests after which learning is written even inside the interval.
@@ -1272,7 +1294,9 @@ impl PersonalizationState {
             recent_decodes,
             composition_chains: Mutex::new(VecDeque::with_capacity(MAX_COMPOSITION_CHAINS)),
             recent_commits: Mutex::new(VecDeque::new()),
+            ephemeral_demotions: Mutex::new(VecDeque::with_capacity(MAX_EPHEMERAL_DEMOTIONS)),
             recent_symbol_decodes: Mutex::new(VecDeque::with_capacity(32)),
+            recent_classics_decodes: Mutex::new(VecDeque::with_capacity(32)),
         })
     }
 
@@ -1318,30 +1342,158 @@ impl PersonalizationState {
         composition_generation: u64,
         raw_pinyin: &str,
         document_context: &str,
-    ) -> Arc<UserData> {
+        sensitive_base_only: bool,
+    ) -> (Arc<UserData>, HashMap<u64, f32>) {
+        if sensitive_base_only {
+            return (self.snapshot(), HashMap::new());
+        }
         let current_epoch = self.learning_epoch.load(Ordering::Acquire);
-        if self.learning_enabled()
-            && let Some(before) = self
-                .recent_commits
+        let now = Instant::now();
+        let mut retyped_before: Option<Arc<UserData>> = None;
+        let mut instant_rejected_id: Option<u64> = None;
+
+        if let Some(trace) = self
+            .recent_commits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|trace| {
+                trace.retyped_by(
+                    current_epoch,
+                    session_nonce,
+                    context_id,
+                    composition_generation,
+                    raw_pinyin,
+                    document_context,
+                )
+            })
+        {
+            if self.learning_enabled() && !document_context.is_empty() {
+                retyped_before = Some(Arc::clone(&trace.before));
+            }
+            if now.saturating_duration_since(trace.committed) <= INSTANT_RETYPE_DEMOTION_WINDOW
+                && trace.chosen_shown_rank == 1
+                && trace.chosen_stable_id != 0
+                && !crate::dynamic_companions::is_dynamic_companion_id(trace.chosen_stable_id)
+            {
+                instant_rejected_id = Some(trace.chosen_stable_id);
+            }
+        }
+
+        let penalties = {
+            let mut demotions = self
+                .ephemeral_demotions
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .rev()
-                .find(|trace| {
-                    trace.retyped_by(
-                        current_epoch,
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            demotions.retain(|d| {
+                d.learning_epoch == current_epoch
+                    && now.saturating_duration_since(d.created_at) <= EPHEMERAL_DEMOTION_TTL
+            });
+            if let Some(rejected_id) = instant_rejected_id {
+                if let Some(existing) = demotions.iter_mut().find(|d| {
+                    d.session_nonce == session_nonce
+                        && d.context_id == context_id
+                        && d.raw_pinyin == raw_pinyin
+                        && d.document_context == document_context
+                        && d.rejected_stable_id == rejected_id
+                }) {
+                    existing.penalty = INSTANT_RETYPE_DEMOTION_PENALTY;
+                    existing.created_at = now;
+                } else {
+                    if demotions.len() >= MAX_EPHEMERAL_DEMOTIONS {
+                        demotions.pop_front();
+                    }
+                    demotions.push_back(EphemeralDemotion {
+                        learning_epoch: current_epoch,
                         session_nonce,
                         context_id,
-                        composition_generation,
-                        raw_pinyin,
-                        document_context,
-                    )
-                })
-                .map(|trace| Arc::clone(&trace.before))
+                        raw_pinyin: raw_pinyin.to_owned(),
+                        document_context: document_context.to_owned(),
+                        rejected_stable_id: rejected_id,
+                        penalty: INSTANT_RETYPE_DEMOTION_PENALTY,
+                        created_at: now,
+                    });
+                }
+            }
+            let mut out = HashMap::new();
+            for d in demotions.iter() {
+                if d.session_nonce == session_nonce
+                    && d.context_id == context_id
+                    && d.raw_pinyin == raw_pinyin
+                    && d.document_context == document_context
+                {
+                    out.entry(d.rejected_stable_id)
+                        .and_modify(|p: &mut f32| *p = (*p).max(d.penalty))
+                        .or_insert(d.penalty);
+                }
+            }
+            out
+        };
+
+        (retyped_before.unwrap_or_else(|| self.snapshot()), penalties)
+    }
+
+    pub fn record_ephemeral_demotion(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        raw_pinyin: &str,
+        document_context: &str,
+        rejected_stable_id: u64,
+    ) {
+        if rejected_stable_id == 0
+            || raw_pinyin.is_empty()
+            || crate::dynamic_companions::is_dynamic_companion_id(rejected_stable_id)
         {
-            return before;
+            return;
         }
-        self.snapshot()
+        let current_epoch = self.learning_epoch.load(Ordering::Acquire);
+        let now = Instant::now();
+        let mut demotions = self
+            .ephemeral_demotions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        demotions.retain(|d| {
+            d.learning_epoch == current_epoch
+                && now.saturating_duration_since(d.created_at) <= EPHEMERAL_DEMOTION_TTL
+        });
+        if let Some(existing) = demotions.iter_mut().find(|d| {
+            d.session_nonce == session_nonce
+                && d.context_id == context_id
+                && d.raw_pinyin == raw_pinyin
+                && d.document_context == document_context
+                && d.rejected_stable_id == rejected_stable_id
+        }) {
+            existing.penalty = INSTANT_RETYPE_DEMOTION_PENALTY;
+            existing.created_at = now;
+        } else {
+            if demotions.len() >= MAX_EPHEMERAL_DEMOTIONS {
+                demotions.pop_front();
+            }
+            demotions.push_back(EphemeralDemotion {
+                learning_epoch: current_epoch,
+                session_nonce,
+                context_id,
+                raw_pinyin: raw_pinyin.to_owned(),
+                document_context: document_context.to_owned(),
+                rejected_stable_id,
+                penalty: INSTANT_RETYPE_DEMOTION_PENALTY,
+                created_at: now,
+            });
+        }
+    }
+
+    /// Backdates recorded commit traces for deterministic timeout boundary testing.
+    pub fn backdate_recent_commits_for_test(&self, age: Duration) {
+        let mut commits = self
+            .recent_commits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        for trace in commits.iter_mut() {
+            trace.committed = target;
+        }
     }
 
     pub fn learning_enabled(&self) -> bool {
@@ -1377,6 +1529,10 @@ impl PersonalizationState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
+            self.recent_classics_decodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         }
         res
     }
@@ -1400,6 +1556,10 @@ impl PersonalizationState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
             self.recent_symbol_decodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.recent_classics_decodes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
@@ -1430,6 +1590,10 @@ impl PersonalizationState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
             self.recent_symbol_decodes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            self.recent_classics_decodes
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clear();
@@ -1466,6 +1630,49 @@ impl PersonalizationState {
     ) -> bool {
         let mut recent = self
             .recent_symbol_decodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(pos) = recent.iter().rposition(|(n, c, g, ids)| {
+            *n == session_nonce
+                && *c == context_id
+                && *g == composition_generation
+                && ids.contains(&stable_id)
+        }) else {
+            return false;
+        };
+        recent.remove(pos);
+        true
+    }
+
+    pub(crate) fn observe_classics_candidates(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        composition_generation: u64,
+        learnable_ids: Vec<u64>,
+    ) {
+        if !self.learning_enabled() || learnable_ids.is_empty() {
+            return;
+        }
+        let mut recent = self
+            .recent_classics_decodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if recent.len() >= 32 {
+            recent.pop_front();
+        }
+        recent.push_back((session_nonce, context_id, composition_generation, learnable_ids));
+    }
+
+    fn take_observed_classics_selection(
+        &self,
+        session_nonce: u64,
+        context_id: u64,
+        composition_generation: u64,
+        stable_id: u64,
+    ) -> bool {
+        let mut recent = self
+            .recent_classics_decodes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(pos) = recent.iter().rposition(|(n, c, g, ids)| {
@@ -1541,40 +1748,64 @@ impl PersonalizationState {
             composition_generation,
         };
         let (record_selection, contextual, choice) =
-            match self.contextual_feedback(commit, learning_epoch, stable_id) {
-                // A multi-character part waits on its composition chain and is learned with the
-                // commit that completes it (docs/155 review).
-                Ok(selection) if !selection.is_complete => {
-                    self.attach_partial_choice(session_nonce, context_id, stable_id, selection.choice);
-                    return CandidateFeedbackOutcome::UnknownCandidate;
-                }
-                Ok(selection) => (
-                    selection.choice.correction,
-                    selection.contextual,
-                    Some(selection.choice),
-                ),
-                // A part is no ranking evidence of its own; the word the parts built still is.
-                Err(_) if !chain.is_empty() => (false, None, None),
-                Err(_)
-                    if chain.is_empty()
-                        && self.take_observed_symbol_selection(
+            if chain.is_empty()
+                && self.take_observed_classics_selection(
+                    session_nonce,
+                    context_id,
+                    composition_generation,
+                    stable_id,
+                )
+            {
+                (
+                    true,
+                    None,
+                    Some(ChoiceFeedback {
+                        with_context: false,
+                        rivals: Vec::new(),
+                        correction: true,
+                    }),
+                )
+            } else {
+                match self.contextual_feedback(commit, learning_epoch, stable_id) {
+                    // A multi-character part waits on its composition chain and is learned with the
+                    // commit that completes it (docs/155 review).
+                    Ok(selection) if !selection.is_complete => {
+                        self.attach_partial_choice(
                             session_nonce,
                             context_id,
-                            composition_generation,
                             stable_id,
-                        ) =>
-                {
-                    (
-                        true,
-                        None,
-                        Some(ChoiceFeedback {
-                            with_context: false,
-                            rivals: Vec::new(),
-                            correction: true,
-                        }),
-                    )
+                            selection.choice,
+                        );
+                        return CandidateFeedbackOutcome::UnknownCandidate;
+                    }
+                    Ok(selection) => (
+                        selection.choice.correction,
+                        selection.contextual,
+                        Some(selection.choice),
+                    ),
+                    // A part is no ranking evidence of its own; the word the parts built still is.
+                    Err(_) if !chain.is_empty() => (false, None, None),
+                    Err(_)
+                        if chain.is_empty()
+                            && self.take_observed_symbol_selection(
+                                session_nonce,
+                                context_id,
+                                composition_generation,
+                                stable_id,
+                            ) =>
+                    {
+                        (
+                            true,
+                            None,
+                            Some(ChoiceFeedback {
+                                with_context: false,
+                                rivals: Vec::new(),
+                                correction: true,
+                            }),
+                        )
+                    }
+                    Err(outcome) => return outcome,
                 }
-                Err(outcome) => return outcome,
             };
         if writer
             .send(PersonalizationWrite::Feedback(Box::new(
@@ -1825,7 +2056,24 @@ impl PersonalizationState {
                 .collect(),
             correction,
         };
-        if is_complete && !decode.document_context.is_empty() {
+        if is_complete
+            && !decode.document_context.is_empty()
+            && !crate::dynamic_companions::is_dynamic_companion_id(stable_id)
+        {
+            {
+                let mut demotions = self
+                    .ephemeral_demotions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                demotions.retain(|d| {
+                    !(d.learning_epoch == learning_epoch
+                        && d.session_nonce == commit.session_nonce
+                        && d.context_id == commit.context_id
+                        && d.raw_pinyin == decode.raw_pinyin
+                        && d.document_context == decode.document_context
+                        && d.rejected_stable_id == stable_id)
+                });
+            }
             let mut commits = self
                 .recent_commits
                 .lock()
@@ -1839,6 +2087,8 @@ impl PersonalizationState {
                 raw_pinyin: decode.raw_pinyin.clone(),
                 document_context: decode.document_context.clone(),
                 committed: Instant::now(),
+                chosen_stable_id: stable_id,
+                chosen_shown_rank: selected.shown_rank,
                 before: self.snapshot(),
             });
         }
@@ -1897,16 +2147,20 @@ impl PersonalizationState {
                 trace.token.session_nonce == decode.session_nonce
                     && trace.token.context_id == decode.context_id
             };
-            let found = commits.iter().rposition(|trace| {
-                trace.retyped_by(
-                    current_epoch,
-                    decode.session_nonce,
-                    decode.context_id,
-                    decode.composition_generation,
-                    &decode.raw_pinyin,
-                    &decode.document_context,
-                )
-            });
+            let found = if decode.document_context.is_empty() {
+                None
+            } else {
+                commits.iter().rposition(|trace| {
+                    trace.retyped_by(
+                        current_epoch,
+                        decode.session_nonce,
+                        decode.context_id,
+                        decode.composition_generation,
+                        &decode.raw_pinyin,
+                        &decode.document_context,
+                    )
+                })
+            };
             if let Some(index) = found
                 && let Some(writer) = self.writer.as_ref()
                 && let Some(token) = commits.get(index).map(|t| t.token)
@@ -2180,7 +2434,132 @@ pub fn capabilities_for_minor(capabilities: u64, protocol_minor: u16) -> u64 {
     if protocol_minor < HOSTED_CANDIDATE_UI_PROTOCOL_MINOR {
         negotiated &= !CAPABILITY_HOSTED_CANDIDATE_UI;
     }
+    if protocol_minor < CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+        negotiated &= !CAPABILITY_CANDIDATE_SUBTITLE;
+    }
     negotiated
+}
+
+fn sanitize_candidate_subtitle(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_CANDIDATE_SUBTITLE_UTF8_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else if trimmed.len() == out.len() {
+        Some(out)
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+pub(crate) struct ClassicsSlashResult {
+    pub(crate) candidates: Vec<DecodeCandidatePayload>,
+    pub(crate) subtitles: Vec<(u64, String)>,
+    pub(crate) classics_ids: Vec<u64>,
+    pub(crate) resolution: DecodeResolutionKind,
+}
+
+pub(crate) fn resolve_classics_slash_query(
+    raw_pinyin: &str,
+    max_candidates: usize,
+    phrases: &[ime_preferences::Phrase],
+    user_snapshot: Option<&UserData>,
+    bucket: u32,
+) -> Option<ClassicsSlashResult> {
+    let subquery = crate::classics::parse_slash_query_with_phrases(raw_pinyin, phrases)?;
+    let classics_index = crate::classics::try_global_index()?;
+    let cap = max_candidates.min(ime_ipc_protocol::MAX_DECODE_CANDIDATES);
+    if cap == 0 {
+        return None;
+    }
+    let (mut cl_cands, cl_subs) = crate::classics::query_slash_candidates(
+        classics_index,
+        raw_pinyin,
+        subquery,
+        cap,
+        |id| {
+            let Some(user) = user_snapshot else {
+                return 0;
+            };
+            if !user_chose(user, id, bucket) {
+                return 0;
+            }
+            let score = user.candidate_choice_count(id, false, bucket, false)
+                + user.candidate_choice_count(id, true, bucket, false)
+                + user.candidate_boost(id, false);
+            if !score.is_finite() || score <= 0.0 {
+                1
+            } else {
+                ((score * 1000.0).round() as u32).saturating_add(1)
+            }
+        },
+    );
+
+    let consumed = u16::try_from(raw_pinyin.len()).unwrap_or(0);
+    let mut combined: Vec<DecodeCandidatePayload> = Vec::new();
+    for phrase in phrases {
+        if phrase.code == raw_pinyin
+            || (raw_pinyin.len() >= 4
+                && phrase.code.starts_with('/')
+                && phrase.code.eq_ignore_ascii_case(raw_pinyin))
+        {
+            if combined.len() >= cap || combined.iter().any(|c| c.text == phrase.text) {
+                continue;
+            }
+            combined.push(DecodeCandidatePayload {
+                stable_id: crate::symbols::stable_symbol_id(raw_pinyin, &phrase.text),
+                text: phrase.text.clone(),
+                score: 2000.0,
+                base_rank: combined.len() as u8,
+                consumed_input_bytes: consumed,
+            });
+        }
+    }
+
+    let mut classics_ids = Vec::with_capacity(cl_cands.len());
+    for mut cand in cl_cands.drain(..) {
+        if combined.len() >= cap {
+            break;
+        }
+        if combined.iter().any(|c| c.text == cand.text) {
+            continue;
+        }
+        cand.base_rank = combined.len() as u8;
+        classics_ids.push(cand.stable_id);
+        combined.push(cand);
+    }
+
+    if combined.is_empty() {
+        return None;
+    }
+
+    let subtitles = cl_subs
+        .into_iter()
+        .filter(|(id, _)| classics_ids.contains(id))
+        .filter_map(|(id, sub)| sanitize_candidate_subtitle(Some(&sub)).map(|s| (id, s)))
+        .collect();
+    let resolution = if crate::symbols::slash_query_has_digit_continuation(raw_pinyin, phrases) {
+        DecodeResolutionKind::Completion
+    } else {
+        DecodeResolutionKind::Exact
+    };
+
+    Some(ClassicsSlashResult {
+        candidates: combined,
+        subtitles,
+        classics_ids,
+        resolution,
+    })
 }
 
 pub fn process_context_snapshot_update(
@@ -2258,7 +2637,7 @@ pub fn process_next_word_request(
     Frame::new_with_minor(
         protocol_minor,
         MessageKind::NextWordResponse,
-        resp.encode()?,
+        resp.encode_for_minor(protocol_minor)?,
         nonce,
         frame.header.request_id,
         frame.header.context_id,
@@ -2299,13 +2678,76 @@ pub fn compute_next_word_response(
 
     if req.candidates.is_empty() {
         // Full recall + neural rerank mode (Windows desktop TIP).
-        if req.flags & NEXT_WORD_FLAG_RECORD_PAIR != 0
+        let classics_only = req.flags & NEXT_WORD_FLAG_CLASSICS_ONLY != 0;
+        let classics_enabled = !ime_preferences::active()
+            || ime_preferences::current()
+                .preferences
+                .general
+                .classics_candidates;
+        let classics_clause = classics::try_global_index().is_some_and(|idx| {
+            idx.contains_clause(&req.prev1) || idx.contains_clause(&req.prev2)
+        });
+        if !classics_only
+            && req.flags & NEXT_WORD_FLAG_RECORD_PAIR != 0
             && !req.prev2.is_empty()
             && !req.prev1.is_empty()
+            && req.prev1.chars().count() <= 4
+            && req.prev2.chars().count() <= 4
+            && !classics_clause
             && !ime_lexicon::hybrid_lm::is_sentence_final_modal_tail(&req.prev2)
             && let Some(p) = personalization
         {
             p.record_next_word_pair(&req.prev2, &req.prev1);
+        }
+
+        if classics_enabled
+            && let Some(classics_index) = classics::try_global_index()
+        {
+            let max_out = usize::from(req.max_candidates).min(DESKTOP_MAX_PREDICTIONS);
+            let hits = classics::predict_continuations(
+                classics_index,
+                &req.prev2,
+                &req.prev1,
+                &req.left_context,
+                max_out.max(1),
+            );
+            if !hits.is_empty() {
+                let entries = hits
+                    .into_iter()
+                    .take(max_out)
+                    .enumerate()
+                    .map(|(idx, c)| {
+                        let subtitle = sanitize_candidate_subtitle(c.subtitle.as_deref());
+                        let mut flags = NEXT_WORD_RESULT_FLAG_CLASSICS;
+                        if subtitle.is_some() {
+                            flags |= NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE;
+                        }
+                        NextWordResultEntryPayload {
+                            stable_id: c.stable_id,
+                            text: c.text,
+                            score: 10.0 - (idx as f32) * 0.5,
+                            flags,
+                            subtitle,
+                        }
+                    })
+                    .collect();
+                let inference_us =
+                    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                return NextWordResponsePayload {
+                    context_epoch: req.context_epoch,
+                    pool_revision: req.pool_revision,
+                    inference_us,
+                    entries,
+                };
+            }
+        }
+        if classics_only {
+            return NextWordResponsePayload {
+                context_epoch: req.context_epoch,
+                pool_revision: req.pool_revision,
+                inference_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                entries: Vec::new(),
+            };
         }
 
         let lm = LATTICE_LM.get();
@@ -2475,6 +2917,7 @@ pub fn compute_next_word_response(
                     text,
                     score,
                     flags,
+                    subtitle: None,
                 }
             })
             .collect();
@@ -2546,6 +2989,7 @@ pub fn compute_next_word_response(
             text: String::new(), // Compact QUIC datagram: client maps by stable_id.
             score,
             flags,
+            subtitle: None,
         })
         .collect();
     let inference_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -2953,6 +3397,29 @@ pub fn process_decode_request(
     decoder: &mut IncrementalDecoder,
     models: DecodeModels<'_>,
 ) -> Result<Frame, Box<dyn Error>> {
+    process_decode_request_with_classics(
+        frame,
+        nonce,
+        protocol_minor,
+        lexicon,
+        abbreviation_lexicon,
+        decoder,
+        models,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn process_decode_request_with_classics(
+    frame: &Frame,
+    nonce: u64,
+    protocol_minor: u16,
+    lexicon: &Lexicon,
+    abbreviation_lexicon: Option<&Lexicon>,
+    decoder: &mut IncrementalDecoder,
+    models: DecodeModels<'_>,
+    classics_enabled_override: Option<bool>,
+) -> Result<Frame, Box<dyn Error>> {
     if frame.header.context_id == 0 || frame.header.generation == 0 {
         return Err("decode frame has a zero context or composition generation".into());
     }
@@ -2997,6 +3464,7 @@ pub fn process_decode_request(
                 decoder_schema: DECODER_SCHEMA_VERSION,
                 consumed_input_bytes: 0,
                 candidates: Vec::new(),
+                candidate_subtitles: Vec::new(),
             }
         } else if !slash_enabled {
             DecodeResponsePayload {
@@ -3015,6 +3483,7 @@ pub fn process_decode_request(
                 decoder_schema: DECODER_SCHEMA_VERSION,
                 consumed_input_bytes: 0,
                 candidates: Vec::new(),
+                candidate_subtitles: Vec::new(),
             }
         } else {
             let user_snapshot = if sensitive_base_only {
@@ -3022,63 +3491,45 @@ pub fn process_decode_request(
             } else {
                 models.personalization.map(PersonalizationState::snapshot)
             };
-            let candidates = crate::symbols::query_slash_candidates(
-                &payload.raw_pinyin,
-                usize::from(payload.max_candidates),
-                full_punct,
-                &phrases,
-                user_snapshot.as_deref(),
-                current_learning_time_bucket(),
-            );
+            let bucket = current_learning_time_bucket();
+            let classics_enabled = classics_enabled_override.unwrap_or_else(|| {
+                !ime_preferences::active()
+                    || ime_preferences::current()
+                        .preferences
+                        .general
+                        .classics_candidates
+            });
+            let mut classics_slash_response: Option<DecodeResponsePayload> = None;
             if !sensitive_base_only
-                && candidates.len() > 1
-                && let Some(personalization) = models.personalization
-            {
-                let ids: Vec<u64> = candidates
-                    .iter()
-                    .skip(1)
-                    .map(|c| c.stable_id)
-                    .filter(|&id| crate::symbols::is_known_builtin_symbol_id(id))
-                    .collect();
-                personalization.observe_symbol_candidates(
-                    nonce,
-                    frame.header.context_id,
-                    frame.header.generation,
-                    ids,
-                );
-            }
-            if candidates.is_empty() {
-                DecodeResponsePayload {
-                    rerank_preview: None,
-                    context_rank_ticket: 0,
-                    status: DecodeStatus::NoCandidates,
-                    resolution: DecodeResolutionKind::None,
-                    correction: DecodeCorrectionKind::None,
-                    correction_start: 0,
-                    correction_end: 0,
-                    corrected_syllable: String::new(),
-                    context_epoch: payload.context_epoch,
-                    elapsed_us: elapsed_us(started),
-                    engine_generation_id: models.engine_generation_id,
-                    lexicon_schema: LEXICON_SCHEMA_VERSION,
-                    decoder_schema: DECODER_SCHEMA_VERSION,
-                    consumed_input_bytes: 0,
-                    candidates,
-                }
-            } else {
-                let resolution = if crate::symbols::slash_query_has_digit_continuation(
+                && classics_enabled
+                && let Some(hit) = resolve_classics_slash_query(
                     &payload.raw_pinyin,
+                    usize::from(payload.max_candidates),
                     &phrases,
-                ) {
-                    DecodeResolutionKind::Completion
+                    user_snapshot.as_deref(),
+                    bucket,
+                )
+            {
+                if let Some(personalization) = models.personalization
+                    && !hit.classics_ids.is_empty()
+                {
+                    personalization.observe_classics_candidates(
+                        nonce,
+                        frame.header.context_id,
+                        frame.header.generation,
+                        hit.classics_ids,
+                    );
+                }
+                let candidate_subtitles = if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+                    hit.subtitles
                 } else {
-                    DecodeResolutionKind::Exact
+                    Vec::new()
                 };
-                DecodeResponsePayload {
+                classics_slash_response = Some(DecodeResponsePayload {
                     rerank_preview: None,
                     context_rank_ticket: 0,
                     status: DecodeStatus::Ready,
-                    resolution,
+                    resolution: hit.resolution,
                     correction: DecodeCorrectionKind::None,
                     correction_start: 0,
                     correction_end: 0,
@@ -3088,8 +3539,99 @@ pub fn process_decode_request(
                     engine_generation_id: models.engine_generation_id,
                     lexicon_schema: LEXICON_SCHEMA_VERSION,
                     decoder_schema: DECODER_SCHEMA_VERSION,
-                    consumed_input_bytes: payload.raw_pinyin.len() as u16,
-                    candidates,
+                    consumed_input_bytes: u16::try_from(payload.raw_pinyin.len()).unwrap_or(0),
+                    candidates: hit.candidates,
+                    candidate_subtitles,
+                });
+            }
+            if let Some(classics_resp) = classics_slash_response {
+                classics_resp
+            } else {
+                let (candidates, dyn_subtitles) =
+                    crate::symbols::query_slash_candidates_with_subtitles_at(
+                        &payload.raw_pinyin,
+                        usize::from(payload.max_candidates),
+                        full_punct,
+                        &phrases,
+                        user_snapshot.as_deref(),
+                        bucket,
+                        !sensitive_base_only,
+                        crate::dynamic_companions::LocalDateTimeSnapshot::now(),
+                    );
+                if !sensitive_base_only
+                    && candidates.len() > 1
+                    && let Some(personalization) = models.personalization
+                {
+                    let ids: Vec<u64> = candidates
+                        .iter()
+                        .skip(1)
+                        .map(|c| c.stable_id)
+                        .filter(|&id| crate::symbols::is_known_builtin_symbol_id(id))
+                        .collect();
+                    personalization.observe_symbol_candidates(
+                        nonce,
+                        frame.header.context_id,
+                        frame.header.generation,
+                        ids,
+                    );
+                }
+                if candidates.is_empty() {
+                    DecodeResponsePayload {
+                        rerank_preview: None,
+                        context_rank_ticket: 0,
+                        status: DecodeStatus::NoCandidates,
+                        resolution: DecodeResolutionKind::None,
+                        correction: DecodeCorrectionKind::None,
+                        correction_start: 0,
+                        correction_end: 0,
+                        corrected_syllable: String::new(),
+                        context_epoch: payload.context_epoch,
+                        elapsed_us: elapsed_us(started),
+                        engine_generation_id: models.engine_generation_id,
+                        lexicon_schema: LEXICON_SCHEMA_VERSION,
+                        decoder_schema: DECODER_SCHEMA_VERSION,
+                        consumed_input_bytes: 0,
+                        candidates,
+                        candidate_subtitles: Vec::new(),
+                    }
+                } else {
+                    let resolution = if crate::symbols::slash_query_has_digit_continuation(
+                        &payload.raw_pinyin,
+                        &phrases,
+                    ) {
+                        DecodeResolutionKind::Completion
+                    } else {
+                        DecodeResolutionKind::Exact
+                    };
+                    let candidate_subtitles = if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR
+                    {
+                        dyn_subtitles
+                            .into_iter()
+                            .filter_map(|(id, sub)| {
+                                sanitize_candidate_subtitle(Some(&sub)).map(|s| (id, s))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    DecodeResponsePayload {
+                        rerank_preview: None,
+                        context_rank_ticket: 0,
+                        status: DecodeStatus::Ready,
+                        resolution,
+                        correction: DecodeCorrectionKind::None,
+                        correction_start: 0,
+                        correction_end: 0,
+                        corrected_syllable: String::new(),
+                        context_epoch: payload.context_epoch,
+                        elapsed_us: elapsed_us(started),
+                        engine_generation_id: models.engine_generation_id,
+                        lexicon_schema: LEXICON_SCHEMA_VERSION,
+                        decoder_schema: DECODER_SCHEMA_VERSION,
+                        consumed_input_bytes: payload.raw_pinyin.len() as u16,
+                        candidates,
+                        candidate_subtitles,
+                    }
                 }
             }
         };
@@ -3121,7 +3663,7 @@ pub fn process_decode_request(
             raw_pinyin: raw.to_owned(),
             ..payload.clone()
         });
-        decode_view(
+        decode_view_with_classics(
             frame,
             nonce,
             protocol_minor,
@@ -3130,6 +3672,7 @@ pub fn process_decode_request(
             abbreviation_lexicon,
             decoder,
             models,
+            classics_enabled_override,
         )
     };
     let rewrite = rewriting
@@ -3218,6 +3761,33 @@ pub fn process_decode_request(
             {
                 println!("soft_typo_rewrite request_id={}", frame.header.request_id);
                 literal = soft;
+            } else if !sensitive_base_only
+                && repairing
+                && !TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
+                && !SOFT_TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
+                && !literal.response.candidates.first().is_some_and(|first| {
+                    models.personalization.is_some_and(|personalization| {
+                        user_chose(
+                            &personalization.snapshot(),
+                            first.stable_id,
+                            current_learning_time_bucket(),
+                        )
+                    })
+                })
+                && let Some(rescued) = context_gated_typo_rescue_view(
+                    &payload,
+                    &format!("{immediate_context}{}", payload.converted_prefix),
+                    lexicon,
+                    decoder,
+                    &literal,
+                    |raw, decoder| decode(Some(raw), decoder),
+                )?
+            {
+                println!(
+                    "context_typo_rescue_rewrite request_id={}",
+                    frame.header.request_id
+                );
+                literal = rescued;
             }
             let vowel = (rewriting && VOWEL_REWRITE.load(std::sync::atomic::Ordering::Relaxed))
                 .then(|| {
@@ -3312,13 +3882,24 @@ pub fn process_decode_request(
             || usize::from(response.consumed_input_bytes) == payload.raw_pinyin.len();
         if sym_enabled && payload.right_context.is_empty() && allow_symbol_companions {
             let user_snapshot = models.personalization.map(PersonalizationState::snapshot);
-            crate::symbols::inject_pinyin_symbol_companions(
+            let dyn_subtitles = crate::symbols::inject_pinyin_symbol_companions_with_subtitles_at(
                 &payload.raw_pinyin,
                 usize::from(payload.max_candidates),
                 &mut response,
                 user_snapshot.as_deref(),
                 current_learning_time_bucket(),
+                !sensitive_base_only,
+                crate::dynamic_companions::LocalDateTimeSnapshot::now(),
             );
+            if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+                for (id, sub) in dyn_subtitles {
+                    if let Some(clean) = sanitize_candidate_subtitle(Some(&sub))
+                        && !response.candidate_subtitles.iter().any(|(eid, _)| *eid == id)
+                    {
+                        response.candidate_subtitles.push((id, clean));
+                    }
+                }
+            }
             if response.candidates.len() > 1
                 && let Some(personalization) = models.personalization
             {
@@ -3750,6 +4331,610 @@ pub fn observe_shown_rows(repaired: &mut DecodeView, literal: &DecodeView) {
     observed.candidates = shown;
 }
 
+const CONTEXT_TYPO_MAX_REPAIRS: usize = 24;
+const CONTEXT_TYPO_BUDGET: Duration = Duration::from_millis(8);
+const CONTEXT_COMPLETION_BROKEN_FLOOR: f64 = -4.5;
+const CONTEXT_COMPLETION_PREFILTER_MARGIN: f64 = 2.5;
+const CONTEXT_COMPLETION_RESCUE_MARGIN: f64 = 4.0;
+const EXACT_CONTEXT_MIN_BYTES: usize = 5;
+const EXACT_CONTEXT_MAX_BYTES: usize = 14;
+const EXACT_CONTEXT_BROKEN_FLOOR: f64 = -5.2;
+const EXACT_CONTEXT_DISPLACED_RESCUE_MARGIN: f64 = 3.0;
+const EXACT_CONTEXT_UNDISPLACED_RESCUE_MARGIN: f64 = 5.5;
+const EXACT_CONTEXT_MIN_LEX_GAIN_DISPLACED: f32 = 2.0;
+const EXACT_CONTEXT_MIN_LEX_GAIN_UNDISPLACED: f32 = 5.0;
+const EXACT_CONTEXT_ENGINE_SCORE_MARGIN: f32 = 8.0;
+const SHORT_STRUCT_MIN_SLOT_WEIGHT: f32 = 0.8;
+const SHORT_STRUCT_MIN_BONUS: f32 = 2.5;
+const SHORT_STRUCT_RESCUE_MARGIN: f64 = 2.5;
+const TYPO_EDIT_COST_WEIGHT: f64 = 4.0;
+
+fn reading_sub_terms(text: &str, term_pinyin: &[String]) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let total_syls: usize = term_pinyin
+        .iter()
+        .map(|tp| tp.split_ascii_whitespace().count())
+        .sum();
+    if chars.len() != total_syls || total_syls == 0 {
+        return (!text.is_empty()).then(|| vec![text.to_owned()]).unwrap_or_default();
+    }
+    let mut terms = Vec::with_capacity(term_pinyin.len());
+    let mut pos = 0_usize;
+    for tp in term_pinyin {
+        let count = tp.split_ascii_whitespace().count();
+        terms.push(chars[pos..pos + count].iter().collect());
+        pos += count;
+    }
+    terms
+}
+
+fn finalize_context_typo_rescue(
+    payload: &DecodeRequestPayload,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &DecodeView,
+    repair: &typo_repair::Repair,
+    decode: &mut impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<Option<DecodeView>, Box<dyn Error>> {
+    let mut rep_view = decode(&repair.corrected, decoder)?;
+    if !repeated_key::has_complete_candidate(&rep_view.response, repair.corrected.len()) {
+        return Ok(None);
+    }
+    if !repair.map_back(lexicon, payload.raw_pinyin.len(), &mut rep_view.response) {
+        return Ok(None);
+    }
+    if let Some(lit_top) = literal
+        .response
+        .candidates
+        .first()
+        .filter(|c| usize::from(c.consumed_input_bytes) <= payload.raw_pinyin.len())
+    {
+        typo_repair::preserve_literal_second_row(
+            &mut rep_view.response,
+            lit_top,
+            usize::from(payload.max_candidates),
+            candidate_page_size(),
+        );
+        if rep_view
+            .response
+            .candidates
+            .iter()
+            .any(|c| c.stable_id == lit_top.stable_id)
+            && !rep_view
+                .response
+                .candidate_subtitles
+                .iter()
+                .any(|(id, _)| *id == lit_top.stable_id)
+            && let Some((_, sub)) = literal
+                .response
+                .candidate_subtitles
+                .iter()
+                .find(|(id, _)| *id == lit_top.stable_id)
+        {
+            rep_view
+                .response
+                .candidate_subtitles
+                .push((lit_top.stable_id, sub.clone()));
+        }
+        let valid_ids: HashSet<u64> = rep_view
+            .response
+            .candidates
+            .iter()
+            .map(|c| c.stable_id)
+            .collect();
+        rep_view
+            .response
+            .candidate_subtitles
+            .retain(|(id, _)| valid_ids.contains(id));
+    }
+    observe_shown_rows(&mut rep_view, literal);
+    rep_view.response.rerank_preview = literal
+        .response
+        .rerank_preview
+        .clone()
+        .map(|preview| repeated_key::rank_in(preview, &rep_view.response.candidates));
+    Ok(Some(rep_view))
+}
+
+fn try_rescue_completion_tail_typo(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &DecodeView,
+    cache: &mut std::collections::HashMap<u64, f64>,
+    decode: &mut impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<Option<DecodeView>, Box<dyn Error>> {
+    let raw = payload.raw_pinyin.as_str();
+    if context.trim().is_empty()
+        || !(EXACT_CONTEXT_MIN_BYTES..=SOFT_TYPO_MAX_INPUT_BYTES).contains(&raw.len())
+        || literal.response.resolution != DecodeResolutionKind::Completion
+        || !has_host_language_model()
+        || !lexicon.ends_in_unfinished_syllable(raw)
+        || typo_repair::splits(lexicon, raw)
+    {
+        return Ok(None);
+    }
+    let Some(lit_top) = literal.response.candidates.first() else {
+        return Ok(None);
+    };
+    let Some(lit_score) = score_host_text(context, &lit_top.text, cache) else {
+        return Ok(None);
+    };
+    let lit_chars = lit_top.text.chars().count().max(1) as f64;
+    if lit_score.unknown_characters
+        || lit_score.log_probability / lit_chars > CONTEXT_COMPLETION_BROKEN_FLOOR
+    {
+        return Ok(None);
+    }
+    let tail_start = raw.len().saturating_sub(3);
+    let mut repairs = typo_repair::repairs_in_range_with_options(
+        lexicon,
+        raw,
+        tail_start,
+        raw.len(),
+        typo_repair::RepairEnumOptions::COMPLETION_TAIL,
+    );
+    repairs.sort_by_key(|r| (typo_repair::effective_cost(raw, r), r.position));
+    repairs.truncate(CONTEXT_TYPO_MAX_REPAIRS);
+    if repairs.is_empty() {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let mut best_prefilter: Option<(f64, &typo_repair::Repair)> = None;
+    for repair in &repairs {
+        if started.elapsed() > CONTEXT_TYPO_BUDGET {
+            break;
+        }
+        let Ok(results) = lexicon.decode_bounded(
+            &repair.corrected,
+            8,
+            typo_repair::FEATURE_BEAM,
+            typo_repair::FEATURE_PATHS,
+        ) else {
+            continue;
+        };
+        for best in results {
+            if best.text == lit_top.text
+                || !best.terms.last().is_some_and(|t| t.chars().count() >= 2)
+            {
+                continue;
+            }
+            let Some(s) = score_host_text(context, &best.text, cache) else {
+                continue;
+            };
+            if s.unknown_characters {
+                continue;
+            }
+            let adj = typo_repair::contextual_score(raw, s.log_probability, repair);
+            if adj - lit_score.log_probability >= CONTEXT_COMPLETION_PREFILTER_MARGIN
+                && best_prefilter.is_none_or(|(kept, _)| adj > kept)
+            {
+                best_prefilter = Some((adj, repair));
+            }
+        }
+    }
+    let Some((_, repair)) = best_prefilter else {
+        return Ok(None);
+    };
+    let Some(rescued) = finalize_context_typo_rescue(payload, lexicon, decoder, literal, repair, decode)?
+    else {
+        return Ok(None);
+    };
+    let Some(rep_top) = rescued.response.candidates.first() else {
+        return Ok(None);
+    };
+    if rep_top.text == lit_top.text {
+        return Ok(None);
+    }
+    let Some(full_score) = score_host_text(context, &rep_top.text, cache) else {
+        return Ok(None);
+    };
+    if full_score.unknown_characters
+        || typo_repair::contextual_score(raw, full_score.log_probability, repair)
+            - lit_score.log_probability
+            < CONTEXT_COMPLETION_RESCUE_MARGIN
+    {
+        return Ok(None);
+    }
+    Ok(Some(rescued))
+}
+
+fn try_rescue_exact_context_collapse(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    slots: &ime_context::StructuredContextSlots,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &DecodeView,
+    cache: &mut std::collections::HashMap<u64, f64>,
+    decode: &mut impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<Option<DecodeView>, Box<dyn Error>> {
+    let raw = payload.raw_pinyin.as_str();
+    if !(EXACT_CONTEXT_MIN_BYTES..=EXACT_CONTEXT_MAX_BYTES).contains(&raw.len())
+        || !matches!(
+            literal.response.resolution,
+            DecodeResolutionKind::Exact | DecodeResolutionKind::Decoded
+        )
+        || !repeated_key::has_complete_candidate(&literal.response, raw.len())
+        || !has_host_language_model()
+        || context
+            .chars()
+            .filter(|&c| is_han_character(c))
+            .count()
+            < 2
+    {
+        return Ok(None);
+    }
+    let Some(lit_first) = literal.first_reading.as_ref() else {
+        return Ok(None);
+    };
+    let lit_terms = reading_sub_terms(&lit_first.text, &lit_first.term_pinyin);
+    let lit_struct =
+        ime_engine::structured_adjacency::score_candidate(slots, &lit_first.text, &lit_terms);
+    if lit_struct >= 1.5 {
+        return Ok(None);
+    }
+    let Some(lit_cand0) = literal.response.candidates.first() else {
+        return Ok(None);
+    };
+    let Some(lit_score) = score_host_text(context, &lit_first.text, cache) else {
+        return Ok(None);
+    };
+    let lit_chars = lit_first.text.chars().count().max(1) as f64;
+    if lit_score.unknown_characters
+        || (lit_score.log_probability / lit_chars > EXACT_CONTEXT_BROKEN_FLOOR
+            && lit_struct > -2.0)
+    {
+        return Ok(None);
+    }
+    let lit_bounded = lexicon
+        .decode_bounded(
+            raw,
+            4,
+            typo_repair::FEATURE_BEAM,
+            typo_repair::FEATURE_PATHS,
+        )
+        .unwrap_or_default();
+    let dict_displaced = lit_bounded
+        .first()
+        .is_some_and(|top| top.text != lit_first.text);
+    // Do not hijack a dictionary-leading Exact word after an open structural particle (的/地/得/了/着/过)
+    // purely because generic char n-grams favor high-fanout phrases like `的+相关`.
+    let trailing_open_particle = context
+        .trim_end()
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '的' | '地' | '得' | '了' | '着' | '过'));
+    if literal.response.resolution == DecodeResolutionKind::Exact
+        && !dict_displaced
+        && trailing_open_particle
+    {
+        return Ok(None);
+    }
+    let lit_lex_score = lit_bounded
+        .iter()
+        .find(|r| r.text == lit_first.text)
+        .map_or(0.0_f32, |r| r.score);
+    let required_margin = if dict_displaced
+        || literal.response.resolution == DecodeResolutionKind::Decoded
+    {
+        EXACT_CONTEXT_DISPLACED_RESCUE_MARGIN
+    } else {
+        EXACT_CONTEXT_UNDISPLACED_RESCUE_MARGIN
+    };
+    let required_lex_gain = if dict_displaced
+        || literal.response.resolution == DecodeResolutionKind::Decoded
+    {
+        EXACT_CONTEXT_MIN_LEX_GAIN_DISPLACED
+    } else {
+        EXACT_CONTEXT_MIN_LEX_GAIN_UNDISPLACED
+    };
+
+    let mut repairs = typo_repair::repairs_in_range(lexicon, raw, 0, raw.len());
+    repairs.sort_by_key(|r| (typo_repair::effective_cost(raw, r), r.position));
+    repairs.truncate(CONTEXT_TYPO_MAX_REPAIRS);
+    if repairs.is_empty() {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let mut best_prefilter: Option<(f64, &typo_repair::Repair)> = None;
+    for repair in &repairs {
+        if started.elapsed() > CONTEXT_TYPO_BUDGET {
+            break;
+        }
+        let Ok(mut results) = lexicon.decode_bounded(
+            &repair.corrected,
+            1,
+            typo_repair::FEATURE_BEAM,
+            typo_repair::FEATURE_PATHS,
+        ) else {
+            continue;
+        };
+        let Some(best) = (!results.is_empty()).then(|| results.swap_remove(0)) else {
+            continue;
+        };
+        if best.text == lit_first.text
+            || best.terms.len() != 1
+            || best.text.chars().count() < 2
+            || best.score - lit_lex_score < required_lex_gain
+        {
+            continue;
+        }
+        let Some(s) = score_host_text(context, &best.text, cache) else {
+            continue;
+        };
+        if s.unknown_characters {
+            continue;
+        }
+        let rep_struct =
+            ime_engine::structured_adjacency::score_candidate(slots, &best.text, &best.terms);
+        let adj = typo_repair::contextual_score(
+            raw,
+            s.log_probability + f64::from(rep_struct - lit_struct),
+            repair,
+        );
+        if adj - lit_score.log_probability >= required_margin - 1.0
+            && best_prefilter.is_none_or(|(kept, _)| adj > kept)
+        {
+            best_prefilter = Some((adj, repair));
+        }
+    }
+    let Some((_, repair)) = best_prefilter else {
+        return Ok(None);
+    };
+    let Some(rescued) = finalize_context_typo_rescue(payload, lexicon, decoder, literal, repair, decode)?
+    else {
+        return Ok(None);
+    };
+    let Some(rep_top) = rescued.response.candidates.first() else {
+        return Ok(None);
+    };
+    if rep_top.text == lit_first.text {
+        return Ok(None);
+    }
+    if lit_cand0.score < 0.0
+        && rep_top.score < 0.0
+        && rep_top.score - lit_cand0.score < EXACT_CONTEXT_ENGINE_SCORE_MARGIN
+    {
+        return Ok(None);
+    }
+    let Some(full_score) = score_host_text(context, &rep_top.text, cache) else {
+        return Ok(None);
+    };
+    if full_score.unknown_characters {
+        return Ok(None);
+    }
+    let rep_terms = rescued
+        .first_reading
+        .as_ref()
+        .map(|r| reading_sub_terms(&r.text, &r.term_pinyin))
+        .unwrap_or_else(|| vec![rep_top.text.clone()]);
+    let rep_struct =
+        ime_engine::structured_adjacency::score_candidate(slots, &rep_top.text, &rep_terms);
+    let rep_total = typo_repair::contextual_score(
+        raw,
+        full_score.log_probability + f64::from(rep_struct - lit_struct),
+        repair,
+    );
+    if rep_total - lit_score.log_probability < required_margin {
+        return Ok(None);
+    }
+    Ok(Some(rescued))
+}
+
+fn try_rescue_structured_short_typo(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    slots: &ime_context::StructuredContextSlots,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &DecodeView,
+    cache: &mut std::collections::HashMap<u64, f64>,
+    decode: &mut impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<Option<DecodeView>, Box<dyn Error>> {
+    let raw = payload.raw_pinyin.as_str();
+    if !(3..=4).contains(&raw.len())
+        || slots.guard != ime_context::AntiTriggerGuard::None
+        || slots.active_slots.is_empty()
+        || !ime_engine::structured_adjacency::has_any_slot(slots)
+    {
+        return Ok(None);
+    }
+    let max_weight = slots
+        .active_slots
+        .iter()
+        .map(|s| s.weight)
+        .fold(0.0_f32, f32::max);
+    if max_weight < SHORT_STRUCT_MIN_SLOT_WEIGHT {
+        return Ok(None);
+    }
+    let Some(lit_top) = literal.response.candidates.first() else {
+        return Ok(None);
+    };
+    let lit_terms = literal
+        .first_reading
+        .as_ref()
+        .map(|r| reading_sub_terms(&r.text, &r.term_pinyin))
+        .unwrap_or_else(|| vec![lit_top.text.clone()]);
+    let lit_struct_pos =
+        ime_engine::structured_adjacency::positive_only_score(slots, &lit_top.text, &lit_terms);
+    if lit_struct_pos >= 1.0 {
+        return Ok(None);
+    }
+    let lit_lex_per_char = lexicon
+        .decode_bounded(
+            raw,
+            1,
+            typo_repair::FEATURE_BEAM,
+            typo_repair::FEATURE_PATHS,
+        )
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .map_or(-6.0_f64, |r| {
+            f64::from(r.score) / (r.text.chars().count().max(1) as f64)
+        });
+    let has_left_context = !context.trim().is_empty();
+    let lit_lm_score = if has_left_context {
+        score_host_text(context, &lit_top.text, cache)
+    } else {
+        None
+    };
+    if lit_lm_score.is_some_and(|s| s.unknown_characters) {
+        return Ok(None);
+    }
+    let lit_total = lit_lex_per_char
+        + f64::from(lit_struct_pos)
+        + lit_lm_score.map_or(0.0, |s| s.log_probability);
+
+    let mut repairs = typo_repair::repairs_in_range_with_options(
+        lexicon,
+        raw,
+        0,
+        raw.len(),
+        typo_repair::RepairEnumOptions::SHORT_STRUCTURED,
+    );
+    repairs.sort_by_key(|r| (typo_repair::effective_cost(raw, r), r.position));
+    repairs.truncate(CONTEXT_TYPO_MAX_REPAIRS);
+    if repairs.is_empty() {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let mut best_prefilter: Option<(f64, &typo_repair::Repair)> = None;
+    for repair in &repairs {
+        if started.elapsed() > CONTEXT_TYPO_BUDGET {
+            break;
+        }
+        let Ok(results) = lexicon.decode_bounded(
+            &repair.corrected,
+            16,
+            typo_repair::FEATURE_BEAM,
+            typo_repair::FEATURE_PATHS,
+        ) else {
+            continue;
+        };
+        let edit_penalty =
+            TYPO_EDIT_COST_WEIGHT * f64::from(typo_repair::effective_cost(raw, repair)) / 100.0;
+        for cand in results {
+            if cand.text == lit_top.text || cand.terms.len() != 1 {
+                continue;
+            }
+            let rep_struct_pos = ime_engine::structured_adjacency::positive_only_score(
+                slots,
+                &cand.text,
+                &cand.terms,
+            );
+            if rep_struct_pos < SHORT_STRUCT_MIN_BONUS {
+                continue;
+            }
+            let rep_lm = if has_left_context && has_host_language_model() {
+                let Some(s) = score_host_text(context, &cand.text, cache) else {
+                    continue;
+                };
+                if s.unknown_characters {
+                    continue;
+                }
+                s.log_probability
+            } else {
+                0.0
+            };
+            let rep_lex_per_char =
+                f64::from(cand.score) / (cand.text.chars().count().max(1) as f64);
+            let rep_total = rep_lex_per_char + f64::from(rep_struct_pos) + rep_lm - edit_penalty;
+            if rep_total - lit_total >= SHORT_STRUCT_RESCUE_MARGIN
+                && best_prefilter.is_none_or(|(kept, _)| rep_total > kept)
+            {
+                best_prefilter = Some((rep_total, repair));
+            }
+        }
+    }
+    let Some((_, repair)) = best_prefilter else {
+        return Ok(None);
+    };
+    let Some(rescued) = finalize_context_typo_rescue(payload, lexicon, decoder, literal, repair, decode)?
+    else {
+        return Ok(None);
+    };
+    let Some(rep_top) = rescued.response.candidates.first() else {
+        return Ok(None);
+    };
+    if rep_top.text == lit_top.text {
+        return Ok(None);
+    }
+    let rep_terms = rescued
+        .first_reading
+        .as_ref()
+        .map(|r| reading_sub_terms(&r.text, &r.term_pinyin))
+        .unwrap_or_else(|| vec![rep_top.text.clone()]);
+    let rep_struct_pos =
+        ime_engine::structured_adjacency::positive_only_score(slots, &rep_top.text, &rep_terms);
+    if rep_struct_pos < SHORT_STRUCT_MIN_BONUS {
+        return Ok(None);
+    }
+    Ok(Some(rescued))
+}
+
+pub fn context_gated_typo_rescue_view(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &DecodeView,
+    mut decode: impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<Option<DecodeView>, Box<dyn Error>> {
+    let raw = payload.raw_pinyin.as_str();
+    if (context.trim().is_empty() && payload.document_right_context.trim().is_empty())
+        || !raw.bytes().all(|byte| byte.is_ascii_lowercase())
+        || literal.is_mixed_abbreviation
+        || literal.response.correction != DecodeCorrectionKind::None
+        || literal.observed.as_ref().is_some_and(|observed| {
+            observed.personalization_changed_top1
+                || observed.exact_context_promoted
+                || observed.surface_recency_promoted
+        })
+    {
+        return Ok(None);
+    }
+    let mut cache = std::collections::HashMap::new();
+    let slots = ime_context::StructuredBoundaryExtractor::extract(
+        context,
+        &payload.document_right_context,
+    );
+    if let Some(view) = try_rescue_completion_tail_typo(
+        payload,
+        context,
+        lexicon,
+        decoder,
+        literal,
+        &mut cache,
+        &mut decode,
+    )? {
+        return Ok(Some(view));
+    }
+    if let Some(view) = try_rescue_exact_context_collapse(
+        payload,
+        context,
+        &slots,
+        lexicon,
+        decoder,
+        literal,
+        &mut cache,
+        &mut decode,
+    )? {
+        return Ok(Some(view));
+    }
+    try_rescue_structured_short_typo(
+        payload,
+        context,
+        &slots,
+        lexicon,
+        decoder,
+        literal,
+        &mut cache,
+        &mut decode,
+    )
+}
+
 /// Rule T (docs/132), test endpoints only: every repair of a broken input with the features a
 /// choice could use (the lexicon's own best reading of it and the character model's score of
 /// that reading after the context) and the first complete row of its full decode.
@@ -3869,6 +5054,31 @@ pub fn decode_view(
     decoder: &mut IncrementalDecoder,
     models: DecodeModels<'_>,
 ) -> Result<DecodeView, Box<dyn Error>> {
+    decode_view_with_classics(
+        frame,
+        nonce,
+        protocol_minor,
+        payload,
+        lexicon,
+        abbreviation_lexicon,
+        decoder,
+        models,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn decode_view_with_classics(
+    frame: &Frame,
+    nonce: u64,
+    protocol_minor: u16,
+    payload: &DecodeRequestPayload,
+    lexicon: &Lexicon,
+    abbreviation_lexicon: Option<&Lexicon>,
+    decoder: &mut IncrementalDecoder,
+    models: DecodeModels<'_>,
+    classics_enabled_override: Option<bool>,
+) -> Result<DecodeView, Box<dyn Error>> {
     let DecodeModels {
         engine_generation_id,
         personalization,
@@ -3888,15 +5098,19 @@ pub fn decode_view(
     // grammatical continuation across a focus/window transition.
     let immediate_context = decode_immediate_context(payload, context_session);
     // One version of the user's learning for the whole decode.
-    let user_data = personalization.map(|personalization| {
-        personalization.decode_snapshot(
+    let (user_data, ephemeral_penalties) = if let Some(personalization) = personalization {
+        let (ud, penalties) = personalization.decode_snapshot(
             nonce,
             frame.header.context_id,
             frame.header.generation,
             &payload.raw_pinyin,
             immediate_context,
-        )
-    });
+            sensitive_base_only,
+        );
+        (Some(ud), penalties)
+    } else {
+        (None, HashMap::new())
+    };
     let context_features = ContextFeaturesV2::extract(immediate_context);
     let context_diagnostics = decode_context_diagnostics(
         &payload,
@@ -3933,6 +5147,7 @@ pub fn decode_view(
             decoder_schema: DECODER_SCHEMA_VERSION,
             consumed_input_bytes: 0,
             candidates: Vec::new(),
+            candidate_subtitles: Vec::new(),
         }
     } else if !custom_candidates.is_empty() {
         DecodeResponsePayload {
@@ -3951,6 +5166,7 @@ pub fn decode_view(
             decoder_schema: DECODER_SCHEMA_VERSION,
             consumed_input_bytes: payload.raw_pinyin.len() as u16,
             candidates: custom_candidates,
+            candidate_subtitles: Vec::new(),
         }
     } else {
         let resolution_started = Instant::now();
@@ -3980,12 +5196,34 @@ pub fn decode_view(
                 runtime_tolerance_policy(),
             )?
         };
+        let classics_enabled = classics_enabled_override.unwrap_or_else(|| {
+            !ime_preferences::active()
+                || ime_preferences::current()
+                    .preferences
+                    .general
+                    .classics_candidates
+        });
+        let had_clean_full_pinyin_decode = resolution.as_ref().is_some_and(|r| {
+            r.consumed_input_bytes == payload.raw_pinyin.len() && r.correction_count <= 1
+        });
+        let looks_like_incomplete_full_pinyin = resolution.as_ref().is_some_and(|r| {
+            r.correction_count == 0
+                && r.consumed_input_bytes < payload.raw_pinyin.len()
+                && payload.raw_pinyin.len() - r.consumed_input_bytes <= 2
+                && r.candidates
+                    .first()
+                    .is_some_and(|c| c.pinyin.split_ascii_whitespace().count() >= 2)
+        });
+        let mut has_whole_modern_abbreviation = false;
+        let mut synthesized_classics_abbr = false;
         if single_initial.is_none()
             && resolution.is_none()
             && let Some(abbreviation_lexicon) = abbreviation_lexicon
             && let Some(mut abbreviation) =
                 resolve_abbreviation(abbreviation_lexicon, &payload.raw_pinyin)?
         {
+            has_whole_modern_abbreviation =
+                abbreviation.consumed_input_bytes == payload.raw_pinyin.len();
             // Rule S′ (docs/132): after a Han context the character model orders the entries.
             if !sensitive_base_only
                 && !ABBREVIATION_ORDER_OFF.load(std::sync::atomic::Ordering::Relaxed)
@@ -4185,6 +5423,72 @@ pub fn decode_view(
             resolution =
                 mixed_request.synthesize_fallback_resolution(&payload.raw_pinyin, product_limit)?;
         }
+        let can_use_classics_abbr = !sensitive_base_only
+            && classics_enabled
+            && single_initial.is_none()
+            && !had_clean_full_pinyin_decode
+            && !looks_like_incomplete_full_pinyin
+            && (5..=12).contains(&payload.raw_pinyin.len())
+            && payload.raw_pinyin.bytes().all(|b| b.is_ascii_lowercase())
+            && !mixed_english::is_english_word(&payload.raw_pinyin);
+        if resolution.is_none()
+            && can_use_classics_abbr
+            && let Some(classics_index) = classics::try_global_index()
+        {
+            let abbr_entries = classics_index.lookup_abbr(&payload.raw_pinyin);
+            if !abbr_entries.is_empty() {
+                let bucket = current_learning_time_bucket();
+                let mut sorted_hits = abbr_entries;
+                sorted_hits.sort_by_key(|e| {
+                    let sid = classics::classics_stable_id(e.term, e.pinyin);
+                    let is_learned = user_data
+                        .as_deref()
+                        .is_some_and(|u| user_chose(u, sid, bucket));
+                    (
+                        if is_learned { 0_u8 } else { 1_u8 },
+                        e.tier,
+                        if e.is_colloquial_alt { 1_u8 } else { 0_u8 },
+                        std::cmp::Reverse(e.popularity),
+                        e.entry_id,
+                    )
+                });
+                let candidates: Vec<Candidate> = sorted_hits
+                    .into_iter()
+                    .take(3)
+                    .map(|e| {
+                        let n_han = e.term.chars().count();
+                        let tier_bonus = match e.tier {
+                            1 => 12.0,
+                            3 => 9.0,
+                            _ => 7.0,
+                        };
+                        Candidate {
+                            stable_id: classics::classics_stable_id(e.term, e.pinyin),
+                            term: e.term.to_owned(),
+                            pinyin: e.pinyin.to_owned(),
+                            weight: tier_bonus + f32::from(e.popularity) / 64.0,
+                            score_kind: ime_lexicon::CandidateScoreKind::LexiconFrequency,
+                            source_role: LexiconLayerRole::RecallOnly,
+                            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                                covered_syllables: n_han,
+                                total_syllables: payload.raw_pinyin.len(),
+                            },
+                            terms: vec![e.term.to_owned()],
+                            term_pinyin: vec![e.pinyin.to_owned()],
+                        }
+                    })
+                    .collect();
+                synthesized_classics_abbr = true;
+                resolution = Some(CandidateResolution {
+                    consumed_input_bytes: payload.raw_pinyin.len(),
+                    candidates,
+                    kind: CandidateResolutionKind::Decoded,
+                    correction: None,
+                    correction_cost: 0,
+                    correction_count: 0,
+                });
+            }
+        }
         let resolution_elapsed_us = elapsed_us(resolution_started);
         match resolution {
             Some(mut resolution) => {
@@ -4229,7 +5533,8 @@ pub fn decode_view(
                     }
                     _ => HashSet::new(),
                 };
-                let is_abbreviation_resolution = is_mixed_abbreviation
+                let is_abbreviation_resolution = synthesized_classics_abbr
+                    || is_mixed_abbreviation
                     || product_candidates::is_abbreviation_input(&payload.raw_pinyin, &resolution);
                 // Widen only a genuinely ambiguous exact decode, reusing the bounded beam caches
                 // already built by the normal resolver. This preserves the historical correction
@@ -4347,7 +5652,7 @@ pub fn decode_view(
                     CandidateResolutionKind::Decoded => DecodeResolutionKind::Decoded,
                     CandidateResolutionKind::Completion => DecodeResolutionKind::Completion,
                 };
-                let (correction, correction_start, correction_end, corrected_syllable) =
+                let (mut correction, mut correction_start, mut correction_end, mut corrected_syllable) =
                     resolution.correction.as_ref().map_or(
                         (DecodeCorrectionKind::None, 0, 0, String::new()),
                         |correction| {
@@ -4433,6 +5738,7 @@ pub fn decode_view(
                 if baseline_resolution.correction_count == 0
                     && let Some(own) = baseline_resolution.candidates.first().filter(|candidate| {
                         personal_term_ids.contains(&candidate.stable_id)
+                            && !ephemeral_penalties.contains_key(&candidate.stable_id)
                             && candidate_reading_matches_raw_pinyin(candidate, &payload.raw_pinyin)
                     })
                     && primary_candidates
@@ -4445,6 +5751,7 @@ pub fn decode_view(
                         ProductDecodeCandidate {
                             candidate: own.clone(),
                             consumed_input_bytes: payload.raw_pinyin.len(),
+                            subtitle: None,
                         },
                     );
                     primary_candidates.truncate(product_limit);
@@ -4496,6 +5803,7 @@ pub fn decode_view(
                             .chars()
                             .any(|ch| ch.is_ascii_alphabetic())
                 });
+                let mut ranked_with_engine = false;
                 if !sensitive_base_only
                     && !is_abbreviation_resolution
                     && resolution_kind != DecodeResolutionKind::Completion
@@ -4508,11 +5816,16 @@ pub fn decode_view(
                     && let Some(hybrid_lm) = LATTICE_LM.get()
                 {
                     let before_engine_first = primary_identity(&primary_candidates);
-                    let personal_first = primary_candidates.first().is_some_and(|choice| {
-                        choice.consumed_input_bytes == payload.raw_pinyin.len()
-                            && personal_term_ids.contains(&choice.candidate.stable_id)
-                    });
-                    let lock_first = before_engine_first != baseline_first || personal_first;
+                    let top_penalized = primary_candidates
+                        .first()
+                        .is_some_and(|c| ephemeral_penalties.contains_key(&c.candidate.stable_id));
+                    let personal_first = !top_penalized
+                        && primary_candidates.first().is_some_and(|choice| {
+                            choice.consumed_input_bytes == payload.raw_pinyin.len()
+                                && personal_term_ids.contains(&choice.candidate.stable_id)
+                        });
+                    let lock_first =
+                        !top_penalized && (before_engine_first != baseline_first || personal_first);
                     decision_locked = lock_first;
                     let explicit_literal_in_context = primary_candidates.iter().any(|choice| {
                         choice.consumed_input_bytes == payload.raw_pinyin.len()
@@ -4569,20 +5882,62 @@ pub fn decode_view(
                             locks_homepage: false,
                             association_scorer: None,
                             explicit_literal_in_context,
+                            ephemeral_penalties: (!ephemeral_penalties.is_empty())
+                                .then_some(&ephemeral_penalties),
                         },
                         &soft_carry_context,
                         soft_carry_weight,
                     )?;
+                    ranked_with_engine = true;
                     primary_candidates = ranked_rows
                         .into_iter()
                         .map(|(candidate, consumed_input_bytes)| ProductDecodeCandidate {
                             candidate,
                             consumed_input_bytes,
+                            subtitle: None,
                         })
                         .collect();
                 }
+                if !sensitive_base_only && !ranked_with_engine && !ephemeral_penalties.is_empty() {
+                    let full_len = payload.raw_pinyin.len();
+                    let has_penalized_complete = primary_candidates.iter().any(|choice| {
+                        choice.consumed_input_bytes == full_len
+                            && ephemeral_penalties.contains_key(&choice.candidate.stable_id)
+                    });
+                    if has_penalized_complete {
+                        let mut complete = Vec::new();
+                        let mut partial = Vec::new();
+                        for choice in primary_candidates {
+                            if choice.consumed_input_bytes == full_len {
+                                complete.push(choice);
+                            } else {
+                                partial.push(choice);
+                            }
+                        }
+                        complete.sort_by(|a, b| {
+                            let score_a = a.candidate.base_log_score()
+                                - f64::from(
+                                    ephemeral_penalties
+                                        .get(&a.candidate.stable_id)
+                                        .copied()
+                                        .unwrap_or(0.0),
+                                );
+                            let score_b = b.candidate.base_log_score()
+                                - f64::from(
+                                    ephemeral_penalties
+                                        .get(&b.candidate.stable_id)
+                                        .copied()
+                                        .unwrap_or(0.0),
+                                );
+                            score_b.total_cmp(&score_a)
+                        });
+                        complete.extend(partial);
+                        primary_candidates = complete;
+                    }
+                }
                 selection_phase!("primary-language-decision");
                 let before_primary_personalization = product_candidate_top1(&primary_candidates);
+                let top_before_pp_id = primary_candidates.first().map(|c| c.candidate.stable_id);
                 let has_mixed_ascii_complete = primary_candidates.iter().any(|choice| {
                     choice.consumed_input_bytes == payload.raw_pinyin.len()
                         && choice
@@ -4591,7 +5946,7 @@ pub fn decode_view(
                             .chars()
                             .any(|ch| ch.is_ascii_alphabetic())
                 });
-                let primary_promotion = if !sensitive_base_only
+                let mut primary_promotion = if !sensitive_base_only
                     && (!is_abbreviation_resolution || has_mixed_ascii_complete)
                 {
                     primary_personalization::apply(
@@ -4605,6 +5960,21 @@ pub fn decode_view(
                 } else {
                     primary_personalization::Promotion::None
                 };
+                if let Some(prev_top_id) = top_before_pp_id
+                    && primary_candidates
+                        .first()
+                        .is_some_and(|c| {
+                            c.candidate.stable_id != prev_top_id
+                                && ephemeral_penalties.contains_key(&c.candidate.stable_id)
+                        })
+                    && let Some(pos) = primary_candidates
+                        .iter()
+                        .position(|c| c.candidate.stable_id == prev_top_id)
+                {
+                    let restored = primary_candidates.remove(pos);
+                    primary_candidates.insert(0, restored);
+                    primary_promotion = primary_personalization::Promotion::None;
+                }
                 if primary_promotion != primary_personalization::Promotion::None {
                     println!(
                         "primary_evidence_promoted request_id={} source={primary_promotion:?}",
@@ -4713,6 +6083,106 @@ pub fn decode_view(
                         }
                     }
                 }
+                let mut classics_injected_ids: Vec<u64> = Vec::new();
+                if !sensitive_base_only
+                    && !is_abbreviation_resolution
+                    && classics_enabled
+                    && let Some(classics_index) = classics::try_global_index()
+                {
+                    let classics_context =
+                        format!("{immediate_context}{}", payload.converted_prefix);
+                    let bucket = current_learning_time_bucket();
+                    let mut classics_score_cache = std::collections::HashMap::new();
+                    let mut classics_scorer = |ctx: &str, text: &str| -> (f64, bool) {
+                        score_host_text(ctx, text, &mut classics_score_cache)
+                            .map_or((-64.0, true), |s| (s.log_probability, s.unknown_characters))
+                    };
+                    let (outcome, injected) = classics::apply(
+                        classics_index,
+                        &payload.raw_pinyin,
+                        &classics_context,
+                        baseline_resolution.kind,
+                        resolution_kind,
+                        usize::from(baseline_resolution.correction_count),
+                        decision_locked,
+                        primary_promotion,
+                        |candidate| {
+                            personal_term_ids.contains(&candidate.stable_id)
+                                || user_chose(&primary_user, candidate.stable_id, bucket)
+                                || primary_user.contextual_candidate_boost_with_tokens(
+                                    bucket,
+                                    immediate_context,
+                                    &primary_context_tokens,
+                                    &payload.raw_pinyin,
+                                    &candidate.term,
+                                    false,
+                                ) > 0.0
+                        },
+                        has_host_language_model().then_some(&mut classics_scorer),
+                        product_limit,
+                        candidate_page_size(),
+                        &mut primary_candidates,
+                    );
+                    if outcome != classics::ApplyOutcome::None {
+                        classics_injected_ids = injected;
+                        if outcome == classics::ApplyOutcome::Promoted
+                            && baseline_resolution.kind == CandidateResolutionKind::Decoded
+                        {
+                            let _ = product_candidates::refresh_partial_rows_for_new_first(
+                                lexicon,
+                                &payload.raw_pinyin,
+                                &mut primary_candidates,
+                                product_limit,
+                            )?;
+                        }
+                    }
+                }
+                if can_use_classics_abbr
+                    && (is_abbreviation_resolution
+                        || synthesized_classics_abbr
+                        || baseline_resolution.consumed_input_bytes < payload.raw_pinyin.len()
+                        || baseline_resolution.correction_count >= 2)
+                    && let Some(classics_index) = classics::try_global_index()
+                {
+                    let classics_context =
+                        format!("{immediate_context}{}", payload.converted_prefix);
+                    let bucket = current_learning_time_bucket();
+                    let (outcome, injected) = classics::apply_abbr(
+                        classics_index,
+                        &payload.raw_pinyin,
+                        &classics_context,
+                        has_whole_modern_abbreviation,
+                        is_mixed_abbreviation,
+                        decision_locked,
+                        primary_promotion,
+                        |candidate| {
+                            personal_term_ids.contains(&candidate.stable_id)
+                                || user_chose(&primary_user, candidate.stable_id, bucket)
+                                || primary_user.contextual_candidate_boost_with_tokens(
+                                    bucket,
+                                    immediate_context,
+                                    &primary_context_tokens,
+                                    &payload.raw_pinyin,
+                                    &candidate.term,
+                                    false,
+                                ) > 0.0
+                        },
+                        product_limit,
+                        candidate_page_size(),
+                        &mut primary_candidates,
+                    );
+                    for id in injected {
+                        if !classics_injected_ids.contains(&id) {
+                            classics_injected_ids.push(id);
+                        }
+                    }
+                    if outcome == classics::ApplyOutcome::Promoted {
+                        correction = DecodeCorrectionKind::None;
+                        correction_start = 0;
+                        correction_end = 0;
+                        corrected_syllable.clear();
+                    }
+                }
                 // The first page's other prefix word offers a word no complete row of the page
                 // gives (docs/159).
                 if !sensitive_base_only
@@ -4763,14 +6233,26 @@ pub fn decode_view(
                         product_candidates.push(ProductDecodeCandidate {
                             candidate: candidate.clone(),
                             consumed_input_bytes: baseline_resolution.consumed_input_bytes,
+                            subtitle: None,
                         });
                     }
                 }
                 selection_phase!("preview-and-compat");
                 if !sensitive_base_only && let Some(personalization) = personalization {
+                    if !classics_injected_ids.is_empty() {
+                        personalization.observe_classics_candidates(
+                            nonce,
+                            frame.header.context_id,
+                            frame.header.generation,
+                            classics_injected_ids.clone(),
+                        );
+                    }
                     // Only the baseline column is actionable; record actual displayed ranks.
                     recall_ledger.clear_product_ranks();
                     for (index, choice) in product_candidates.iter().enumerate() {
+                        if classics_injected_ids.contains(&choice.candidate.stable_id) {
+                            continue;
+                        }
                         recall_ledger.record_product_candidate(
                             &choice.candidate,
                             choice.consumed_input_bytes,
@@ -4780,6 +6262,9 @@ pub fn decode_view(
                     let observed_candidates = product_candidates
                         .iter()
                         .enumerate()
+                        .filter(|(_, choice)| {
+                            !classics_injected_ids.contains(&choice.candidate.stable_id)
+                        })
                         .map(|(shown_index, choice)| ObservedCandidate {
                             stable_id: choice.candidate.stable_id,
                             text: choice.candidate.term.clone(),
@@ -4876,6 +6361,17 @@ pub fn decode_view(
                         pinyin: choice.candidate.pinyin.clone(),
                         term_pinyin: choice.candidate.term_pinyin.clone(),
                     });
+                let candidate_subtitles = if protocol_minor >= CANDIDATE_SUBTITLE_PROTOCOL_MINOR {
+                    product_candidates
+                        .iter()
+                        .filter_map(|choice| {
+                            sanitize_candidate_subtitle(choice.subtitle.as_deref())
+                                .map(|sub| (choice.candidate.stable_id, sub))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let candidates = product_candidates
                     .into_iter()
                     .enumerate()
@@ -4892,6 +6388,7 @@ pub fn decode_view(
                 if !sensitive_base_only && let Some(memory) = dialogue_memory {
                     let observed_pairs: Vec<(u64, String)> = candidates
                         .iter()
+                        .filter(|c| !classics_injected_ids.contains(&c.stable_id))
                         .take(16)
                         .map(|c| (c.stable_id, c.text.clone()))
                         .collect();
@@ -4939,6 +6436,7 @@ pub fn decode_view(
                     decoder_schema: DECODER_SCHEMA_VERSION,
                     consumed_input_bytes,
                     candidates,
+                    candidate_subtitles,
                 }
             }
             None => DecodeResponsePayload {
@@ -4957,6 +6455,7 @@ pub fn decode_view(
                 decoder_schema: DECODER_SCHEMA_VERSION,
                 consumed_input_bytes: 0,
                 candidates: Vec::new(),
+                candidate_subtitles: Vec::new(),
             },
         }
     };

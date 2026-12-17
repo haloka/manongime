@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod commit_record;
+pub mod dynamic_companions;
 pub mod shift_tap;
 
 #[cfg(feature = "full-engine")]
@@ -11,6 +12,8 @@ pub mod abbreviation_order;
 pub mod ascii_adjacency;
 #[cfg(feature = "full-engine")]
 pub mod candidate_path;
+#[cfg(feature = "full-engine")]
+pub mod classics;
 #[cfg(feature = "full-engine")]
 pub mod completion_policy;
 #[cfg(feature = "full-engine")]

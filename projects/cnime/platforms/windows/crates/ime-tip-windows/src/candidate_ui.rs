@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use ime_ipc_protocol::{
     CandidateUiPhase, CandidateUiRowPayload, CandidateUiUpdatePayload, CandidateUiWaitingHint,
-    DecodeCandidatePayload, MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES,
-    MAX_CANDIDATE_UI_PREEDIT_UTF8_BYTES, MAX_DECODE_CANDIDATE_CHARS, MAX_DECODE_PINYIN_BYTES,
-    RerankPreviewPayload,
+    DecodeCandidatePayload, MAX_CANDIDATE_SUBTITLE_UTF8_BYTES,
+    MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES, MAX_CANDIDATE_UI_PREEDIT_UTF8_BYTES,
+    MAX_DECODE_CANDIDATE_CHARS, MAX_DECODE_PINYIN_BYTES, RerankPreviewPayload,
 };
 use ime_types::{CandidateId, CandidateSnapshot, ContextEpoch, ContextId, ContextPreviewState, Key};
 use windows::Win32::Foundation::{
@@ -125,6 +125,7 @@ struct CandidateUiShared {
     service_draws: Cell<bool>,
     emergency_window: RefCell<Option<EmergencyCandidateStrip>>,
     hosted_active: Cell<bool>,
+    last_ui_route: Cell<Option<&'static str>>,
     anchor: Cell<Option<(RECT, RECT, Option<HWND>)>>,
     pending: Cell<bool>,
     waiting_hint: Cell<Option<&'static str>>,
@@ -156,6 +157,7 @@ impl CandidateUiShared {
             service_draws: Cell::new(false),
             emergency_window: RefCell::new(None),
             hosted_active: Cell::new(false),
+            last_ui_route: Cell::new(None),
             anchor: Cell::new(None),
             pending: Cell::new(pending),
             waiting_hint: Cell::new(None),
@@ -180,6 +182,7 @@ impl CandidateUiShared {
             service_draws: Cell::new(false),
             emergency_window: RefCell::new(None),
             hosted_active: Cell::new(false),
+            last_ui_route: Cell::new(None),
             anchor: Cell::new(None),
             pending: Cell::new(true),
             waiting_hint: Cell::new(None),
@@ -336,13 +339,46 @@ impl CandidateUiShared {
             return;
         }
         let (raw_anchor, physical_anchor, host_window) = anchor_triple.expect("checked above");
-        if owner.get().can_use_hosted_candidate_ui(host_window)
-            && let Some(payload) = self.build_hosted_update(physical_anchor, host_window)
-            && owner.get().publish_hosted_candidate_ui(payload)
+        let fallback_reason = match owner.get().hosted_candidate_ui_unavailable_reason(host_window)
         {
-            self.hosted_active.set(true);
-            drop(self.emergency_window.borrow_mut().take());
-            return;
+            Some(reason) => Some(reason),
+            None => match self.build_hosted_update(physical_anchor, host_window) {
+                Some(payload) => match owner.get().publish_hosted_candidate_ui_checked(payload) {
+                    Ok(()) => {
+                        if self.last_ui_route.replace(Some("hosted")) != Some("hosted") {
+                            crate::diag_log::log_info(
+                                "ui_route",
+                                "hosted_active",
+                                &format!(
+                                    "host_hwnd=0x{:x} context_id={} epoch={}",
+                                    host_window.map_or(0, |h| h.0 as usize),
+                                    self.context_id.0,
+                                    self.context_epoch.0
+                                ),
+                            );
+                        }
+                        self.hosted_active.set(true);
+                        drop(self.emergency_window.borrow_mut().take());
+                        return;
+                    }
+                    Err(reason) => Some(reason),
+                },
+                None => Some("build_payload_none"),
+            },
+        };
+        if let Some(reason) = fallback_reason
+            && self.last_ui_route.replace(Some(reason)) != Some(reason)
+        {
+            crate::diag_log::log_warn(
+                "ui_route",
+                "fallback_emergency",
+                &format!(
+                    "reason={reason} host_hwnd=0x{:x} context_id={} epoch={}",
+                    host_window.map_or(0, |h| h.0 as usize),
+                    self.context_id.0,
+                    self.context_epoch.0
+                ),
+            );
         }
         if self.hosted_active.replace(false) {
             owner
@@ -387,6 +423,10 @@ impl CandidateUiShared {
                     annotation: entry
                         .annotation()
                         .map(|ann| truncate_utf8(ann, MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES)),
+                    subtitle: entry
+                        .subtitle()
+                        .map(|sub| truncate_utf8(sub, MAX_CANDIDATE_SUBTITLE_UTF8_BYTES))
+                        .filter(|sub| !sub.is_empty()),
                 })
                 .collect::<Vec<_>>();
             let selected_row = snapshot
@@ -452,6 +492,11 @@ impl CandidateUiShared {
             match EmergencyCandidateStrip::create() {
                 Ok(created) => strip = Some(created),
                 Err(error) => {
+                    crate::diag_log::log_warn(
+                        "ui_route",
+                        "emergency_strip_create_failed",
+                        &format!("hresult=0x{:08X}", error.code().0 as u32),
+                    );
                     record_bridge_event(
                         "candidate_window_create_failed",
                         &format!("hresult=0x{:08X}", error.code().0 as u32),

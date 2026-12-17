@@ -238,6 +238,7 @@ mod tests {
             .map(|(i, c)| ProductDecodeCandidate {
                 candidate: c.clone(),
                 consumed_input_bytes: if i == 2 { 3 } else { 5 },
+                subtitle: None,
             })
             .collect()
     }

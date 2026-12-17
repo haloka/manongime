@@ -2882,6 +2882,7 @@ impl MobileImeSession {
                         locks_homepage: false,
                         association_scorer: None,
                         explicit_literal_in_context: false,
+                        ephemeral_penalties: None,
                     };
                     if let Ok(mut formatted) = rank_and_format(req) {
                         if resolution.correction_count == 0 {
@@ -5520,6 +5521,7 @@ mod tests {
                                 text: String::new(),
                                 score: if c.text == "天气" { 9.0 } else { -1.0 },
                                 flags: NEXT_WORD_RESULT_FLAG_NEURAL,
+                                subtitle: None,
                             })
                             .collect();
                         let resp = NextWordResponsePayload {

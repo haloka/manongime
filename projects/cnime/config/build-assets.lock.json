@@ -1,13 +1,13 @@
 {
   "schema": "manongime-build-assets-lock-v1",
-  "bundle_id": "data-2026.12.17",
+  "bundle_id": "data-2026.12.17-r2",
   "license": "GPL-3.0-only",
-  "created_utc": "2026-12-17T01:27:59.8238015Z",
-  "archive_name": "manongime-data-data-2026.12.17.7z",
-  "archive_bytes": 50101435,
-  "archive_sha256": "C2AEF35CF5E57647B52CE177F61B68B1F13EC56B66E54F4850C1350C81F03998",
+  "created_utc": "2026-12-17T07:31:21.6208438Z",
+  "archive_name": "manongime-data-data-2026.12.17-r2.7z",
+  "archive_bytes": 52685352,
+  "archive_sha256": "ED4F66BA07C7BE4DC90339D71714CEA9EC1AA44F7D3B5761B76719DB87B3937E",
   "urls": [
-    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.17/manongime-data-data-2026.12.17.7z"
+    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.17-r2/manongime-data-data-2026.12.17-r2.7z"
   ],
   "files": [
     {
@@ -34,6 +34,11 @@
       "path": "model-runtime/cnime-ascii-adjacency.tsv",
       "bytes": 365259,
       "sha256": "D3B2BA4608200245705E3144CB762360E2384E3DBE716A4A8B136C90741F4282"
+    },
+    {
+      "path": "model-runtime/cnime-classics.bin",
+      "bytes": 7785602,
+      "sha256": "1D5F72935FCCFE14E2B4056ABF83E1E610AF70570680CCCC6C5FDC3AA2C3A257"
     },
     {
       "path": "model-runtime/cnime-english-token-associations.tsv",

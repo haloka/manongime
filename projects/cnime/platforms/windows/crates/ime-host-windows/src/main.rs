@@ -110,7 +110,6 @@ impl PersonalizationStateWinExt for PersonalizationState {
 
 const HOST_BUILD_ID: [u8; 16] = *b"CNIME-M05-HOST01";
 const PERSISTENT_WAIT: Duration = Duration::from_millis(u32::MAX as u64);
-const PERSISTENT_CONNECTION_POLL: Duration = Duration::from_millis(200);
 
 fn create_data_server(
     endpoint_scope: Option<&str>,
@@ -1265,6 +1264,11 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
             Arc::new(settings_window::close_owned),
             Arc::new(settings_window::translate_message),
         );
+        if let Some(hub) = hosted_candidate_hub.clone() {
+            frontend_registry.attach_appearance_refresh(Arc::new(move || {
+                hub.refresh_skin();
+            }));
+        }
     }
     let effective_capabilities = if hosted_candidate_hub.is_some() {
         supported_capabilities | CAPABILITY_HOSTED_CANDIDATE_UI
@@ -1505,6 +1509,7 @@ fn run_data_listener(
                     connected_server,
                     client,
                     PersistentConnectionContext {
+                        connection_id,
                         expected_client_pid: connection.expected_client_pid,
                         io_timeout: connection.io_timeout,
                         supported_capabilities: connection.supported_capabilities & capabilities,
@@ -1735,10 +1740,9 @@ fn serve_candidate_ui_connection(
     let local_stop = AtomicBool::new(false);
     let mut sequence = RequestSequence::new_with_minor(nonce, selected_minor)?;
     loop {
-        let frame = match server.read_frame(PERSISTENT_CONNECTION_POLL) {
+        let frame = match server.read_frame_until_cancelled(io_timeout, || hub.is_shutting_down()) {
             Ok(frame) => frame,
             Err(TransportError::Timeout) if hub.is_shutting_down() => break,
-            Err(TransportError::Timeout) => continue,
             Err(error) if error.is_transient_peer_disconnect() => break,
             Err(error) => return Err(error.into()),
         };
@@ -2208,6 +2212,7 @@ fn finish_connection(
 }
 
 struct PersistentConnectionContext<'a> {
+    connection_id: u64,
     expected_client_pid: Option<u32>,
     io_timeout: Duration,
     supported_capabilities: u64,
@@ -2224,13 +2229,14 @@ struct PersistentConnectionContext<'a> {
 
 struct CandidateDisconnectGuard<'a> {
     client_pid: u32,
+    connection_id: u64,
     hub: Option<&'a candidate_window::HostedCandidateHub>,
 }
 
 impl Drop for CandidateDisconnectGuard<'_> {
     fn drop(&mut self) {
         if let Some(hub) = self.hub {
-            hub.client_disconnected(self.client_pid);
+            hub.client_disconnected(self.client_pid, self.connection_id);
         }
     }
 }
@@ -2241,6 +2247,7 @@ fn serve_persistent_connection(
     context: PersistentConnectionContext<'_>,
 ) -> Result<(), Box<dyn Error>> {
     let PersistentConnectionContext {
+        connection_id,
         expected_client_pid,
         io_timeout,
         supported_capabilities,
@@ -2256,6 +2263,7 @@ fn serve_persistent_connection(
     } = context;
     let _candidate_disconnect = CandidateDisconnectGuard {
         client_pid: client.process_id,
+        connection_id,
         hub: hosted_candidate_hub,
     };
     let hello_frame = server.read_frame(io_timeout)?;
@@ -2307,10 +2315,11 @@ fn serve_persistent_connection(
     let mut decoder = IncrementalDecoder::default();
     let mut context_sessions = ContextSessionStore::default();
     loop {
-        let frame = match server.read_frame(PERSISTENT_CONNECTION_POLL) {
+        let frame = match server.read_frame_until_cancelled(io_timeout, || {
+            shutting_down.load(Ordering::Acquire)
+        }) {
             Ok(frame) => frame,
             Err(TransportError::Timeout) if shutting_down.load(Ordering::Acquire) => break,
-            Err(TransportError::Timeout) => continue,
             Err(error) => return Err(error.into()),
         };
         sequence.accept(&frame.header)?;
@@ -2393,7 +2402,7 @@ fn serve_persistent_connection(
             {
                 let update = CandidateUiUpdatePayload::decode_for_minor(&frame.payload, selected_minor)?;
                 if let Some(hub) = hosted_candidate_hub {
-                    hub.apply_update(client.process_id, update);
+                    hub.apply_update_for_connection(client.process_id, connection_id, update);
                 }
                 let ack_frame = Frame::new_with_minor(
                     selected_minor,

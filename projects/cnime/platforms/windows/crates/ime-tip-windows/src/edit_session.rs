@@ -547,11 +547,7 @@ impl EditSession_Impl {
         let capture_post_commit = output_kept
             && match &output_kind {
                 DocumentActionKind::Commit { text } | DocumentActionKind::Insert { text } => {
-                    text == "="
-                        || text
-                            .chars()
-                            .next_back()
-                            .is_some_and(crate::service::is_han_char)
+                    should_capture_post_commit(text)
                 }
                 _ => false,
             };
@@ -654,6 +650,11 @@ impl EditSession_Impl {
                         | DocumentActionKind::Insert { text } => text.as_str(),
                         _ => "",
                     };
+                    let document_committed = match &output_kind {
+                        DocumentActionKind::Commit { text }
+                        | DocumentActionKind::Insert { text } => text.as_str(),
+                        _ => committed,
+                    };
                     if let Some(output_committed) = committed_text_for_reconvert(
                         &self.action.kind,
                         &output_kind,
@@ -668,6 +669,7 @@ impl EditSession_Impl {
                         self.owner.clone(),
                         &self.action,
                         committed,
+                        document_committed,
                         post_commit_anchor,
                         post_commit_left,
                     );
@@ -996,6 +998,15 @@ impl EditSession_Impl {
     fn set_caret_after_range(&self, ec: u32, range: &ITfRange) -> Result<()> {
         set_caret_after_range(&self.context, ec, range)
     }
+}
+
+fn should_capture_post_commit(text: &str) -> bool {
+    text == "="
+        || text.ends_with(['，', '；'])
+        || text
+            .chars()
+            .next_back()
+            .is_some_and(crate::service::is_han_char)
 }
 
 fn read_caret_anchor_after_range(
@@ -1359,5 +1370,17 @@ mod tests {
             committed_text_for_reconvert(&insert, &insert, Some(CandidateId(1))),
             None
         );
+    }
+
+    #[test]
+    fn post_commit_capture_includes_han_equals_and_classics_punctuation() {
+        assert!(should_capture_post_commit("床前明月光"));
+        assert!(should_capture_post_commit("床前明月光，"));
+        assert!(should_capture_post_commit("，"));
+        assert!(should_capture_post_commit("；"));
+        assert!(should_capture_post_commit("="));
+        assert!(!should_capture_post_commit("。"));
+        assert!(!should_capture_post_commit("hello"));
+        assert!(!should_capture_post_commit(" "));
     }
 }

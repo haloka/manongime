@@ -53,7 +53,9 @@ const FALLBACK_FAMILY: &str = ime_preferences_windows::LEGACY_DEFAULT_FONT_FAMIL
 /// Muted suffix shown after candidates that leave unconverted pinyin open.
 pub(crate) const PARTIAL_SUFFIX: &str = "..";
 
-pub(crate) const CLASSICS_FOOTER_LOGICAL_HEIGHT: i32 = 20;
+const INLINE_SUBTITLE_MIN_LOGICAL_WIDTH: f32 = 44.0;
+const INLINE_SUBTITLE_GAP_LOGICAL: f32 = 12.0;
+const HEADER_SUBTITLE_GAP_LOGICAL: f32 = 14.0;
 
 /// One visible candidate row, already formatted for presentation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -65,20 +67,32 @@ pub(crate) struct PaintRow {
     pub(crate) subtitle: Option<String>,
 }
 
+pub(crate) fn active_classics_subtitle_row<'a>(
+    rows: &'a [PaintRow],
+    selected_row: Option<usize>,
+    prediction_mode: bool,
+    skin: &CandidateSkin,
+) -> Option<(usize, &'a str)> {
+    if !skin.show_classics_subtitle {
+        return None;
+    }
+    let idx = if prediction_mode { Some(0) } else { selected_row }?;
+    let sub = rows
+        .get(idx)
+        .and_then(|row| row.subtitle.as_deref())
+        .map(str::trim)
+        .filter(|sub| !sub.is_empty())?;
+    Some((idx, sub))
+}
+
+#[cfg(test)]
 pub(crate) fn active_classics_subtitle<'a>(
     rows: &'a [PaintRow],
     selected_row: Option<usize>,
     prediction_mode: bool,
     skin: &CandidateSkin,
 ) -> Option<&'a str> {
-    if !skin.show_classics_subtitle {
-        return None;
-    }
-    let idx = if prediction_mode { Some(0) } else { selected_row }?;
-    rows.get(idx)
-        .and_then(|row| row.subtitle.as_deref())
-        .map(str::trim)
-        .filter(|sub| !sub.is_empty())
+    active_classics_subtitle_row(rows, selected_row, prediction_mode, skin).map(|(_, sub)| sub)
 }
 
 impl PaintRow {
@@ -1309,6 +1323,7 @@ pub(crate) struct FontSet {
     preview: Face,
     annotation: Face,
     detail: Face,
+    subtitle: Face,
 }
 
 impl FontSet {
@@ -1318,6 +1333,7 @@ impl FontSet {
         let normal = FW_NORMAL.0 as i32;
         let semibold = FW_SEMIBOLD.0 as i32;
         let index_size = (skin.candidate_font_size * 3 / 4).max(9);
+        let subtitle_size = (skin.candidate_font_size * 2 / 3).clamp(10, 13);
         let dwrite = DWriteContext::new().map(Rc::new);
         let dw = dwrite.as_ref();
         Some(Self {
@@ -1335,6 +1351,7 @@ impl FontSet {
             preview: Face::new_with_engine(dw, family, skin.preview_font_size, eff_dpi, normal)?,
             annotation: Face::new_with_engine(dw, family, skin.annotation_font_size, eff_dpi, normal)?,
             detail: Face::new_with_engine(dw, family, annotation_detail_font_size(skin), eff_dpi, normal)?,
+            subtitle: Face::new_with_engine(dw, family, subtitle_size, eff_dpi, normal)?,
         })
     }
 
@@ -1359,7 +1376,6 @@ pub(crate) struct HorizontalLayout {
     pub(crate) header_height: i32,
     pub(crate) content_top: i32,
     pub(crate) row_height: i32,
-    pub(crate) footer_height: i32,
     pub(crate) gap: i32,
     pub(crate) slots: Vec<HorizontalSlot>,
     pub(crate) pager: Option<RECT>,
@@ -1371,7 +1387,6 @@ pub(crate) fn layout_horizontal(
     preedit: &str,
     waiting_hint: Option<&str>,
     has_pager: bool,
-    has_footer: bool,
     prediction_mode: bool,
     eff_dpi: u32,
     max_width: Option<i32>,
@@ -1386,16 +1401,10 @@ pub(crate) fn layout_horizontal(
         0
     };
     let row_height = scale_metric(skin.logical_row_height(), eff_dpi).max(1);
-    let footer_height = if has_footer && !rows.is_empty() {
-        scale_metric(CLASSICS_FOOTER_LOGICAL_HEIGHT, eff_dpi).max(1)
-    } else {
-        0
-    };
     let content_top = header_height.saturating_add(body_pad);
     let client_height = header_height
         .saturating_add(body_pad.saturating_mul(2))
         .saturating_add(if rows.is_empty() { 0 } else { row_height })
-        .saturating_add(footer_height)
         .max(1);
     let side_inset = scale_metric(skin.selection_inset.max(4), eff_dpi);
     let header_left = scale_metric(skin.text_left(), eff_dpi);
@@ -1543,7 +1552,6 @@ pub(crate) fn layout_horizontal(
         header_height,
         content_top,
         row_height,
-        footer_height,
         gap: scale_metric(skin.gap, eff_dpi),
         slots,
         pager,
@@ -1584,15 +1592,15 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
     let scale = eff_dpi as f32 / 96.0;
     let px = |value: f32| value * scale;
     let palette = Palette::new(skin);
-    let active_subtitle =
-        active_classics_subtitle(view.rows, view.selected_row, view.prediction_mode, skin);
+    let active_subtitle_row =
+        active_classics_subtitle_row(view.rows, view.selected_row, view.prediction_mode, skin);
+    let active_subtitle = active_subtitle_row.map(|(_, sub)| sub);
     let horizontal_layout = skin.horizontal.then(|| {
         layout_horizontal(
             view.rows,
             view.preedit,
             view.waiting_hint,
             view.has_prev_page || view.has_next_page,
-            active_subtitle.is_some(),
             view.prediction_mode,
             eff_dpi,
             Some(client.right - client.left),
@@ -1600,11 +1608,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             fonts,
         )
     });
-    let metrics = CandidateMetrics::for_comparison(view.rows.len(), dpi, skin, view.preedit)
-        .with_footer(active_subtitle.is_some(), dpi, skin);
-    let footer_height = horizontal_layout
-        .as_ref()
-        .map_or(metrics.footer_height, |layout| layout.footer_height);
+    let metrics = CandidateMetrics::for_comparison(view.rows.len(), dpi, skin, view.preedit);
     let primary_right = primary_column_right(client, dpi, skin, view.preedit);
     let right = primary_right as f32;
     let content_top = horizontal_layout
@@ -1813,28 +1817,54 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             header,
             CENTERED_LINE,
         );
+        let preedit_used = canvas.text_width(&fonts.preedit, view.preedit);
+        let mut header_content_end = text_left.saturating_add(preedit_used);
         let mut hint_drawn = false;
         if let Some(hint) = view.waiting_hint.filter(|hint| !hint.is_empty()) {
             // Only where it fits after the typed text, which always wins the space.
-            let used = canvas.text_width(&fonts.preedit, view.preedit);
             let needed = canvas.text_width(&fonts.annotation, hint);
-            if text_left + used + px(16.0) as i32 + needed <= header.right {
+            if header_content_end + px(16.0) as i32 + needed <= header.right {
                 canvas.text(&fonts.annotation, palette.muted, hint, header, RIGHT_LINE);
                 hint_drawn = true;
             }
         }
         if skin.show_segmented_preview && !hint_drawn && !view.prediction_mode {
-            let used = canvas.text_width(&fonts.preedit, view.preedit);
+            let preview = preedit_preview(view.preedit);
+            let preview_left = header_content_end + px(12.0) as i32;
             canvas.text(
                 &fonts.preview,
                 palette.muted,
-                &preedit_preview(view.preedit),
+                &preview,
                 RECT {
-                    left: text_left + used + px(12.0) as i32,
+                    left: preview_left,
                     ..header
                 },
                 CENTERED_LINE,
             );
+            header_content_end = preview_left.saturating_add(canvas.text_width(&fonts.preview, &preview));
+        }
+        if skin.horizontal
+            && !hint_drawn
+            && let Some(subtitle) = active_subtitle
+        {
+            // Horizontal mode keeps candidate pills compact and places the subtitle in the
+            // natural right-side breathing room of the header with 0px window size delta.
+            let sub_left = header_content_end.saturating_add(px(HEADER_SUBTITLE_GAP_LOGICAL) as i32);
+            let avail_w = header.right - sub_left;
+            let sub_w = canvas.text_width(&fonts.subtitle, subtitle);
+            let min_needed = sub_w.min(px(INLINE_SUBTITLE_MIN_LOGICAL_WIDTH) as i32);
+            if avail_w >= min_needed && avail_w > 0 {
+                canvas.text(
+                    &fonts.subtitle,
+                    palette.muted,
+                    subtitle,
+                    RECT {
+                        left: sub_left,
+                        ..header
+                    },
+                    RIGHT_LINE,
+                );
+            }
         }
     }
     if let Some(hlayout) = horizontal_layout.as_ref() {
@@ -1931,23 +1961,6 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
                 pager_fmt,
             );
         }
-        if let Some(subtitle) = active_subtitle
-            && footer_height > 0
-        {
-            paint_classics_footer(
-                &mut canvas,
-                client,
-                primary_right,
-                text_left,
-                footer_height,
-                hairline,
-                scale,
-                skin,
-                subtitle,
-                fonts,
-                &palette,
-            );
-        }
         canvas.present(target);
         return;
     }
@@ -2006,12 +2019,11 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             },
             ROW_TEXT,
         );
+        let text_width = canvas.text_width(face, &row.text);
+        let mut content_end = text_left.saturating_add(text_width);
         if row.partial {
-            let text_width = canvas.text_width(face, &row.text);
             let suffix_gap = (px(1.0) as i32).max(1);
-            let suffix_left = text_left
-                .saturating_add(text_width)
-                .saturating_add(suffix_gap);
+            let suffix_left = content_end.saturating_add(suffix_gap);
             let suffix_width = canvas.text_width(face, PARTIAL_SUFFIX);
             if suffix_left.saturating_add(suffix_width) <= candidate_right {
                 canvas.text(
@@ -2030,9 +2042,16 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
                     },
                     DRAW_TEXT_FORMAT(DT_LEFT.0 | DT_TOP.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0),
                 );
+                content_end = suffix_left.saturating_add(suffix_width);
             }
         }
-        if let Some(annotation) = row.annotation.as_deref().filter(|_| skin.show_annotations) {
+        let has_visible_annotation = skin.show_annotations
+            && row.annotation.as_deref().is_some_and(|ann| !ann.is_empty());
+        if let Some(annotation) = row
+            .annotation
+            .as_deref()
+            .filter(|ann| skin.show_annotations && !ann.is_empty())
+        {
             let color = if selected {
                 palette.selected_index
             } else {
@@ -2060,23 +2079,36 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
                 None => canvas.text(&fonts.annotation, color, lines.label, area, RIGHT_LINE),
             }
         }
-    }
-    if let Some(subtitle) = active_subtitle
-        && footer_height > 0
-    {
-        paint_classics_footer(
-            &mut canvas,
-            client,
-            primary_right,
-            text_left,
-            footer_height,
-            hairline,
-            scale,
-            skin,
-            subtitle,
-            fonts,
-            &palette,
-        );
+        if !has_visible_annotation
+            && let Some((_, subtitle)) = active_subtitle_row.filter(|(idx, _)| *idx == index)
+        {
+            // Vertical mode tucks the classics attribution into the right-side whitespace of
+            // the active candidate row (0px width/height jitter; auto-elides or hides on long rows).
+            let sub_right = primary_right - px((skin.selection_inset + 10).max(14) as f32) as i32;
+            let sub_left = content_end.saturating_add(px(INLINE_SUBTITLE_GAP_LOGICAL) as i32);
+            let avail_w = sub_right - sub_left;
+            let sub_w = canvas.text_width(&fonts.subtitle, subtitle);
+            let min_needed = sub_w.min(px(INLINE_SUBTITLE_MIN_LOGICAL_WIDTH) as i32);
+            if avail_w >= min_needed && avail_w > 0 {
+                let sub_color = if selected {
+                    palette.selected_index
+                } else {
+                    palette.muted
+                };
+                canvas.text(
+                    &fonts.subtitle,
+                    sub_color,
+                    subtitle,
+                    RECT {
+                        left: sub_left,
+                        top,
+                        right: sub_right,
+                        bottom: top + row_height,
+                    },
+                    RIGHT_LINE,
+                );
+            }
+        }
     }
     if skin.show_diagnostics {
         paint_rerank_column(
@@ -2091,48 +2123,6 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
         );
     }
     canvas.present(target);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_classics_footer(
-    canvas: &mut Canvas,
-    client: RECT,
-    primary_right: i32,
-    text_left: i32,
-    footer_height: i32,
-    hairline: i32,
-    scale: f32,
-    skin: &CandidateSkin,
-    subtitle: &str,
-    fonts: &FontSet,
-    palette: &Palette,
-) {
-    let footer_top = (client.bottom - footer_height).max(client.top);
-    let edge_inset = ((skin.selection_inset.max(6) as f32) * scale) as i32;
-    let rule_left = (client.left + edge_inset).min(primary_right);
-    let rule_right = (primary_right - edge_inset).max(rule_left);
-    if rule_right > rule_left {
-        canvas.fill_rows(
-            [rule_left, footer_top, rule_right, footer_top + hairline],
-            palette.row_separator,
-            palette.row_separator,
-        );
-    }
-    let text_right = (primary_right - edge_inset).max(text_left);
-    if text_right > text_left && client.bottom > footer_top + hairline {
-        canvas.text(
-            &fonts.detail,
-            palette.muted,
-            subtitle,
-            RECT {
-                left: text_left,
-                top: footer_top + hairline,
-                right: text_right,
-                bottom: client.bottom,
-            },
-            CENTERED_LINE,
-        );
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2589,41 +2579,70 @@ mod tests {
     }
 
     #[test]
-    fn classics_footer_renders_below_rows_with_zero_width_delta_and_prediction_support() {
+    fn classics_inline_subtitle_keeps_zero_size_delta_in_vertical_and_horizontal_modes() {
         let _counter_guard = crate::candidate_window::test_render_guard();
         let dpi = 96;
         for (horizontal, dark) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut skin = CandidateSkin::default();
             skin.horizontal = horizontal;
             if dark {
-                skin.surface = Rgb([0x24 as f32, 0x20 as f32, 0x1D as f32]).colorref();
-                skin.text = Rgb([0xF0 as f32, 0xEA as f32, 0xE2 as f32]).colorref();
-                skin.muted_text = Rgb([0xA8 as f32, 0x99 as f32, 0x8A as f32]).colorref();
-                skin.row_separator = Rgb([0x3C as f32, 0x35 as f32, 0x30 as f32]).colorref();
+                skin.surface = Rgb([0x1B as f32, 0x1F as f32, 0x2C as f32]).colorref();
+                skin.header_surface = Rgb([0x26 as f32, 0x2D as f32, 0x45 as f32]).colorref();
+                skin.header_end = skin.surface;
+                skin.text = Rgb([0xF2 as f32, 0xE9 as f32, 0xDA as f32]).colorref();
+                skin.muted_text = Rgb([0x8A as f32, 0x92 as f32, 0xA8 as f32]).colorref();
+                skin.selected_start = Rgb([0xF7 as f32, 0xE0 as f32, 0xA6 as f32]).colorref();
+                skin.selected_end = Rgb([0xEF as f32, 0xD0 as f32, 0x8A as f32]).colorref();
+                skin.selected_text = Rgb([0x2A as f32, 0x20 as f32, 0x18 as f32]).colorref();
             }
             let fonts = FontSet::new(&skin, dpi).expect("fonts");
-            let plain_rows = vec![PaintRow {
-                number: 1,
-                text: "上山打老虎".into(),
-                partial: false,
-                annotation: None,
-                subtitle: None,
-            }];
-            let sub_rows = vec![PaintRow {
-                number: 1,
-                text: "上山打老虎".into(),
-                partial: false,
-                annotation: None,
-                subtitle: Some("传统童谣".into()),
-            }];
-            let (plain_w, plain_h, sub_w, sub_h) = if horizontal {
+            let plain_rows = vec![
+                PaintRow {
+                    number: 1,
+                    text: "芝麻开门".into(),
+                    partial: false,
+                    annotation: None,
+                    subtitle: None,
+                },
+                PaintRow {
+                    number: 2,
+                    text: "芝麻".into(),
+                    partial: true,
+                    annotation: None,
+                    subtitle: None,
+                },
+                PaintRow {
+                    number: 3,
+                    text: "只".into(),
+                    partial: true,
+                    annotation: None,
+                    subtitle: None,
+                },
+                PaintRow {
+                    number: 4,
+                    text: "知".into(),
+                    partial: true,
+                    annotation: None,
+                    subtitle: None,
+                },
+                PaintRow {
+                    number: 5,
+                    text: "直".into(),
+                    partial: true,
+                    annotation: None,
+                    subtitle: None,
+                },
+            ];
+            let mut sub_rows = plain_rows.clone();
+            sub_rows[0].subtitle = Some("一千零一夜".into());
+
+            let (plain_w, plain_h, sub_w, sub_h, header_h, content_top, row_h) = if horizontal {
                 let p = layout_horizontal(
                     &plain_rows,
-                    "续句 · Tab",
+                    "zhimakaimen",
                     None,
                     false,
                     false,
-                    true,
                     dpi,
                     Some(800),
                     &skin,
@@ -2631,33 +2650,55 @@ mod tests {
                 );
                 let s = layout_horizontal(
                     &sub_rows,
-                    "续句 · Tab",
+                    "zhimakaimen",
                     None,
                     false,
-                    true,
-                    true,
+                    false,
                     dpi,
                     Some(800),
                     &skin,
                     &fonts,
                 );
-                (p.client_width, p.client_height, s.client_width, s.client_height)
+                (
+                    p.client_width,
+                    p.client_height,
+                    s.client_width,
+                    s.client_height,
+                    p.header_height,
+                    p.content_top,
+                    p.row_height,
+                )
             } else {
-                let p = CandidateMetrics::for_comparison(plain_rows.len(), dpi, &skin, "续句 · Tab");
-                let s = CandidateMetrics::for_comparison(sub_rows.len(), dpi, &skin, "续句 · Tab")
-                    .with_footer(true, dpi, &skin);
-                (p.client_width, p.client_height, s.client_width, s.client_height)
+                let p =
+                    CandidateMetrics::for_comparison(plain_rows.len(), dpi, &skin, "zhimakaimen");
+                let s = CandidateMetrics::for_comparison(sub_rows.len(), dpi, &skin, "zhimakaimen");
+                (
+                    p.client_width,
+                    p.client_height,
+                    s.client_width,
+                    s.client_height,
+                    p.header_height,
+                    p.content_top,
+                    p.row_height,
+                )
             };
-            assert_eq!(plain_w, sub_w, "footer must cause 0px width jitter");
+            assert_eq!(plain_w, sub_w, "inline subtitle must cause 0px width jitter");
             assert_eq!(
-                sub_h - plain_h,
-                scale_metric(CLASSICS_FOOTER_LOGICAL_HEIGHT, skin.effective_dpi(dpi))
+                plain_h, sub_h,
+                "inline subtitle must cause 0px height jitter"
             );
-            assert!(active_classics_subtitle(&sub_rows, None, true, &skin) == Some("传统童谣"));
+            assert_eq!(
+                active_classics_subtitle(&sub_rows, Some(0), false, &skin),
+                Some("一千零一夜")
+            );
+            assert_eq!(
+                active_classics_subtitle(&sub_rows, None, true, &skin),
+                Some("一千零一夜")
+            );
 
             unsafe {
                 let screen = windows::Win32::Graphics::Gdi::GetDC(None);
-                let canvas_plain =
+                let mut canvas_plain =
                     Canvas::create(screen, sub_w, sub_h).expect("plain canvas");
                 paint(
                     canvas_plain.dc,
@@ -2665,17 +2706,17 @@ mod tests {
                         left: 0,
                         top: 0,
                         right: sub_w,
-                        bottom: plain_h,
+                        bottom: sub_h,
                     },
                     dpi,
                     &PaintView {
                         rows: &plain_rows,
-                        selected_row: None,
-                        preedit: "续句 · Tab",
+                        selected_row: Some(0),
+                        preedit: "zhimakaimen",
                         skin: &skin,
                         rerank_preview: None,
                         waiting_hint: None,
-                        prediction_mode: true,
+                        prediction_mode: false,
                         has_prev_page: false,
                         has_next_page: false,
                     },
@@ -2693,55 +2734,336 @@ mod tests {
                     dpi,
                     &PaintView {
                         rows: &sub_rows,
-                        selected_row: None,
-                        preedit: "续句 · Tab",
+                        selected_row: Some(0),
+                        preedit: "zhimakaimen",
                         skin: &skin,
                         rerank_preview: None,
                         waiting_hint: None,
-                        prediction_mode: true,
+                        prediction_mode: false,
                         has_prev_page: false,
                         has_next_page: false,
                     },
                     &fonts,
                 );
-                let bg = Rgb::from(skin.surface).pixel();
-                let footer_pixels = canvas_sub.pixels()[(plain_h as usize * sub_w as usize)..]
-                    .iter()
-                    .filter(|&&p| p != bg)
-                    .count();
+                let mut diff_in_target = 0usize;
+                let mut diff_outside_target = 0usize;
+                let w = sub_w as usize;
+                let (band_top, band_bottom) = if horizontal {
+                    (0_usize, header_h as usize)
+                } else {
+                    (content_top as usize, (content_top + row_h) as usize)
+                };
+                for y in 0..(sub_h as usize) {
+                    for x in 0..w {
+                        let idx = y * w + x;
+                        if canvas_plain.pixels()[idx] != canvas_sub.pixels()[idx] {
+                            if y >= band_top && y < band_bottom && x > w / 2 {
+                                diff_in_target += 1;
+                            } else {
+                                diff_outside_target += 1;
+                            }
+                        }
+                    }
+                }
                 windows::Win32::Graphics::Gdi::ReleaseDC(None, screen);
                 assert!(
-                    footer_pixels > 0,
-                    "footer band must paint hairline + subtitle pixels (horizontal={horizontal}, dark={dark})"
+                    diff_in_target > 0,
+                    "subtitle must paint inside target right-side band (horizontal={horizontal}, dark={dark})"
+                );
+                assert_eq!(
+                    diff_outside_target, 0,
+                    "subtitle must not touch pixels outside target band (horizontal={horizontal}, dark={dark})"
                 );
             }
         }
     }
 
     #[test]
-    fn classics_footer_respects_diagnostics_column_and_disabled_setting() {
-        let mut skin = CandidateSkin::default();
-        skin.show_diagnostics = true;
-        let rows = vec![PaintRow {
+    fn classics_inline_subtitle_respects_overflow_annotations_diagnostics_and_toggle() {
+        let _counter_guard = crate::candidate_window::test_render_guard();
+        let dpi = 96;
+
+        // 1. Diagnostics column isolation: subtitle stays strictly left of primary_right.
+        let mut diag_skin = CandidateSkin::default();
+        diag_skin.show_diagnostics = true;
+        let diag_fonts = FontSet::new(&diag_skin, dpi).expect("fonts");
+        let diag_plain = vec![PaintRow {
             number: 1,
             text: "落霞与孤鹜齐飞".into(),
             partial: false,
             annotation: None,
-            subtitle: Some("王勃·滕王阁序".into()),
+            subtitle: None,
         }];
-        let dpi = 96;
-        let metrics = CandidateMetrics::for_comparison(rows.len(), dpi, &skin, "luoxiayuguwuqifei")
-            .with_footer(true, dpi, &skin);
+        let mut diag_sub = diag_plain.clone();
+        diag_sub[0].subtitle = Some("王勃·滕王阁序".into());
+        let metrics =
+            CandidateMetrics::for_comparison(diag_sub.len(), dpi, &diag_skin, "luoxiayuguwuqifei");
         let client = RECT {
             left: 0,
             top: 0,
             right: metrics.client_width,
             bottom: metrics.client_height,
         };
-        let primary_right = primary_column_right(client, dpi, &skin, "luoxiayuguwuqifei");
+        let primary_right = primary_column_right(client, dpi, &diag_skin, "luoxiayuguwuqifei");
         assert!(primary_right < client.right);
 
-        skin.show_classics_subtitle = false;
-        assert_eq!(active_classics_subtitle(&rows, Some(0), false, &skin), None);
+        // 2. Prediction mode (selected_row = None) still renders inline on row 0 in muted tone.
+        let pred_skin = CandidateSkin::default();
+        let pred_fonts = FontSet::new(&pred_skin, dpi).expect("fonts");
+        let pred_plain = vec![PaintRow {
+            number: 1,
+            text: "上山打老虎".into(),
+            partial: false,
+            annotation: None,
+            subtitle: None,
+        }];
+        let mut pred_sub = pred_plain.clone();
+        pred_sub[0].subtitle = Some("传统童谣".into());
+        let pred_metrics =
+            CandidateMetrics::for_comparison(pred_sub.len(), dpi, &pred_skin, "续句 · 空格");
+
+        // 3. Ultra-long candidate text gracefully hides subtitle instead of overlapping/expanding.
+        let long_plain = vec![PaintRow {
+            number: 1,
+            text: "老当益壮宁移白首之心穷且益坚不坠青云之志".into(),
+            partial: false,
+            annotation: None,
+            subtitle: None,
+        }];
+        let mut long_sub = long_plain.clone();
+        long_sub[0].subtitle = Some("王勃·滕王阁序".into());
+        let long_metrics =
+            CandidateMetrics::for_comparison(long_sub.len(), dpi, &pred_skin, "laodang");
+
+        // 4. Annotation priority: when show_annotations is on and row has an annotation, subtitle yields.
+        let mut ann_skin = CandidateSkin::default();
+        ann_skin.show_annotations = true;
+        let ann_fonts = FontSet::new(&ann_skin, dpi).expect("fonts");
+        let ann_plain = vec![PaintRow {
+            number: 1,
+            text: "芝麻开门".into(),
+            partial: false,
+            annotation: Some("主候选".into()),
+            subtitle: None,
+        }];
+        let mut ann_sub = ann_plain.clone();
+        ann_sub[0].subtitle = Some("一千零一夜".into());
+        let ann_metrics =
+            CandidateMetrics::for_comparison(ann_sub.len(), dpi, &ann_skin, "zhimakaimen");
+
+        unsafe {
+            let screen = windows::Win32::Graphics::Gdi::GetDC(None);
+
+            // Check diagnostics isolation
+            let mut c_dp = Canvas::create(screen, client.right, client.bottom).expect("dp");
+            let mut c_ds = Canvas::create(screen, client.right, client.bottom).expect("ds");
+            paint(
+                c_dp.dc,
+                client,
+                dpi,
+                &PaintView {
+                    rows: &diag_plain,
+                    selected_row: Some(0),
+                    preedit: "luoxiayuguwuqifei",
+                    skin: &diag_skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: false,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &diag_fonts,
+            );
+            paint(
+                c_ds.dc,
+                client,
+                dpi,
+                &PaintView {
+                    rows: &diag_sub,
+                    selected_row: Some(0),
+                    preedit: "luoxiayuguwuqifei",
+                    skin: &diag_skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: false,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &diag_fonts,
+            );
+            let w = client.right as usize;
+            let mut primary_diffs = 0usize;
+            let mut diag_bleed = 0usize;
+            for y in 0..(client.bottom as usize) {
+                for x in 0..w {
+                    if c_dp.pixels()[y * w + x] != c_ds.pixels()[y * w + x] {
+                        if (x as i32) < primary_right {
+                            primary_diffs += 1;
+                        } else {
+                            diag_bleed += 1;
+                        }
+                    }
+                }
+            }
+            assert!(primary_diffs > 0, "subtitle should paint inside primary column");
+            assert_eq!(diag_bleed, 0, "subtitle must not bleed into diagnostics column");
+
+            // Check prediction mode inline paint
+            let pred_rect = RECT {
+                left: 0,
+                top: 0,
+                right: pred_metrics.client_width,
+                bottom: pred_metrics.client_height,
+            };
+            let mut c_pp = Canvas::create(screen, pred_rect.right, pred_rect.bottom).expect("pp");
+            let mut c_ps = Canvas::create(screen, pred_rect.right, pred_rect.bottom).expect("ps");
+            paint(
+                c_pp.dc,
+                pred_rect,
+                dpi,
+                &PaintView {
+                    rows: &pred_plain,
+                    selected_row: None,
+                    preedit: "续句 · 空格",
+                    skin: &pred_skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: true,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &pred_fonts,
+            );
+            paint(
+                c_ps.dc,
+                pred_rect,
+                dpi,
+                &PaintView {
+                    rows: &pred_sub,
+                    selected_row: None,
+                    preedit: "续句 · 空格",
+                    skin: &pred_skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: true,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &pred_fonts,
+            );
+            assert_ne!(
+                c_pp.pixels(),
+                c_ps.pixels(),
+                "prediction mode row 0 should display inline classics subtitle"
+            );
+
+            // Check overflow graceful hide
+            let long_rect = RECT {
+                left: 0,
+                top: 0,
+                right: long_metrics.client_width,
+                bottom: long_metrics.client_height,
+            };
+            let mut c_lp = Canvas::create(screen, long_rect.right, long_rect.bottom).expect("lp");
+            let mut c_ls = Canvas::create(screen, long_rect.right, long_rect.bottom).expect("ls");
+            paint(
+                c_lp.dc,
+                long_rect,
+                dpi,
+                &PaintView {
+                    rows: &long_plain,
+                    selected_row: Some(0),
+                    preedit: "laodang",
+                    skin: &pred_skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: false,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &pred_fonts,
+            );
+            paint(
+                c_ls.dc,
+                long_rect,
+                dpi,
+                &PaintView {
+                    rows: &long_sub,
+                    selected_row: Some(0),
+                    preedit: "laodang",
+                    skin: &pred_skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: false,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &pred_fonts,
+            );
+            assert_eq!(
+                c_lp.pixels(),
+                c_ls.pixels(),
+                "ultra-long candidate text must suppress inline subtitle instead of overlapping"
+            );
+
+            // Check annotation priority
+            let ann_rect = RECT {
+                left: 0,
+                top: 0,
+                right: ann_metrics.client_width,
+                bottom: ann_metrics.client_height,
+            };
+            let mut c_ap = Canvas::create(screen, ann_rect.right, ann_rect.bottom).expect("ap");
+            let mut c_as = Canvas::create(screen, ann_rect.right, ann_rect.bottom).expect("as");
+            paint(
+                c_ap.dc,
+                ann_rect,
+                dpi,
+                &PaintView {
+                    rows: &ann_plain,
+                    selected_row: Some(0),
+                    preedit: "zhimakaimen",
+                    skin: &ann_skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: false,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &ann_fonts,
+            );
+            paint(
+                c_as.dc,
+                ann_rect,
+                dpi,
+                &PaintView {
+                    rows: &ann_sub,
+                    selected_row: Some(0),
+                    preedit: "zhimakaimen",
+                    skin: &ann_skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: false,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &ann_fonts,
+            );
+            assert_eq!(
+                c_ap.pixels(),
+                c_as.pixels(),
+                "visible debug annotation must take right-side priority over inline subtitle"
+            );
+
+            windows::Win32::Graphics::Gdi::ReleaseDC(None, screen);
+        }
+
+        // 5. Disabled setting suppresses subtitle completely.
+        let mut disabled_skin = CandidateSkin::default();
+        disabled_skin.show_classics_subtitle = false;
+        assert_eq!(
+            active_classics_subtitle(&diag_sub, Some(0), false, &disabled_skin),
+            None
+        );
     }
 }

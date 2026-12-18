@@ -774,7 +774,8 @@ impl DesktopInputSession {
         }
         self.last_commit_snapshot = None;
 
-        // Next-word predictions active: unmodified Tab commits Top-1; Escape consumes; everything else clears and passes through.
+        // Next-word predictions active: unmodified Tab commits Top-1; classics continuations also
+        // accept unmodified Space; Escape consumes; everything else clears and passes through.
         if !self.next_word_suggestions.is_empty() {
             if !event.shift && matches!(event.key, DesktopKey::Escape) {
                 self.clear_next_word_suggestions();
@@ -784,8 +785,10 @@ impl DesktopInputSession {
                     ..Default::default()
                 };
             }
+            let space_commits = self.next_word_banner == NextWordBannerKind::Classics;
             if !event.shift
-                && matches!(event.key, DesktopKey::Tab)
+                && (matches!(event.key, DesktopKey::Tab)
+                    || (space_commits && matches!(event.key, DesktopKey::Space)))
                 && let Some((id, text, _subtitle)) = self.next_word_suggestions.first().cloned()
             {
                 self.clear_next_word_suggestions();
@@ -1061,7 +1064,7 @@ impl DesktopInputSession {
                 converted_prefix: String::new(),
                 preedit_display: match self.next_word_banner {
                     NextWordBannerKind::NextWord => "联想 · Tab",
-                    NextWordBannerKind::Classics => "续句 · Tab",
+                    NextWordBannerKind::Classics => "续句 · 空格",
                     NextWordBannerKind::Arithmetic => "算式 · Tab",
                 }
                 .to_owned(),
@@ -2657,6 +2660,20 @@ mod tests {
         assert!(shift_tab.commit_text.is_none());
         assert!(!session.view_state().next_word_active);
 
+        // Bare Space dismisses general next-word prediction and passes through (never hijacking Space).
+        session.next_word_suggestions = vec![(1, "程序员".to_owned(), None)];
+        session.next_word_banner = NextWordBannerKind::NextWord;
+        let bare_space = session.handle_key(DesktopKeyEvent {
+            key: DesktopKey::Space,
+            shift: false,
+            control: false,
+            option: false,
+            command: false,
+        });
+        assert!(!bare_space.handled);
+        assert!(bare_space.commit_text.is_none());
+        assert!(!session.view_state().next_word_active);
+
         // Bare '1' dismisses and passes through so "做3D" / numbers are never hijacked.
         session.next_word_suggestions = vec![(1, "程序员".to_owned(), None)];
         let bare_one = session.handle_key(DesktopKeyEvent {
@@ -3966,7 +3983,7 @@ mod tests {
                 let mut cfg = Configuration::default();
                 let mut session = DesktopInputSession::new(Arc::clone(&engine), cfg.clone());
 
-                // Flow A: `yiersansiwu` + `,` -> commits `一二三四五，` and opens `续句 · Tab`.
+                // Flow A: `yiersansiwu` + `,` -> commits `一二三四五，` and opens `续句 · 空格`.
                 for ch in "yiersansiwu".chars() {
                     let _ = session.handle_key(key_ch(ch));
                 }
@@ -3975,7 +3992,7 @@ mod tests {
                 assert!(comma.show_candidates);
                 let view = session.view_state();
                 assert!(view.next_word_active);
-                assert_eq!(view.preedit_display, "续句 · Tab");
+                assert_eq!(view.preedit_display, "续句 · 空格");
                 assert_eq!(view.page_rows[0].display_text, "上山打老虎");
                 assert_eq!(view.page_rows[0].subtitle.as_deref(), Some("传统童谣"));
 
@@ -3985,20 +4002,24 @@ mod tests {
                 assert!(!comma2.show_candidates);
                 assert!(!session.view_state().next_word_active);
 
-                // Flow A for `jijifujiji` + `,` -> `木兰当户织` (`北朝民歌·木兰诗`).
+                // Flow A for `jijifujiji` + `,` -> `木兰当户织` (`北朝民歌·木兰诗`), then Space commits!
                 session.cancel_composition();
                 for ch in "jijifujiji".chars() {
                     let _ = session.handle_key(key_ch(ch));
                 }
                 let m_comma = session.handle_key(key_ch(','));
                 assert_eq!(m_comma.commit_text.as_deref(), Some("唧唧复唧唧，"));
+                assert_eq!(session.view_state().preedit_display, "续句 · 空格");
                 assert_eq!(session.view_state().page_rows[0].display_text, "木兰当户织");
                 assert_eq!(
                     session.view_state().page_rows[0].subtitle.as_deref(),
                     Some("北朝民歌·木兰诗")
                 );
+                let m_space = session.handle_key(key_special(DesktopKey::Space));
+                assert!(m_space.handled);
+                assert_eq!(m_space.commit_text.as_deref(), Some("木兰当户织"));
 
-                // Flow B: `yiersansiwu` + `Space` + `,` -> `上山打老虎`.
+                // Flow B: `yiersansiwu` + `Space` + `,` -> `上山打老虎`, and Tab still commits too.
                 session.cancel_composition();
                 for ch in "yiersansiwu".chars() {
                     let _ = session.handle_key(key_ch(ch));
@@ -4008,8 +4029,11 @@ mod tests {
                 let idle_comma = session.handle_key(key_ch(','));
                 assert_eq!(idle_comma.commit_text.as_deref(), Some("，"));
                 assert!(idle_comma.show_candidates);
-                assert_eq!(session.view_state().preedit_display, "续句 · Tab");
+                assert_eq!(session.view_state().preedit_display, "续句 · 空格");
                 assert_eq!(session.view_state().page_rows[0].display_text, "上山打老虎");
+                let tab_commit = session.handle_key(key_special(DesktopKey::Tab));
+                assert!(tab_commit.handled);
+                assert_eq!(tab_commit.commit_text.as_deref(), Some("上山打老虎"));
 
                 // Modern word + `,` opens NO popup and records NO bigram pair.
                 session.cancel_composition();
@@ -4111,7 +4135,7 @@ mod tests {
                 let mut cfg = Configuration::default();
                 let mut session = DesktopInputSession::new(Arc::clone(&engine), cfg.clone());
 
-                // 1. `/sclibai` returns matching verse with subtitle, and selecting it opens `续句 · Tab`.
+                // 1. `/sclibai` returns matching verse with subtitle, and selecting it opens `续句 · 空格`.
                 for ch in "/sclibai".chars() {
                     assert!(session.handle_key(key_ch(ch)).handled);
                 }
@@ -4126,8 +4150,11 @@ mod tests {
                 assert!(pick.handled);
                 let cont_view = session.view_state();
                 assert!(cont_view.next_word_active);
-                assert_eq!(cont_view.preedit_display, "续句 · Tab");
+                assert_eq!(cont_view.preedit_display, "续句 · 空格");
                 assert_eq!(cont_view.page_rows[0].display_text, "疑是地上霜");
+                let cont_space = session.handle_key(key_special(DesktopKey::Space));
+                assert!(cont_space.handled);
+                assert_eq!(cont_space.commit_text.as_deref(), Some("疑是地上霜"));
 
                 // 2. Compound `/sclibai-yue` keeps intersection and Traditional mode converts subtitle.
                 session.cancel_composition();
@@ -4386,6 +4413,15 @@ mod tests {
         assert!(arith_view.next_word_active);
         assert_eq!(arith_view.preedit_display, "算式 · Tab");
         assert_eq!(arith_view.page_rows[0].display_text, "8192");
+        // Space must NOT commit arithmetic predictions (dismisses and passes through).
+        let arith_space = session.handle_key(key_special(DesktopKey::Space));
+        assert!(!arith_space.handled);
+        assert!(arith_space.commit_text.is_none());
+        assert!(!session.view_state().next_word_active);
+        // Re-trigger arithmetic and confirm Tab commits it cleanly.
+        session.update_context("128*64", "");
+        let eq2 = session.handle_key(key_ch('='));
+        assert!(eq2.show_candidates);
         let tab = session.handle_key(key_special(DesktopKey::Tab));
         assert_eq!(tab.commit_text.as_deref(), Some("8192"));
 

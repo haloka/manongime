@@ -4,9 +4,10 @@ use std::rc::Rc;
 
 use ime_ipc_protocol::{
     CandidateUiPhase, CandidateUiRowPayload, CandidateUiUpdatePayload, CandidateUiWaitingHint,
-    DecodeCandidatePayload, MAX_CANDIDATE_SUBTITLE_UTF8_BYTES,
+    DecodeCandidatePayload, MAX_CANDIDATES, MAX_CANDIDATE_SUBTITLE_UTF8_BYTES,
     MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES, MAX_CANDIDATE_UI_PREEDIT_UTF8_BYTES,
-    MAX_DECODE_CANDIDATE_CHARS, MAX_DECODE_PINYIN_BYTES, RerankPreviewPayload,
+    MAX_DECODE_CANDIDATES, MAX_DECODE_CANDIDATE_CHARS, MAX_DECODE_CANDIDATE_UTF8_BYTES,
+    MAX_DECODE_PINYIN_BYTES, RerankPreviewPayload,
 };
 use ime_types::{CandidateId, CandidateSnapshot, ContextEpoch, ContextId, ContextPreviewState, Key};
 use windows::Win32::Foundation::{
@@ -73,6 +74,12 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn sanitize_subtitle(text: &str) -> Option<String> {
+    let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+    let truncated = truncate_utf8(&cleaned, MAX_CANDIDATE_SUBTITLE_UTF8_BYTES);
+    (!truncated.is_empty()).then_some(truncated)
+}
+
 fn entry_is_partial(entry: &ime_types::CandidateEntry, input_bytes: usize) -> bool {
     entry.source() != ime_types::CandidateSource::Fallback
         && entry.consumed_input_bytes() > 0
@@ -84,10 +91,14 @@ fn to_rerank_preview_payload(preview: &ime_types::ContextPreview) -> Option<Rera
         return None;
     }
     let max_consumed = u16::try_from(MAX_DECODE_PINYIN_BYTES).unwrap_or(u16::MAX);
-    let mut candidates = Vec::with_capacity(preview.entries.len());
-    let mut primary_ranks = Vec::with_capacity(preview.entries.len());
-    for (idx, entry) in preview.entries.iter().enumerate() {
-        let text = truncate_chars(&entry.text, MAX_DECODE_CANDIDATE_CHARS);
+    let count = preview.entries.len().min(MAX_DECODE_CANDIDATES);
+    let mut candidates = Vec::with_capacity(count);
+    let mut primary_ranks = Vec::with_capacity(count);
+    for (idx, entry) in preview.entries.iter().take(MAX_DECODE_CANDIDATES).enumerate() {
+        let text = truncate_utf8(
+            &truncate_chars(&entry.text, MAX_DECODE_CANDIDATE_CHARS),
+            MAX_DECODE_CANDIDATE_UTF8_BYTES,
+        );
         if text.is_empty() || !entry.score.is_finite() {
             return None;
         }
@@ -98,7 +109,9 @@ fn to_rerank_preview_payload(preview: &ime_types::ContextPreview) -> Option<Rera
             base_rank: u8::try_from(idx).unwrap_or(u8::MAX),
             consumed_input_bytes: entry.consumed_input_bytes.clamp(1, max_consumed),
         });
-        primary_ranks.push(u8::try_from(entry.original_rank).unwrap_or(0));
+        primary_ranks.push(
+            u8::try_from(entry.original_rank.min(MAX_DECODE_CANDIDATES)).unwrap_or(0),
+        );
     }
     Some(RerankPreviewPayload {
         candidates,
@@ -386,6 +399,9 @@ impl CandidateUiShared {
                 .hide_hosted_candidate_ui(self.context_id, self.context_epoch);
         }
         self.sync_emergency_strip(raw_anchor);
+        if fallback_reason == Some("bridge_no_hosted_ui_cap") {
+            owner.get().probe_hosted_candidate_ui_reconnect();
+        }
     }
 
     fn build_hosted_update(
@@ -414,25 +430,24 @@ impl CandidateUiShared {
             let page_entries = snapshot.page_entries();
             let rows = page_entries
                 .iter()
+                .take(MAX_CANDIDATES)
                 .enumerate()
                 .map(|(index, entry)| CandidateUiRowPayload {
                     number: u8::try_from(index + 1).unwrap_or(u8::MAX),
                     candidate_id: entry.id().0,
                     partial: !prediction_mode && entry_is_partial(entry, input_bytes),
-                    text: entry.text().to_owned(),
+                    text: truncate_utf8(entry.text(), MAX_DECODE_CANDIDATE_UTF8_BYTES),
                     annotation: entry
                         .annotation()
-                        .map(|ann| truncate_utf8(ann, MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES)),
-                    subtitle: entry
-                        .subtitle()
-                        .map(|sub| truncate_utf8(sub, MAX_CANDIDATE_SUBTITLE_UTF8_BYTES))
-                        .filter(|sub| !sub.is_empty()),
+                        .map(|ann| truncate_utf8(ann, MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES))
+                        .filter(|ann| !ann.is_empty()),
+                    subtitle: entry.subtitle().and_then(sanitize_subtitle),
                 })
                 .collect::<Vec<_>>();
             let selected_row = snapshot
                 .selected_index()
                 .checked_sub(snapshot.page_start())
-                .filter(|idx| *idx < page_entries.len())
+                .filter(|idx| *idx < rows.len())
                 .and_then(|idx| u8::try_from(idx).ok());
             let has_prev_page = snapshot.page_start() > 0;
             let has_next_page = snapshot
@@ -555,8 +570,16 @@ impl CandidateUiShared {
             && self.emergency_window.borrow().is_some()
     }
 
-    fn retry_hosted_presentation(&self) {
-        if !self.is_using_emergency_strip() {
+    fn is_hosted_active(&self) -> bool {
+        self.service_draws.get() && self.hosted_active.get()
+    }
+
+    fn needs_hosted_reconcile(&self) -> bool {
+        self.is_using_emergency_strip() || self.is_hosted_active()
+    }
+
+    fn reconcile_hosted_presentation(&self) {
+        if !self.service_draws.get() {
             return;
         }
         let Some(owner) = self.owner.borrow().clone() else {
@@ -565,7 +588,18 @@ impl CandidateUiShared {
         let Some((_, _, host_window)) = self.anchor.get() else {
             return;
         };
-        if owner.get().can_use_hosted_candidate_ui(host_window) {
+        let unavailable = owner
+            .get()
+            .hosted_candidate_ui_unavailable_reason(host_window);
+        if self.is_using_emergency_strip() {
+            match unavailable {
+                None => self.sync_presentation(),
+                Some("bridge_no_hosted_ui_cap") => {
+                    owner.get().probe_hosted_candidate_ui_reconnect();
+                }
+                Some(_) => {}
+            }
+        } else if self.hosted_active.get() && unavailable.is_some() {
             self.sync_presentation();
         }
     }
@@ -843,12 +877,12 @@ impl CandidateUiLifecycle {
     }
 
     #[must_use]
-    pub fn is_using_emergency_strip(&self) -> bool {
-        self.shared.is_using_emergency_strip()
+    pub fn needs_hosted_reconcile(&self) -> bool {
+        self.shared.needs_hosted_reconcile()
     }
 
-    pub fn retry_hosted_presentation(&self) {
-        self.shared.retry_hosted_presentation();
+    pub fn reconcile_hosted_presentation(&self) {
+        self.shared.reconcile_hosted_presentation();
     }
 
     pub fn end(&mut self) -> Result<()> {
@@ -1821,5 +1855,58 @@ mod tests {
             MAX_DECODE_CANDIDATE_CHARS
         );
         assert_eq!(rerank.candidates[0].consumed_input_bytes, 1);
+    }
+
+    #[test]
+    fn build_hosted_update_sanitizes_oversized_text_empty_annotation_and_control_subtitle() {
+        let entry = CandidateEntry::new(
+            CandidateId(1),
+            "测".repeat(120),
+            Some(String::new()),
+            1,
+            CandidateSource::Fixture,
+            1.0,
+            None,
+        )
+        .expect("valid entry")
+        .with_subtitle(Some("李白\n《静夜思》\t".repeat(10)));
+        let snap = CandidateSnapshot::new(
+            ContextId(1),
+            ContextEpoch(2),
+            Generation(1),
+            1,
+            vec![entry],
+            CandidateId(1),
+            0,
+            CANDIDATE_PAGE_SIZE,
+            false,
+        )
+        .expect("valid snapshot");
+        let shared = CandidateUiShared::new(snap);
+        let mut update = shared
+            .build_hosted_update(
+                RECT {
+                    left: 10,
+                    top: 20,
+                    right: 12,
+                    bottom: 40,
+                },
+                None,
+            )
+            .expect("update payload");
+        update.frontend_session_id = 1;
+        update.thread_id = 1;
+
+        assert!(update.validate().is_ok());
+        assert!(update.encode().is_ok());
+        assert_eq!(update.rows.len(), 1);
+        let row = &update.rows[0];
+        assert!(!row.text.is_empty());
+        assert!(row.text.len() <= MAX_DECODE_CANDIDATE_UTF8_BYTES);
+        assert_eq!(row.annotation, None);
+        let subtitle = row.subtitle.as_deref().expect("sanitized subtitle present");
+        assert!(!subtitle.is_empty());
+        assert!(subtitle.len() <= MAX_CANDIDATE_SUBTITLE_UTF8_BYTES);
+        assert!(!subtitle.chars().any(char::is_control));
     }
 }

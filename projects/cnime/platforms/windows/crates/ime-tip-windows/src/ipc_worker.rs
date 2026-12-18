@@ -1571,12 +1571,23 @@ impl SentContextSnapshot {
 
 struct ConnectionState {
     session: Option<ConnectedSession>,
+    last_hosted_candidate_ui: bool,
     next_epoch: u64,
     retry_index: usize,
     retry_at: Option<Instant>,
     consecutive_protocol_failures: u32,
     circuit_open: bool,
     circuit_server_process_id: Option<u32>,
+}
+
+impl ConnectionState {
+    fn hosted_ui_available(&self) -> bool {
+        if let Some(session) = self.session.as_ref() {
+            session_supports_hosted_candidate_ui(session)
+        } else {
+            self.last_hosted_candidate_ui && !self.circuit_open && self.retry_at.is_none()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1589,13 +1600,8 @@ impl SharedSessionFlags {
     fn sync_from(&self, connection: &ConnectionState) {
         self.connected
             .store(connection.session.is_some(), Ordering::Release);
-        self.hosted_candidate_ui.store(
-            connection
-                .session
-                .as_ref()
-                .is_some_and(session_supports_hosted_candidate_ui),
-            Ordering::Release,
-        );
+        self.hosted_candidate_ui
+            .store(connection.hosted_ui_available(), Ordering::Release);
     }
 
     fn mark_connected(&self, hosted_candidate_ui: bool) {
@@ -1643,6 +1649,7 @@ impl Default for ConnectionState {
     fn default() -> Self {
         Self {
             session: None,
+            last_hosted_candidate_ui: false,
             next_epoch: 1,
             retry_index: 0,
             retry_at: None,
@@ -2037,9 +2044,9 @@ fn worker_loop(
             }
             WorkerCommand::CandidateUiUpdate { deadline, payload } => {
                 let _request = RequestGuard::new(stats, observer);
-                {
+                let (delivered, hosted_available) = {
                     let mut connection = shared_connection.lock_state();
-                    process_candidate_ui_update(
+                    let delivered = process_candidate_ui_update(
                         queue,
                         stats,
                         &shared_connection.flags,
@@ -2050,8 +2057,16 @@ fn worker_loop(
                         false,
                     );
                     sync_session_stats(stats, &shared_connection.flags, &connection);
-                }
+                    (delivered, connection.hosted_ui_available())
+                };
                 stats.completed_requests.fetch_add(1, Ordering::AcqRel);
+                if !delivered
+                    && payload.phase != CandidateUiPhase::Hide
+                    && !hosted_available
+                    && !queue.is_stopping()
+                {
+                    notifier.notify();
+                }
             }
             WorkerCommand::InputConfigGet { .. }
             | WorkerCommand::InputConfigUpdate { .. }
@@ -2500,10 +2515,7 @@ fn sync_session_stats(
     connection: &ConnectionState,
 ) {
     let connected = connection.session.is_some();
-    let hosted_candidate_ui = connection
-        .session
-        .as_ref()
-        .is_some_and(session_supports_hosted_candidate_ui);
+    let hosted_candidate_ui = connection.hosted_ui_available();
     stats.connected.store(connected, Ordering::Release);
     stats
         .hosted_candidate_ui
@@ -2521,17 +2533,26 @@ fn process_candidate_ui_update(
     payload: &CandidateUiUpdatePayload,
     config: &WorkerConfig,
     allow_stopping: bool,
-) {
-    if Instant::now() >= deadline || connection.circuit_open {
+) -> bool {
+    let effective_deadline = if allow_stopping {
+        deadline
+    } else {
+        deadline.max(Instant::now() + config.io_timeout)
+    };
+    if Instant::now() >= effective_deadline || connection.circuit_open {
         crate::diag_log::log_throttled(
             "candidate_ui_update_dropped_circuit",
             Duration::from_secs(2),
             crate::diag_log::Level::Warn,
             "ipc",
             "candidate_ui_update_skipped",
-            &format!("circuit_open={} expired={}", connection.circuit_open, Instant::now() >= deadline),
+            &format!(
+                "circuit_open={} expired={}",
+                connection.circuit_open,
+                Instant::now() >= effective_deadline
+            ),
         );
-        return;
+        return false;
     }
     if connection
         .retry_at
@@ -2545,13 +2566,20 @@ fn process_candidate_ui_update(
             "candidate_ui_update_skipped",
             "reason=retry_backoff",
         );
-        return;
+        return false;
     }
     if connection.session.is_none() {
         if allow_stopping {
-            return;
+            return false;
         }
-        match connect_and_handshake(queue, stats, shared_flags, connection, deadline, config) {
+        match connect_and_handshake(
+            queue,
+            stats,
+            shared_flags,
+            connection,
+            effective_deadline,
+            config,
+        ) {
             Ok(session) => {
                 stats
                     .last_negotiated_protocol_minor
@@ -2569,17 +2597,18 @@ fn process_candidate_ui_update(
                     error.server_process_id,
                     config,
                 );
-                return;
+                return false;
             }
         }
     }
     if !allow_stopping && queue.is_stopping() {
-        return;
+        return false;
     }
     let Some(session) = connection.session.as_mut() else {
-        return;
+        return false;
     };
     if !session_supports_hosted_candidate_ui(session) {
+        connection.last_hosted_candidate_ui = false;
         stats.hosted_candidate_ui.store(false, Ordering::Release);
         crate::diag_log::log_throttled(
             "candidate_ui_no_cap",
@@ -2592,14 +2621,24 @@ fn process_candidate_ui_update(
                 session.protocol_minor, session.capabilities
             ),
         );
-        return;
+        return false;
     }
     let server_process_id = session.server_process_id;
     let request_id = session.next_request_id;
     session.next_request_id = session.next_request_id.saturating_add(1).max(1);
     let encoded = match payload.encode_for_minor(session.protocol_minor) {
         Ok(bytes) => bytes,
-        Err(_) => return,
+        Err(error) => {
+            crate::diag_log::log_throttled(
+                "candidate_ui_encode_failed",
+                Duration::from_secs(2),
+                crate::diag_log::Level::Warn,
+                "ipc",
+                "candidate_ui_update_encode_failed",
+                &format!("minor={} error={error}", session.protocol_minor),
+            );
+            return false;
+        }
     };
     let request = match Frame::new_with_minor(
         session.protocol_minor,
@@ -2611,10 +2650,20 @@ fn process_candidate_ui_update(
         payload.generation,
     ) {
         Ok(frame) => frame,
-        Err(_) => return,
+        Err(error) => {
+            crate::diag_log::log_throttled(
+                "candidate_ui_frame_failed",
+                Duration::from_secs(2),
+                crate::diag_log::Level::Warn,
+                "ipc",
+                "candidate_ui_update_frame_failed",
+                &format!("minor={} error={error}", session.protocol_minor),
+            );
+            return false;
+        }
     };
     let operation = (|| {
-        let write_timeout = remaining(deadline, config.io_timeout)?;
+        let write_timeout = remaining(effective_deadline, config.io_timeout)?;
         session
             .client
             .write_frame(&request, write_timeout)
@@ -2622,7 +2671,7 @@ fn process_candidate_ui_update(
         if !allow_stopping && queue.is_stopping() {
             return Err(OperationError::Transport);
         }
-        let read_timeout = remaining(deadline, config.io_timeout)?;
+        let read_timeout = remaining(effective_deadline, config.io_timeout)?;
         let response = session
             .client
             .read_frame(read_timeout)
@@ -2638,7 +2687,7 @@ fn process_candidate_ui_update(
         }
         let _ack = CandidateUiAckPayload::decode(&response.payload)
             .map_err(|_| OperationError::Protocol)?;
-        if Instant::now() > deadline {
+        if Instant::now() > effective_deadline {
             return Err(OperationError::Deadline);
         }
         Ok(())
@@ -2648,8 +2697,17 @@ fn process_candidate_ui_update(
             connection.retry_index = 0;
             connection.retry_at = None;
             connection.consecutive_protocol_failures = 0;
+            true
         }
-        Err(error) => register_failure(connection, stats, error, Some(server_process_id), config),
+        Err(error) => {
+            if payload.phase != CandidateUiPhase::Hide {
+                // If a visible hosted candidate update fails (even by deadline), drop cached
+                // hosted availability so the TIP UI thread falls back instead of staying invisible.
+                connection.last_hosted_candidate_ui = false;
+            }
+            register_failure(connection, stats, error, Some(server_process_id), config);
+            false
+        }
     }
 }
 
@@ -3656,8 +3714,12 @@ fn process_context_preview(
             })();
             // A failed optional poll must not leave unread bytes in the shared data pipe.
             // Main input may reconnect normally, without opening its failure backoff/circuit.
-            if operation.is_err() {
+            if let Err(error) = &operation {
                 connection.session = None;
+                if *error != OperationError::Deadline {
+                    connection.last_hosted_candidate_ui = false;
+                }
+                shared.flags.sync_from(&connection);
             }
             operation
         };
@@ -3941,6 +4003,7 @@ fn connect_and_handshake(
         match connect_and_handshake_at_minor(queue, connection, deadline, config, protocol_minor) {
             Ok(session) => {
                 let hosted = session_supports_hosted_candidate_ui(&session);
+                connection.last_hosted_candidate_ui = hosted;
                 stats.hosted_candidate_ui.store(hosted, Ordering::Release);
                 shared_flags.mark_connected(hosted);
                 crate::diag_log::log_info(
@@ -4162,11 +4225,11 @@ fn register_failure(
     server_process_id: Option<u32>,
     config: &WorkerConfig,
 ) {
-    connection.session = None;
+    let had_live_session = connection.session.take().is_some();
+    if error != OperationError::Deadline || !had_live_session {
+        connection.last_hosted_candidate_ui = false;
+    }
     stats.connected.store(false, Ordering::Release);
-    stats
-        .hosted_candidate_ui
-        .store(false, Ordering::Release);
     crate::diag_log::log_throttled(
         "ipc_register_failure",
         Duration::from_secs(2),
@@ -4184,8 +4247,14 @@ fn register_failure(
         // the next generation instead of hiding a fast exact result behind exponential backoff.
         connection.retry_index = 0;
         connection.retry_at = None;
+        stats
+            .hosted_candidate_ui
+            .store(connection.hosted_ui_available(), Ordering::Release);
         return;
     }
+    stats
+        .hosted_candidate_ui
+        .store(false, Ordering::Release);
     if error == OperationError::Protocol {
         connection.consecutive_protocol_failures =
             connection.consecutive_protocol_failures.saturating_add(1);

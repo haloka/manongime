@@ -1935,6 +1935,26 @@ fn stage3_format_window(
 
     let top = &candidates[top_idx];
     let top_score = top.final_score;
+    // When `top` bypassed LM selection (locked first, explicit literal hold, personal term,
+    // or contains UNK chars), its `final_score` is not a valid fluency anchor: measuring
+    // alternative gaps against a very low `top_score` would produce negative/tiny gaps and
+    // let low-quality composed sentences flood page 1. Anchor those cases to the strongest
+    // admissible candidate score; keep `top_score` for normal LM-selected winners.
+    let top_unanchored =
+        req.locks_first || req.explicit_literal_in_context || top.is_personal || top.unknown_chars;
+    let window_ref_score = if top_unanchored {
+        candidates
+            .iter()
+            .filter(|rc| {
+                !rc.unknown_chars
+                    && !rc.chimera_penalized
+                    && (rc.source == CandidateSource::Primary || !ends_stranded(&rc.candidate.terms))
+            })
+            .map(|rc| rc.final_score)
+            .fold(top_score, f32::max)
+    } else {
+        top_score
+    };
     push_complete(top, &mut out, &mut seen_terms, &mut seen_ids);
 
     let mut single_tail_prefix_counts = HashMap::<Vec<String>, usize>::new();
@@ -2003,7 +2023,7 @@ fn stage3_format_window(
                     && rc.covered_syllables == 3
                     && rc.candidate.terms.len() == 2
                     && !ends_stranded(&rc.candidate.terms)
-                    && (rc.is_personal || (top_score - rc.final_score) <= 4.2)
+                    && (rc.is_personal || (window_ref_score - rc.final_score) <= 4.2)
             })
             .max_by(|&a, &b| {
                 candidates[a]
@@ -2044,7 +2064,7 @@ fn stage3_format_window(
                     && !whole_entry(&rc.candidate)
                     && (rc.source == CandidateSource::Primary
                         || !ends_stranded(&rc.candidate.terms))
-                    && (rc.is_personal || (top_score - rc.final_score) <= alt_seg_window)
+                    && (rc.is_personal || (window_ref_score - rc.final_score) <= alt_seg_window)
             })
         })
         .flatten();
@@ -2064,7 +2084,7 @@ fn stage3_format_window(
         if rc.source != CandidateSource::Primary && ends_stranded(&rc.candidate.terms) {
             continue;
         }
-        let gap = top_score - rc.final_score;
+        let gap = window_ref_score - rc.final_score;
         let is_whole = rc.has_whole_entry
             || whole_entry(&rc.candidate)
             || is_trusted_whole(whole_trusted, &rc.candidate.term);
@@ -3522,6 +3542,179 @@ mod tests {
         assert_eq!(
             rank_and_format_with_soft_carry(req_soft, "Web", 1.0).unwrap()[0].0.term,
             "端"
+        );
+    }
+
+    #[test]
+    fn locked_low_score_top_anchors_alternative_window_to_strongest_admissible_candidate() {
+        // Reproduces the cascade where locking rank0 on a poor-LM-score exact entry
+        // collapsed `top_score` and let low-quality composed alternatives pass `comp_window`.
+        let lex_bytes = ime_lexicon::encode_layered(&[
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "窗前明月咣".to_owned(),
+                    pinyin: "chuang qian ming yue guang".to_owned(),
+                    weight: 6_719.75,
+                },
+                role: LexiconLayerRole::RecallOnly,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "床前明月光".to_owned(),
+                    pinyin: "chuang qian ming yue guang".to_owned(),
+                    weight: 3_560.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "窗前明月光".to_owned(),
+                    pinyin: "chuang qian ming yue guang".to_owned(),
+                    weight: 100.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "床前".to_owned(),
+                    pinyin: "chuang qian".to_owned(),
+                    weight: 26_740.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "窗前".to_owned(),
+                    pinyin: "chuang qian".to_owned(),
+                    weight: 46_625.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "明月".to_owned(),
+                    pinyin: "ming yue".to_owned(),
+                    weight: 40_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "逛".to_owned(),
+                    pinyin: "guang".to_owned(),
+                    weight: 68_458.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "光".to_owned(),
+                    pinyin: "guang".to_owned(),
+                    weight: 2_185_664.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+        ])
+        .unwrap();
+        let lexicon = Lexicon::from_bytes(lex_bytes).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("床前明月光".into(), 0.25, 0.5),
+                ("窗前明月光".into(), 0.05, 0.5),
+                ("窗前明月咣".into(), 1e-6, 0.5),
+                ("床前".into(), 0.05, 0.5),
+                ("明月".into(), 0.05, 0.5),
+                ("逛".into(), 1e-4, 0.5),
+                ("光".into(), 0.1, 0.5),
+            ],
+            chars: vec![
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('床', 0.1, 0.5),
+                ('窗', 0.1, 0.5),
+                ('前', 0.1, 0.5),
+                ('明', 0.1, 0.5),
+                ('月', 0.1, 0.5),
+                ('光', 0.1, 0.5),
+                ('咣', 1e-5, 0.5),
+                ('逛', 1e-4, 0.5),
+            ],
+            // Vocab indices: 0="<unk>", 1="<s>", 2="床前明月光", 3="窗前明月光", 4="窗前明月咣", ...
+            word_bigrams: vec![(1, 2, 0.8, 0.5)],
+            word_trigrams: Vec::new(),
+            // Char indices: 0='\0', 1='\x01', 2='床', 3='窗', 4='前', 5='明', 6='月', 7='光', 8='咣', 9='逛'
+            char_bigrams: vec![
+                (1, 2, 0.7, 0.5),
+                (1, 3, 0.05, 0.5),
+                (2, 4, 0.8, 0.5),
+                (3, 4, 0.2, 0.5),
+                (4, 5, 0.8, 0.5),
+                (5, 6, 0.9, 0.5),
+                (6, 7, 0.9, 0.5),
+                (6, 8, 1e-5, 0.5),
+                (6, 9, 1e-5, 0.5),
+            ],
+            char_trigrams: Vec::new(),
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let personal = HashSet::new();
+        let mut dec = IncrementalDecoder::default();
+
+        let base = dec
+            .resolve_with_policy(
+                &lexicon,
+                "chuangqianmingyueguang",
+                12,
+                16,
+                TolerancePolicy::disabled(),
+            )
+            .unwrap()
+            .unwrap();
+        let raw_len = "chuangqianmingyueguang".len();
+        let rows: Vec<(Candidate, usize)> = lexicon
+            .query("chuangqianmingyueguang", 3)
+            .unwrap()
+            .into_iter()
+            .map(|c| (c, raw_len))
+            .collect();
+        assert_eq!(rows[0].0.term, "窗前明月咣");
+        // Also include a low-quality composed recall candidate (`床前|明月|逛`).
+        let junk_composed = lexicon
+            .compose_exact_path(
+                &["床前".into(), "明月".into(), "逛".into()],
+                &["chuang qian".into(), "ming yue".into(), "guang".into()],
+            )
+            .unwrap()
+            .expect("compose 床前|明月|逛");
+        let recall = vec![junk_composed.clone()];
+
+        // Even when rank0 (`窗前明月咣`) is locked via explicit_literal_in_context,
+        // `stage3_format_window` must anchor gaps against the strongest admissible candidate
+        // (`床前明月光`) so the low-quality composed sentence `床前明月逛` is filtered out.
+        let mut req = base_request(&lexicon, &lm, &personal, "chuangqianmingyueguang", &base, &rows);
+        req.recall_candidates = &recall;
+        req.explicit_literal_in_context = true;
+        let out = rank_and_format(req).unwrap();
+        let terms: Vec<&str> = out.iter().map(|(c, _)| c.term.as_str()).collect();
+        assert!(terms.contains(&"床前明月光"), "fluent exact whole must survive: {terms:?}");
+        assert!(
+            !terms.contains(&"床前明月逛"),
+            "low-quality composed alternative must not flood page 1 when top is locked to a weak row: {terms:?}"
+        );
+
+        // Without explicit_literal_in_context, normal LM ranking promotes `床前明月光` to #1
+        // and still excludes `床前明月逛`.
+        let mut req_unlocked =
+            base_request(&lexicon, &lm, &personal, "chuangqianmingyueguang", &base, &rows);
+        req_unlocked.recall_candidates = &recall;
+        let out_unlocked = rank_and_format(req_unlocked).unwrap();
+        assert_eq!(out_unlocked[0].0.term, "床前明月光");
+        assert!(
+            out_unlocked.iter().all(|(c, _)| c.term != "床前明月逛"),
+            "unlocked ranking must also exclude low-quality composed alternative"
         );
     }
 }

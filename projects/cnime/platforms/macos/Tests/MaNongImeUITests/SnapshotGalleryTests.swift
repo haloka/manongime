@@ -387,4 +387,100 @@ final class SnapshotGalleryTests: XCTestCase {
         XCTAssertGreaterThan(size.width, 300)
         XCTAssertGreaterThan(size.height, 80)
     }
+
+    func testClassicsInlineSubtitleKeepsZeroPanelSizeDeltaAndPaints() throws {
+        let preview = try MacImeEngine.newPreviewOnly()
+        let plainRows: [MacCandidateRow] = [
+            MacCandidateRow(stableId: 1, displayText: "芝麻开门", rawText: "芝麻开门", annotation: nil, subtitle: nil, indexInPage: 0),
+            MacCandidateRow(stableId: 2, displayText: "芝麻", rawText: "芝麻", annotation: nil, subtitle: nil, indexInPage: 1),
+            MacCandidateRow(stableId: 3, displayText: "只", rawText: "只", annotation: nil, subtitle: nil, indexInPage: 2),
+            MacCandidateRow(stableId: 4, displayText: "知", rawText: "知", annotation: nil, subtitle: nil, indexInPage: 3),
+            MacCandidateRow(stableId: 5, displayText: "直", rawText: "直", annotation: nil, subtitle: nil, indexInPage: 4),
+        ]
+        let subRows: [MacCandidateRow] = [
+            MacCandidateRow(stableId: 1, displayText: "芝麻开门", rawText: "芝麻开门", annotation: nil, subtitle: "一千零一夜", indexInPage: 0),
+            plainRows[1],
+            plainRows[2],
+            plainRows[3],
+            plainRows[4],
+        ]
+        let plainVm = MacCandidateViewModel(
+            visible: true,
+            nextWordActive: false,
+            preeditDisplay: "zhima",
+            rawPinyin: "zhima",
+            pageIndex: 0,
+            totalPages: 1,
+            selectedInPage: 0,
+            hasPrevPage: false,
+            hasNextPage: false,
+            rows: plainRows
+        )
+        let subVm = MacCandidateViewModel(
+            visible: true,
+            nextWordActive: false,
+            preeditDisplay: "zhima",
+            rawPinyin: "zhima",
+            pageIndex: 0,
+            totalPages: 1,
+            selectedInPage: 0,
+            hasPrevPage: false,
+            hasNextPage: false,
+            rows: subRows
+        )
+
+        for skinId: UInt8 in 0...3 {
+            for orient: UInt8 in [0, 1] {
+                let tok = preview.skinTokensFor(
+                    skinId: skinId,
+                    themeMode: 1,
+                    orientation: orient,
+                    uiScale: 100,
+                    showHeaderDiagnostics: false,
+                    systemDark: false
+                )
+                let plainView = CandidateCanvasView(frame: .zero)
+                plainView.tokens = tok
+                plainView.viewModel = plainVm
+
+                let subView = CandidateCanvasView(frame: .zero)
+                subView.tokens = tok
+                subView.viewModel = subVm
+
+                let plainSize = plainView.preferredPanelSize()
+                let subSize = subView.preferredPanelSize()
+                XCTAssertEqual(
+                    plainSize,
+                    subSize,
+                    "inline classics subtitle must cause 0pt panel size delta (skin=\(skinId), orient=\(orient))"
+                )
+
+                plainView.frame = NSRect(origin: .zero, size: plainSize)
+                subView.frame = NSRect(origin: .zero, size: subSize)
+                let repPlain = try XCTUnwrap(plainView.bitmapImageRepForCachingDisplay(in: plainView.bounds))
+                plainView.cacheDisplay(in: plainView.bounds, to: repPlain)
+                let repSub = try XCTUnwrap(subView.bitmapImageRepForCachingDisplay(in: subView.bounds))
+                subView.cacheDisplay(in: subView.bounds, to: repSub)
+                XCTAssertNotEqual(
+                    repPlain.tiffRepresentation,
+                    repSub.tiffRepresentation,
+                    "inline classics subtitle must render visible pixels (skin=\(skinId), orient=\(orient))"
+                )
+
+                var disabledTok = tok
+                disabledTok.showClassicsSubtitle = false
+                let disabledView = CandidateCanvasView(frame: .zero)
+                disabledView.tokens = disabledTok
+                disabledView.viewModel = subVm
+                disabledView.frame = NSRect(origin: .zero, size: subSize)
+                let repDisabled = try XCTUnwrap(disabledView.bitmapImageRepForCachingDisplay(in: disabledView.bounds))
+                disabledView.cacheDisplay(in: disabledView.bounds, to: repDisabled)
+                XCTAssertEqual(
+                    repPlain.tiffRepresentation,
+                    repDisabled.tiffRepresentation,
+                    "disabling showClassicsSubtitle must suppress inline subtitle cleanly (skin=\(skinId), orient=\(orient))"
+                )
+            }
+        }
+    }
 }

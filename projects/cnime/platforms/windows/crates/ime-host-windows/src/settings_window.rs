@@ -521,7 +521,7 @@ fn theme_dark(config: &Configuration) -> bool {
         return true;
     }
     use windows::Win32::System::Registry::*;
-    let mut light = 0_u32;
+    let mut light = 1_u32;
     let mut bytes = 4_u32;
     let _ = unsafe {
         RegGetValueW(
@@ -1012,7 +1012,7 @@ impl Model {
                     col_w - 18,
                 );
                 self.toggle_row(
-                    "候选底部出处脚标",
+                    "候选出处标注",
                     "preferences.appearance.classics_subtitle",
                     col2_x,
                     228,
@@ -2256,6 +2256,7 @@ unsafe fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
             | WM_TIMER
             | WM_SETTINGCHANGE
             | WM_THEMECHANGED
+            | WM_SYSCOLORCHANGE
             | WM_FONTCHANGE
     ) {
         return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
@@ -2354,7 +2355,7 @@ unsafe fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
             state.layout();
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
             state.layout();
             LRESULT(0)
         }

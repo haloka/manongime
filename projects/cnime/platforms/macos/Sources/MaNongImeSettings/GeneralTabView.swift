@@ -79,7 +79,7 @@ public struct GeneralTabView: View {
                         .onChange(of: store.config.preferences.general.slash_symbols) { store.saveConfig() }
                     Toggle("诗词名著与民俗候选", isOn: $store.config.preferences.general.classics_candidates)
                         .onChange(of: store.config.preferences.general.classics_candidates) { store.saveConfig() }
-                    Toggle("候选底部出处脚标", isOn: $store.config.preferences.appearance.classics_subtitle)
+                    Toggle("候选出处标注", isOn: $store.config.preferences.appearance.classics_subtitle)
                         .onChange(of: store.config.preferences.appearance.classics_subtitle) { store.saveConfig() }
                 }
                 .padding(8)

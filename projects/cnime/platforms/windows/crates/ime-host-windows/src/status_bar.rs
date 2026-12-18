@@ -60,7 +60,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_WORKAREA, TPMPARAMS, TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE,
     WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
     WM_ERASEBKGND, WM_FONTCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW,
+    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
@@ -196,6 +197,7 @@ pub(crate) struct FrontendRegistry {
     settings_launcher: Option<Arc<dyn Fn() + Send + Sync>>,
     settings_closer: Option<Arc<dyn Fn() + Send + Sync>>,
     settings_keys: Option<Arc<dyn Fn(&MSG) -> bool + Send + Sync>>,
+    appearance_refresh: Option<Arc<dyn Fn() + Send + Sync>>,
     typing_speed: Option<TypingSpeed>,
 }
 
@@ -223,6 +225,14 @@ impl FrontendRegistry {
     }
     pub(crate) fn attach_typing_speed(&mut self, speed: TypingSpeed) {
         self.typing_speed = Some(speed);
+    }
+    pub(crate) fn attach_appearance_refresh(&mut self, refresh: Arc<dyn Fn() + Send + Sync>) {
+        self.appearance_refresh = Some(refresh);
+    }
+    fn notify_appearance_changed(&self) {
+        if let Some(refresh) = &self.appearance_refresh {
+            refresh();
+        }
     }
     /// Whether the control pipe should accept typing counters with status updates.
     pub(crate) fn counts_typing(&self) -> bool {
@@ -1871,9 +1881,9 @@ unsafe fn handle_message(
             }
             LRESULT(0)
         }
-        WM_SETTINGCHANGE => {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
             // The taskbar settles the work area after the display change itself.
-            if is_work_area_change(wparam) {
+            if message == WM_SETTINGCHANGE && is_work_area_change(wparam) {
                 return_home(hwnd, &state);
             }
             follow_system_theme(hwnd, &mut state);
@@ -1919,8 +1929,8 @@ unsafe fn handle_while_busy(
             window.note(PENDING_RELAYOUT);
             LRESULT(0)
         }
-        WM_SETTINGCHANGE => {
-            if is_work_area_change(wparam) {
+        WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+            if message == WM_SETTINGCHANGE && is_work_area_change(wparam) {
                 window.note(PENDING_RETURN_HOME);
             }
             window.note(PENDING_SYSTEM_THEME);
@@ -2579,8 +2589,11 @@ fn apply_theme_preference(
             store.replace_document(doc).map_err(|error| {
                 Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
             })?;
+            drop(store);
+            registry.notify_appearance_changed();
         } else {
             preference.save_to(APPEARANCE_KEY)?;
+            registry.notify_appearance_changed();
         }
     }
     state.theme_preference = preference;
@@ -2716,6 +2729,7 @@ fn toggle_horizontal_candidates(hwnd: HWND, window: &ToolbarWindow) {
             store.replace_document(doc)
         };
         if saved.is_ok() {
+            registry.notify_appearance_changed();
             apply_runtime_preferences(hwnd, state);
         }
         saved

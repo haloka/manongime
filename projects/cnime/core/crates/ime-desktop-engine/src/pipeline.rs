@@ -5827,13 +5827,13 @@ fn decode_view_with_classics(
                     let lock_first =
                         !top_penalized && (before_engine_first != baseline_first || personal_first);
                     decision_locked = lock_first;
-                    let explicit_literal_in_context = primary_candidates.iter().any(|choice| {
-                        choice.consumed_input_bytes == payload.raw_pinyin.len()
-                            && primary_personalization::explicit_reference(
-                                immediate_context,
-                                &choice.candidate.term,
-                            )
-                    });
+                    let explicit_literal_in_context =
+                        primary_personalization::unique_quoted_literal_index(
+                            &primary_candidates,
+                            &payload.raw_pinyin,
+                            immediate_context,
+                        )
+                        .is_some();
                     let baseline_pairs: Vec<(Candidate, usize)> = primary_candidates
                         .iter()
                         .map(|c| (c.candidate.clone(), c.consumed_input_bytes))

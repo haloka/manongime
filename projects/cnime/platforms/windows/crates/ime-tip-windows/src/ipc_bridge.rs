@@ -35,6 +35,7 @@ const CLASS_NAME_PREFIX: &str = "MaNongIme.CNIME.M03.IpcNotification";
 const WM_IPC_RESULT_READY: u32 = WM_APP + 0x36;
 const FRONTEND_STATUS_TIMER_ID: usize = 0x434E_5354;
 const FRONTEND_STATUS_TIMER_MS: u32 = 250;
+const HOSTED_UI_RECONNECT_PROBE_INTERVAL: Duration = Duration::from_millis(250);
 // Recovery waits do not occupy either IPC worker. Each fresh attempt keeps the 45 ms budget;
 // the bounded delays cover a transient outage without accepting any expired response.
 const ASYNC_DECODE_RETRY_DELAYS: [Duration; 3] = [
@@ -371,6 +372,7 @@ pub(crate) struct IpcBridge {
     pending_decode: Option<PendingDecode>,
     pending_decode_retry: Option<PendingDecodeRetry>,
     pending_next_word: Option<PendingNextWord>,
+    last_hosted_ui_probe: Option<Instant>,
 }
 
 struct PendingNextWord {
@@ -496,6 +498,7 @@ impl IpcBridge {
             pending_decode: None,
             pending_decode_retry: None,
             pending_next_word: None,
+            last_hosted_ui_probe: None,
         };
         if request_initial_health {
             bridge.request_health();
@@ -680,6 +683,27 @@ impl IpcBridge {
 
     pub(crate) fn supports_hosted_candidate_ui(&self) -> bool {
         self.worker.supports_hosted_candidate_ui()
+    }
+
+    /// Triggers a throttled health probe when the hosted candidate UI capability is unavailable
+    /// and no Decode is already driving reconnection (e.g. slash symbols, paging, or idle
+    /// arithmetic), so an emergency fallback strip upgrades back to the skinned hosted window.
+    pub(crate) fn probe_hosted_candidate_ui_reconnect(&mut self) -> bool {
+        if self.window.is_none()
+            || self.worker.supports_hosted_candidate_ui()
+            || self.decode_in_flight()
+        {
+            return false;
+        }
+        let now = Instant::now();
+        if self.last_hosted_ui_probe.is_some_and(|last| {
+            now.saturating_duration_since(last) < HOSTED_UI_RECONNECT_PROBE_INTERVAL
+        }) {
+            return false;
+        }
+        self.last_hosted_ui_probe = Some(now);
+        self.request_health();
+        true
     }
 
     pub(crate) fn send_candidate_ui_update(&self, payload: CandidateUiUpdatePayload) -> bool {
@@ -932,6 +956,7 @@ impl IpcBridge {
 
     pub(crate) fn stop(&mut self) -> StopReport {
         self.pending_decode_retry = None;
+        self.last_hosted_ui_probe = None;
         if let Some(window) = self.window.as_ref() {
             window.disable_notifications();
         }
@@ -1005,6 +1030,7 @@ mod tests {
             pending_decode: None,
             pending_decode_retry: None,
             pending_next_word: None,
+            last_hosted_ui_probe: None,
         }
     }
 
@@ -1107,6 +1133,7 @@ mod tests {
             pending_decode: None,
             pending_decode_retry: None,
             pending_next_word: None,
+            last_hosted_ui_probe: None,
         };
         let foreground = EngineDecodeRequest::product_foreground(
             ContextId(1),
@@ -1205,6 +1232,7 @@ mod tests {
             pending_decode: None,
             pending_decode_retry: None,
             pending_next_word: None,
+            last_hosted_ui_probe: None,
         };
         let started = Instant::now();
         assert!(
@@ -1266,6 +1294,7 @@ mod tests {
             pending_decode: None,
             pending_decode_retry: None,
             pending_next_word: None,
+            last_hosted_ui_probe: None,
         };
         let foreground = EngineDecodeRequest::product_foreground(
             ContextId(1),
@@ -1419,6 +1448,7 @@ mod tests {
             pending_decode: None,
             pending_decode_retry: None,
             pending_next_word: None,
+            last_hosted_ui_probe: None,
         };
         let request = EngineDecodeRequest::product_default(
             ContextId(1),
@@ -1596,6 +1626,111 @@ mod tests {
         assert!(bridge.pending_preview.is_none());
         assert!(bridge.drain_completed().previews.is_empty());
         bridge.stop();
+        Ok(())
+    }
+
+    #[test]
+    fn hosted_ui_reconnect_probe_throttles_and_recovers_without_decode() -> Result<()> {
+        let _counter_guard = counter::test_counter_guard();
+        let scope = format!("bridge-hosted-probe-{}", std::process::id());
+        let window = NotificationWindow::create(None)?;
+        let notifier = window.notifier();
+        let worker = TipIpcWorker::start_with_config(
+            notifier,
+            Arc::new(crate::ipc_worker::NoopObserver),
+            crate::ipc_worker::WorkerConfig {
+                endpoint_scope: Some(scope.clone()),
+                ..crate::ipc_worker::WorkerConfig::default()
+            },
+        )
+        .expect("worker starts");
+        let mut bridge = IpcBridge {
+            pending_preview: None,
+            worker,
+            window: Some(window),
+            next_token: 1,
+            accepted_results: 0,
+            pending_rank: None,
+            pending_decode: None,
+            pending_decode_retry: None,
+            pending_next_word: None,
+            last_hosted_ui_probe: None,
+        };
+
+        // First probe sends Health; an immediate second call within the throttle window is skipped.
+        assert!(bridge.probe_hosted_candidate_ui_reconnect());
+        assert!(!bridge.probe_hosted_candidate_ui_reconnect());
+
+        // Start a hosted-UI capable server and allow the next probe to reconnect via Health.
+        let mut server = ime_ipc_windows::PipeServer::create_scoped_current_user(&scope).unwrap();
+        let server_thread = std::thread::spawn(move || {
+            let wait = Duration::from_secs(2);
+            server.accept(wait).unwrap();
+            let hello_frame = server.read_frame(wait).unwrap();
+            let hello = ime_ipc_protocol::Hello::decode(&hello_frame.payload).unwrap();
+            let minor = hello_frame.header.protocol_minor;
+            let nonce = 99;
+            let ack = ime_ipc_protocol::HelloAck {
+                status: 0,
+                selected_minor: minor,
+                max_frame_bytes: ime_ipc_protocol::MAX_FRAME_BYTES as u32,
+                capabilities: hello.capabilities
+                    & (ime_ipc_protocol::CAPABILITY_HEALTH
+                        | ime_ipc_protocol::CAPABILITY_HOSTED_CANDIDATE_UI),
+                session_nonce: nonce,
+                process_id: std::process::id(),
+                session_id: server.endpoint().session_id,
+                build_id: *b"CNIME-M04-TIP001",
+                engine_generation_id: Some([3; 32]),
+            };
+            server
+                .write_frame(
+                    &ime_ipc_protocol::Frame::new_with_minor(
+                        minor,
+                        ime_ipc_protocol::MessageKind::HelloAck,
+                        ack.encode_for_minor(minor).unwrap(),
+                        nonce,
+                        0,
+                        0,
+                        0,
+                    )
+                    .unwrap(),
+                    wait,
+                )
+                .unwrap();
+            let health = server.read_frame(wait).unwrap();
+            assert_eq!(health.header.kind, ime_ipc_protocol::MessageKind::Health);
+            server
+                .write_frame(
+                    &ime_ipc_protocol::Frame::new_with_minor(
+                        minor,
+                        ime_ipc_protocol::MessageKind::HealthAck,
+                        health.payload,
+                        nonce,
+                        health.header.request_id,
+                        health.header.context_id,
+                        health.header.generation,
+                    )
+                    .unwrap(),
+                    wait,
+                )
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        });
+
+        let limit = Instant::now() + Duration::from_secs(3);
+        while !bridge.supports_hosted_candidate_ui() {
+            let _ = bridge.drain_completed();
+            let _ = bridge.probe_hosted_candidate_ui_reconnect();
+            assert!(
+                Instant::now() < limit,
+                "probe_hosted_candidate_ui_reconnect must recover hosted UI capability"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!bridge.probe_hosted_candidate_ui_reconnect());
+        bridge.stop();
+        server_thread.join().unwrap();
         Ok(())
     }
 }

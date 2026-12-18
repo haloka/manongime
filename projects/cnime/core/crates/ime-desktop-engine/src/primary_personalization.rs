@@ -16,38 +16,75 @@ impl Promotion {
     }
 }
 
-pub fn explicit_reference(context: &str, term: &str) -> bool {
-    context
-        .rmatch_indices(term)
-        .find_map(|(start, _)| {
-            let end = start + term.len();
-            let left = &context[..start];
-            let right = &context[end..];
-            let boundary = |c: char| !c.is_alphanumeric();
-            if !left.chars().next_back().is_none_or(boundary)
-                || !right.chars().next().is_none_or(boundary)
-            {
-                return None;
+const LITERAL_QUOTE_PAIRS: [(char, char); 6] = [
+    ('“', '”'),
+    ('‘', '’'),
+    ('「', '」'),
+    ('『', '』'),
+    ('"', '"'),
+    ('\'', '\''),
+];
+
+fn has_nearby_negation(left: &str, right: &str) -> bool {
+    let clause_boundary = |c: &char| {
+        matches!(
+            *c,
+            ',' | '，' | ';' | '；' | '.' | '。' | '!' | '！' | '?' | '？' | '\n' | '\r'
+        )
+    };
+    left.chars()
+        .rev()
+        .take_while(|c| !clause_boundary(c))
+        .take(8)
+        .chain(right.chars().take_while(|c| !clause_boundary(c)).take(8))
+        .any(|c| matches!(c, '不' | '没' | '未' | '非' | '别' | '勿' | '无' | '错'))
+}
+
+pub fn quoted_explicit_reference(context: &str, term: &str) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+    let mut latest_match: Option<(usize, bool)> = None;
+    for (left_q, right_q) in LITERAL_QUOTE_PAIRS {
+        let pattern = format!("{left_q}{term}{right_q}");
+        if let Some((start, _)) = context.rmatch_indices(&pattern).next() {
+            let end = start + pattern.len();
+            let positive = !has_nearby_negation(&context[..start], &context[end..]);
+            if latest_match.is_none_or(|(best_start, _)| start > best_start) {
+                latest_match = Some((start, positive));
             }
-            let clause_boundary = |c: &char| {
-                matches!(
-                    *c,
-                    ',' | '，' | ';' | '；' | '.' | '。' | '!' | '！' | '?' | '？' | '\n' | '\r'
-                )
-            };
-            let nearby = left
-                .chars()
-                .rev()
-                .take_while(|c| !clause_boundary(c))
-                .take(8)
-                .chain(right.chars().take_while(|c| !clause_boundary(c)).take(8));
-            Some(
-                !nearby
-                    .into_iter()
-                    .any(|c| matches!(c, '不' | '没' | '未' | '非' | '别' | '勿' | '无' | '错')),
-            )
-        })
-        .unwrap_or(false)
+        }
+    }
+    latest_match.is_some_and(|(_, positive)| positive)
+}
+
+/// Returns the index of the unique complete candidate explicitly quoted in `context`.
+/// Shared by `pipeline.rs` (when deciding whether `ime-engine` should hold for literal intent)
+/// and `primary_personalization::apply` so both sides enforce the exact same contract.
+pub fn unique_quoted_literal_index(
+    choices: &[ProductDecodeCandidate],
+    raw: &str,
+    context: &str,
+) -> Option<usize> {
+    if context.is_empty() {
+        return None;
+    }
+    let mut matched: Option<usize> = None;
+    for (idx, choice) in choices.iter().enumerate() {
+        if choice.consumed_input_bytes != raw.len() {
+            continue;
+        }
+        if quoted_explicit_reference(context, &choice.candidate.term) {
+            if let Some(prev) = matched {
+                if choices[prev].candidate.term != choice.candidate.term {
+                    return None;
+                }
+            } else {
+                matched = Some(idx);
+            }
+        }
+    }
+    matched
 }
 
 /// The user's own choices among these complete candidates, counted apart with and without text
@@ -116,26 +153,9 @@ pub fn apply(
     if pool.len() < 2 {
         return Promotion::None;
     }
-    let literals = pool
-        .iter()
-        .filter_map(|&i| {
-            let term = &choices[i].candidate.term;
-            let quoted = [
-                ('“', '”'),
-                ('‘', '’'),
-                ('「', '」'),
-                ('『', '』'),
-                ('"', '"'),
-                ('\'', '\''),
-            ]
-            .iter()
-            .any(|(left, right)| context.contains(&format!("{left}{term}{right}")));
-            (quoted && explicit_reference(context, term)).then_some(i)
-        })
-        .collect::<Vec<_>>();
     let mut selected = None;
-    if let [index] = literals.as_slice() {
-        selected = Some((*index, Promotion::Literal));
+    if let Some(index) = unique_quoted_literal_index(choices, raw, context) {
+        selected = Some((index, Promotion::Literal));
     } else {
         let local = pool
             .iter()
@@ -334,5 +354,64 @@ mod tests {
                 .all(|(a, b)| a.candidate == b.candidate
                     && a.consumed_input_bytes == b.consumed_input_bytes)
         );
+    }
+    #[test]
+    fn quoted_literal_contract_ignores_unquoted_and_ambiguous_references() {
+        let base = choices();
+        // Unquoted occurrences (newline, comma, period, prose) must not claim literal intent
+        // so ime-engine never freezes on rank0 while apply() declines to promote.
+        for ctx in ["甲衣\n", "甲衣，", "甲衣。", "上次写的是甲衣，再来一次"] {
+            assert_eq!(
+                unique_quoted_literal_index(&base, "jiayi", ctx),
+                None,
+                "unquoted context {ctx:?} must not lock literal intent"
+            );
+            let mut candidates = base.clone();
+            assert_eq!(
+                apply(&mut candidates, "jiayi", ctx, &[], &UserData::default(), 1),
+                Promotion::None
+            );
+        }
+        // Ambiguous double-quoted context (both candidates quoted) must not lock either.
+        let ambiguous = "对比“甲乙”和“甲衣”";
+        assert_eq!(unique_quoted_literal_index(&base, "jiayi", ambiguous), None);
+        let mut candidates = base.clone();
+        assert_eq!(
+            apply(&mut candidates, "jiayi", ambiguous, &[], &UserData::default(), 1),
+            Promotion::None
+        );
+        // Negated quoted context must not trigger literal intent, even if followed by an
+        // unquoted mention of the same term.
+        for negated in ["不要“甲衣”", "不要“甲衣”，换个甲衣吧", "其实是“甲衣”，不是“甲衣”"] {
+            assert_eq!(
+                unique_quoted_literal_index(&base, "jiayi", negated),
+                None,
+                "negated context {negated:?} must not lock literal intent"
+            );
+            let mut candidates = base.clone();
+            assert_eq!(
+                apply(&mut candidates, "jiayi", negated, &[], &UserData::default(), 1),
+                Promotion::None
+            );
+        }
+        // An earlier negated quote superseded by a later positive quote in a new clause promotes.
+        assert_eq!(
+            unique_quoted_literal_index(&base, "jiayi", "刚才不是“甲衣”，这次请写“甲衣”"),
+            Some(1)
+        );
+        // Unique quoted reference still triggers both the contract probe and Promotion::Literal.
+        for ctx in ["请照录“甲衣”。", "「甲衣」", "\"甲衣\""] {
+            assert_eq!(
+                unique_quoted_literal_index(&base, "jiayi", ctx),
+                Some(1),
+                "quoted context {ctx:?} must match 甲衣"
+            );
+            let mut candidates = base.clone();
+            assert_eq!(
+                apply(&mut candidates, "jiayi", ctx, &[], &UserData::default(), 1),
+                Promotion::Literal
+            );
+            assert_eq!(candidates[0].candidate.term, "甲衣");
+        }
     }
 }

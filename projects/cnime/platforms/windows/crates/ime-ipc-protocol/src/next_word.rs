@@ -23,7 +23,7 @@ pub const NEXT_WORD_KNOWN_REQUEST_FLAGS: u8 =
 pub const NEXT_WORD_RESULT_FLAG_PERSONAL: u8 = 1 << 0;
 /// `NextWordResultEntryPayload.flags`: entry was scored by the neural language model.
 pub const NEXT_WORD_RESULT_FLAG_NEURAL: u8 = 1 << 1;
-/// `NextWordResultEntryPayload.flags`: entry is a classics/folk continuation (`续句 · Tab`).
+/// `NextWordResultEntryPayload.flags`: entry is a classics/folk continuation (`续句 · 空格`).
 pub const NEXT_WORD_RESULT_FLAG_CLASSICS: u8 = 1 << 2;
 /// `NextWordResultEntryPayload.flags`: entry carries a trailing `(u8 len, utf8)` attribution subtitle.
 pub const NEXT_WORD_RESULT_FLAG_HAS_SUBTITLE: u8 = 1 << 3;

@@ -2285,8 +2285,8 @@ pub fn product_decode_candidates_with_semantic_winner(
                 push_unique_whole_candidate(&mut direct, exact.clone(), recall_limit);
             }
         }
-        for candidate in exact_homophones {
-            push_unique_whole_candidate(&mut direct, candidate, recall_limit);
+        for candidate in &exact_homophones {
+            push_unique_whole_candidate(&mut direct, candidate.clone(), recall_limit);
         }
         for candidate in resolution.candidates.iter().filter(|candidate| {
             candidate_is_direct_dictionary_term(candidate)
@@ -2298,6 +2298,93 @@ pub fn product_decode_candidates_with_semantic_winner(
         if single_syllable {
             whole = direct;
         } else {
+            let mut decoder_winner = decoder_winner.or_else(|| {
+                resolution
+                    .candidates
+                    .first()
+                    .map(|candidate| candidate.stable_id)
+            });
+            // Uncalibrated external `RecallOnly` whole entries must not preempt a same-reading
+            // `Trusted` whole entry solely due to raw cross-layer weight inversion. Inspect
+            // `exact_homophones` so exact entries whose `terms` were enriched by ephemeral
+            // combinations (e.g. `床|前明月光`, `暗藏|杀机`) still retain their true dictionary
+            // role and weight. Preserve explicit caller/contextual promotions where a lower-weight
+            // `RecallOnly` candidate was deliberately placed ahead of a higher-weight `Trusted` one.
+            let exact_entry_for = |cand: &Candidate| -> Option<&Candidate> {
+                exact_homophones.iter().find(|exact| {
+                    exact.stable_id == cand.stable_id
+                        && candidate_reading_matches_raw_pinyin(exact, raw_pinyin)
+                })
+            };
+            if let Some(first_exact) = direct.first().and_then(exact_entry_for)
+                && first_exact.source_role == LexiconLayerRole::RecallOnly
+            {
+                let first_weight = first_exact.weight;
+                let syllables = first_exact.pinyin.split_ascii_whitespace().count();
+                let caller_promoted_over_stronger_trusted = direct.iter().skip(1).any(|cand| {
+                    exact_entry_for(cand).is_some_and(|exact| {
+                        exact.source_role == LexiconLayerRole::Trusted
+                            && exact.weight > first_weight
+                    })
+                });
+                let has_liftable_trusted = !caller_promoted_over_stronger_trusted
+                    && direct.iter().skip(1).any(|cand| {
+                        exact_entry_for(cand).is_some_and(|exact| {
+                            exact.source_role == LexiconLayerRole::Trusted
+                                && exact.weight <= first_weight
+                                && (exact.weight > 200.0 || syllables >= 4)
+                        })
+                    });
+                if has_liftable_trusted {
+                    let leading_ro_count = direct
+                        .iter()
+                        .take_while(|cand| {
+                            exact_entry_for(cand).is_some_and(|exact| {
+                                exact.source_role == LexiconLayerRole::RecallOnly
+                            })
+                        })
+                        .count();
+                    let mut lifted_trusted = Vec::new();
+                    let mut remaining = Vec::with_capacity(direct.len());
+                    for (idx, cand) in direct.into_iter().enumerate() {
+                        if idx >= leading_ro_count
+                            && let Some(exact) = exact_entry_for(&cand)
+                            && exact.source_role == LexiconLayerRole::Trusted
+                            && exact.weight <= first_weight
+                            && (exact.weight > 200.0 || syllables >= 4)
+                        {
+                            // Restore the direct exact entry if ephemeral decomposition reduced
+                            // lexical coverage (e.g. partial 4/5 split vs 5/5 exact whole) or
+                            // downgraded `source_role` via a `RecallOnly` sub-term.
+                            if !candidate_is_direct_dictionary_term(&cand)
+                                && (cand.source_role != LexiconLayerRole::Trusted
+                                    || cand.lexical_coverage.covered_syllables
+                                        < exact.lexical_coverage.covered_syllables)
+                            {
+                                lifted_trusted.push(exact.clone());
+                            } else {
+                                lifted_trusted.push(cand);
+                            }
+                        } else {
+                            remaining.push(cand);
+                        }
+                    }
+                    // Order lifted Trusted exact entries by descending dictionary weight so the
+                    // strongest Trusted entry leads regardless of composed fallback insertion order.
+                    lifted_trusted.sort_by(|a, b| {
+                        let wa = exact_entry_for(a).map_or(a.weight, |e| e.weight);
+                        let wb = exact_entry_for(b).map_or(b.weight, |e| e.weight);
+                        wb.total_cmp(&wa)
+                            .then_with(|| a.stable_id.cmp(&b.stable_id))
+                    });
+                    let lifted_winner_id = lifted_trusted.first().map(|cand| cand.stable_id);
+                    lifted_trusted.extend(remaining);
+                    direct = lifted_trusted;
+                    if let Some(winner_id) = lifted_winner_id {
+                        decoder_winner = Some(winner_id);
+                    }
+                }
+            }
             let strongest_exact_weight = direct
                 .iter()
                 .filter(|candidate| {
@@ -2306,35 +2393,39 @@ pub fn product_decode_candidates_with_semantic_winner(
                 })
                 .map(|candidate| candidate.weight)
                 .fold(0.0_f32, f32::max);
-            let decoder_winner = decoder_winner.or_else(|| {
-                resolution
-                    .candidates
-                    .first()
-                    .map(|candidate| candidate.stable_id)
-            });
             let mut trusted_direct_rank = 0_usize;
             let mut qualified_exact_tail_count = 0_usize;
-            let trusted_base = direct
-                .iter()
-                .find(|candidate| {
-                    candidate.source_role == LexiconLayerRole::Trusted
-                        && candidate_is_direct_dictionary_term(candidate)
-                        && decoder_winner == Some(candidate.stable_id)
-                })
-                .cloned();
+            let trusted_base = direct.iter().find_map(|candidate| {
+                if decoder_winner != Some(candidate.stable_id) {
+                    return None;
+                }
+                if candidate_is_direct_dictionary_term(candidate)
+                    && candidate.source_role == LexiconLayerRole::Trusted
+                {
+                    return Some(candidate.clone());
+                }
+                exact_entry_for(candidate)
+                    .filter(|exact| exact.source_role == LexiconLayerRole::Trusted)
+                    .cloned()
+            });
             for candidate in direct {
                 let is_direct = candidate_is_direct_dictionary_term(&candidate);
+                let is_trusted_exact = exact_entry_for(&candidate)
+                    .is_some_and(|exact| exact.source_role == LexiconLayerRole::Trusted);
                 let is_decoder_composed_winner = !is_direct
                     && (decoder_winner == Some(candidate.stable_id)
                         || fallback_composed_decoder_winner == Some(candidate.stable_id))
                     && candidate.source_role == LexiconLayerRole::Trusted
                     && (decoded_candidate_has_boundary_evidence(&candidate)
                         || decoded_candidate_has_productive_suffix_frame(&candidate));
-                let is_trusted_direct = is_direct
-                    && candidate.source_role == LexiconLayerRole::Trusted
+                let is_trusted_direct = ((is_direct
+                    && candidate.source_role == LexiconLayerRole::Trusted)
+                    || is_trusted_exact)
                     && trusted_direct_rank < MIN_PRODUCT_TRUSTED_EXACT_WHOLES;
                 let is_current_winner = decoder_winner == Some(candidate.stable_id);
-                if is_direct && candidate.source_role == LexiconLayerRole::Trusted {
+                if (is_direct && candidate.source_role == LexiconLayerRole::Trusted)
+                    || is_trusted_exact
+                {
                     trusted_direct_rank += 1;
                 }
                 let has_homepage_confidence = is_direct

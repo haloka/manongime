@@ -119,8 +119,7 @@ public final class CandidateCanvasView: NSView {
             let maxW = max(CGFloat(tok.maxWidthPt), 480 * uiScale)
             let w = min(max(max(preW, rowW), minW), maxW)
             let verticalPad = tok.showHeader ? (pad + 4 * uiScale) : (pad * 2 + 2 * uiScale)
-            let footerH: CGFloat = activeSubtitle(vm: vm, tok: tok) != nil ? ceil(20 * uiScale) : 0
-            let h = headerH + CGFloat(tok.rowHeightPt) + verticalPad + footerH
+            let h = headerH + CGFloat(tok.rowHeightPt) + verticalPad
             return NSSize(width: ceil(w), height: ceil(h))
         } else {
             // Vertical list (default)
@@ -148,7 +147,7 @@ public final class CandidateCanvasView: NSView {
             let maxW = CGFloat(tok.maxWidthPt)
             let w = min(max(max(minW, preW), maxRowW), maxW)
             let rowsH = CGFloat(max(vm.rows.count, 1)) * CGFloat(tok.rowHeightPt)
-            let footerH: CGFloat = (vm.totalPages > 1 || activeSubtitle(vm: vm, tok: tok) != nil) ? ceil(22 * uiScale) : 0
+            let footerH: CGFloat = vm.totalPages > 1 ? ceil(22 * uiScale) : 0
             let topBottomPad = tok.showHeader ? (pad + 2 * uiScale) : (pad * 2)
             let h = headerH + rowsH + footerH + topBottomPad
             return NSSize(width: ceil(w), height: ceil(h))
@@ -190,6 +189,7 @@ public final class CandidateCanvasView: NSView {
 
         let uiScale = max(0.75, CGFloat(tok.uiScalePct) / 100.0)
         let pad = CGFloat(tok.paddingPt)
+        let activeSub = activeSubtitleTarget(vm: vm, tok: tok)
         var cursorY = rect.minY
 
         // 2. Preedit Header + Skin Decorations
@@ -231,11 +231,27 @@ public final class CandidateCanvasView: NSView {
             let preSize = preStr.size()
             let preX = rect.minX + CGFloat(tok.textLeftPt)
             let preY = headerRect.minY + (headerRect.height - preSize.height) / 2.0
-            let maxPreW = max(16, rect.maxX - preX - CGFloat(tok.planetReservePt) - 6 * uiScale)
+            let headerRightReserve: CGFloat = (tok.decoration == "cosmic" || tok.skinId == 0)
+                ? CGFloat(tok.planetReservePt)
+                : (tok.skinId == 3 ? 24 * uiScale : 12 * uiScale)
+            let maxPreW = max(16, rect.maxX - preX - headerRightReserve - 6 * uiScale)
             preStr.draw(
                 with: NSRect(x: preX, y: preY, width: maxPreW, height: preSize.height),
                 options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
             )
+            if tok.orientation == 1, let sub = activeSub?.text {
+                let preEnd = preX + min(preSize.width, maxPreW)
+                let subRight = rect.maxX - headerRightReserve - 6 * uiScale
+                drawInlineSubtitle(
+                    subtitle: sub,
+                    availableLeft: preEnd + 14 * uiScale,
+                    rightEdge: subRight,
+                    centerY: headerRect.midY,
+                    color: tok.mutedText.nsColor,
+                    tokens: tok,
+                    uiScale: uiScale
+                )
+            }
 
             // Divider line under header
             ctx.setFillColor(tok.separator.nsColor.cgColor)
@@ -302,17 +318,6 @@ public final class CandidateCanvasView: NSView {
             if vm.totalPages > 1 {
                 drawPagerChevrons(ctx: ctx, rightX: rect.maxX - 8 * uiScale, centerY: cursorY + rowH / 2.0, vm: vm, tokens: tok, uiScale: uiScale)
             }
-            if let sub = activeSubtitle(vm: vm, tok: tok) {
-                let footerTop = cursorY + rowH + 2 * uiScale
-                drawClassicsFooter(
-                    ctx: ctx,
-                    subtitle: sub,
-                    rect: NSRect(x: rect.minX, y: footerTop, width: rect.width, height: max(16 * uiScale, rect.maxY - footerTop)),
-                    rightInset: pad + 4 * uiScale,
-                    tokens: tok,
-                    uiScale: uiScale
-                )
-            }
         } else {
             // Vertical list
             let rowH = CGFloat(tok.rowHeightPt)
@@ -347,7 +352,11 @@ public final class CandidateCanvasView: NSView {
                     )
                     numOffset = numSize.width + 8 * uiScale
                 }
-                let showBadge = !vm.nextWordActive && isSelected && (tok.skinId == 0 || tok.skinId == 3) && vm.pageIndex == 0 && row.indexInPage == 0
+                let hasVisibleAnnotation = tok.showAnnotations && !(row.annotation ?? "").isEmpty
+                let inlineSubtitle: String? = (!hasVisibleAnnotation && activeSub?.indexInPage == row.indexInPage)
+                    ? activeSub?.text
+                    : nil
+                let showBadge = !vm.nextWordActive && isSelected && inlineSubtitle == nil && (tok.skinId == 0 || tok.skinId == 3) && vm.pageIndex == 0 && row.indexInPage == 0
                 let bFont = NSFont.systemFont(ofSize: 9.5 * uiScale, weight: .semibold)
                 let badgeStr = "首选"
                 let bSize = showBadge ? (badgeStr as NSString).size(withAttributes: [.font: bFont]) : .zero
@@ -380,6 +389,18 @@ public final class CandidateCanvasView: NSView {
                     options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
                     attributes: [.font: candFont, .foregroundColor: textColor]
                 )
+                if let sub = inlineSubtitle {
+                    let subColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.62) : tok.mutedText.nsColor
+                    drawInlineSubtitle(
+                        subtitle: sub,
+                        availableLeft: wordX + wordSize.width + 12 * uiScale,
+                        rightEdge: rowRect.maxX - 10 * uiScale,
+                        centerY: rowRect.midY,
+                        color: subColor,
+                        tokens: tok,
+                        uiScale: uiScale
+                    )
+                }
 
                 // Top-1 badge when Cosmic or Ink skin and selected
                 if showBadge {
@@ -405,17 +426,6 @@ public final class CandidateCanvasView: NSView {
                 cursorY += rowH
             }
 
-            if let sub = activeSubtitle(vm: vm, tok: tok) {
-                let rightReserve = vm.totalPages > 1 ? (54 * uiScale) : (10 * uiScale)
-                drawClassicsFooter(
-                    ctx: ctx,
-                    subtitle: sub,
-                    rect: NSRect(x: rect.minX, y: cursorY, width: rect.width, height: 22 * uiScale),
-                    rightInset: rightReserve,
-                    tokens: tok,
-                    uiScale: uiScale
-                )
-            }
             if vm.totalPages > 1 {
                 drawPagerChevrons(ctx: ctx, rightX: rect.maxX - 10 * uiScale, centerY: cursorY + 10 * uiScale, vm: vm, tokens: tok, uiScale: uiScale)
             }
@@ -551,7 +561,7 @@ public final class CandidateCanvasView: NSView {
         }
     }
 
-    private func activeSubtitle(vm: MacCandidateViewModel, tok: MacSkinTokens) -> String? {
+    private func activeSubtitleTarget(vm: MacCandidateViewModel, tok: MacSkinTokens) -> (indexInPage: UInt32, text: String)? {
         guard tok.showClassicsSubtitle else { return nil }
         let targetIndex: UInt32 = vm.nextWordActive ? 0 : vm.selectedInPage
         guard let row = vm.rows.first(where: { $0.indexInPage == targetIndex }) ?? (vm.nextWordActive ? vm.rows.first : nil),
@@ -559,28 +569,47 @@ public final class CandidateCanvasView: NSView {
               !raw.isEmpty else {
             return nil
         }
-        return raw
+        return (indexInPage: row.indexInPage, text: raw)
     }
 
-    private func drawClassicsFooter(ctx: CGContext, subtitle: String, rect: NSRect, rightInset: CGFloat, tokens: MacSkinTokens, uiScale: CGFloat) {
-        let ruleInset = 6 * uiScale
-        ctx.setFillColor(tokens.rowSeparator.nsColor.cgColor)
-        ctx.fill(NSRect(x: rect.minX + ruleInset, y: rect.minY, width: max(0, rect.width - ruleInset * 2), height: 0.5))
+    private func subtitleFont(tokens: MacSkinTokens, uiScale: CGFloat) -> NSFont {
+        let size = min(max(CGFloat(tokens.candidateFontPt) * (2.0 / 3.0), 10 * uiScale), 13 * uiScale)
+        return FontCatalog.resolveFont(family: tokens.fontFamily, size: size)
+    }
 
-        let subFont = FontCatalog.resolveFont(
-            family: tokens.fontFamily,
-            size: max(9 * uiScale, CGFloat(tokens.annotationFontPt) - 2 * uiScale)
-        )
+    private func drawInlineSubtitle(
+        subtitle: String,
+        availableLeft: CGFloat,
+        rightEdge: CGFloat,
+        centerY: CGFloat,
+        color: NSColor,
+        tokens: MacSkinTokens,
+        uiScale: CGFloat
+    ) {
+        let availW = rightEdge - availableLeft
+        guard availW > 0 else { return }
+        let subFont = subtitleFont(tokens: tokens, uiScale: uiScale)
+        let naturalW = measureTextWidth(subtitle, font: subFont)
+        let minNeeded = min(naturalW, 44 * uiScale)
+        guard availW >= minNeeded else { return }
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .right
+        paragraph.lineBreakMode = .byTruncatingTail
         let subAttrs: [NSAttributedString.Key: Any] = [
             .font: subFont,
-            .foregroundColor: tokens.mutedText.nsColor,
+            .foregroundColor: color,
+            .paragraphStyle: paragraph,
         ]
-        let subSize = (subtitle as NSString).size(withAttributes: subAttrs)
-        let textX = rect.minX + CGFloat(tokens.textLeftPt)
-        let textW = max(12, rect.maxX - rightInset - textX)
-        let textY = rect.minY + max(1, (rect.height - subSize.height) / 2.0)
+        let subH = ceil((subtitle as NSString).size(withAttributes: [.font: subFont]).height)
+        let drawRect = NSRect(
+            x: availableLeft,
+            y: centerY - subH / 2.0,
+            width: availW,
+            height: subH
+        )
         (subtitle as NSString).draw(
-            with: NSRect(x: textX, y: textY, width: textW, height: subSize.height),
+            with: drawRect,
             options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
             attributes: subAttrs
         )

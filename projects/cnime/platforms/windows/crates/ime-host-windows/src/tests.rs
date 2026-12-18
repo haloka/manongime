@@ -2884,6 +2884,210 @@ fn product_homepage_reserves_bounded_slots_for_qualified_exact_recall_words() {
 }
 
 #[test]
+fn product_exact_tier_prefers_trusted_whole_over_weight_inverted_recall_only_whole() {
+    // Reproduces `chuangqianmingyueguang`: external recall_only typo `窗前明月咣` (6719.75)
+    // had higher raw weight than trusted `床前明月光` (3560.0) and `窗前明月光` (100.0).
+    let entries = [
+        ("窗前明月咣", "chuang qian ming yue guang", 6_719.75, LexiconLayerRole::RecallOnly),
+        ("床前明月光", "chuang qian ming yue guang", 3_560.0, LexiconLayerRole::Trusted),
+        ("窗前明月光", "chuang qian ming yue guang", 100.0, LexiconLayerRole::Trusted),
+        ("前明月光", "qian ming yue guang", 5_000.0, LexiconLayerRole::Trusted),
+        ("明月光", "ming yue guang", 1_115.0, LexiconLayerRole::Trusted),
+        ("床前", "chuang qian", 26_740.0, LexiconLayerRole::Trusted),
+        ("窗前", "chuang qian", 46_625.0, LexiconLayerRole::Trusted),
+        ("床", "chuang", 465_800.0, LexiconLayerRole::Trusted),
+        ("窗", "chuang", 298_136.0, LexiconLayerRole::Trusted),
+        // Counterexample guard: 2-syllable key where Trusted has placeholder weight <= 200.0
+        // must not hijack a strong RecallOnly word.
+        ("礼奈", "li nai", 7_608.5, LexiconLayerRole::RecallOnly),
+        ("丽奈", "li nai", 3.0, LexiconLayerRole::Trusted),
+        ("礼", "li", 500_000.0, LexiconLayerRole::Trusted),
+        // Regression guard: 4-syllable Trusted exact whole whose same-surface 2+2 sub-terms
+        // include a RecallOnly word (4/4 coverage, RecallOnly composed role) must still restore
+        // its Trusted whole role and stay in `whole` rather than falling into `deferred_whole`.
+        ("暗藏杀鸡", "an cang sha ji", 9_200.0, LexiconLayerRole::RecallOnly),
+        ("暗藏杀机", "an cang sha ji", 2_400.0, LexiconLayerRole::Trusted),
+        ("暗藏", "an cang", 50_000.0, LexiconLayerRole::Trusted),
+        ("杀机", "sha ji", 60_000.0, LexiconLayerRole::RecallOnly),
+        // Equal-weight Trusted tie-break guard: lifted_trusted sort and decoder_winner must agree.
+        ("同权错词", "tong quan cuo ci", 8_000.0, LexiconLayerRole::RecallOnly),
+        ("同权甲词", "tong quan cuo ci", 500.0, LexiconLayerRole::Trusted),
+        ("同权乙词", "tong quan cuo ci", 500.0, LexiconLayerRole::Trusted),
+        // Decomposed Trusted winner guard: when a Trusted exact winner keeps a 2+2 Trusted split,
+        // `trusted_base` must resolve its direct exact entry so a frequency-near middle homophone
+        // still qualifies via `nearby_trusted_middle_homophone`.
+        ("百花齐方", "bai hua qi fang", 200_000.0, LexiconLayerRole::RecallOnly),
+        ("百花齐放", "bai hua qi fang", 2_000.0, LexiconLayerRole::Trusted),
+        ("百华齐放", "bai hua qi fang", 1_500.0, LexiconLayerRole::RecallOnly),
+        ("百花", "bai hua", 50_000.0, LexiconLayerRole::Trusted),
+        ("齐放", "qi fang", 50_000.0, LexiconLayerRole::Trusted),
+    ]
+    .into_iter()
+    .map(|(term, pinyin, weight, role)| ime_lexicon::LayeredSourceEntry {
+        entry: ime_lexicon::SourceEntry {
+            term: term.to_owned(),
+            pinyin: pinyin.to_owned(),
+            weight,
+        },
+        role,
+    })
+    .collect::<Vec<_>>();
+    let lexicon = Lexicon::from_bytes(
+        ime_lexicon::encode_layered(&entries).expect("encode inverted recall_only lexicon"),
+    )
+    .expect("open inverted recall_only lexicon");
+
+    let mut decoder = ime_lexicon::IncrementalDecoder::default();
+    let exact = decoder
+        .resolve_with_policy(
+            &lexicon,
+            "chuangqianmingyueguang",
+            16,
+            DEFAULT_BEAM_WIDTH,
+            ime_lexicon::TolerancePolicy::default(),
+        )
+        .expect("resolve chuangqianmingyueguang")
+        .expect("exact chuangqianmingyueguang");
+    assert_eq!(
+        exact.candidates[0].term, "窗前明月咣",
+        "fixture must start with raw weight-inverted recall_only entry"
+    );
+
+    let selected = product_decode_candidates_with_semantic_winner(
+        &lexicon,
+        "chuangqianmingyueguang",
+        &exact,
+        16,
+        None,
+        exact.candidates.first().map(|c| c.stable_id),
+    )
+    .expect("product exact tiers");
+    assert_eq!(selected[0].candidate.term, "床前明月光");
+    assert_eq!(selected[1].candidate.term, "窗前明月光");
+
+    // Guard: weak 2-syllable Trusted stub (weight 3.0 <= 200.0) does not preempt RecallOnly.
+    let stub_exact = lexicon
+        .query_or_decode_longest_prefix("linai", 16, DEFAULT_BEAM_WIDTH)
+        .expect("resolve linai")
+        .expect("exact linai");
+    let stub_selected = product_decode_candidates(&lexicon, "linai", &stub_exact, 16)
+        .expect("stub exact tiers");
+    assert_eq!(stub_selected[0].candidate.term, "礼奈");
+
+    // Guard: Trusted whole whose ephemeral 2+2 split contains a RecallOnly sub-term retains its
+    // Trusted role and #1 homepage admission when lifted over a weight-inverted RecallOnly whole.
+    let mut split_exact = decoder
+        .resolve_with_policy(
+            &lexicon,
+            "ancangshaji",
+            16,
+            DEFAULT_BEAM_WIDTH,
+            ime_lexicon::TolerancePolicy::default(),
+        )
+        .expect("resolve ancangshaji")
+        .expect("exact ancangshaji");
+    // Simulate ephemeral enrichment replacing the in-resolution whole with a 4/4 RecallOnly split.
+    if let Some(cand) = split_exact
+        .candidates
+        .iter_mut()
+        .find(|c| c.term == "暗藏杀机")
+    {
+        cand.source_role = LexiconLayerRole::RecallOnly;
+        cand.terms = vec!["暗藏".to_owned(), "杀机".to_owned()];
+        cand.term_pinyin = vec!["an cang".to_owned(), "sha ji".to_owned()];
+    }
+    let split_selected = product_decode_candidates_with_semantic_winner(
+        &lexicon,
+        "ancangshaji",
+        &split_exact,
+        16,
+        None,
+        split_exact.candidates.first().map(|c| c.stable_id),
+    )
+    .expect("split exact tiers");
+    assert_eq!(split_selected[0].candidate.term, "暗藏杀机");
+    assert_eq!(
+        split_selected[0].candidate.source_role,
+        LexiconLayerRole::Trusted
+    );
+
+    // Guard: two equal-weight Trusted exact entries lifted over a RecallOnly entry break ties
+    // identically by ascending stable_id, keeping both Trusted wholes ahead of RecallOnly.
+    let tied_exact = decoder
+        .resolve_with_policy(
+            &lexicon,
+            "tongquancuoci",
+            16,
+            DEFAULT_BEAM_WIDTH,
+            ime_lexicon::TolerancePolicy::default(),
+        )
+        .expect("resolve tongquancuoci")
+        .expect("exact tongquancuoci");
+    assert_eq!(tied_exact.candidates[0].term, "同权错词");
+    let tied_selected = product_decode_candidates_with_semantic_winner(
+        &lexicon,
+        "tongquancuoci",
+        &tied_exact,
+        16,
+        None,
+        tied_exact.candidates.first().map(|c| c.stable_id),
+    )
+    .expect("tied exact tiers");
+    assert_eq!(tied_selected[0].candidate.source_role, LexiconLayerRole::Trusted);
+    assert_eq!(tied_selected[1].candidate.source_role, LexiconLayerRole::Trusted);
+    assert!(
+        tied_selected[0].candidate.stable_id < tied_selected[1].candidate.stable_id,
+        "equal-weight lifted Trusted entries must break ties by ascending stable_id"
+    );
+    assert_eq!(tied_selected[2].candidate.term, "同权错词");
+
+    // Guard: when the lifted Trusted winner retains a full-coverage Trusted 2+2 decomposition,
+    // `trusted_base` still uses its direct exact dictionary entry so a nearby middle RecallOnly
+    // homophone (`百华齐放`, far below `strongest_recall_only_weight = 200_000` yet close to
+    // `百花齐放 = 2_000`) is admitted on page 1 instead of being dropped.
+    let mut composed_trusted_exact = decoder
+        .resolve_with_policy(
+            &lexicon,
+            "baihuaqifang",
+            16,
+            DEFAULT_BEAM_WIDTH,
+            ime_lexicon::TolerancePolicy::default(),
+        )
+        .expect("resolve baihuaqifang")
+        .expect("exact baihuaqifang");
+    assert_eq!(composed_trusted_exact.candidates[0].term, "百花齐方");
+    if let Some(cand) = composed_trusted_exact
+        .candidates
+        .iter_mut()
+        .find(|c| c.term == "百花齐放")
+    {
+        cand.terms = vec!["百花".to_owned(), "齐放".to_owned()];
+        cand.term_pinyin = vec!["bai hua".to_owned(), "qi fang".to_owned()];
+    }
+    let composed_selected = product_decode_candidates_with_semantic_winner(
+        &lexicon,
+        "baihuaqifang",
+        &composed_trusted_exact,
+        16,
+        None,
+        composed_trusted_exact.candidates.first().map(|c| c.stable_id),
+    )
+    .expect("composed trusted exact tiers");
+    assert_eq!(composed_selected[0].candidate.term, "百花齐放");
+    assert!(
+        composed_selected
+            .iter()
+            .take(CANDIDATE_PAGE_SIZE)
+            .any(|row| row.candidate.term == "百华齐放"),
+        "nearby middle homophone must be admitted via exact trusted_base: {:?}",
+        composed_selected
+            .iter()
+            .map(|r| r.candidate.term.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn product_surface_dedup_keeps_the_stronger_word_boundary_representation() {
     let mut split = product_candidate("那就选一", "na jiu xuan yi", 15.4, 2);
     split.terms = ["那就", "选", "一"]

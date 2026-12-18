@@ -45,8 +45,8 @@ use windows::Win32::UI::TextServices::{
     ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfSource, ITfTextEditSink, ITfTextEditSink_Impl,
     ITfTextInputProcessor_Impl, ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl,
     ITfTextLayoutSink, ITfTextLayoutSink_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
-    ITfThreadMgrEventSink_Impl, TF_DEFAULT_SELECTION, TF_LC_CHANGE, TF_LC_CREATE, TF_LC_DESTROY,
-    TF_SELECTION, TfLayoutCode,
+    ITfThreadMgrEventSink_Impl, TF_ANCHOR_END, TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_LC_CHANGE,
+    TF_LC_CREATE, TF_LC_DESTROY, TF_SELECTION, TfLayoutCode,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetMessageTime};
 use windows::core::{
@@ -122,10 +122,190 @@ impl LayoutRefreshGate {
 }
 
 const PREDICTION_HEADER_LABEL: &str = "联想 · Tab";
-const CLASSICS_PREDICTION_HEADER_LABEL: &str = "续句 · Tab";
+const CLASSICS_PREDICTION_HEADER_LABEL: &str = "续句 · 空格";
 const ARITHMETIC_PREDICTION_HEADER_LABEL: &str = "算式 · Tab";
 const PREDICTION_DEADLINE_MS: u16 = 45;
 const PREDICTION_MAX_CANDIDATES: u8 = 1;
+/// Grace window after a prediction-triggering Commit/Insert during which benign post-commit
+/// `OnEndEdit` echoes (such as Chromium/Electron Blink DOM sync or xterm.js hidden `<textarea>`
+/// reset after `compositionend`) do not cancel the in-flight next-word request or dismiss the
+/// popup, provided the caret has not jumped to another document location or selected a range.
+const PREDICTION_ORIGIN_EDIT_GRACE: Duration = Duration::from_millis(250);
+const LAST_VALID_ANCHOR_TTL: Duration = Duration::from_secs(2);
+const PREDICTION_ORIGIN_SUFFIX_MAX_CHARS: usize = 16;
+const PREDICTION_ORIGIN_UTF16_LOOKBACK: i32 = 48;
+const PREDICTION_ORIGIN_UTF16_LOOKAHEAD: i32 = 8;
+
+fn fresh_last_valid_anchor(
+    anchor: Option<(RECT, Option<HWND>, Instant)>,
+    now: Instant,
+) -> Option<(RECT, Option<HWND>)> {
+    anchor.and_then(|(rect, win, captured_at)| {
+        (now.saturating_duration_since(captured_at) <= LAST_VALID_ANCHOR_TTL)
+            .then_some((rect, win))
+    })
+}
+
+fn assemble_classics_left_context(
+    pre_left: Option<&str>,
+    is_flow_a: bool,
+    chain_prev2: &str,
+    prev1: &str,
+    simplified: &str,
+) -> String {
+    let raw_left = match pre_left {
+        Some(l) if !l.is_empty() => {
+            format!("{}{}", crate::output_script::model_context(l), simplified)
+        }
+        _ if is_flow_a => format!("{chain_prev2}{simplified}"),
+        _ => format!("{chain_prev2}{prev1}{simplified}"),
+    };
+    bounded_tail_chars(&raw_left, MAX_NEXT_WORD_CONTEXT_CHARS).to_owned()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PredictionOriginGuard {
+    committed_at: Instant,
+    /// Exact document suffix expected immediately left of the caret after commit.
+    expected_left_suffix: String,
+    /// True when the document already contained readable text before the triggering commit.
+    had_prior_text: bool,
+}
+
+impl PredictionOriginGuard {
+    fn from_commit(at: Instant, pre_left: Option<&str>, document_committed: &str) -> Self {
+        let prior = pre_left.unwrap_or("");
+        let had_prior_text = !prior.is_empty();
+        let combined = if had_prior_text {
+            format!("{prior}{document_committed}")
+        } else {
+            document_committed.to_owned()
+        };
+        Self {
+            committed_at: at,
+            expected_left_suffix: bounded_tail_chars(&combined, PREDICTION_ORIGIN_SUFFIX_MAX_CHARS)
+                .to_owned(),
+            had_prior_text,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PredictionEndEditProbe {
+    selection_collapsed: bool,
+    /// Raw document text read immediately before the selection, if `GetText` succeeded.
+    left_text: Option<String>,
+    /// True when readable text exists immediately to the right of the selection.
+    right_non_empty: bool,
+}
+
+fn should_suppress_prediction_end_edit(
+    origin: Option<&PredictionOriginGuard>,
+    now: Instant,
+    held_mouse: bool,
+    probe: Option<&PredictionEndEditProbe>,
+) -> bool {
+    let Some(origin) = origin else {
+        return false;
+    };
+    if held_mouse || now.saturating_duration_since(origin.committed_at) > PREDICTION_ORIGIN_EDIT_GRACE
+    {
+        return false;
+    }
+    let Some(probe) = probe else {
+        return true;
+    };
+    if !probe.selection_collapsed {
+        return false;
+    }
+    let Some(left_text) = probe.left_text.as_deref() else {
+        return true;
+    };
+    if left_text.is_empty() {
+        // An emptied transitory `<textarea>` (e.g. xterm.js / terminal) had no prior document text
+        // and leaves nothing right of the caret. If text exists right of the caret (caret jumped
+        // to offset 0) or a non-empty document was wiped externally, dismiss immediately.
+        return !probe.right_non_empty && !origin.had_prior_text;
+    }
+    !origin.expected_left_suffix.is_empty() && left_text.ends_with(&origin.expected_left_suffix)
+}
+
+fn probe_prediction_end_edit_context(
+    context: Option<&ITfContext>,
+    ec: u32,
+) -> Option<PredictionEndEditProbe> {
+    let context = context?;
+    let mut selections = [TF_SELECTION::default()];
+    let mut fetched = 0_u32;
+    // SAFETY: `ec` is the read-only edit cookie supplied by TSF for this `OnEndEdit` callback.
+    let got =
+        unsafe { context.GetSelection(ec, TF_DEFAULT_SELECTION, &mut selections, &mut fetched) };
+    let range = if got.is_ok() && fetched > 0 {
+        // SAFETY: take ownership of the COM range from `ManuallyDrop` so it is released once.
+        unsafe { ManuallyDrop::take(&mut selections[0].range) }
+    } else {
+        None
+    }?;
+    // SAFETY: `range` belongs to `context` under live read cookie `ec`.
+    let selection_collapsed = unsafe { range.IsEmpty(ec) }.map_or(true, |b| b.as_bool());
+    if !selection_collapsed {
+        return Some(PredictionEndEditProbe {
+            selection_collapsed: false,
+            left_text: None,
+            right_non_empty: false,
+        });
+    }
+    let left_text = (|| -> Option<String> {
+        let preceding = unsafe { range.Clone().ok()? };
+        unsafe { preceding.Collapse(ec, TF_ANCHOR_START).ok()? };
+        let mut shifted = 0_i32;
+        unsafe {
+            preceding
+                .ShiftStart(
+                    ec,
+                    -PREDICTION_ORIGIN_UTF16_LOOKBACK,
+                    &mut shifted,
+                    std::ptr::null(),
+                )
+                .ok()?;
+        }
+        let mut utf16 = [0_u16; PREDICTION_ORIGIN_UTF16_LOOKBACK as usize];
+        let mut read = 0_u32;
+        unsafe { preceding.GetText(ec, 0, &mut utf16, &mut read).ok()? };
+        let read = usize::try_from(read).ok().filter(|n| *n <= utf16.len())?;
+        let raw = String::from_utf16_lossy(&utf16[..read]);
+        Some(raw)
+    })();
+    let right_non_empty = if left_text.as_deref() == Some("") {
+        (|| -> Option<bool> {
+            let following = unsafe { range.Clone().ok()? };
+            unsafe { following.Collapse(ec, TF_ANCHOR_END).ok()? };
+            let mut shifted = 0_i32;
+            unsafe {
+                following
+                    .ShiftEnd(
+                        ec,
+                        PREDICTION_ORIGIN_UTF16_LOOKAHEAD,
+                        &mut shifted,
+                        std::ptr::null(),
+                    )
+                    .ok()?;
+            }
+            let mut utf16 = [0_u16; PREDICTION_ORIGIN_UTF16_LOOKAHEAD as usize];
+            let mut read = 0_u32;
+            unsafe { following.GetText(ec, 0, &mut utf16, &mut read).ok()? };
+            Some(read > 0)
+        })()
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    Some(PredictionEndEditProbe {
+        selection_collapsed: true,
+        left_text,
+        right_non_empty,
+    })
+}
 
 pub(crate) fn is_han_char(c: char) -> bool {
     ('\u{3400}'..='\u{4dbf}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)
@@ -156,6 +336,8 @@ struct PredictionSession {
     /// Canonical simplified strings indexed identically to `snapshot.entries()`.
     canonical_texts: Vec<String>,
     header_label: &'static str,
+    /// Whether unmodified `Space` commits the top suggestion (enabled for classics continuations).
+    space_commits: bool,
     /// Selection pill stays hidden until an explicit UI/mouse selection so Space/Enter never look
     /// armed to commit.
     highlight_selection: bool,
@@ -184,6 +366,7 @@ fn is_bare_modifier_vk(virtual_key: u16) -> bool {
 
 fn classify_prediction_key(
     page_len: usize,
+    space_commits: bool,
     event: ime_types::KeyEvent,
 ) -> PredictionKeyDecision {
     if is_bare_modifier_vk(event.identity.virtual_key) {
@@ -193,13 +376,17 @@ fn classify_prediction_key(
     if !has_sys && !event.modifiers.shift {
         match event.key {
             Key::Escape => return PredictionKeyDecision::DismissConsumed,
+            Key::Space if space_commits && page_len >= 1 => {
+                return PredictionKeyDecision::CommitPageSlot(0);
+            }
             _ if event.identity.virtual_key == VK_TAB.0 && page_len >= 1 => {
                 return PredictionKeyDecision::CommitPageSlot(0);
             }
             _ => {}
         }
     }
-    // Bare digits 0-9, Alt+digits, Space, Enter, paging keys, and punctuation always pass through cleanly.
+    // Bare digits 0-9, Alt+digits, Enter, paging keys, and punctuation always pass through cleanly
+    // (Space also passes through except on classics continuations where `space_commits` is true).
     // Lowercase pinyin letter starting the next word keeps `(prev2, prev1)` chain alive so
     // contiguous desktop typing still teaches personal bigrams without clicking predictions;
     // unshifted comma/semicolon keeps the last word alive long enough for classics continuation.
@@ -266,6 +453,9 @@ struct ActivationState {
     prediction_chain: Option<(String, String)>,
     /// Caret anchor captured right inside the triggering `Commit`/`Insert` edit session.
     pending_prediction_anchor: Option<(RECT, Option<HWND>)>,
+    /// Most recent non-empty caret/composition anchor in `current_context`, used as an immediate
+    /// fallback when Chromium/Electron transiently returns `TS_E_NOLAYOUT` right after a commit.
+    last_valid_anchor: Option<(RECT, Option<HWND>, Instant)>,
     /// Rolling bounded ASCII tail tracked while idle in Chinese mode for `=` inline arithmetic.
     idle_left_ascii_tail: String,
     /// Immediately preceding committed Chinese word eligible for `Ctrl+Shift+R` reconvert.
@@ -468,8 +658,10 @@ pub struct TextService {
     replaying_queued_keys: Cell<bool>,
     /// Set when something the commit record follows happened while it could not be reached.
     commit_record_missed: Cell<bool>,
-    /// True between a prediction-triggering Commit/Insert and its immediate TSF `OnEndEdit`.
-    prediction_origin_edit_pending: Cell<bool>,
+    /// Origin snapshot of the most recent prediction-triggering Commit/Insert, used to tolerate
+    /// immediate TSF `OnEndEdit` and Chromium/Electron async DOM-sync `OnEndEdit` echoes while
+    /// still dismissing on touchpad taps or external document rewrites.
+    prediction_origin: RefCell<Option<PredictionOriginGuard>>,
     /// Virtual key eaten on key-down by `PredictionSession`, matched on key-up for TSF symmetry.
     prediction_eaten_vk: Cell<Option<u16>>,
 }
@@ -580,7 +772,7 @@ impl TextService {
             shift_tap: RefCell::new(ShiftTapTracker::default()),
             replaying_queued_keys: Cell::new(false),
             commit_record_missed: Cell::new(false),
-            prediction_origin_edit_pending: Cell::new(false),
+            prediction_origin: RefCell::new(None),
             prediction_eaten_vk: Cell::new(None),
         }
     }
@@ -1147,7 +1339,7 @@ impl TextService {
     }
 
     pub(crate) fn dismiss_prediction(&self, clear_chain: bool) {
-        self.prediction_origin_edit_pending.set(false);
+        *self.prediction_origin.borrow_mut() = None;
         let lifecycle = self.state.try_borrow_mut().ok().and_then(|mut state| {
             let had_prediction = state.prediction.take().is_some();
             state.pending_prediction_anchor = None;
@@ -1173,6 +1365,7 @@ impl TextService {
         owner: ComObject<TextService>,
         action: &DocumentAction,
         committed_text: &str,
+        document_committed_text: &str,
         anchor: Option<(RECT, Option<HWND>)>,
         pre_left: Option<String>,
     ) {
@@ -1181,6 +1374,11 @@ impl TextService {
                 let Ok(mut state) = self.state.try_borrow_mut() else {
                     return;
                 };
+                if let Some((rect, win)) = anchor
+                    && (rect.left != rect.right || rect.top != rect.bottom)
+                {
+                    state.last_valid_anchor = Some((rect, win, Instant::now()));
+                }
                 let fallback_tail = std::mem::take(&mut state.idle_left_ascii_tail);
                 state.prediction_chain = None;
                 match pre_left.as_deref() {
@@ -1208,12 +1406,18 @@ impl TextService {
                 )
             {
                 let entry = entry.with_subtitle(Some("算式结果".to_owned()));
+                *self.prediction_origin.borrow_mut() = Some(PredictionOriginGuard::from_commit(
+                    Instant::now(),
+                    pre_left.as_deref(),
+                    document_committed_text,
+                ));
                 self.show_prediction_popup(
                     owner,
                     action.context_id,
                     action.context_epoch,
                     action.generation,
                     ARITHMETIC_PREDICTION_HEADER_LABEL,
+                    false,
                     vec![result],
                     vec![entry],
                     anchor,
@@ -1248,33 +1452,46 @@ impl TextService {
                 }
                 let flow_a_word =
                     trailing_han_word(before_punct, ime_ipc_protocol::MAX_NEXT_WORD_PREV_CHARS);
-                let prev1 = if !flow_a_word.is_empty() {
-                    flow_a_word
-                } else if let Some((_, ref chain_prev1)) = state.prediction_chain {
-                    chain_prev1.clone()
+                let is_flow_a = !flow_a_word.is_empty();
+                let (chain_prev2, prev1) = if is_flow_a {
+                    let cp2 = state
+                        .prediction_chain
+                        .as_ref()
+                        .map(|(_, prev1)| prev1.clone())
+                        .unwrap_or_default();
+                    (cp2, flow_a_word)
+                } else if let Some((ref cp2, ref cp1)) = state.prediction_chain {
+                    (cp2.clone(), cp1.clone())
                 } else if let Some(ref left) = pre_left {
                     let left_simp = crate::output_script::model_context(left);
                     if left_simp.ends_with(['，', '；']) {
-                        String::new()
+                        (String::new(), String::new())
                     } else {
-                        trailing_han_word(&left_simp, ime_ipc_protocol::MAX_NEXT_WORD_PREV_CHARS)
+                        (
+                            String::new(),
+                            trailing_han_word(&left_simp, ime_ipc_protocol::MAX_NEXT_WORD_PREV_CHARS),
+                        )
                     }
                 } else {
-                    String::new()
+                    (String::new(), String::new())
                 };
                 state.prediction_chain = None;
                 if prev1.is_empty() {
                     None
                 } else {
+                    if let Some((rect, win)) = anchor
+                        && (rect.left != rect.right || rect.top != rect.bottom)
+                    {
+                        state.last_valid_anchor = Some((rect, win, Instant::now()));
+                    }
                     state.pending_prediction_anchor = anchor;
-                    let raw_left = match pre_left {
-                        Some(ref l) if !l.is_empty() => {
-                            format!("{}{}", crate::output_script::model_context(l), simplified)
-                        }
-                        _ => format!("{prev1}{simplified}"),
-                    };
-                    let left_context =
-                        bounded_tail_chars(&raw_left, MAX_NEXT_WORD_CONTEXT_CHARS).to_owned();
+                    let left_context = assemble_classics_left_context(
+                        pre_left.as_deref(),
+                        is_flow_a,
+                        &chain_prev2,
+                        &prev1,
+                        &simplified,
+                    );
                     Some(NextWordRequestPayload {
                         context_epoch: action.context_epoch.0,
                         pool_revision: action.generation.0,
@@ -1292,7 +1509,11 @@ impl TextService {
                 self.dismiss_prediction(true);
                 return;
             };
-            self.prediction_origin_edit_pending.set(true);
+            *self.prediction_origin.borrow_mut() = Some(PredictionOriginGuard::from_commit(
+                Instant::now(),
+                pre_left.as_deref(),
+                document_committed_text,
+            ));
             if let Ok(mut state) = self.state.try_borrow_mut()
                 && let Some(bridge) = state.ipc_bridge.as_mut()
             {
@@ -1327,8 +1548,18 @@ impl TextService {
         };
         let prev1 = word;
         state.prediction_chain = Some((prev2.clone(), prev1.clone()));
+        if let Some((rect, win)) = anchor
+            && (rect.left != rect.right || rect.top != rect.bottom)
+        {
+            state.last_valid_anchor = Some((rect, win, Instant::now()));
+        }
         state.pending_prediction_anchor = anchor;
 
+        let origin_guard = PredictionOriginGuard::from_commit(
+            Instant::now(),
+            pre_left.as_deref(),
+            document_committed_text,
+        );
         let raw_left = match pre_left {
             Some(l) if !l.is_empty() => {
                 format!("{}{}", crate::output_script::model_context(&l), simplified)
@@ -1352,7 +1583,7 @@ impl TextService {
             left_context,
             candidates: Vec::new(),
         };
-        self.prediction_origin_edit_pending.set(true);
+        *self.prediction_origin.borrow_mut() = Some(origin_guard);
         if let Some(bridge) = state.ipc_bridge.as_mut() {
             bridge.request_next_word(action.context_id, action.context_epoch, action.generation, req);
         }
@@ -1363,7 +1594,6 @@ impl TextService {
         owner: ComObject<TextService>,
         nw: crate::ipc_bridge::CompletedNextWord,
     ) {
-        self.prediction_origin_edit_pending.set(false);
         if self.input_settings.mode() != InputMode::Chinese
             || !ime_preferences_windows::current()
                 .preferences
@@ -1431,12 +1661,12 @@ impl TextService {
         if entries.is_empty() {
             return;
         }
-        let header_label = if nw
+        let is_classics = nw
             .response
             .entries
             .first()
-            .is_some_and(|e| e.flags & NEXT_WORD_RESULT_FLAG_CLASSICS != 0)
-        {
+            .is_some_and(|e| e.flags & NEXT_WORD_RESULT_FLAG_CLASSICS != 0);
+        let header_label = if is_classics {
             CLASSICS_PREDICTION_HEADER_LABEL
         } else {
             PREDICTION_HEADER_LABEL
@@ -1450,6 +1680,7 @@ impl TextService {
             nw.generation,
             page_size,
             header_label,
+            is_classics,
             canonical_texts,
             entries,
             anchor,
@@ -1464,6 +1695,7 @@ impl TextService {
         context_epoch: ContextEpoch,
         generation: ime_types::Generation,
         header_label: &'static str,
+        space_commits: bool,
         canonical_texts: Vec<String>,
         entries: Vec<CandidateEntry>,
         anchor: Option<(RECT, Option<HWND>)>,
@@ -1501,6 +1733,7 @@ impl TextService {
             generation,
             page_size,
             header_label,
+            space_commits,
             canonical_texts,
             entries,
             anchor,
@@ -1518,6 +1751,7 @@ impl TextService {
         generation: ime_types::Generation,
         page_size: usize,
         header_label: &'static str,
+        space_commits: bool,
         canonical_texts: Vec<String>,
         entries: Vec<CandidateEntry>,
         anchor: Option<(RECT, Option<HWND>)>,
@@ -1540,9 +1774,19 @@ impl TextService {
         let Ok(document_mgr) = (unsafe { context.GetDocumentMgr() }) else {
             return;
         };
-        let host_window = anchor
+        let context_window = candidate_host_window(context);
+        let fallback_anchor = self
+            .state
+            .try_borrow()
+            .ok()
+            .and_then(|state| fresh_last_valid_anchor(state.last_valid_anchor, Instant::now()))
+            .filter(|(_, cached_win)| {
+                cached_win.is_none() || context_window.is_none() || *cached_win == context_window
+            });
+        let effective_anchor = anchor.or(fallback_anchor);
+        let host_window = effective_anchor
             .and_then(|(_, w)| w)
-            .or_else(|| candidate_host_window(context));
+            .or(context_window);
         let Ok(mut lifecycle) = CandidateUiLifecycle::begin(
             thread_mgr,
             document_mgr,
@@ -1560,7 +1804,7 @@ impl TextService {
             return;
         }
         lifecycle.set_prediction_style(true, false);
-        if let Some((rect, win)) = anchor {
+        if let Some((rect, win)) = effective_anchor {
             lifecycle.position(rect, win.or(host_window));
         }
         let installed = if let Ok(mut state) = self.state.try_borrow_mut()
@@ -1578,6 +1822,7 @@ impl TextService {
                 snapshot,
                 canonical_texts,
                 header_label,
+                space_commits,
                 highlight_selection: false,
             });
             true
@@ -1989,7 +2234,7 @@ impl TextService {
             if !state
                 .candidate_ui
                 .as_ref()
-                .is_some_and(CandidateUiLifecycle::is_using_emergency_strip)
+                .is_some_and(CandidateUiLifecycle::needs_hosted_reconcile)
             {
                 return;
             }
@@ -1998,7 +2243,7 @@ impl TextService {
             };
             lifecycle
         };
-        lifecycle.retry_hosted_presentation();
+        lifecycle.reconcile_hosted_presentation();
         if let Ok(mut state) = self.state.try_borrow_mut()
             && state.candidate_ui.is_none()
         {
@@ -2007,6 +2252,18 @@ impl TextService {
         }
         let mut lifecycle = lifecycle;
         let _ = lifecycle.end();
+    }
+
+    pub(crate) fn probe_hosted_candidate_ui_reconnect(&self) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return;
+        };
+        if !state.active || state.deactivating {
+            return;
+        }
+        if let Some(bridge) = state.ipc_bridge.as_mut() {
+            let _ = bridge.probe_hosted_candidate_ui_reconnect();
+        }
     }
 
     pub(crate) fn hosted_candidate_ui_unavailable_reason(
@@ -2032,11 +2289,6 @@ impl TextService {
             return Some("bridge_no_hosted_ui_cap");
         }
         None
-    }
-
-    pub(crate) fn can_use_hosted_candidate_ui(&self, host_window: Option<HWND>) -> bool {
-        self.hosted_candidate_ui_unavailable_reason(host_window)
-            .is_none()
     }
 
     pub(crate) fn publish_hosted_candidate_ui_checked(
@@ -3303,11 +3555,13 @@ impl TextService {
     }
 
     fn set_candidate_window_position(&self, anchor: RECT, host_window: Option<HWND>) {
-        let lifecycle = self
-            .state
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut state| state.candidate_ui.take());
+        let non_empty = anchor.left != anchor.right || anchor.top != anchor.bottom;
+        let lifecycle = self.state.try_borrow_mut().ok().and_then(|mut state| {
+            if non_empty {
+                state.last_valid_anchor = Some((anchor, host_window, Instant::now()));
+            }
+            state.candidate_ui.take()
+        });
         let Some(lifecycle) = lifecycle else {
             return;
         };
@@ -3859,6 +4113,7 @@ impl TextService {
             state.idle_left_ascii_tail.clear();
             state.last_commit_snapshot = None;
             state.reconvert_rejected_target = None;
+            state.last_valid_anchor = None;
             state.context_sensitive = false;
             // So do the switches it held; with no context bound, keys pass anyway.
             state.context_disabled = None;
@@ -3956,9 +4211,11 @@ impl TextService {
         // Handle desktop next-word prediction keys before forwarding to `ImeCore`.
         let pred_decision = self.state.try_borrow().ok().and_then(|state| {
             let pred = state.prediction.as_ref()?;
-            (state.composition.is_none() && state.core.state() == ImeState::Idle)
-                .then(|| classify_prediction_key(pred.snapshot.page_entries().len(), event))
+            (state.composition.is_none() && state.core.state() == ImeState::Idle).then(|| {
+                classify_prediction_key(pred.snapshot.page_entries().len(), pred.space_commits, event)
+            })
         });
+        let mut prediction_handled_pass_through = false;
         if let Some(decision) = pred_decision {
             match decision {
                 PredictionKeyDecision::IgnoreModifier => {}
@@ -3982,6 +4239,7 @@ impl TextService {
                 PredictionKeyDecision::DismissAndPassThrough { keep_chain } => {
                     self.prediction_eaten_vk.set(None);
                     self.dismiss_prediction(!keep_chain);
+                    prediction_handled_pass_through = true;
                 }
             }
         }
@@ -4044,6 +4302,21 @@ impl TextService {
         self.note_queued_keys(queued_before);
         let eaten = match outcome {
             KeyOutcome::PassedThrough => {
+                if !matches!(
+                    PassedKey::classify(
+                        event.identity.virtual_key,
+                        event.modifiers.shift,
+                        event.modifiers.has_system_modifier(),
+                    ),
+                    PassedKey::Modifier
+                ) {
+                    if !prediction_handled_pass_through {
+                        self.dismiss_prediction(true);
+                    }
+                    if let Ok(mut state) = self.state.try_borrow_mut() {
+                        state.last_valid_anchor = None;
+                    }
+                }
                 self.note_passed_key(lparam, event, false);
                 BOOL(0)
             }
@@ -4597,8 +4870,13 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             }
             if let Some(decision) = self.state.try_borrow().ok().and_then(|state| {
                 let pred = state.prediction.as_ref()?;
-                (state.composition.is_none() && state.core.state() == ImeState::Idle)
-                    .then(|| classify_prediction_key(pred.snapshot.page_entries().len(), event))
+                (state.composition.is_none() && state.core.state() == ImeState::Idle).then(|| {
+                    classify_prediction_key(
+                        pred.snapshot.page_entries().len(),
+                        pred.space_commits,
+                        event,
+                    )
+                })
             }) {
                 match decision {
                     PredictionKeyDecision::IgnoreModifier => {
@@ -4606,12 +4884,17 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                         return Ok(BOOL(0));
                     }
                     PredictionKeyDecision::DismissAndPassThrough { keep_chain } => {
-                        if self.can_handle_idle_arithmetic(event) || self.can_handle_idle_reconvert(event) {
-                return Ok(BOOL(1));
-            }
-            let eaten = self.state.borrow().core.test_key_down(event);
+                        if self.can_handle_idle_arithmetic(event)
+                            || self.can_handle_idle_reconvert(event)
+                        {
+                            return Ok(BOOL(1));
+                        }
+                        let eaten = self.state.borrow().core.test_key_down(event);
                         if !eaten {
                             self.dismiss_prediction(!keep_chain);
+                            if let Ok(mut state) = self.state.try_borrow_mut() {
+                                state.last_valid_anchor = None;
+                            }
                             self.note_passed_key(lparam, event, true);
                         }
                         return Ok(BOOL::from(eaten));
@@ -4636,6 +4919,9 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                     PassedKey::Modifier
                 ) {
                     self.dismiss_prediction(true);
+                    if let Ok(mut state) = self.state.try_borrow_mut() {
+                        state.last_valid_anchor = None;
+                    }
                 }
                 self.note_passed_key(lparam, event, true);
             }
@@ -4827,8 +5113,8 @@ impl ITfThreadMgrEventSink_Impl for TextService_Impl {
 impl ITfTextEditSink_Impl for TextService_Impl {
     fn OnEndEdit(
         &self,
-        _pic: Ref<ITfContext>,
-        _ecreadonly: u32,
+        pic: Ref<ITfContext>,
+        ecreadonly: u32,
         peditrecord: Ref<ITfEditRecord>,
     ) -> Result<()> {
         self.boundary(|| {
@@ -4837,9 +5123,25 @@ impl ITfTextEditSink_Impl for TextService_Impl {
             // a tap that switches the mode (docs/157). Selection changes with no button down,
             // such as a terminal following its output, do not count.
             let held_mouse = crate::key::HeldKeys::now().mouse_button;
-            if self.prediction_origin_edit_pending.get() && !held_mouse {
-                self.prediction_origin_edit_pending.set(false);
+            let now = Instant::now();
+            let origin = self.prediction_origin.borrow().clone();
+            let probe = if !held_mouse
+                && origin
+                    .as_ref()
+                    .is_some_and(|o| now.saturating_duration_since(o.committed_at) <= PREDICTION_ORIGIN_EDIT_GRACE)
+            {
+                probe_prediction_end_edit_context(pic.as_ref(), ecreadonly)
             } else {
+                None
+            };
+            let suppressed =
+                should_suppress_prediction_end_edit(origin.as_ref(), now, held_mouse, probe.as_ref());
+            if let Ok(mut state) = self.state.try_borrow_mut()
+                && (held_mouse || (!suppressed && state.composition.is_none()))
+            {
+                state.last_valid_anchor = None;
+            }
+            if !suppressed {
                 self.dismiss_prediction(true);
             }
             if let Some(record) = peditrecord.as_ref()
@@ -6868,44 +7170,48 @@ mod tests {
 
         // Unmodified Tab commits Top-1 (`slot 0`), whereas Shift+Tab dismisses and passes through.
         assert_eq!(
-            classify_prediction_key(1, key(Key::Other, VK_TAB.0)),
+            classify_prediction_key(1, false, key(Key::Other, VK_TAB.0)),
             PredictionKeyDecision::CommitPageSlot(0)
         );
         assert_eq!(
-            classify_prediction_key(0, key(Key::Other, VK_TAB.0)),
+            classify_prediction_key(0, false, key(Key::Other, VK_TAB.0)),
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
         );
         assert_eq!(
-            classify_prediction_key(1, with_mods(Key::Other, VK_TAB.0, true, false, false)),
+            classify_prediction_key(1, false, with_mods(Key::Other, VK_TAB.0, true, false, false)),
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
         );
 
         // Lone modifier keys do not dismiss the popup prematurely.
         assert_eq!(
-            classify_prediction_key(1, with_mods(Key::Other, VK_MENU.0, false, true, false)),
+            classify_prediction_key(1, false, with_mods(Key::Other, VK_MENU.0, false, true, false)),
             PredictionKeyDecision::IgnoreModifier
         );
         assert_eq!(
-            classify_prediction_key(1, with_mods(Key::Other, VK_LMENU.0, false, true, false)),
+            classify_prediction_key(
+                1,
+                false,
+                with_mods(Key::Other, VK_LMENU.0, false, true, false)
+            ),
             PredictionKeyDecision::IgnoreModifier
         );
 
-        // Alt + digits now dismiss and pass through (single-candidate Tab-only UX).
+        // Alt + digits now dismiss and pass through (single-candidate UX).
         assert_eq!(
-            classify_prediction_key(1, with_mods(Key::Digit(1), 0x31, false, true, false)),
+            classify_prediction_key(1, false, with_mods(Key::Digit(1), 0x31, false, true, false)),
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
         );
         assert_eq!(
-            classify_prediction_key(1, with_mods(Key::Digit(2), 0x32, false, true, false)),
+            classify_prediction_key(1, false, with_mods(Key::Digit(2), 0x32, false, true, false)),
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
         );
         assert_eq!(
-            classify_prediction_key(1, with_mods(Key::Digit(2), 0x32, false, true, true)),
+            classify_prediction_key(1, false, with_mods(Key::Digit(2), 0x32, false, true, true)),
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
         );
 
-        // Bare digits 0-9, Numpad digits, paging keys, Space, Enter, arrows, and punctuation
-        // all dismiss and pass through cleanly (never hijacking "做3D或2D").
+        // Bare digits 0-9, Numpad digits, paging keys, Space (for normal next-word), Enter,
+        // arrows, and punctuation all dismiss and pass through cleanly (never hijacking "做3D或2D").
         for ev in [
             key(Key::Digit(0), 0x30),
             key(Key::Digit(1), 0x31),
@@ -6925,28 +7231,226 @@ mod tests {
             with_mods(Key::Literal("《"), 0xBC, true, false, false),
         ] {
             assert_eq!(
-                classify_prediction_key(3, ev),
+                classify_prediction_key(3, false, ev),
                 PredictionKeyDecision::DismissAndPassThrough { keep_chain: false },
                 "key {ev:?} must dismiss and pass through cleanly"
             );
         }
+
+        // Classics continuation (`space_commits = true`) accepts unmodified Space and Tab, while
+        // keeping modified Space (Shift/Ctrl/Alt+Space), digits, and Enter passing through.
+        assert_eq!(
+            classify_prediction_key(1, true, key(Key::Space, 0x20)),
+            PredictionKeyDecision::CommitPageSlot(0)
+        );
+        assert_eq!(
+            classify_prediction_key(1, true, key(Key::Other, VK_TAB.0)),
+            PredictionKeyDecision::CommitPageSlot(0)
+        );
+        assert_eq!(
+            classify_prediction_key(0, true, key(Key::Space, 0x20)),
+            PredictionKeyDecision::DismissAndPassThrough { keep_chain: false }
+        );
+        for ev in [
+            with_mods(Key::Space, 0x20, true, false, false),
+            with_mods(Key::Space, 0x20, false, true, false),
+            with_mods(Key::Space, 0x20, false, false, true),
+            key(Key::Enter, 0x0D),
+            key(Key::Digit(1), 0x31),
+        ] {
+            assert_eq!(
+                classify_prediction_key(1, true, ev),
+                PredictionKeyDecision::DismissAndPassThrough { keep_chain: false },
+                "classics key {ev:?} must dismiss and pass through"
+            );
+        }
+
         // Unshifted comma and semicolon preserve the prediction chain for Flow B continuation.
         for comma_ev in [key(Key::Literal("，"), 0xBC), key(Key::Literal("；"), 0xBA)] {
             assert_eq!(
-                classify_prediction_key(3, comma_ev),
+                classify_prediction_key(3, false, comma_ev),
+                PredictionKeyDecision::DismissAndPassThrough { keep_chain: true }
+            );
+            assert_eq!(
+                classify_prediction_key(3, true, comma_ev),
                 PredictionKeyDecision::DismissAndPassThrough { keep_chain: true }
             );
         }
 
         // Lowercase pinyin letter keeps the contiguous word chain alive for bigram learning.
         assert_eq!(
-            classify_prediction_key(3, key(Key::Letter('a'), 0x41)),
+            classify_prediction_key(3, false, key(Key::Letter('a'), 0x41)),
+            PredictionKeyDecision::DismissAndPassThrough { keep_chain: true }
+        );
+        assert_eq!(
+            classify_prediction_key(3, true, key(Key::Letter('a'), 0x41)),
             PredictionKeyDecision::DismissAndPassThrough { keep_chain: true }
         );
         // Esc consumes and closes.
         assert_eq!(
-            classify_prediction_key(3, key(Key::Escape, 0x1B)),
+            classify_prediction_key(3, false, key(Key::Escape, 0x1B)),
             PredictionKeyDecision::DismissConsumed
+        );
+        assert_eq!(
+            classify_prediction_key(3, true, key(Key::Escape, 0x1B)),
+            PredictionKeyDecision::DismissConsumed
+        );
+
+        // Chromium/Electron post-commit OnEndEdit echo tolerance vs touchpad tap / external edit:
+        let t0 = Instant::now();
+        let rich_origin = PredictionOriginGuard::from_commit(t0, Some("静夜思\n"), "床前明月光，");
+        let term_origin = PredictionOriginGuard::from_commit(t0, None, "床前明月光，");
+        let matching_probe = PredictionEndEditProbe {
+            selection_collapsed: true,
+            left_text: Some("静夜思\n床前明月光，".to_owned()),
+            right_non_empty: false,
+        };
+        // Benign DOM sync echo within grace window preserves prediction.
+        assert!(should_suppress_prediction_end_edit(
+            Some(&rich_origin),
+            t0 + Duration::from_millis(25),
+            false,
+            Some(&matching_probe),
+        ));
+        assert!(should_suppress_prediction_end_edit(
+            Some(&rich_origin),
+            t0 + PREDICTION_ORIGIN_EDIT_GRACE,
+            false,
+            Some(&matching_probe),
+        ));
+        // Transitory/xterm.js hidden `<textarea>` emptied after `compositionend` preserves prediction.
+        let xterm_empty_probe = PredictionEndEditProbe {
+            selection_collapsed: true,
+            left_text: Some(String::new()),
+            right_non_empty: false,
+        };
+        assert!(should_suppress_prediction_end_edit(
+            Some(&term_origin),
+            t0 + Duration::from_millis(15),
+            false,
+            Some(&xterm_empty_probe),
+        ));
+        // Transient unreadable selection probe during sync preserves prediction within grace window.
+        assert!(should_suppress_prediction_end_edit(
+            Some(&rich_origin),
+            t0 + Duration::from_millis(10),
+            false,
+            None,
+        ));
+        // Laptop touchpad tap-to-click (`held_mouse == false`) moving caret inside document dismisses!
+        let tapped_mid_probe = PredictionEndEditProbe {
+            selection_collapsed: true,
+            left_text: Some("静夜思\n床前".to_owned()),
+            right_non_empty: true,
+        };
+        assert!(!should_suppress_prediction_end_edit(
+            Some(&rich_origin),
+            t0 + Duration::from_millis(30),
+            false,
+            Some(&tapped_mid_probe),
+        ));
+        // Touchpad tap to offset 0 of non-empty document (`left == ""`, `right_non_empty == true`) dismisses!
+        let tapped_start_probe = PredictionEndEditProbe {
+            selection_collapsed: true,
+            left_text: Some(String::new()),
+            right_non_empty: true,
+        };
+        assert!(!should_suppress_prediction_end_edit(
+            Some(&term_origin),
+            t0 + Duration::from_millis(30),
+            false,
+            Some(&tapped_start_probe),
+        ));
+        // Host app clearing/submitting a previously non-empty input box dismisses immediately!
+        assert!(!should_suppress_prediction_end_edit(
+            Some(&rich_origin),
+            t0 + Duration::from_millis(30),
+            false,
+            Some(&xterm_empty_probe),
+        ));
+        // Non-collapsed selection (autocomplete highlight or selection range) dismisses immediately!
+        let range_selected_probe = PredictionEndEditProbe {
+            selection_collapsed: false,
+            left_text: Some("静夜思\n床前明月光，".to_owned()),
+            right_non_empty: false,
+        };
+        assert!(!should_suppress_prediction_end_edit(
+            Some(&rich_origin),
+            t0 + Duration::from_millis(10),
+            false,
+            Some(&range_selected_probe),
+        ));
+        // Expired grace window, held mouse button, or absent origin dismisses immediately.
+        assert!(!should_suppress_prediction_end_edit(
+            Some(&rich_origin),
+            t0 + PREDICTION_ORIGIN_EDIT_GRACE + Duration::from_millis(1),
+            false,
+            Some(&matching_probe),
+        ));
+        assert!(!should_suppress_prediction_end_edit(
+            Some(&rich_origin),
+            t0 + Duration::from_millis(5),
+            true,
+            Some(&matching_probe),
+        ));
+        assert!(!should_suppress_prediction_end_edit(
+            None,
+            t0,
+            false,
+            Some(&matching_probe),
+        ));
+
+        // Traditional Chinese exact document text matches without lossy S2T->T2S round-trips
+        // (e.g. `着` -> `著` where T2S preserves `著`).
+        let trad_origin = PredictionOriginGuard::from_commit(t0, Some("看著"), "山重水復疑無路，");
+        let trad_probe = PredictionEndEditProbe {
+            selection_collapsed: true,
+            left_text: Some("看著山重水復疑無路，".to_owned()),
+            right_non_empty: false,
+        };
+        assert!(should_suppress_prediction_end_edit(
+            Some(&trad_origin),
+            t0 + Duration::from_millis(20),
+            false,
+            Some(&trad_probe),
+        ));
+
+        // Cached fallback anchor expires cleanly after LAST_VALID_ANCHOR_TTL.
+        let sample_rect = RECT {
+            left: 100,
+            top: 200,
+            right: 102,
+            bottom: 220,
+        };
+        assert_eq!(
+            fresh_last_valid_anchor(Some((sample_rect, None, t0)), t0 + LAST_VALID_ANCHOR_TTL),
+            Some((sample_rect, None))
+        );
+        assert_eq!(
+            fresh_last_valid_anchor(
+                Some((sample_rect, None, t0)),
+                t0 + LAST_VALID_ANCHOR_TTL + Duration::from_millis(1)
+            ),
+            None
+        );
+
+        // Flow A terminal fallback preserves chain_prev2 without duplicating prev1, while Flow B
+        // combines chain_prev2 + prev1 + punctuation.
+        assert_eq!(
+            assemble_classics_left_context(None, true, "", "床前明月光", "床前明月光，"),
+            "床前明月光，"
+        );
+        assert_eq!(
+            assemble_classics_left_context(None, true, "床前", "明月光", "明月光，"),
+            "床前明月光，"
+        );
+        assert_eq!(
+            assemble_classics_left_context(None, false, "床前", "明月光", "，"),
+            "床前明月光，"
+        );
+        assert_eq!(
+            assemble_classics_left_context(Some("靜夜思\n床前"), true, "", "明月光", "明月光，"),
+            "静夜思\n床前明月光，"
         );
 
         // Detaching context clears any stale prediction_eaten_vk left before key-up.

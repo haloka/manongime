@@ -53,9 +53,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result};
 
-use crate::candidate_render::{
-    self, CLASSICS_FOOTER_LOGICAL_HEIGHT, FontSet, PaintRow, PaintView, active_classics_subtitle,
-};
+use crate::candidate_render::{self, FontSet, PaintRow, PaintView};
 use crate::candidate_skin::{CandidateSkin, DecorationPreset};
 use crate::input_config_store::InputConfigStore;
 
@@ -84,6 +82,7 @@ pub(crate) fn test_render_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 struct HostedSession {
+    connection_id: u64,
     update: CandidateUiUpdatePayload,
     updated_at: Instant,
     actions: VecDeque<CandidateUiActionPayload>,
@@ -175,7 +174,17 @@ impl HostedCandidateHub {
         }
     }
 
-    pub(crate) fn apply_update(&self, client_pid: u32, mut update: CandidateUiUpdatePayload) {
+    #[cfg(test)]
+    pub(crate) fn apply_update(&self, client_pid: u32, update: CandidateUiUpdatePayload) {
+        self.apply_update_for_connection(client_pid, 0, update);
+    }
+
+    pub(crate) fn apply_update_for_connection(
+        &self,
+        client_pid: u32,
+        connection_id: u64,
+        mut update: CandidateUiUpdatePayload,
+    ) {
         if update.host_hwnd != 0 {
             let hwnd = HWND(update.host_hwnd as *mut c_void);
             let mut hwnd_pid = 0_u32;
@@ -193,6 +202,13 @@ impl HostedCandidateHub {
                 return;
             }
             if update.phase == CandidateUiPhase::Hide {
+                if inner
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|session| connection_id < session.connection_id)
+                {
+                    return;
+                }
                 if inner.active_key == Some(key) {
                     inner.active_key = None;
                 }
@@ -200,12 +216,20 @@ impl HostedCandidateHub {
                     if session.actions.is_empty() {
                         inner.sessions.remove(&key);
                     } else {
+                        session.connection_id = connection_id;
                         session.update = update;
                         session.updated_at = now;
                     }
                 }
                 self.inner.1.notify_all();
             } else {
+                if inner
+                    .sessions
+                    .get(&key)
+                    .is_some_and(|session| connection_id < session.connection_id)
+                {
+                    return;
+                }
                 // SAFETY: GetCurrentProcessId has no preconditions.
                 let host_pid = unsafe { GetCurrentProcessId() };
                 let fg = current_foreground_context();
@@ -213,10 +237,12 @@ impl HostedCandidateHub {
                     session_matches_foreground(client_pid, update.host_hwnd, host_pid, &ctx)
                 });
                 let entry = inner.sessions.entry(key).or_insert_with(|| HostedSession {
+                    connection_id,
                     update: update.clone(),
                     updated_at: now,
                     actions: VecDeque::new(),
                 });
+                entry.connection_id = connection_id;
                 entry.update = update;
                 entry.updated_at = now;
                 let should_take_active = inner.active_key.is_none()
@@ -237,13 +263,20 @@ impl HostedCandidateHub {
         self.wake_ui(WM_HOSTED_CANDIDATE_SYNC);
     }
 
-    pub(crate) fn client_disconnected(&self, client_pid: u32) {
+    pub(crate) fn client_disconnected(&self, client_pid: u32, connection_id: u64) {
         let changed = {
             let mut inner = self.inner.0.lock().unwrap_or_else(PoisonError::into_inner);
             let before = inner.sessions.len();
-            inner.sessions.retain(|(pid, _), _| *pid != client_pid);
+            // Only remove sessions owned by this specific pipe connection so a late disconnect
+            // from a replaced connection cannot dismiss a freshly reconnected session of the
+            // same client PID.
+            inner.sessions.retain(|(pid, _), session| {
+                *pid != client_pid || session.connection_id != connection_id
+            });
             let removed = inner.sessions.len() != before;
-            if inner.active_key.is_some_and(|(pid, _)| pid == client_pid) {
+            if let Some(active) = inner.active_key
+                && !inner.sessions.contains_key(&active)
+            {
                 inner.active_key = None;
             }
             if removed {
@@ -752,7 +785,6 @@ pub(crate) struct CandidateMetrics {
     pub(crate) padding: i32,
     pub(crate) header_height: i32,
     pub(crate) content_top: i32,
-    pub(crate) footer_height: i32,
     pub(crate) gap: i32,
 }
 
@@ -782,19 +814,8 @@ impl CandidateMetrics {
             padding,
             header_height,
             content_top: padding.saturating_add(header_height),
-            footer_height: 0,
             gap: scale_metric(skin.gap, eff_dpi),
         }
-    }
-
-    pub(crate) fn with_footer(mut self, has_footer: bool, dpi: u32, skin: &CandidateSkin) -> Self {
-        if has_footer && self.footer_height == 0 {
-            let eff_dpi = skin.effective_dpi(dpi);
-            let footer_h = scale_metric(CLASSICS_FOOTER_LOGICAL_HEIGHT, eff_dpi).max(1);
-            self.footer_height = footer_h;
-            self.client_height = self.client_height.saturating_add(footer_h).max(1);
-        }
-        self
     }
 
     fn for_view(row_count: usize, dpi: u32, skin: &CandidateSkin, preedit: &str) -> Self {
@@ -1178,13 +1199,6 @@ impl WindowState {
                 &self.preedit,
                 self.waiting_hint,
                 self.has_prev_page || self.has_next_page,
-                active_classics_subtitle(
-                    &self.rows,
-                    self.highlight_selection.then_some(self.selected_row),
-                    self.prediction_mode,
-                    &self.skin,
-                )
-                .is_some(),
                 self.prediction_mode,
                 eff_dpi,
                 Some(client.right - client.left),
@@ -1233,6 +1247,7 @@ struct HostedCandidateWindow {
     positioned: bool,
     placed_above: bool,
     watch_timer_armed: bool,
+    applied_shape: Option<(i32, i32, WindowCorner, i32, COLORREF)>,
 }
 
 impl HostedCandidateWindow {
@@ -1299,13 +1314,14 @@ impl HostedCandidateWindow {
             positioned: false,
             placed_above: false,
             watch_timer_armed: false,
+            applied_shape: None,
         })
     }
 
     fn refresh_skin_from_hub(&mut self, trigger: &'static str) {
         crate::diag_log::refresh_override();
         let (skin, pref_pair) = self.hub.resolve_current_skin();
-        let (corner, corner_radius, border_color) = {
+        {
             let mut state = self.state.borrow_mut();
             let fp = skin.diag_fingerprint();
             let changed = state.last_logged_skin.as_ref() != Some(&fp);
@@ -1324,23 +1340,16 @@ impl HostedCandidateWindow {
                     ),
                 );
             }
-            let dpi = state.active_dpi.max(96);
-            let eff_dpi = skin.effective_dpi(dpi);
-            let corner = skin.window_corner;
-            let corner_radius = scale_metric(skin.corner_radius, eff_dpi);
-            let border_color = skin.border;
             state.skin = skin;
             state.fonts = None;
-            (corner, corner_radius, border_color)
-        };
-        if self.positioned
-            && let Some(rect) = window_rect(self.hwnd)
+        }
+        if self.shown
+            && let Some(anchor) = self.anchor_rect
         {
-            let width = rect.right.saturating_sub(rect.left);
-            let height = rect.bottom.saturating_sub(rect.top);
-            if width > 0 && height > 0 {
-                apply_window_shape(self.hwnd, width, height, corner, corner_radius, border_color);
-            }
+            self.position(anchor);
+        } else {
+            self.positioned = false;
+            self.applied_shape = None;
         }
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
@@ -1557,7 +1566,6 @@ impl HostedCandidateWindow {
         let (
             metrics,
             flip_metrics,
-            has_active_footer,
             actual_rows,
             target_display_rows,
             horizontal,
@@ -1567,26 +1575,12 @@ impl HostedCandidateWindow {
         ) = {
             let mut state = self.state.borrow_mut();
             let eff_dpi = state.skin.effective_dpi(dpi);
-            let has_active_footer = active_classics_subtitle(
-                &state.rows,
-                state.highlight_selection.then_some(state.selected_row),
-                state.prediction_mode,
-                &state.skin,
-            )
-            .is_some();
-            let has_any_footer = state.skin.show_classics_subtitle
-                && state
-                    .rows
-                    .iter()
-                    .any(|row| row.subtitle.as_deref().is_some_and(|s| !s.trim().is_empty()));
             let actual_rows = state.rows.len();
             let full_rows = state.page_size.max(actual_rows).max(1);
             let mut metrics =
-                CandidateMetrics::for_comparison(actual_rows, dpi, &state.skin, &state.preedit)
-                    .with_footer(has_active_footer, dpi, &state.skin);
+                CandidateMetrics::for_comparison(actual_rows, dpi, &state.skin, &state.preedit);
             let mut flip_metrics =
-                CandidateMetrics::for_comparison(full_rows, dpi, &state.skin, &state.preedit)
-                    .with_footer(has_any_footer, dpi, &state.skin);
+                CandidateMetrics::for_comparison(full_rows, dpi, &state.skin, &state.preedit);
             let target_display_rows = vertical_display_rows(
                 actual_rows,
                 state.page_size,
@@ -1601,7 +1595,6 @@ impl HostedCandidateWindow {
                         &state.preedit,
                         state.waiting_hint,
                         state.has_prev_page || state.has_next_page,
-                        has_active_footer,
                         state.prediction_mode,
                         eff_dpi,
                         Some(max_client_width),
@@ -1613,7 +1606,6 @@ impl HostedCandidateWindow {
                     metrics.header_height = hlayout.header_height;
                     metrics.content_top = hlayout.content_top;
                     metrics.row_height = hlayout.row_height;
-                    metrics.footer_height = hlayout.footer_height;
                     metrics.gap = hlayout.gap;
                 }
                 metrics.client_width = metrics.client_width.min(max_client_width);
@@ -1634,7 +1626,6 @@ impl HostedCandidateWindow {
             (
                 metrics,
                 flip_metrics,
-                has_active_footer,
                 actual_rows,
                 target_display_rows,
                 state.skin.horizontal,
@@ -1661,8 +1652,7 @@ impl HostedCandidateWindow {
             let chrome_h = flip_height.saturating_sub(flip_metrics.client_height);
             let base_h = chrome_h
                 .saturating_add(metrics.padding.saturating_mul(2))
-                .saturating_add(metrics.header_height)
-                .saturating_add(metrics.footer_height);
+                .saturating_add(metrics.header_height);
             let available_above = anchor
                 .top
                 .saturating_sub(metrics.gap)
@@ -1677,7 +1667,6 @@ impl HostedCandidateWindow {
             let mut above_metrics = {
                 let state = self.state.borrow();
                 CandidateMetrics::for_comparison(capped_rows, dpi, &state.skin, &state.preedit)
-                    .with_footer(has_active_footer, dpi, &state.skin)
             };
             above_metrics.client_width = metrics.client_width;
             above_metrics
@@ -1696,6 +1685,8 @@ impl HostedCandidateWindow {
         let geometry_unchanged = self.positioned
             && unsafe { GetWindowRect(self.hwnd, &mut current_rect) }.is_ok()
             && current_rect == rect;
+        let desired_shape = (width, height, corner, corner_radius, border_color);
+        let shape_changed = self.applied_shape != Some(desired_shape);
         if !geometry_unchanged {
             let _guard = PositionReentrancyGuard::enter();
             if unsafe {
@@ -1719,13 +1710,24 @@ impl HostedCandidateWindow {
                     corner_radius,
                     border_color,
                 );
+                self.applied_shape = Some(desired_shape);
                 self.positioned = true;
             } else {
                 self.hide();
                 return;
             }
+        } else if shape_changed {
+            apply_window_shape(
+                self.hwnd,
+                width,
+                height,
+                corner,
+                corner_radius,
+                border_color,
+            );
+            self.applied_shape = Some(desired_shape);
         }
-        if dpi_changed || !geometry_unchanged {
+        if dpi_changed || !geometry_unchanged || shape_changed {
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
         self.show_at_current_position();
@@ -1799,6 +1801,7 @@ impl HostedCandidateWindow {
     fn hide(&mut self) {
         self.positioned = false;
         self.placed_above = false;
+        self.applied_shape = None;
         self.anchor_rect = None;
         self.anchor_root = None;
         self.anchor_root_rect = None;
@@ -2643,7 +2646,7 @@ mod tests {
         hub.push_action((999_999, 10), expected);
         assert_eq!(waiter.join().unwrap(), expected);
 
-        hub.client_disconnected(999_999);
+        hub.client_disconnected(999_999, 0);
         assert_eq!(hub.active_session_for_test(), None);
         assert_eq!(hub.host_hwnd_for_test(999_999, 10), None);
     }
@@ -2720,5 +2723,121 @@ mod tests {
                 bottom: 170,
             }
         );
+    }
+
+    #[test]
+    fn old_connection_disconnect_does_not_clear_reconnected_session() {
+        let hub = HostedCandidateHub::new(None, None);
+        let pid = 777_777;
+        hub.apply_update_for_connection(pid, 1, sample_update(10, CandidateUiPhase::Show, 0));
+        assert_eq!(hub.active_session_for_test(), Some((pid, 10)));
+
+        // Reconnect from the same client process on connection 2 takes over the session.
+        hub.apply_update_for_connection(pid, 2, sample_update(10, CandidateUiPhase::Show, 0));
+        assert_eq!(hub.active_session_for_test(), Some((pid, 10)));
+
+        // A late Hide or Show frame still queued on old connection 1 must not clobber connection 2.
+        hub.apply_update_for_connection(pid, 1, sample_update(10, CandidateUiPhase::Hide, 0));
+        assert_eq!(hub.active_session_for_test(), Some((pid, 10)));
+        hub.apply_update_for_connection(pid, 1, sample_update(10, CandidateUiPhase::Show, 0));
+        assert_eq!(hub.active_session_for_test(), Some((pid, 10)));
+
+        // Late cleanup of old connection 1 must not tear down connection 2's active window.
+        hub.client_disconnected(pid, 1);
+        assert_eq!(hub.active_session_for_test(), Some((pid, 10)));
+
+        // Disconnecting the current owner connection 2 clears the session cleanly.
+        hub.client_disconnected(pid, 2);
+        assert_eq!(hub.active_session_for_test(), None);
+    }
+
+    #[test]
+    fn refresh_skin_from_hub_resizes_visible_window_and_keeps_hidden_window_closed() {
+        let _guard = test_render_guard();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "cnime-skin-refresh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let cfg_path = temp_dir.join("input-config.json");
+        let mut raw_store = InputConfigStore::open(&cfg_path).expect("open config store");
+        let mut initial_doc = raw_store.document();
+        initial_doc.preferences.appearance.orientation = 0;
+        raw_store
+            .replace_document(initial_doc)
+            .expect("persist vertical orientation");
+        let store = Arc::new(Mutex::new(raw_store));
+
+        let hub = HostedCandidateHub::new(None, Some(Arc::clone(&store)));
+        let mut win = HostedCandidateWindow::create(hub).expect("create hosted candidate window");
+        {
+            let (skin, _) = win.hub.resolve_current_skin();
+            let mut state = win.state.borrow_mut();
+            state.skin = skin;
+            state.preedit = "nihao".to_owned();
+            state.rows = ["你好", "你", "拟", "泥", "逆"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| PaintRow {
+                    number: i + 1,
+                    text: text.to_owned(),
+                    partial: i > 0,
+                    annotation: None,
+                    subtitle: None,
+                })
+                .collect();
+        }
+        let anchor = RECT {
+            left: 160,
+            top: 160,
+            right: 162,
+            bottom: 180,
+        };
+        win.anchor_rect = Some(anchor);
+        win.position(anchor);
+        assert!(win.shown);
+        let vert_rect = window_rect(win.hwnd).expect("vertical window rect");
+        let vert_w = vert_rect.right - vert_rect.left;
+        let vert_h = vert_rect.bottom - vert_rect.top;
+
+        // Live toggle to horizontal orientation must resize the visible HWND immediately.
+        {
+            let mut s = store.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut doc = s.document();
+            doc.preferences.appearance.orientation = 1;
+            s.replace_document(doc)
+                .expect("persist horizontal orientation");
+        }
+        win.refresh_skin_from_hub("test_toggle_horizontal");
+        assert!(win.shown);
+        assert!(win.state.borrow().skin.horizontal);
+        let horiz_rect = window_rect(win.hwnd).expect("horizontal window rect");
+        let horiz_w = horiz_rect.right - horiz_rect.left;
+        let horiz_h = horiz_rect.bottom - horiz_rect.top;
+        assert!(
+            horiz_h < vert_h && horiz_w > vert_w,
+            "live orientation refresh must resize HWND from vertical ({vert_w}x{vert_h}) to horizontal ({horiz_w}x{horiz_h})"
+        );
+
+        // Refreshing while hidden must not pop the hidden window back open.
+        win.hide_only_window();
+        assert!(!win.shown);
+        {
+            let mut s = store.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut doc = s.document();
+            doc.preferences.appearance.orientation = 0;
+            s.replace_document(doc)
+                .expect("restore vertical orientation");
+        }
+        win.refresh_skin_from_hub("test_hidden_refresh");
+        assert!(!win.shown);
+        assert!(!win.positioned);
+        assert!(win.applied_shape.is_none());
+
+        drop(win);
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

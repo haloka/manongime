@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use ime_ipc_protocol::{Frame, FrameHeader, HEADER_BYTES, MAX_FRAME_BYTES, ProtocolError};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT,
-    GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
@@ -604,11 +604,34 @@ impl PipeServer {
         Ok(client)
     }
 
+    /// Reads one complete frame within `timeout`.
+    ///
+    /// Because the underlying pipe runs in byte mode, an `Err(TransportError::Timeout)` returned
+    /// after the header or partial bytes were read leaves the stream mid-frame; callers must
+    /// disconnect/drop the connection rather than retrying `read_frame` on the same pipe.
     pub fn read_frame(&self, timeout: Duration) -> Result<Frame, TransportError> {
         if !self.connected {
             return Err(TransportError::NotConnected);
         }
         read_frame(self.handle.raw(), timeout)
+    }
+
+    /// Waits indefinitely on a single pending read until the first bytes of the next frame arrive
+    /// or `cancelled()` returns true, then reads the remainder of that frame within
+    /// `frame_io_timeout`. Avoids repeated idle `CancelIoEx` polling on persistent connections.
+    ///
+    /// `cancelled` is a terminal shutdown signal: once `Err(TransportError::Timeout)` is returned
+    /// (either via `cancelled()` or `frame_io_timeout`), partial bytes may already have been
+    /// consumed from the byte stream and the connection must be closed rather than reused.
+    pub fn read_frame_until_cancelled(
+        &self,
+        frame_io_timeout: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Frame, TransportError> {
+        if !self.connected {
+            return Err(TransportError::NotConnected);
+        }
+        read_frame_until_cancelled(self.handle.raw(), frame_io_timeout, &cancelled)
     }
 
     pub fn write_frame(&self, frame: &Frame, timeout: Duration) -> Result<(), TransportError> {
@@ -845,6 +868,10 @@ impl PipeClient {
         Ok(Frame { header, payload })
     }
 
+    /// Reads one complete frame within `timeout`.
+    ///
+    /// Any `Err(TransportError::Timeout)` is terminal for framing on this byte-mode pipe; callers
+    /// must drop and reconnect rather than issuing another `read_frame` on the same client.
     pub fn read_frame(&self, timeout: Duration) -> Result<Frame, TransportError> {
         read_frame(self.handle.raw(), timeout)
     }
@@ -957,13 +984,63 @@ impl From<ProtocolError> for TransportError {
 }
 
 fn read_frame(handle: HANDLE, timeout: Duration) -> Result<Frame, TransportError> {
+    let deadline = Instant::now() + timeout;
     let mut header_bytes = [0_u8; HEADER_BYTES];
-    read_exact(handle, &mut header_bytes, timeout)?;
+    read_exact_until(handle, &mut header_bytes, deadline, true)?;
     let header = FrameHeader::decode(&header_bytes)?;
     let payload_len =
         usize::try_from(header.payload_len).map_err(|_| TransportError::IntegerConversion)?;
     let mut payload = vec![0_u8; payload_len];
-    read_exact(handle, &mut payload, timeout)?;
+    if !payload.is_empty() {
+        read_exact_until(handle, &mut payload, deadline, true)?;
+    }
+    Ok(Frame { header, payload })
+}
+
+fn read_frame_until_cancelled(
+    handle: HANDLE,
+    frame_io_timeout: Duration,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Frame, TransportError> {
+    if cancelled() {
+        return Err(TransportError::Timeout);
+    }
+    let mut header_bytes = [0_u8; HEADER_BYTES];
+    let transferred = {
+        let mut operation = OverlappedOperation::new()?;
+        // SAFETY: buffer and OVERLAPPED remain live until completion or cancellation is drained.
+        let immediate = unsafe {
+            ReadFile(
+                handle,
+                Some(&mut header_bytes),
+                None,
+                Some(operation.as_mut_ptr()),
+            )
+        };
+        match immediate {
+            Ok(()) => operation.wait(handle, Duration::ZERO)?,
+            Err(error) if is_win32(&error, ERROR_IO_PENDING.0) => {
+                operation.wait_until_cancelled(handle, cancelled)?
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let transferred =
+        usize::try_from(transferred).map_err(|_| TransportError::IntegerConversion)?;
+    if transferred == 0 || transferred > header_bytes.len() {
+        return Err(TransportError::EndOfStream);
+    }
+    let deadline = Instant::now() + frame_io_timeout;
+    if transferred < header_bytes.len() {
+        read_exact_cancellable(handle, &mut header_bytes[transferred..], deadline, cancelled)?;
+    }
+    let header = FrameHeader::decode(&header_bytes)?;
+    let payload_len =
+        usize::try_from(header.payload_len).map_err(|_| TransportError::IntegerConversion)?;
+    let mut payload = vec![0_u8; payload_len];
+    if !payload.is_empty() {
+        read_exact_cancellable(handle, &mut payload, deadline, cancelled)?;
+    }
     Ok(Frame { header, payload })
 }
 
@@ -972,17 +1049,24 @@ fn write_frame(handle: HANDLE, frame: &Frame, timeout: Duration) -> Result<(), T
     write_all(handle, &encoded, timeout)
 }
 
-fn read_exact(
+fn read_exact_until(
     handle: HANDLE,
     mut output: &mut [u8],
-    timeout: Duration,
+    deadline: Instant,
+    allow_initial_zero: bool,
 ) -> Result<(), TransportError> {
+    let mut first = allow_initial_zero;
     while !output.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !first && remaining.is_zero() {
+            return Err(TransportError::Timeout);
+        }
+        first = false;
         let mut operation = OverlappedOperation::new()?;
         // SAFETY: buffer and OVERLAPPED remain live until the operation completes or is canceled.
         let immediate =
             unsafe { ReadFile(handle, Some(output), None, Some(operation.as_mut_ptr())) };
-        let transferred = operation.resolve(handle, timeout, immediate)?;
+        let transferred = operation.resolve(handle, remaining, immediate)?;
         if transferred == 0 {
             return Err(TransportError::EndOfStream);
         }
@@ -1065,13 +1149,12 @@ impl OverlappedOperation {
             {
                 Ok(cancelled) => cancelled,
                 Err(panic) => {
-                    self.cancel_and_drain(file);
+                    let _ = self.cancel_and_drain(file);
                     std::panic::resume_unwind(panic);
                 }
             };
             if cancelled || remaining.is_zero() {
-                self.cancel_and_drain(file);
-                return Err(TransportError::Timeout);
+                return self.cancel_timeout_or_error(file);
             }
             let mut transferred = 0;
             let timeout_ms = duration_ms_ceil(remaining.min(Duration::from_millis(5)))?;
@@ -1082,18 +1165,62 @@ impl OverlappedOperation {
                 Ok(()) => return Ok(transferred),
                 Err(error) if is_timeout(&error) => continue,
                 Err(error) => {
-                    self.cancel_and_drain(file);
+                    let _ = self.cancel_and_drain(file);
                     return Err(error.into());
                 }
             }
         }
     }
 
-    fn cancel_and_drain(&mut self, file: HANDLE) {
-        // SAFETY: this exact OVERLAPPED belongs to the pending read; drain before dropping it.
+    fn wait_until_cancelled(
+        &mut self,
+        file: HANDLE,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<u32, TransportError> {
+        loop {
+            let is_cancelled =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(cancelled)) {
+                    Ok(flag) => flag,
+                    Err(panic) => {
+                        let _ = self.cancel_and_drain(file);
+                        std::panic::resume_unwind(panic);
+                    }
+                };
+            if is_cancelled {
+                return self.cancel_timeout_or_error(file);
+            }
+            let mut transferred = 0;
+            // SAFETY: the exact OVERLAPPED and buffer remain live throughout all polls.
+            match unsafe {
+                GetOverlappedResultEx(file, &self.value, &mut transferred, 100, false)
+            } {
+                Ok(()) => return Ok(transferred),
+                Err(error) if is_timeout(&error) => continue,
+                Err(error) => {
+                    let _ = self.cancel_and_drain(file);
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+
+    fn cancel_and_drain(&mut self, file: HANDLE) -> windows::core::Result<u32> {
+        // SAFETY: this exact OVERLAPPED belongs to the pending operation; drain before dropping it.
         let _ = unsafe { CancelIoEx(file, Some(&self.value)) };
-        let mut ignored = 0;
-        let _ = unsafe { GetOverlappedResult(file, &self.value, &mut ignored, true) };
+        let mut completed_bytes = 0;
+        // SAFETY: wait for kernel completion/cancellation before releasing buffer/OVERLAPPED.
+        unsafe { GetOverlappedResult(file, &self.value, &mut completed_bytes, true) }
+            .map(|()| completed_bytes)
+    }
+
+    fn cancel_timeout_or_error(&mut self, file: HANDLE) -> Result<u32, TransportError> {
+        match self.cancel_and_drain(file) {
+            Ok(completed_bytes) => Ok(completed_bytes),
+            Err(error) if is_win32(&error, ERROR_OPERATION_ABORTED.0) => {
+                Err(TransportError::Timeout)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
     fn new() -> Result<Self, TransportError> {
         // SAFETY: unnamed manual-reset event with no inherited security attributes.
@@ -1129,7 +1256,11 @@ impl OverlappedOperation {
 
     fn wait(&mut self, file: HANDLE, timeout: Duration) -> Result<u32, TransportError> {
         let mut transferred = 0;
-        let timeout_ms = duration_ms(timeout)?;
+        let timeout_ms = if timeout.is_zero() {
+            0
+        } else {
+            duration_ms_ceil(timeout)?
+        };
         // SAFETY: file/event/OVERLAPPED and output remain live until this call returns.
         let result = unsafe {
             GetOverlappedResultEx(file, &self.value, &mut transferred, timeout_ms, false)
@@ -1137,13 +1268,11 @@ impl OverlappedOperation {
         if let Err(error) = result {
             // Ensure no kernel operation can retain pointers into this stack frame or caller
             // buffer before returning, including on timeout.
-            // SAFETY: this exact OVERLAPPED belongs to the operation on `file`.
-            let _ = unsafe { CancelIoEx(file, Some(&self.value)) };
-            let mut ignored = 0;
-            // SAFETY: cancellation completion is drained before OVERLAPPED/event/buffer drop.
-            let _ = unsafe { GetOverlappedResult(file, &self.value, &mut ignored, true) };
             if is_timeout(&error) {
-                return Err(TransportError::Timeout);
+                return self.cancel_timeout_or_error(file);
+            }
+            if let Ok(completed_bytes) = self.cancel_and_drain(file) {
+                return Ok(completed_bytes);
             }
             return Err(error.into());
         }
@@ -1373,10 +1502,6 @@ fn process_session_id(process_id: u32) -> Result<u32, TransportError> {
     // SAFETY: output is writable and process_id identifies an existing process.
     unsafe { ProcessIdToSessionId(process_id, &mut session_id)? };
     Ok(session_id)
-}
-
-fn duration_ms(duration: Duration) -> Result<u32, TransportError> {
-    u32::try_from(duration.as_millis()).map_err(|_| TransportError::IntegerConversion)
 }
 
 fn duration_ms_ceil(duration: Duration) -> Result<u32, TransportError> {
@@ -1925,6 +2050,149 @@ mod tests {
         assert_eq!(accepted.app_container_sid, None);
         drop(client);
         drop(server);
+        Ok(())
+    }
+
+    #[test]
+    fn read_frame_until_cancelled_survives_idle_gaps_and_exits_on_cancel()
+    -> Result<(), TransportError> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let scope = format!("idle-cancel-{}", random_session_nonce()?);
+        let mut server = PipeServer::create_scoped_current_user(&scope)?;
+        let identity = server.endpoint().clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+
+        let server_thread = thread::spawn(move || -> Result<Vec<u64>, TransportError> {
+            server.accept(Duration::from_secs(2))?;
+            let mut seen_request_ids = Vec::new();
+            loop {
+                match server.read_frame_until_cancelled(Duration::from_millis(500), || {
+                    server_stop.load(Ordering::Acquire)
+                }) {
+                    Ok(frame) => {
+                        seen_request_ids.push(frame.header.request_id);
+                        server.write_frame(&frame, Duration::from_millis(500))?;
+                    }
+                    Err(TransportError::Timeout) if server_stop.load(Ordering::Acquire) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(seen_request_ids)
+        });
+
+        let client = PipeClient::connect_endpoint(&identity, Duration::from_secs(2))?;
+        let mut expected = Vec::new();
+        for request_id in 1_u64..=6 {
+            // Pause longer than the internal 100 ms wait slice so the server loops on a single
+            // pending ReadFile without cancelling or corrupting stream framing.
+            if request_id <= 3 {
+                thread::sleep(Duration::from_millis(120));
+            }
+            let frame = Frame::new(
+                ime_ipc_protocol::MessageKind::Health,
+                request_id.to_le_bytes().to_vec(),
+                42,
+                request_id,
+                0,
+                0,
+            )?;
+            client.write_frame(&frame, Duration::from_secs(1))?;
+            let reply = client.read_frame(Duration::from_secs(1))?;
+            assert_eq!(reply.header.request_id, request_id);
+            expected.push(request_id);
+        }
+
+        // Let the server settle into idle wait again, then cancel cleanly.
+        thread::sleep(Duration::from_millis(80));
+        stop.store(true, Ordering::Release);
+        let started_cancel = Instant::now();
+        let seen = server_thread.join().expect("server thread panicked")?;
+        assert_eq!(seen, expected);
+        assert!(
+            started_cancel.elapsed() < Duration::from_secs(1),
+            "read_frame_until_cancelled must exit promptly once cancelled"
+        );
+        drop(client);
+        Ok(())
+    }
+
+    #[test]
+    fn overlapped_read_frame_tight_timeout_never_loses_completed_frames()
+    -> Result<(), TransportError> {
+        let scope = format!("cancel-race-{}", random_session_nonce()?);
+        let mut server = PipeServer::create_scoped_current_user(&scope)?;
+        let identity = server.endpoint().clone();
+        const ROUNDS: u64 = 120;
+
+        let server_thread = thread::spawn(move || -> Result<u64, TransportError> {
+            server.accept(Duration::from_secs(2))?;
+            let mut received = 0_u64;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while received < ROUNDS && Instant::now() < deadline {
+                // Intentionally poll a 0-byte-payload (single 40-byte header ReadFile) frame with
+                // a tight timeout matching the client's write cadence to exercise the
+                // timeout-vs-completion race in OverlappedOperation::wait: completed bytes must
+                // never be discarded on cancel. (Production multi-part frames use
+                // `read_frame_until_cancelled` and close the pipe on any `Timeout`.)
+                match server.read_frame(Duration::from_millis(2)) {
+                    Ok(frame) => {
+                        received += 1;
+                        assert_eq!(frame.header.request_id, received);
+                        server.write_frame(&frame, Duration::from_secs(1))?;
+                    }
+                    Err(TransportError::Timeout) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(received)
+        });
+
+        let client = PipeClient::connect_endpoint(&identity, Duration::from_secs(2))?;
+        for request_id in 1_u64..=ROUNDS {
+            thread::sleep(Duration::from_millis(2));
+            let frame = Frame::new(
+                ime_ipc_protocol::MessageKind::Health,
+                Vec::new(),
+                7,
+                request_id,
+                0,
+                0,
+            )?;
+            client.write_frame(&frame, Duration::from_secs(1))?;
+            let reply = client.read_frame(Duration::from_secs(1))?;
+            assert_eq!(reply.header.request_id, request_id);
+        }
+        assert_eq!(server_thread.join().expect("server thread panicked")?, ROUNDS);
+        drop(client);
+        Ok(())
+    }
+
+    #[test]
+    fn read_frame_until_cancelled_reports_peer_disconnect_as_transient_not_timeout()
+    -> Result<(), TransportError> {
+        let scope = format!("idle-disconnect-{}", random_session_nonce()?);
+        let mut server = PipeServer::create_scoped_current_user(&scope)?;
+        let identity = server.endpoint().clone();
+
+        let server_thread = thread::spawn(move || -> TransportError {
+            server.accept(Duration::from_secs(2)).expect("accept client");
+            server
+                .read_frame_until_cancelled(Duration::from_millis(500), || false)
+                .expect_err("closing client pipe must fail read_frame_until_cancelled")
+        });
+
+        let client = PipeClient::connect_endpoint(&identity, Duration::from_secs(2))?;
+        thread::sleep(Duration::from_millis(30));
+        drop(client);
+
+        let err = server_thread.join().expect("server thread panicked");
+        assert!(
+            err.is_transient_peer_disconnect(),
+            "peer disconnect must classify as transient disconnect, not {err:?}"
+        );
         Ok(())
     }
 }

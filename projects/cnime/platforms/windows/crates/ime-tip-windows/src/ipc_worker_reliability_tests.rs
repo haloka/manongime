@@ -349,3 +349,247 @@ fn second_worker_inherits_hosted_candidate_ui_from_shared_connection_and_tracks_
     let stop2 = worker2.stop();
     assert_eq!(stop2.disposition, StopDisposition::Joined);
 }
+
+fn sample_visible_candidate_ui_payload() -> CandidateUiUpdatePayload {
+    CandidateUiUpdatePayload {
+        frontend_session_id: 1,
+        thread_id: 2,
+        context_id: 3,
+        context_epoch: 4,
+        generation: 5,
+        revision: 6,
+        phase: CandidateUiPhase::Show,
+        host_hwnd: 0,
+        anchor_rect: [10, 20, 12, 40],
+        prediction_mode: false,
+        highlight_selection: true,
+        has_prev_page: false,
+        has_next_page: false,
+        selected_row: Some(0),
+        waiting_hint: ime_ipc_protocol::CandidateUiWaitingHint::None,
+        preedit: "ni".into(),
+        rows: vec![ime_ipc_protocol::CandidateUiRowPayload {
+            number: 1,
+            candidate_id: 1,
+            partial: false,
+            text: "你".into(),
+            annotation: None,
+            subtitle: None,
+        }],
+        rerank_preview: None,
+    }
+}
+
+#[test]
+fn transient_deadline_on_live_session_preserves_hosted_ui_and_allows_immediate_reconnect() {
+    let scope = format!("deadline-hosted-ui-{}", std::process::id());
+    let mut server1 = PipeServer::create_scoped_current_user(&scope).unwrap();
+    let mut server2 = PipeServer::create_additional_scoped_current_user(&scope).unwrap();
+    let (ui_delivered_tx, ui_delivered_rx) = mpsc::sync_channel(1);
+
+    let thread1 = thread::spawn(move || {
+        let (minor, nonce) = hello(
+            &mut server1,
+            CAPABILITY_HEALTH | CAPABILITY_DECODE | CAPABILITY_HOSTED_CANDIDATE_UI,
+        );
+        let health = server1.read_frame(WAIT).unwrap();
+        assert_eq!(health.header.kind, MessageKind::Health);
+        server1
+            .write_frame(
+                &Frame::new_with_minor(
+                    minor,
+                    MessageKind::HealthAck,
+                    health.payload,
+                    nonce,
+                    health.header.request_id,
+                    health.header.context_id,
+                    health.header.generation,
+                )
+                .unwrap(),
+                WAIT,
+            )
+            .unwrap();
+        // Stall the Decode response past the client's deadline so the client records a transient
+        // OperationError::Deadline on a previously live session.
+        let decode = server1.read_frame(WAIT).unwrap();
+        assert_eq!(decode.header.kind, MessageKind::DecodeRequest);
+        thread::sleep(Duration::from_millis(120));
+        drop(server1);
+    });
+
+    let thread2 = thread::spawn(move || {
+        let (minor, nonce) = hello(
+            &mut server2,
+            CAPABILITY_HEALTH | CAPABILITY_DECODE | CAPABILITY_HOSTED_CANDIDATE_UI,
+        );
+        let update = server2.read_frame(WAIT).unwrap();
+        assert_eq!(update.header.kind, MessageKind::CandidateUiUpdate);
+        let ack = CandidateUiAckPayload { accepted: true }.encode();
+        server2
+            .write_frame(
+                &Frame::new_with_minor(
+                    minor,
+                    MessageKind::CandidateUiAck,
+                    ack,
+                    nonce,
+                    update.header.request_id,
+                    update.header.context_id,
+                    update.header.generation,
+                )
+                .unwrap(),
+                WAIT,
+            )
+            .unwrap();
+        let _ = ui_delivered_tx.send(());
+        thread::sleep(Duration::from_millis(50));
+        drop(server2);
+    });
+
+    let config = WorkerConfig {
+        endpoint_scope: Some(scope),
+        io_timeout: Duration::from_millis(35),
+        ..WorkerConfig::default()
+    };
+    let mut worker =
+        TipIpcWorker::start_with_config(Arc::new(NoopNotifier), Arc::new(NoopObserver), config)
+            .unwrap();
+    worker.try_send_health(1).unwrap();
+    let until = Instant::now() + WAIT;
+    loop {
+        if let Some(result) = worker.take_results().pop() {
+            assert!(matches!(result.status, WorkerResultStatus::HealthAck { .. }));
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    assert!(worker.supports_hosted_candidate_ui());
+
+    let request = EngineDecodeRequest::new(
+        ContextId(1),
+        ContextEpoch(1),
+        Generation(1),
+        "ni",
+        "",
+        "",
+        None,
+        30,
+        5,
+    )
+    .unwrap();
+    worker.try_send_decode(2, request).unwrap();
+    let until = Instant::now() + WAIT;
+    loop {
+        if let Some(result) = worker.take_results().pop() {
+            assert_eq!(
+                result.status,
+                WorkerResultStatus::Failed(WorkerFailure::DeadlineExpired)
+            );
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    // Transient Deadline on a live session must not drop hosted UI capability.
+    assert!(worker.supports_hosted_candidate_ui());
+
+    // Immediately sending a CandidateUiUpdate must reconnect cleanly on server2 and deliver.
+    worker
+        .try_send_candidate_ui_update(sample_visible_candidate_ui_payload())
+        .unwrap();
+    ui_delivered_rx
+        .recv_timeout(WAIT)
+        .expect("CandidateUiUpdate delivered after transient Deadline reconnect");
+    assert!(worker.supports_hosted_candidate_ui());
+
+    assert_eq!(worker.stop().disposition, StopDisposition::Joined);
+    thread1.join().unwrap();
+    thread2.join().unwrap();
+}
+
+#[test]
+fn failed_visible_candidate_ui_update_clears_hosted_ui_and_notifies_ui_thread() {
+    struct CountingNotifier {
+        count: AtomicUsize,
+    }
+    impl ResultNotifier for CountingNotifier {
+        fn notify(&self) {
+            self.count.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let scope = format!("failed-candidate-ui-notify-{}", std::process::id());
+    let mut server = PipeServer::create_scoped_current_user(&scope).unwrap();
+    let server_thread = thread::spawn(move || {
+        let (minor, nonce) = hello(
+            &mut server,
+            CAPABILITY_HEALTH | CAPABILITY_HOSTED_CANDIDATE_UI,
+        );
+        let health = server.read_frame(WAIT).unwrap();
+        assert_eq!(health.header.kind, MessageKind::Health);
+        server
+            .write_frame(
+                &Frame::new_with_minor(
+                    minor,
+                    MessageKind::HealthAck,
+                    health.payload,
+                    nonce,
+                    health.header.request_id,
+                    health.header.context_id,
+                    health.header.generation,
+                )
+                .unwrap(),
+                WAIT,
+            )
+            .unwrap();
+        // Drop the pipe when the visible CandidateUiUpdate arrives without replying.
+        let update = server.read_frame(WAIT).unwrap();
+        assert_eq!(update.header.kind, MessageKind::CandidateUiUpdate);
+        drop(server);
+    });
+
+    let notifier = Arc::new(CountingNotifier {
+        count: AtomicUsize::new(0),
+    });
+    let config = WorkerConfig {
+        endpoint_scope: Some(scope),
+        ..WorkerConfig::default()
+    };
+    let mut worker = TipIpcWorker::start_with_config(
+        notifier.clone(),
+        Arc::new(NoopObserver),
+        config,
+    )
+    .unwrap();
+    worker.try_send_health(1).unwrap();
+    let until = Instant::now() + WAIT;
+    loop {
+        if let Some(result) = worker.take_results().pop() {
+            assert!(matches!(result.status, WorkerResultStatus::HealthAck { .. }));
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::yield_now();
+    }
+    assert!(worker.supports_hosted_candidate_ui());
+    let notifications_before = notifier.count.load(Ordering::Acquire);
+
+    worker
+        .try_send_candidate_ui_update(sample_visible_candidate_ui_payload())
+        .unwrap();
+    let until = Instant::now() + WAIT;
+    while worker.supports_hosted_candidate_ui()
+        || notifier.count.load(Ordering::Acquire) <= notifications_before
+    {
+        assert!(
+            Instant::now() < until,
+            "failed visible CandidateUiUpdate must clear hosted UI cap and wake UI thread"
+        );
+        thread::yield_now();
+    }
+    assert!(!worker.supports_hosted_candidate_ui());
+    assert!(notifier.count.load(Ordering::Acquire) > notifications_before);
+
+    assert_eq!(worker.stop().disposition, StopDisposition::Joined);
+    server_thread.join().unwrap();
+}

@@ -2,6 +2,7 @@
 
 mod format_v5;
 pub mod hybrid_lm;
+pub mod standalone_table;
 mod storage;
 pub mod t9;
 
@@ -2352,37 +2353,100 @@ impl Lexicon {
         terms: &[String],
         readings: &[String],
     ) -> io::Result<Option<Candidate>> {
+        self.compose_exact_path_inner(terms, readings, None, None)
+    }
+
+    /// Fast variant of [`Self::compose_exact_path`] when the caller has already computed
+    /// `minimum_syllables` for the input, avoiding redundant pinyin re-segmentation and avoiding
+    /// 64-entry `Candidate` cloning on each edge lookup.
+    pub fn compose_exact_path_with_min_syls(
+        &self,
+        terms: &[String],
+        readings: &[String],
+        minimum_syllables: usize,
+    ) -> io::Result<Option<Candidate>> {
+        self.compose_exact_path_inner(terms, readings, Some(minimum_syllables), None)
+    }
+
+    /// Zero-edit path composition that allows selectable `RecallOnly` multi-syllable lexicon
+    /// entries (`syllables >= 2` with `weight >= min_recall_only_weight`) while keeping
+    /// single-syllable edges strictly `trusted_for_correction` (docs/170 §8.2 A3).
+    pub fn compose_selectable_path_with_min_syls(
+        &self,
+        terms: &[String],
+        readings: &[String],
+        minimum_syllables: usize,
+        min_recall_only_weight: f32,
+    ) -> io::Result<Option<Candidate>> {
+        self.compose_exact_path_inner(
+            terms,
+            readings,
+            Some(minimum_syllables),
+            Some(min_recall_only_weight),
+        )
+    }
+
+    fn compose_exact_path_inner(
+        &self,
+        terms: &[String],
+        readings: &[String],
+        minimum_syllables: Option<usize>,
+        min_recall_only_weight: Option<f32>,
+    ) -> io::Result<Option<Candidate>> {
         if terms.is_empty() || terms.len() > 16 || terms.len() != readings.len() {
             return Ok(None);
         }
+        #[cfg(feature = "calibration")]
+        let reward = self.multi_syllable_reward;
+        #[cfg(not(feature = "calibration"))]
+        let reward = MULTI_SYLLABLE_REWARD;
         let mut score = 0.0_f32;
         let mut covered = 0;
         let mut total = 0;
+        let mut all_trusted = true;
         for (term, reading) in terms.iter().zip(readings) {
             let syllables = reading.split_ascii_whitespace().count();
             if syllables == 0
                 || syllables != term.chars().count()
-                || reading
-                    .split_ascii_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    != *reading
+                || reading.starts_with(' ')
+                || reading.ends_with(' ')
+                || reading.contains("  ")
             {
                 return Ok(None);
             }
-            let entries = self.query_dictionary_key(reading, MAX_TOP_K)?;
-            let Some(entry) = entries
-                .iter()
-                .find(|entry| entry.term == *term && entry.source_role.is_trusted())
-            else {
-                return Ok(None);
+            let (weight, edge_trusted) = if syllables == 1 {
+                let Some(entries) = self.v5.lookup_one_syllable(self.storage.bytes(), reading)?
+                else {
+                    return Ok(None);
+                };
+                let Some(entry) = entries
+                    .iter()
+                    .take(MAX_TOP_K)
+                    .find(|entry| entry.term == *term && entry.trusted_for_correction)
+                else {
+                    return Ok(None);
+                };
+                (entry.weight, true)
+            } else {
+                let Some(hit) = self.find_key_hit(reading, MAX_TOP_K)? else {
+                    return Ok(None);
+                };
+                let entries = self.hit_entries(&hit, MAX_TOP_K)?;
+                let Some(entry) = entries.iter().find(|entry| {
+                    entry.term == term.as_str()
+                        && (entry.trusted_for_correction
+                            || min_recall_only_weight
+                                .is_some_and(|floor| entry.weight >= floor))
+                }) else {
+                    return Ok(None);
+                };
+                (entry.weight, entry.trusted_for_correction)
             };
-            #[cfg(feature = "calibration")]
-            let reward = self.multi_syllable_reward;
-            #[cfg(not(feature = "calibration"))]
-            let reward = MULTI_SYLLABLE_REWARD;
-            score += entry.weight.max(0.0001).ln() + reward * syllables.saturating_sub(1) as f32
-                - WORD_COST;
+            if !edge_trusted {
+                all_trusted = false;
+            }
+            score +=
+                weight.max(0.0001).ln() + reward * syllables.saturating_sub(1) as f32 - WORD_COST;
             total += syllables;
             if syllables > 1 {
                 covered += syllables;
@@ -2391,19 +2455,25 @@ impl Lexicon {
         if total > 32 {
             return Ok(None);
         }
-        score += grammatical_frame_bonus(terms, readings) + simile_frame_bonus(terms);
+        score += grammatical_frame_bonus(terms, readings)
+            + simile_frame_bonus(terms)
+            + monotonic_construction_bonus(terms, readings);
         let term = terms.concat();
         let pinyin = readings.join(" ");
-        let raw = readings
-            .iter()
-            .flat_map(|r| r.split_ascii_whitespace())
-            .collect::<String>();
-        let minimum = self
-            .segment(&raw, MAX_SEGMENTATION_PATHS)?
-            .iter()
-            .map(Vec::len)
-            .min()
-            .unwrap_or(total);
+        let minimum = match minimum_syllables {
+            Some(min_syls) => min_syls.min(total),
+            None => {
+                let raw = readings
+                    .iter()
+                    .flat_map(|r| r.split_ascii_whitespace())
+                    .collect::<String>();
+                self.segment(&raw, MAX_SEGMENTATION_PATHS)?
+                    .iter()
+                    .map(Vec::len)
+                    .min()
+                    .unwrap_or(total)
+            }
+        };
         score -= extra_segmentation_cost(total, minimum);
         Ok(Some(Candidate {
             stable_id: stable_candidate_id(&term, &pinyin),
@@ -2411,7 +2481,11 @@ impl Lexicon {
             pinyin,
             weight: score,
             score_kind: CandidateScoreKind::DecoderLogScore,
-            source_role: LexiconLayerRole::Trusted,
+            source_role: if all_trusted {
+                LexiconLayerRole::Trusted
+            } else {
+                LexiconLayerRole::RecallOnly
+            },
             terms: terms.to_vec(),
             term_pinyin: readings.to_vec(),
             lexical_coverage: DecodedLexicalCoverage {
@@ -2482,9 +2556,62 @@ impl Lexicon {
             }
             total += syllables;
         }
-        score += grammatical_frame_bonus(terms, readings) + simile_frame_bonus(terms);
+        score += grammatical_frame_bonus(terms, readings)
+            + simile_frame_bonus(terms)
+            + monotonic_construction_bonus(terms, readings);
         score -= extra_segmentation_cost(total, minimum_syllables.min(total));
         Ok(score.is_finite().then_some(score))
+    }
+
+    /// Reads only the highest-weight entry's `(weight, trusted_for_correction)` for a normalized
+    /// space-separated pinyin key without decoding Huffman strings.
+    pub fn peek_top_weight(&self, key: &str) -> io::Result<Option<(f32, bool)>> {
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let mut ids = [0_u16; 8];
+        let mut count = 0_usize;
+        for tok in key.split_ascii_whitespace() {
+            if count >= ids.len() {
+                return Ok(None);
+            }
+            let Some(sid) = self.v5.syllable_id(tok) else {
+                return Ok(None);
+            };
+            ids[count] = sid;
+            count += 1;
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        self.v5.peek_top_weight(self.storage.bytes(), &ids[..count])
+    }
+
+    /// Fast zero-allocation lookup of `(entry_weight, top1_weight)` for a single character `ch`
+    /// under a single syllable `syl`, reading directly from the cached 1-syllable bucket.
+    pub fn single_char_entry_weight(&self, ch: char, syl: &str) -> io::Result<Option<(f32, f32)>> {
+        let Some(entries) = self.v5.lookup_one_syllable(self.storage.bytes(), syl)? else {
+            return Ok(None);
+        };
+        let Some(top1_weight) = entries.first().map(|e| e.weight) else {
+            return Ok(None);
+        };
+        let mut buf = [0_u8; 4];
+        let target: &str = ch.encode_utf8(&mut buf);
+        let mut found = None::<f32>;
+        for entry in entries.iter() {
+            if entry.term == target {
+                found = Some(found.map_or(entry.weight, |w| w.max(entry.weight)));
+            }
+        }
+        Ok(found.map(|w| (w, top1_weight)))
+    }
+
+    /// Returns up to 2 highest-weight trusted single-syllable readings for `ch` in O(1) time
+    /// after a one-time scan of the 1-syllable buckets.
+    pub fn top_trusted_readings_for_char(&self, ch: char) -> io::Result<([(&str, f32); 2], usize)> {
+        self.v5
+            .top_trusted_readings_for_char(self.storage.bytes(), ch)
     }
 
     /// Re-decode one complete exact syllable path, ordering dictionary expansions by lexical
@@ -2599,15 +2726,36 @@ impl Lexicon {
             }
             // text -> (guided, lexical, language, span slot, parent index, edge index)
             let mut best = HashMap::<String, (f32, f32, f32, usize, usize, usize)>::new();
-            for (slot, (start, _, edges, _)) in spans.iter().enumerate() {
+            for (slot, (start, reading, edges, _)) in spans.iter().enumerate() {
                 for (parent, state) in states[*start].iter().enumerate() {
+                    let state_has_trigger = state
+                        .terms
+                        .iter()
+                        .any(|t| is_monotonic_trigger_term(t.as_ref()));
+                    let prev_constr = if state_has_trigger {
+                        monotonic_construction_bonus(&state.terms, &state.readings)
+                    } else {
+                        0.0
+                    };
                     for (index, edge) in edges.iter().enumerate() {
                         let continuation =
                             scorer.continuation_log_probability(&state.tail, &edge.term);
                         if !continuation.is_finite() {
                             continue;
                         }
-                        let lexical = state.lexical + edge.score;
+                        let delta_constr = if state_has_trigger
+                            || is_monotonic_trigger_term(edge.term.as_ref())
+                        {
+                            monotonic_construction_bonus_with_tail(
+                                &state.terms,
+                                &state.readings,
+                                &edge.term,
+                                reading,
+                            ) - prev_constr
+                        } else {
+                            0.0
+                        };
+                        let lexical = state.lexical + edge.score + delta_constr;
                         let language = state.language + continuation;
                         let guided = lexical + weight * language;
                         let mut text = String::with_capacity(state.text.len() + edge.term.len());
@@ -2651,9 +2799,18 @@ impl Lexicon {
             // edge is an added one, edge index)
             let mut best =
                 HashMap::<String, (f32, f32, f32, usize, bool, usize, bool, usize)>::new();
-            for (slot, (start, _, edges, added)) in spans.iter().enumerate() {
+            for (slot, (start, reading, edges, added)) in spans.iter().enumerate() {
                 for (holds, parents) in [(false, &states[*start]), (true, &extended[*start])] {
                     for (parent, state) in parents.iter().enumerate() {
+                        let state_has_trigger = state
+                            .terms
+                            .iter()
+                            .any(|t| is_monotonic_trigger_term(t.as_ref()));
+                        let prev_constr = if state_has_trigger {
+                            monotonic_construction_bonus(&state.terms, &state.readings)
+                        } else {
+                            0.0
+                        };
                         for (adds, candidates) in [(false, edges), (true, added)] {
                             if !holds && !adds {
                                 continue;
@@ -2664,7 +2821,19 @@ impl Lexicon {
                                 if !continuation.is_finite() {
                                     continue;
                                 }
-                                let lexical = state.lexical + edge.score;
+                                let delta_constr = if state_has_trigger
+                                    || is_monotonic_trigger_term(edge.term.as_ref())
+                                {
+                                    monotonic_construction_bonus_with_tail(
+                                        &state.terms,
+                                        &state.readings,
+                                        &edge.term,
+                                        reading,
+                                    ) - prev_constr
+                                } else {
+                                    0.0
+                                };
+                                let lexical = state.lexical + edge.score + delta_constr;
                                 let language = state.language + continuation;
                                 let guided = lexical + weight * language;
                                 let mut text =
@@ -3752,6 +3921,16 @@ impl Lexicon {
                 }
                 for state in states[start].iter() {
                     let previous_frame = simile_frame_bonus(&state.terms);
+                    let state_has_trigger = !abbreviation_metadata
+                        && state
+                            .terms
+                            .iter()
+                            .any(|t| is_monotonic_trigger_term(t.as_ref()));
+                    let previous_constr = if state_has_trigger {
+                        monotonic_construction_bonus(&state.terms, &state.term_pinyin)
+                    } else {
+                        0.0
+                    };
                     for edge in &edges {
                         let mut score = state.score;
                         score += edge.score;
@@ -3804,6 +3983,17 @@ impl Lexicon {
                             0.0
                         };
                         score += next_frame - previous_frame;
+                        if !abbreviation_metadata
+                            && (state_has_trigger || is_monotonic_trigger_term(edge.term.as_ref()))
+                        {
+                            let next_constr = monotonic_construction_bonus_with_tail(
+                                &state.terms,
+                                &state.term_pinyin,
+                                edge.term.as_ref(),
+                                edge.reading.as_ref(),
+                            );
+                            score += next_constr - previous_constr;
+                        }
                         let covered = if end - start >= 2 { end - start } else { 0 };
                         let mut next = PendingBeamState::Extended {
                             parent: state,
@@ -4033,6 +4223,9 @@ impl Lexicon {
             }
             result.ids[head] = new.stable_id;
             result.terms[head] = Arc::from(new.term.as_str());
+            result.score += (monotonic_construction_bonus(&result.terms, &result.term_pinyin)
+                - monotonic_construction_bonus(&state.terms, &state.term_pinyin))
+                + (simile_frame_bonus(&result.terms) - simile_frame_bonus(&state.terms));
             return Ok(Some(result));
         }
         Ok(None)
@@ -4190,14 +4383,17 @@ fn build_pairwise_alternate_result(
     terms[right_index] = right.candidate.term.clone();
     candidate_ids[right_index] = right.candidate.stable_id;
 
-    let base_grammar =
-        grammatical_frame_bonus(&seed.terms, &seed.term_pinyin) + simile_frame_bonus(&seed.terms);
+    let base_grammar = grammatical_frame_bonus(&seed.terms, &seed.term_pinyin)
+        + simile_frame_bonus(&seed.terms)
+        + monotonic_construction_bonus(&seed.terms, &seed.term_pinyin);
     let mut score = seed.score - base_grammar;
     for (index, replacement) in [(left_index, left), (right_index, right)] {
         let base_weight = edges[index][0].candidate.weight.max(0.0001);
         score += replacement.candidate.weight.max(0.0001).ln() - base_weight.ln();
     }
-    score += grammatical_frame_bonus(&terms, &seed.term_pinyin) + simile_frame_bonus(&terms);
+    score += grammatical_frame_bonus(&terms, &seed.term_pinyin)
+        + simile_frame_bonus(&terms)
+        + monotonic_construction_bonus(&terms, &seed.term_pinyin);
 
     let mut covered_syllables = 0;
     let mut trusted_covered_syllables = 0;
@@ -4426,6 +4622,749 @@ fn simile_frame_bonus<T: AsRef<str>>(terms: &[T]) -> f32 {
     } else {
         0.0
     }
+}
+
+struct StrSliceWithTail<'a, T: AsRef<str>> {
+    prefix: &'a [T],
+    tail: Option<&'a str>,
+}
+
+impl<'a, T: AsRef<str>> StrSliceWithTail<'a, T> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.prefix.len() + usize::from(self.tail.is_some())
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&'a str> {
+        if idx < self.prefix.len() {
+            Some(self.prefix[idx].as_ref())
+        } else if idx == self.prefix.len() {
+            self.tail
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+fn is_yue_two_char_word(term: &str) -> bool {
+    let mut chars = term.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some('越'), Some(second), None)
+            if !matches!(second, '南' | '剧' | '狱' | '野' | '权' | '界')
+    )
+}
+
+#[inline]
+fn is_yue_two_char_leg(term: &str, reading: &str) -> bool {
+    is_yue_two_char_word(term)
+        && reading.starts_with("yue ")
+        && reading.split_ascii_whitespace().count() == 2
+}
+
+#[inline]
+fn is_na_pronoun_two_char_word(term: &str) -> bool {
+    matches!(
+        term,
+        "拿我" | "拿你" | "拿您" | "拿他" | "拿她" | "拿它" | "拿咱"
+    )
+}
+
+#[inline]
+fn is_na_pronoun_two_char_leg(term: &str, reading: &str) -> bool {
+    is_na_pronoun_two_char_word(term)
+        && reading.starts_with("na ")
+        && reading.split_ascii_whitespace().count() == 2
+}
+
+#[inline]
+fn is_monotonic_trigger_term(term: &str) -> bool {
+    matches!(
+        term,
+        "连" | "非" | "非得" | "一" | "越" | "拿" | "把" | "给" | "替" | "跟" | "冲" | "往" | "朝" | "儿"
+    ) || is_yue_two_char_word(term)
+        || is_na_pronoun_two_char_word(term)
+}
+
+#[inline]
+fn is_non_modal_predicate_term(term: &str) -> bool {
+    if term.is_empty()
+        || matches!(
+            term,
+            "的" | "地"
+                | "得"
+                | "把"
+                | "拿"
+                | "给"
+                | "替"
+                | "跟"
+                | "冲"
+                | "往"
+                | "朝"
+                | "被"
+                | "叫"
+                | "让"
+        )
+    {
+        return false;
+    }
+    let mut chars = term.chars();
+    match (chars.next(), chars.next()) {
+        (Some(only), None) => !crate::hybrid_lm::is_clause_final_modal_clitic(only),
+        _ => true,
+    }
+}
+
+#[inline]
+fn is_ba_classifier_prefix_tail(ch: char) -> bool {
+    matches!(
+        ch,
+        '一' | '两'
+            | '三'
+            | '四'
+            | '五'
+            | '六'
+            | '七'
+            | '八'
+            | '九'
+            | '十'
+            | '几'
+            | '每'
+            | '这'
+            | '那'
+            | '哪'
+            | '帮'
+            | '搭'
+            | '拉'
+            | '推'
+            | '扶'
+    )
+}
+
+/// Closed classifier / demonstrative-collocating head characters that mark `na` as demonstrative
+/// `那/哪` rather than instrumental/disposal verb `拿`.
+#[inline]
+pub fn starts_with_demonstrative_classifier(term: &str) -> bool {
+    term.chars().next().is_some_and(|c| {
+        matches!(
+            c,
+            '点' | '个'
+                | '些'
+                | '种'
+                | '样'
+                | '位'
+                | '次'
+                | '条'
+                | '件'
+                | '块'
+                | '张'
+                | '套'
+                | '批'
+                | '群'
+                | '边'
+                | '里'
+                | '儿'
+                | '天'
+                | '年'
+                | '月'
+                | '会'
+                | '阵'
+                | '番'
+                | '回'
+                | '家'
+                | '帮'
+                | '伙'
+                | '段'
+                | '份'
+                | '组'
+                | '时'
+                | '么'
+        )
+    })
+}
+
+#[inline]
+fn is_human_pronoun_or_group(term: &str) -> bool {
+    matches!(
+        term,
+        "我" | "你"
+            | "您"
+            | "他"
+            | "她"
+            | "它"
+            | "咱"
+            | "谁"
+            | "别人"
+            | "人家"
+            | "大家"
+            | "自己"
+            | "同事"
+            | "朋友"
+            | "同学"
+            | "老师"
+            | "老板"
+            | "领导"
+            | "客户"
+            | "孩子"
+            | "爸妈"
+            | "父母"
+            | "兄弟"
+            | "姐妹"
+            | "闺蜜"
+            | "哥们"
+            | "老实人"
+            | "好人"
+            | "外人"
+            | "家人"
+            | "亲人"
+            | "老人"
+            | "病人"
+            | "路人"
+            | "新人"
+            | "熟人"
+    ) || (term.chars().count() >= 2
+        && (term.ends_with('们')
+            || term.ends_with("同事")
+            || term.ends_with("朋友")
+            || term.ends_with("同学")
+            || term.ends_with("老师")
+            || term.ends_with("老板")
+            || term.ends_with("领导")
+            || term.ends_with("客户")
+            || term.ends_with("孩子")
+            || term.ends_with("兄弟")
+            || term.ends_with("姐妹")
+            || term.ends_with("闺蜜")
+            || term.ends_with("哥们")
+            || term.ends_with("老实人")
+            || term.ends_with("好人")
+            || term.ends_with("外人")
+            || term.ends_with("家人")
+            || term.ends_with("亲人")
+            || term.ends_with("老人")
+            || term.ends_with("病人")
+            || term.ends_with("路人")
+            || term.ends_with("新人")
+            || term.ends_with("熟人")))
+}
+
+#[inline]
+fn is_aa_reduplication(term: &str) -> bool {
+    let mut chars = term.chars();
+    matches!((chars.next(), chars.next(), chars.next()), (Some(a), Some(b), None) if a == b)
+}
+
+#[inline]
+fn is_na_disposal_pivot_at<T: AsRef<str>>(
+    terms: &StrSliceWithTail<'_, T>,
+    na_idx: usize,
+    j: usize,
+) -> bool {
+    let Some(tj) = terms.get(j) else {
+        return false;
+    };
+    if matches!(
+        tj,
+        "当成"
+            | "当作"
+            | "当做"
+            | "当真"
+            | "当回"
+            | "当回事"
+            | "当枪"
+            | "当枪使"
+            | "作数"
+            | "作梗"
+            | "开涮"
+            | "开玩笑"
+            | "开刀"
+            | "开练"
+            | "没办法"
+            | "没辙"
+            | "没招"
+            | "没法"
+            | "没法子"
+            | "无辙"
+            | "撒气"
+            | "出气"
+            | "说事"
+            | "说事儿"
+            | "练手"
+            | "试手"
+            | "试水"
+            | "凑数"
+            | "充数"
+            | "顶缸"
+            | "顶包"
+            | "背锅"
+            | "垫背"
+            | "寻开心"
+            | "逗乐"
+            | "耍着玩"
+            | "比划"
+            | "抵账"
+            | "抵债"
+            | "换钱"
+            | "做文章"
+            | "做实验"
+            | "做试验"
+    ) {
+        return true;
+    }
+    // Prefix-monotonic `拿 <NP> ... 当 <Complement>` (`拿他当外人/傻子/空气`, excluding lexical
+    // `当然/当时/当前/当初/当局/当场/当地/当年/当天/当今/当代/当下` split into `当 + X` and modals):
+    if j > na_idx + 1
+        && terms.get(j - 1) == Some("当")
+        && !matches!(
+            tj,
+            "然" | "时" | "前" | "初" | "局" | "场" | "地" | "年" | "天" | "今" | "代" | "下"
+        )
+        && !(tj.chars().count() == 1
+            && tj
+                .chars()
+                .next()
+                .is_some_and(crate::hybrid_lm::is_clause_final_modal_clitic))
+    {
+        return true;
+    }
+    // Compositional helplessness frame (prefix-monotonic):
+    // 1. `拿 <NP> ... 没/无 办法/法子/辙/招`
+    if matches!(tj, "办法" | "法子" | "辙" | "招" | "招儿")
+        && j > na_idx + 1
+        && terms
+            .get(j - 1)
+            .and_then(|prev| prev.chars().next_back())
+            .is_some_and(|c| matches!(c, '没' | '无'))
+    {
+        return true;
+    }
+    // 2. `拿 <NP> ... 办法/法子/辙/招 ... 没有/没/都没` (e.g. `拿他一点办法没有`)
+    if matches!(tj, "没有" | "没" | "都没" | "真没") && j > na_idx + 1 {
+        for k in (na_idx + 1)..j {
+            if terms
+                .get(k)
+                .is_some_and(|tk| matches!(tk, "办法" | "法子" | "辙" | "招" | "招儿"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when a genuine Chinese instrumental/disposal/helplessness pivot follows `拿`
+/// (or 2-char `拿<Pron>` when `is_two_char_na_pron == true`) at `na_idx`.
+#[must_use]
+pub fn has_na_disposal_pivot<T: AsRef<str>>(
+    terms: &[T],
+    na_idx: usize,
+    is_two_char_na_pron: bool,
+) -> bool {
+    let start = if is_two_char_na_pron {
+        na_idx + 1
+    } else {
+        na_idx + 2
+    };
+    if start >= terms.len() {
+        return false;
+    }
+    let view = StrSliceWithTail {
+        prefix: terms,
+        tail: None,
+    };
+    (start..terms.len()).any(|j| is_na_disposal_pivot_at(&view, na_idx, j))
+}
+
+#[inline]
+fn is_f2b_disposal_result_tail_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '了' | '掉'
+            | '完'
+            | '好'
+            | '住'
+            | '着'
+            | '到'
+            | '成'
+            | '走'
+            | '来'
+            | '去'
+            | '上'
+            | '下'
+            | '里'
+            | '外'
+            | '出'
+            | '进'
+            | '回'
+            | '起'
+            | '开'
+            | '过'
+            | '给'
+            | '在'
+            | '清'
+            | '定'
+            | '平'
+            | '通'
+            | '准'
+            | '动'
+            | '实'
+            | '净'
+            | '光'
+            | '死'
+            | '坏'
+            | '破'
+            | '烂'
+            | '透'
+            | '满'
+            | '散'
+            | '乱'
+            | '忘'
+    )
+}
+
+#[inline]
+fn has_f2b_ba_disposal_view<T: AsRef<str>>(
+    terms: &StrSliceWithTail<'_, T>,
+    readings: &StrSliceWithTail<'_, T>,
+    i: usize,
+    prefix_syls: usize,
+) -> bool {
+    let n = terms.len();
+    if prefix_syls < 4 || i + 2 >= n || n != readings.len() {
+        return false;
+    }
+    if terms.get(i) != Some("把") || readings.get(i) != Some("ba") {
+        return false;
+    }
+    if i > 0
+        && terms
+            .get(i - 1)
+            .and_then(|prev| prev.chars().next_back())
+            .is_some_and(is_ba_classifier_prefix_tail)
+    {
+        return false;
+    }
+    for j in (i + 2)..n {
+        if let Some(tj) = terms.get(j)
+            && is_non_modal_predicate_term(tj)
+            && tj
+                .chars()
+                .next_back()
+                .is_some_and(is_f2b_disposal_result_tail_char)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Single-source-of-truth check for whether `terms[i]` (`"把"` / `"ba"`) earns the in-beam
+/// `F2b (+3.2)` disposal construction bonus.
+#[must_use]
+pub fn has_f2b_ba_disposal_at<T: AsRef<str>>(terms: &[T], readings: &[T], i: usize) -> bool {
+    if terms.len() != readings.len() || i + 2 >= terms.len() {
+        return false;
+    }
+    let total_syls: usize = readings
+        .iter()
+        .map(|r| r.as_ref().split_ascii_whitespace().count())
+        .sum();
+    let t_view = StrSliceWithTail {
+        prefix: terms,
+        tail: None,
+    };
+    let r_view = StrSliceWithTail {
+        prefix: readings,
+        tail: None,
+    };
+    has_f2b_ba_disposal_view(&t_view, &r_view, i, total_syls)
+}
+
+fn eval_monotonic_construction_bonus<T: AsRef<str>>(
+    terms: StrSliceWithTail<'_, T>,
+    readings: StrSliceWithTail<'_, T>,
+) -> f32 {
+    let n = terms.len();
+    if n < 2 || n != readings.len() {
+        return 0.0;
+    }
+
+    let mut prefix_syllables: Option<usize> = None;
+    let mut get_prefix_syls = || -> usize {
+        if let Some(cached) = prefix_syllables {
+            return cached;
+        }
+        let mut total = 0_usize;
+        for idx in 0..n {
+            if let Some(r) = readings.get(idx) {
+                total += r.split_ascii_whitespace().count();
+            }
+        }
+        prefix_syllables = Some(total);
+        total
+    };
+
+    let mut f1_bonus = 0.0_f32;
+    let mut f2_bonus = 0.0_f32;
+    let mut f3_bonus = 0.0_f32;
+
+    for i in 0..n {
+        let Some(ti) = terms.get(i) else { continue };
+        if !is_monotonic_trigger_term(ti) {
+            continue;
+        }
+        let Some(ri) = readings.get(i) else { continue };
+
+        // F1a: 连 … 都/也/还 (+4.5)
+        if ti == "连" && ri == "lian" && i + 2 < n {
+            for j in (i + 2)..n {
+                let Some(tj) = terms.get(j) else { continue };
+                let Some(rj) = readings.get(j) else { continue };
+                if (tj == "都" && rj == "dou")
+                    || (tj == "也" && rj == "ye")
+                    || (tj == "还" && rj == "hai")
+                    || matches!(tj, "都不" | "也没")
+                {
+                    f1_bonus = f1_bonus.max(4.5);
+                    break;
+                }
+            }
+        }
+
+        // F1b: 非/非得 … 不可 (+5.0)
+        if ((ti == "非" && ri == "fei") || ti == "非得") && i + 2 < n {
+            for j in (i + 2)..n {
+                let Some(tj) = terms.get(j) else { continue };
+                let Some(rj) = readings.get(j) else { continue };
+                let matched = (tj == "不可" && rj == "bu ke")
+                    || (j + 1 < n
+                        && tj == "不"
+                        && rj == "bu"
+                        && terms.get(j + 1) == Some("可")
+                        && readings.get(j + 1) == Some("ke"));
+                if matched {
+                    f1_bonus = f1_bonus.max(5.0);
+                    break;
+                }
+            }
+        }
+
+        // F1c: 一 … 就 (+3.5)
+        if ti == "一"
+            && ri == "yi"
+            && i + 2 < n
+            && let Some(next_t) = terms.get(i + 1)
+            && !matches!(
+                next_t,
+                "个" | "位" | "条" | "件" | "种" | "次" | "会儿" | "会" | "点" | "点儿" | "些"
+            )
+        {
+            let mut mid_syls = 0_usize;
+            for j in (i + 1)..n {
+                let Some(tj) = terms.get(j) else { continue };
+                let Some(rj) = readings.get(j) else { continue };
+                if j >= i + 2
+                    && tj == "就"
+                    && rj == "jiu"
+                    && (mid_syls >= 2 || get_prefix_syls() >= 5)
+                {
+                    f1_bonus = f1_bonus.max(3.5);
+                    break;
+                }
+                mid_syls += rj.split_ascii_whitespace().count();
+            }
+        }
+
+        // F1d: 越 … 越 … (+4.5 symmetrically for `越 … 越` and lexicalized `越X … 越` / `越 … 越X`,
+        // eliminating split-word incentive against `越想 | 这件事 | 越 | 憋屈` while excluding proper nouns)
+        if ti == "越" && ri == "yue" && i + 2 < n {
+            for j in (i + 2)..n {
+                let Some(tj) = terms.get(j) else { continue };
+                let Some(rj) = readings.get(j) else { continue };
+                if (tj == "越" && rj == "yue") || is_yue_two_char_leg(tj, rj) {
+                    f1_bonus = f1_bonus.max(4.5);
+                    break;
+                }
+            }
+        } else if is_yue_two_char_leg(ti, ri) && i + 1 < n {
+            for j in (i + 1)..n {
+                let Some(tj) = terms.get(j) else { continue };
+                let Some(rj) = readings.get(j) else { continue };
+                if (tj == "越" && rj == "yue") || is_yue_two_char_leg(tj, rj) {
+                    f1_bonus = f1_bonus.max(4.5);
+                    break;
+                }
+            }
+        }
+
+        // F2a 2-char lexicalized leg: `拿<Pron>` (`拿他/拿我/...`) has NO single-char tax, so it
+        // receives a calibrated +3.4 bonus ONLY when a genuine instrumental/disposal pivot follows
+        // (bridging `那他/那我` BOS char-LM skew in cold start while keeping all non-pivot sentences at 0.0).
+        if is_na_pronoun_two_char_leg(ti, ri) && i + 1 < n && get_prefix_syls() >= 4 {
+            for j in (i + 1)..n {
+                if is_na_disposal_pivot_at(&terms, i, j) {
+                    f2_bonus = f2_bonus.max(2.8);
+                    break;
+                }
+            }
+        }
+
+        // F2 family requires prefix_syllables >= 4 and at least 2 terms after `i`
+        if i + 2 < n
+            && matches!(ti, "拿" | "把" | "给" | "替" | "跟" | "冲" | "往" | "朝")
+            && get_prefix_syls() >= 4
+        {
+            // F2a: 拿 + NP (not demonstrative classifier!) + genuine instrumental/disposal pivot (+4.5)
+            if ti == "拿"
+                && ri == "na"
+                && terms
+                    .get(i + 1)
+                    .is_some_and(|next_t| !starts_with_demonstrative_classifier(next_t))
+            {
+                for j in (i + 2)..n {
+                    if is_na_disposal_pivot_at(&terms, i, j) {
+                        f2_bonus = f2_bonus.max(4.5);
+                        break;
+                    }
+                }
+            }
+
+            // F2b: 把 + NP + explicit disposal result/aspect/directional pivot (+3.2)
+            // Uses single-source-of-truth `has_f2b_ba_disposal_view` so nominal compounds
+            // (`把握核心架构`, `把控项目风险`) and bare modal/clause splits (`…帮把手把`, `…把咱再继续`)
+            // never receive spurious disposal bonuses.
+            if has_f2b_ba_disposal_view(&terms, &readings, i, get_prefix_syls()) {
+                f2_bonus = f2_bonus.max(3.2);
+            }
+
+            // F2c: 给/替/跟/冲 + human pronoun/group + non-modal VP (+2.8)
+            if ((ti == "给" && ri == "gei")
+                || (ti == "替" && ri == "ti")
+                || (ti == "跟" && ri == "gen")
+                || (ti == "冲" && ri == "chong"))
+                && terms.get(i + 1).is_some_and(is_human_pronoun_or_group)
+            {
+                for j in (i + 2)..n {
+                    if terms.get(j).is_some_and(is_non_modal_predicate_term) {
+                        f2_bonus = f2_bonus.max(2.8);
+                        break;
+                    }
+                }
+            }
+
+            // F2d: 往/朝 + NP + spatial/directional tail (+3.4)
+            if (ti == "往" && ri == "wang") || (ti == "朝" && ri == "chao") {
+                for j in (i + 2)..n {
+                    let Some(tj) = terms.get(j) else { continue };
+                    if tj.chars().next_back().is_some_and(|c| {
+                        matches!(
+                            c,
+                            '上' | '下'
+                                | '里'
+                                | '外'
+                                | '前'
+                                | '后'
+                                | '边'
+                                | '头'
+                                | '内'
+                                | '走'
+                                | '跑'
+                                | '看'
+                                | '放'
+                                | '靠'
+                                | '贴'
+                        )
+                    }) {
+                        f2_bonus = f2_bonus.max(3.4);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // F3: Regular erhua attachment prior: X + 儿("er") at i >= 1
+        // Allows 1- and 2-char stems (`聊天儿/找茬儿/省事儿/门口儿/...`) while excluding `*X子儿`,
+        // literary conjunction stems, clause-final modal clitics, and non-deictic `*X会儿` (`*协会儿`).
+        if i >= 1 && ti == "儿" && ri == "er" && let Some(prev) = terms.get(i - 1) {
+            if is_aa_reduplication(prev) {
+                f3_bonus = f3_bonus.max(5.8);
+            } else {
+                let prev_chars = prev.chars().count();
+                let valid_stem_len = prev_chars == 1
+                    || (prev_chars == 2
+                        && (!prev.ends_with('会')
+                            || prev.chars().next().is_some_and(|c| {
+                                matches!(
+                                    c,
+                                    '一' | '这' | '那' | '哪' | '多' | '半' | '几' | '待' | '等' | '歇'
+                                )
+                            })));
+                if valid_stem_len
+                    && prev.chars().next_back().is_some_and(|c| {
+                        !matches!(
+                            c,
+                            '子' | '然'
+                                | '因'
+                                | '从'
+                                | '进'
+                                | '转'
+                                | '继'
+                                | '反'
+                                | '甚'
+                                | '幸'
+                                | '故'
+                                | '第'
+                                | '而'
+                        ) && !crate::hybrid_lm::is_clause_final_modal_clitic(c)
+                    })
+                {
+                    f3_bonus = f3_bonus.max(1.2);
+                }
+            }
+        }
+    }
+
+    (f1_bonus + f2_bonus + f3_bonus).clamp(0.0, 7.5)
+}
+
+/// Prefix-monotonic syntactic construction & regular erhua attachment prior (`0.0..=7.5`).
+/// Depends only on the current prefix's terms and readings (never on external final path length),
+/// enabling zero-drift telescopic updates inside incremental `PathDecodeCache` and guided beams.
+#[must_use]
+pub fn monotonic_construction_bonus<T: AsRef<str>>(terms: &[T], readings: &[T]) -> f32 {
+    eval_monotonic_construction_bonus(
+        StrSliceWithTail {
+            prefix: terms,
+            tail: None,
+        },
+        StrSliceWithTail {
+            prefix: readings,
+            tail: None,
+        },
+    )
+}
+
+/// Zero-heap-allocation incremental variant of [`monotonic_construction_bonus`] for evaluating a
+/// candidate beam edge `(edge_term, edge_reading)` appended to `(prev_terms, prev_readings)`.
+#[must_use]
+pub fn monotonic_construction_bonus_with_tail<T: AsRef<str>>(
+    prev_terms: &[T],
+    prev_readings: &[T],
+    edge_term: &str,
+    edge_reading: &str,
+) -> f32 {
+    eval_monotonic_construction_bonus(
+        StrSliceWithTail {
+            prefix: prev_terms,
+            tail: Some(edge_term),
+        },
+        StrSliceWithTail {
+            prefix: prev_readings,
+            tail: Some(edge_reading),
+        },
+    )
 }
 
 fn exact_path_has_structural_support(result: &DecodeResult) -> bool {

@@ -45,6 +45,63 @@ const NEXT_WORD_GAMMA_STOP: f32 = 1.20;
 const NEXT_WORD_CHAR_FALLBACK_PENALTY: f32 = 1.50;
 pub const NEXT_WORD_STOPWORDS: [&str; 10] = ["的", "了", "是", "在", "和", "也", "就", "都", "而", "及"];
 
+/// Right-attaching Chinese sentence/clause-final modal clitics.
+/// Valid at clause/sentence tail (and tail stacks like `了吧`/`吧啊`), but never exempt as the
+/// left character of an unpunctuated mid-span split of a trusted 2-syllable dictionary word.
+#[must_use]
+pub const fn is_clause_final_modal_clitic(ch: char) -> bool {
+    matches!(
+        ch,
+        '吗' | '呢'
+            | '吧'
+            | '啊'
+            | '呀'
+            | '嘛'
+            | '啦'
+            | '呗'
+            | '咯'
+            | '喽'
+            | '呐'
+            | '哇'
+            | '哟'
+            | '哩'
+            | '嘞'
+            | '哦'
+            | '噢'
+            | '呵'
+            | '啵'
+    )
+}
+
+/// Structural and aspectual particles that legitimately occur inside a clause.
+#[must_use]
+pub const fn is_medial_structural_particle(ch: char) -> bool {
+    matches!(ch, '的' | '地' | '得' | '了' | '着' | '过' | '们')
+}
+
+/// Bounded char-level cross-comma interpolation alpha (max positive bias over 2 chars = +0.675 nats).
+pub const COMMA_CHAR_ALPHA: f32 = 0.25;
+/// Bounded word-level cross-comma PMI interpolation alpha.
+pub const COMMA_WORD_ALPHA: f32 = 0.45;
+
+/// Extracts the immediately preceding continuous Han slice (length `2..=12`) before an
+/// intra-sentence comma (`，` / `、` / Han-adjacent `,`), strictly isolated by sentence
+/// terminators (`。！？；!?;\n\r`). Never modifies `trailing_han_slice` or `extract_trailing_words`.
+#[must_use]
+pub fn extract_intra_sentence_pre_comma_han(history: &str) -> Option<&str> {
+    let sentence = history
+        .rsplit(['。', '！', '？', '；', '!', '?', ';', '\n', '\r'])
+        .next()?;
+    let trimmed = sentence.trim_end_matches([' ', '\u{3000}']);
+    let last = trimmed.chars().next_back()?;
+    if !matches!(last, '，' | '、' | ',') {
+        return None;
+    }
+    let before_comma = &trimmed[..trimmed.len() - last.len_utf8()];
+    let pre_han = HybridLanguageModel::trailing_han_slice(before_comma, 12);
+    (pre_han.chars().count() >= 2).then_some(pre_han)
+}
+
 /// Returns `true` when `text` ends with a sentence-final modal particle (`吗/呢/吧/啊/嘛/...`)
 /// where Chinese clause syntax is already closed and generic next-word popups are noise.
 /// Keeps `了` (high-value mid-sentence verb complements) and lexicalized `什么/怎么/这么/那么/多么`.
@@ -53,10 +110,7 @@ pub fn is_sentence_final_modal_tail(text: &str) -> bool {
     let Some(last) = text.chars().next_back() else {
         return true;
     };
-    if matches!(
-        last,
-        '吗' | '呢' | '吧' | '啊' | '嘛' | '呀' | '啦' | '哦' | '噢' | '咯' | '呐' | '呵' | '哇' | '啵' | '嘞'
-    ) {
+    if is_clause_final_modal_clitic(last) {
         return true;
     }
     last == '么'
@@ -1732,11 +1786,304 @@ impl HybridLanguageModel {
         self.word_uni_ln(id)
     }
 
+    /// Character-level unigram log-probability `ln P(ch)`, or `None` when `ch` is OOV.
+    #[must_use]
+    pub fn char_unigram_log_prob(&self, ch: char) -> Option<f32> {
+        let id = self.char_id(ch);
+        if id == UNK_ID {
+            return None;
+        }
+        self.char_uni_ln(id)
+    }
+
+    /// Returns `true` when `(c_prev, c_last)` is a tightly locked bound character pair
+    /// (`ln P(c_last | BOS, c_prev) > -0.20`), such as bound disyllabic morphemes (`尴尬/葡萄/刹那`),
+    /// so cross-commit bridging must not split `c_last` away on its own.
+    #[must_use]
+    pub fn is_locked_char_pair(&self, c_prev: char, c_last: char) -> bool {
+        let cp = self.char_id(c_prev);
+        let cl = self.char_id(c_last);
+        if cp == UNK_ID || cl == UNK_ID {
+            return false;
+        }
+        self.char_log_prob(BOS_ID, cp, cl) > -0.20
+    }
+
+    /// Reads empirical word- and char-bigram PMI between a single-char word `u` and a following
+    /// closed verb pivot `v` (`在/得/着/到/哪儿/这儿/那儿`), taking `max(word_pmi, char_pmi)`
+    /// when both are attested to avoid Jieba merged-word negative PMI bias on valid 1+1 splits.
+    #[must_use]
+    pub fn pair_empirical_pmi(&self, u: &str, v: &str) -> Option<f32> {
+        let word_pmi = if let (Some(wu), Some(wv)) = (self.lookup_word(u), self.lookup_word(v))
+            && (wu as usize) < self.word_vocab_size
+            && wv != WORD_UNK_ID
+            && let Some((w_lp, _)) = self.lookup_word_bigram(wu, wv)
+        {
+            let w_uni_v = self.word_uni_ln(wv).unwrap_or(-12.0);
+            Some(w_lp - w_uni_v)
+        } else {
+            None
+        };
+        let char_pmi = (|| -> Option<f32> {
+            let u_ch = u.chars().next()?;
+            let v_ch = v.chars().next()?;
+            let cu = self.char_id(u_ch);
+            let cv = self.char_id(v_ch);
+            if cu == UNK_ID || cv == UNK_ID {
+                return None;
+            }
+            let uni_v = self.char_uni_ln(cv)?;
+            if usize::from(cu) < self.char_vocab_size
+                && let Some((bi_lp, _)) =
+                    self.lookup_bigram(self.cbi_dir, self.cbi_recs, self.cbi_cnt, cu, cv)
+            {
+                return Some(bi_lp - uni_v);
+            }
+            None
+        })();
+        match (word_pmi, char_pmi) {
+            (Some(w), Some(c)) => Some(w.max(c)),
+            (Some(w), None) => Some(w),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+
+    /// Measures spurious cross-boundary char-bigram backoff excess at a sentence-final
+    /// `u(>=2 chars) + v(1 char)` split when `(u, v)` has neither a word bigram nor a char
+    /// trigram `(u_penult, u_last, v)`, yet `(u_last, v)` borrows a high-PMI char bigram
+    /// (e.g. foreign-transliteration `拉+斯` bleeding across `能拉|斯`).
+    #[must_use]
+    pub fn unattested_tail_char_bigram_backoff_excess(&self, u: &str, v_ch: char) -> f32 {
+        let mut rev = u.chars().rev();
+        let (Some(u_last), Some(u_penult)) = (rev.next(), rev.next()) else {
+            return 0.0;
+        };
+        let mut v_buf = [0_u8; 4];
+        let v_str: &str = v_ch.encode_utf8(&mut v_buf);
+        if let (Some(wu), Some(wv)) = (self.lookup_word(u), self.lookup_word(v_str))
+            && (wu as usize) < self.word_vocab_size
+            && wv != WORD_UNK_ID
+            && self.lookup_word_bigram(wu, wv).is_some()
+        {
+            return 0.0;
+        }
+        let c1 = self.char_id(u_penult);
+        let c2 = self.char_id(u_last);
+        let c3 = self.char_id(v_ch);
+        if c2 == UNK_ID || c3 == UNK_ID {
+            return 0.0;
+        }
+        if c1 != UNK_ID
+            && usize::from(c1) < self.char_vocab_size
+            && self
+                .lookup_trigram(self.ctri_dir, self.ctri_recs, self.ctri_cnt, c1, c2, c3)
+                .is_some()
+        {
+            return 0.0;
+        }
+        if usize::from(c2) < self.char_vocab_size
+            && let Some((bi_lp, _)) =
+                self.lookup_bigram(self.cbi_dir, self.cbi_recs, self.cbi_cnt, c2, c3)
+            && let Some(uni_v) = self.char_uni_ln(c3)
+        {
+            let pmi = bi_lp - uni_v;
+            if pmi > 1.2 {
+                return (0.70 * (pmi - 1.0)).clamp(0.0, 4.2);
+            }
+        }
+        0.0
+    }
+
+    /// Computes BOS char 3-gram continuation score plus bounded decayed pre-clause delta over
+    /// the first two characters of `text` (`alpha` on char 0, `0.5 * alpha` on char 1, each
+    /// clamped to `[-1.5, +1.8]` so `alpha = 0.25` caps positive bias at `+0.675 nats`).
+    #[must_use]
+    pub fn score_char_with_decayed_pre_clause_state(
+        &self,
+        pre_c1: u16,
+        pre_c2: u16,
+        alpha: f32,
+        text: &str,
+    ) -> (f32, bool) {
+        if text.is_empty() {
+            return (-16.0, true);
+        }
+        let mut b1 = BOS_ID;
+        let mut b2 = BOS_ID;
+        let mut char_lp = 0.0_f32;
+        let mut unknown_chars = false;
+        for (idx, ch) in text.chars().enumerate() {
+            let c3 = self.char_id(ch);
+            if c3 == UNK_ID {
+                unknown_chars = true;
+                char_lp += -16.0;
+            } else {
+                let bos_lp = self.char_log_prob(b1, b2, c3);
+                char_lp += bos_lp;
+                if alpha > 0.0 {
+                    if idx == 0 {
+                        let pre_lp = self.char_log_prob(pre_c1, pre_c2, c3);
+                        char_lp += alpha * (pre_lp - bos_lp).clamp(-1.5, 1.8);
+                    } else if idx == 1 && b2 != UNK_ID {
+                        let pre_lp = self.char_log_prob(pre_c2, b2, c3);
+                        char_lp += (0.5 * alpha) * (pre_lp - bos_lp).clamp(-1.5, 1.8);
+                    }
+                }
+            }
+            b1 = b2;
+            b2 = c3;
+        }
+        (char_lp, unknown_chars)
+    }
+
+    /// Convenience wrapper over [`Self::score_char_with_decayed_pre_clause_state`].
+    #[must_use]
+    pub fn score_char_with_decayed_pre_clause(
+        &self,
+        pre_han: &str,
+        alpha: f32,
+        text: &str,
+    ) -> (f32, bool) {
+        let (pre_c1, pre_c2) = self.char_context_state(pre_han);
+        self.score_char_with_decayed_pre_clause_state(pre_c1, pre_c2, alpha, text)
+    }
+
+    /// Computes bounded decayed first-word cross-clause PMI from precomputed `(pre_w1, pre_w2)`
+    /// word state to the leading word token of `terms`.
+    #[must_use]
+    pub fn score_first_word_cross_clause_pmi_with_state(
+        &self,
+        pre_w1: Option<u32>,
+        pre_w2: u32,
+        word_alpha: f32,
+        terms: &[String],
+    ) -> f32 {
+        if word_alpha <= 0.0 || pre_w2 == WORD_BOS_ID || pre_w2 == WORD_UNK_ID {
+            return 0.0;
+        }
+        let Some(first_term) = terms.first() else {
+            return 0.0;
+        };
+        let first_id = if let Some(id) = self.lookup_word(first_term.as_str()) {
+            id
+        } else {
+            let tokens = self.tokenize_words(first_term);
+            match tokens.first().copied() {
+                Some(id) => id,
+                None => return 0.0,
+            }
+        };
+        if first_id == WORD_UNK_ID {
+            return 0.0;
+        }
+        let Some(cond) = self.direct_word_log_prob(pre_w1, pre_w2, first_id) else {
+            return 0.0;
+        };
+        let uni = self.word_uni_ln(first_id).unwrap_or(-12.0);
+        (cond - uni).clamp(-1.5, 3.0) * word_alpha
+    }
+
+    /// Convenience wrapper over [`Self::score_first_word_cross_clause_pmi_with_state`].
+    #[must_use]
+    pub fn score_first_word_cross_clause_pmi(
+        &self,
+        pre_han: &str,
+        word_alpha: f32,
+        terms: &[String],
+    ) -> f32 {
+        let (pre_w1, pre_w2) = self.word_context_state(pre_han);
+        self.score_first_word_cross_clause_pmi_with_state(pre_w1, pre_w2, word_alpha, terms)
+    }
+
     /// Length-neutral MKN word-collocation PMI across adjacent word transitions in
     /// `[trailing_han_slice(history), terms...]`.
     pub fn word_collocation_pmi(&self, history: &str, terms: &[String]) -> f32 {
         let (w1, w2) = self.word_context_state(history);
         self.score_word_pmi_with_state(w1, w2, terms)
+    }
+}
+
+/// Stack-allocated [`ContinuationScorer`] adapter for `Lexicon::decode_language_guided` that
+/// interpolates a bounded decayed pre-clause tail (`pre_clause_tail`) across the first two
+/// characters of a new clause (after an intra-sentence comma or soft dialogue carry-over) while
+/// keeping `decode_language_guided`'s signature and lexical score identity untouched.
+pub struct ClauseAwareContinuationScorer<'a> {
+    lm: &'a HybridLanguageModel,
+    pre_c1: u16,
+    pre_c2: u16,
+    has_pre_clause: bool,
+    alpha: f32,
+}
+
+impl<'a> ClauseAwareContinuationScorer<'a> {
+    #[must_use]
+    pub fn new(lm: &'a HybridLanguageModel, pre_clause_tail: Option<&str>, alpha: f32) -> Self {
+        if let Some(tail) = pre_clause_tail.filter(|t| !t.is_empty() && alpha > 0.0) {
+            let (pre_c1, pre_c2) = lm.char_context_state(tail);
+            Self {
+                lm,
+                pre_c1,
+                pre_c2,
+                has_pre_clause: true,
+                alpha,
+            }
+        } else {
+            Self {
+                lm,
+                pre_c1: BOS_ID,
+                pre_c2: BOS_ID,
+                has_pre_clause: false,
+                alpha: 0.0,
+            }
+        }
+    }
+}
+
+impl ContinuationScorer for ClauseAwareContinuationScorer<'_> {
+    fn continuation_log_probability(&self, history: &str, text: &str) -> f32 {
+        if !self.has_pre_clause || self.alpha <= 0.0 {
+            return self.lm.char_continuation_score(history, text).0;
+        }
+        if history.is_empty() {
+            return self
+                .lm
+                .score_char_with_decayed_pre_clause_state(
+                    self.pre_c1,
+                    self.pre_c2,
+                    self.alpha,
+                    text,
+                )
+                .0;
+        }
+        let mut h_chars = history.chars();
+        if let (Some(h0), None) = (h_chars.next(), h_chars.next()) {
+            let c_h0 = self.lm.char_id(h0);
+            let mut b1 = BOS_ID;
+            let mut b2 = c_h0;
+            let mut lp = 0.0_f32;
+            for (idx, ch) in text.chars().enumerate() {
+                let c3 = self.lm.char_id(ch);
+                if c3 == UNK_ID {
+                    lp += -16.0;
+                } else {
+                    let bos_lp = self.lm.char_log_prob(b1, b2, c3);
+                    lp += bos_lp;
+                    if idx == 0 && c_h0 != UNK_ID {
+                        let pre_lp = self.lm.char_log_prob(self.pre_c2, c_h0, c3);
+                        lp += (0.5 * self.alpha) * (pre_lp - bos_lp).clamp(-1.5, 1.8);
+                    }
+                }
+                b1 = b2;
+                b2 = c3;
+            }
+            return lp;
+        }
+        self.lm.char_continuation_score(history, text).0
+    }
+
+    fn history_characters(&self) -> usize {
+        2
     }
 }
 
@@ -2091,5 +2438,182 @@ mod next_word_tests {
         let deficit = lm.repelling_singleton_pair_deficit('跟', '但');
         assert!(deficit > 0.0, "expected positive deficit for 跟+但, got {deficit}");
         assert_eq!(lm.repelling_singleton_pair_deficit('跟', '着'), 0.0);
+    }
+
+    #[test]
+    fn unified_particle_helpers_and_intra_sentence_comma_extractor_respect_boundaries() {
+        for ch in [
+            '吗', '呢', '吧', '啊', '呀', '嘛', '啦', '呗', '咯', '喽', '呐', '哇', '哟', '哩',
+            '嘞', '哦', '噢', '呵', '啵',
+        ] {
+            assert!(is_clause_final_modal_clitic(ch), "missing modal clitic: {ch}");
+            assert!(
+                is_sentence_final_modal_tail(&format!("好{ch}")),
+                "modal tail out of sync for {ch}"
+            );
+        }
+        for ch in ['的', '地', '得', '了', '着', '过', '们'] {
+            assert!(is_medial_structural_particle(ch));
+            assert!(!is_clause_final_modal_clitic(ch));
+        }
+
+        // Intra-sentence comma extraction (positive)
+        assert_eq!(extract_intra_sentence_pre_comma_han("今天天气，"), Some("今天天气"));
+        assert_eq!(extract_intra_sentence_pre_comma_han("前一句。虽然下雨， "), Some("虽然下雨"));
+        assert_eq!(extract_intra_sentence_pre_comma_han("苹果、"), Some("苹果"));
+        assert_eq!(extract_intra_sentence_pre_comma_han("今天天气,"), Some("今天天气"));
+        assert_eq!(
+            extract_intra_sentence_pre_comma_han("一二三四五六七八九十甲乙丙，"),
+            Some("二三四五六七八九十甲乙丙")
+        );
+
+        // Terminal punctuation, numeric/code commas, single Han char, or no comma (negative)
+        for blocked in [
+            "今天天气。",
+            "今天天气？",
+            "今天天气！",
+            "今天天气；",
+            "今天天气\n",
+            "今天天气!",
+            "1,000,",
+            "foo, ",
+            "我，",
+            "今天天气",
+            "",
+        ] {
+            assert_eq!(
+                extract_intra_sentence_pre_comma_han(blocked),
+                None,
+                "expected None for {blocked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decayed_pre_comma_scoring_and_clause_aware_scorer_bound_cross_comma_bias() {
+        // IDs: 0=<unk>, 1=<s>, 2="苹果", 3="果肉", 4="果然", 5="虽然", 6="但是"
+        let words = vec![
+            ("<unk>".to_owned(), 1e-8, 1.0),
+            ("<s>".to_owned(), 1e-4, 1.0),
+            ("苹果".to_owned(), 0.005, 0.5),
+            ("果肉".to_owned(), 0.002, 0.5),
+            ("果然".to_owned(), 0.004, 0.5),
+            ("虽然".to_owned(), 0.008, 0.5),
+            ("但是".to_owned(), 0.010, 0.5),
+        ];
+        // Chars: 0=\0, 1=\x01(BOS), 2=苹, 3=果, 4=肉, 5=然, 6=虽, 7=但, 8=是
+        let chars = vec![
+            ('\0', 1e-6, 1.0),
+            ('\x01', 1e-4, 1.0),
+            ('苹', 0.002, 0.5),
+            ('果', 0.003, 0.5),
+            ('肉', 0.002, 0.5),
+            ('然', 0.004, 0.5),
+            ('虽', 0.003, 0.5),
+            ('但', 0.008, 0.5),
+            ('是', 0.020, 0.5),
+        ];
+        let bytes = encode_hybrid_lm_v2(HybridLmBuildInputV2 {
+            words,
+            chars,
+            word_bigrams: vec![(5, 6, 0.35, 0.5)], // 虽然 -> 但是 strong discourse link
+            word_trigrams: vec![],
+            char_bigrams: vec![
+                (2, 3, 0.92, 0.5), // 苹->果 locked
+                (3, 4, 0.85, 0.5), // 果->肉 strong intra-word bigram
+                (3, 5, 0.40, 0.5), // 果->然
+            ],
+            char_trigrams: vec![
+                (1, 2, 3, 0.92),
+                (2, 3, 4, 0.90), // 苹+果 -> 肉 huge bleed if comma erased
+                (1, 3, 5, 0.45), // BOS+果 -> 然
+            ],
+        })
+        .expect("encode v2");
+        let lm = HybridLanguageModel::from_bytes(bytes).expect("open v2");
+
+        // extract_trailing_words remains strict after comma
+        assert_eq!(lm.extract_trailing_words("苹果，"), (None, None));
+        assert!(lm.is_locked_char_pair('苹', '果'));
+        assert!(!lm.is_locked_char_pair('虽', '但'));
+
+        // Cross-comma char bias over 2 chars is strictly bounded by +0.675 nats at alpha=0.25
+        let (bos_lp, _) = lm.char_continuation_score("", "果肉");
+        let (decayed_lp, _) = lm.score_char_with_decayed_pre_clause("苹果", COMMA_CHAR_ALPHA, "果肉");
+        assert!(
+            decayed_lp - bos_lp <= 0.675 + 1e-4,
+            "cross-comma char bias exceeded cap: delta={}",
+            decayed_lp - bos_lp
+        );
+
+        // ClauseAwareContinuationScorer is segmentation-invariant across 2-char vs 1+1-char edges
+        let scorer = ClauseAwareContinuationScorer::new(&lm, Some("苹果"), COMMA_CHAR_ALPHA);
+        let one_word = scorer.continuation_log_probability("", "果然");
+        let two_words = scorer.continuation_log_probability("", "果")
+            + scorer.continuation_log_probability("果", "然");
+        assert!(
+            (one_word - two_words).abs() < 1e-5,
+            "scorer drift: one={one_word}, two={two_words}"
+        );
+
+        // Word-level cross-comma discourse PMI stays positive and bounded
+        let word_pmi =
+            lm.score_first_word_cross_clause_pmi("虽然", COMMA_WORD_ALPHA, &["但是".to_owned()]);
+        assert!(
+            word_pmi > 0.5 && word_pmi <= 3.0 * COMMA_WORD_ALPHA + 1e-5,
+            "unexpected cross-comma word PMI: {word_pmi}"
+        );
+    }
+
+    #[test]
+    fn round5_s2_s4_pair_pmi_max_intra_word_floor_and_tail_backoff_excess() {
+        let words = vec![
+            ("<unk>".to_owned(), 1e-6_f64, 0.5_f64),
+            ("<bos>".to_owned(), 1e-6, 0.5),
+            ("拿".to_owned(), 0.008, 0.5),
+            ("着".to_owned(), 0.025, 0.5),
+            ("能拉".to_owned(), 0.002, 0.5),
+            ("斯".to_owned(), 0.006, 0.5),
+            ("好".to_owned(), 0.020, 0.5),
+        ];
+        let chars = vec![
+            ('\u{0000}', 1e-6_f64, 0.5_f64),
+            ('\u{0001}', 1e-6, 0.5),
+            ('拿', 0.008, 0.5),
+            ('着', 0.025, 0.5),
+            ('磨', 0.004, 0.5),
+            ('叽', 0.0002, 0.5),
+            ('好', 0.020, 0.5),
+            ('看', 0.018, 0.5),
+            ('能', 0.015, 0.5),
+            ('拉', 0.008, 0.5),
+            ('斯', 0.004, 0.5),
+        ];
+        let bytes = encode_hybrid_lm_v2(HybridLmBuildInputV2 {
+            words,
+            chars,
+            word_bigrams: vec![(2, 3, 0.002, 0.5)], // ("拿","着") artificially starved by Jieba merge
+            word_trigrams: vec![],
+            char_bigrams: vec![
+                (2, 3, 0.45, 0.5),  // ('拿','着') positive
+                (6, 7, 0.40, 0.5),  // ('好','看') attested written word
+                (9, 10, 0.35, 0.5), // ('拉','斯') foreign transliteration bigram
+            ],
+            char_trigrams: vec![],
+        })
+        .expect("encode v2");
+        let lm = HybridLanguageModel::from_bytes(bytes).expect("open v2");
+
+        // S2.4: max(word_pmi, char_pmi) stays positive despite starved word bigram
+        let pmi = lm.pair_empirical_pmi("拿", "着").unwrap();
+        assert!(pmi > 1.0, "expected max(word, char) PMI > 1.0, got {pmi}");
+
+        // S4.2: unattested tail char-bigram backoff excess catches `能拉|斯`
+        let excess = lm.unattested_tail_char_bigram_backoff_excess("能拉", '斯');
+        assert!(
+            excess > 1.0 && excess <= 4.2,
+            "expected positive backoff excess for 能拉|斯, got {excess}"
+        );
+        assert_eq!(lm.unattested_tail_char_bigram_backoff_excess("能拉", '好'), 0.0);
     }
 }

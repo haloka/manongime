@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use ime_pinyin::normalize_reading;
 
@@ -384,6 +384,44 @@ enum OneSyllableSlot {
     Loaded(Arc<[DecodedEntry]>),
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TopCharReadings {
+    count: u8,
+    readings: [(u16, f32); 2],
+}
+
+impl TopCharReadings {
+    fn insert(&mut self, sid: u16, weight: f32) {
+        if self.readings[0].0 == sid {
+            self.readings[0].1 = self.readings[0].1.max(weight);
+            return;
+        }
+        if self.count == 1 {
+            if weight > self.readings[0].1 {
+                self.readings[1] = self.readings[0];
+                self.readings[0] = (sid, weight);
+            } else {
+                self.readings[1] = (sid, weight);
+            }
+            self.count = 2;
+            return;
+        }
+        if self.readings[1].0 == sid {
+            self.readings[1].1 = self.readings[1].1.max(weight);
+            if self.readings[1].1 > self.readings[0].1 {
+                self.readings.swap(0, 1);
+            }
+            return;
+        }
+        if weight > self.readings[0].1 {
+            self.readings[1] = self.readings[0];
+            self.readings[0] = (sid, weight);
+        } else if weight > self.readings[1].1 {
+            self.readings[1] = (sid, weight);
+        }
+    }
+}
+
 pub(crate) struct V5Index {
     pub metadata: V5Metadata,
     pub syllables: Vec<String>,
@@ -395,6 +433,8 @@ pub(crate) struct V5Index {
     block_offsets: Vec<u32>,
     // Lazily decoded, evictable 1-syllable caches for O(1) warm / O(log B) cold lattice lookups
     one_syllable: RwLock<Vec<OneSyllableSlot>>,
+    // Lazily built O(1) reverse map from single trusted Han char to its top-2 readings
+    char_readings: OnceLock<HashMap<char, TopCharReadings>>,
 }
 
 impl V5Index {
@@ -560,6 +600,7 @@ impl V5Index {
             anchor_spans,
             block_offsets,
             one_syllable: RwLock::new(vec![OneSyllableSlot::Unloaded; syllable_count]),
+            char_readings: OnceLock::new(),
         })
     }
 
@@ -634,6 +675,58 @@ impl V5Index {
             return Ok(None);
         };
         self.lookup_one_syllable_by_id(data, sid)
+    }
+
+    fn char_readings_map(&self, data: &[u8]) -> io::Result<&HashMap<char, TopCharReadings>> {
+        if let Some(map) = self.char_readings.get() {
+            return Ok(map);
+        }
+        let mut built = HashMap::<char, TopCharReadings>::with_capacity(8_192);
+        for sid in 0..self.metadata.syllable_count {
+            let sid_u16 = sid as u16;
+            let Some(entries) = self.lookup_one_syllable_by_id(data, sid_u16)? else {
+                continue;
+            };
+            for entry in entries.iter() {
+                if !entry.trusted_for_correction {
+                    continue;
+                }
+                let mut chars = entry.term.chars();
+                let (Some(ch), None) = (chars.next(), chars.next()) else {
+                    continue;
+                };
+                built
+                    .entry(ch)
+                    .and_modify(|top| top.insert(sid_u16, entry.weight))
+                    .or_insert_with(|| TopCharReadings {
+                        count: 1,
+                        readings: [(sid_u16, entry.weight), (0, 0.0)],
+                    });
+            }
+        }
+        Ok(self.char_readings.get_or_init(|| built))
+    }
+
+    /// Returns up to 2 highest-weight trusted single-syllable readings for `ch` in O(1) time
+    /// after a one-time scan over the 1-syllable buckets (`0..syllable_count`).
+    pub fn top_trusted_readings_for_char<'a>(
+        &'a self,
+        data: &[u8],
+        ch: char,
+    ) -> io::Result<([(&'a str, f32); 2], usize)> {
+        let map = self.char_readings_map(data)?;
+        let Some(top) = map.get(&ch) else {
+            return Ok(([("", 0.0); 2], 0));
+        };
+        let mut out = [("", 0.0_f32); 2];
+        let count = usize::from(top.count).min(2);
+        for idx in 0..count {
+            let (sid, weight) = top.readings[idx];
+            if let Some(syl) = self.syllables.get(usize::from(sid)) {
+                out[idx] = (syl.as_str(), weight);
+            }
+        }
+        Ok((out, count))
     }
 
     fn lookup_one_syllable_by_id(

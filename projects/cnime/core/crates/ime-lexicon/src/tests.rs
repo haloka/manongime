@@ -3444,3 +3444,667 @@ fn decode_abbreviation_penalizes_repeated_single_char_fragments() {
         "whole phrase 再试试 must outrank repeated single-char noise 在是是: {res:?}"
     );
 }
+
+#[test]
+fn monotonic_construction_bonus_covers_all_frames_guards_anti_examples_and_is_prefix_monotonic() {
+    let score = |terms: &[&str], readings: &[&str]| {
+        monotonic_construction_bonus(terms, readings)
+    };
+
+    // Positive frames (F1a..F1d, F2a..F2d, F3)
+    assert!((score(&["连", "他", "都", "知道"], &["lian", "ta", "dou", "zhi dao"]) - 4.5).abs() < 1e-6);
+    assert!((score(&["非", "去", "不可"], &["fei", "qu", "bu ke"]) - 5.0).abs() < 1e-6);
+    assert!((score(&["非得", "去", "不可"], &["fei dei", "qu", "bu ke"]) - 5.0).abs() < 1e-6);
+    assert!((score(&["一", "看", "就", "懂", "了"], &["yi", "kan", "jiu", "dong", "le"]) - 3.5).abs() < 1e-6);
+    assert!((score(&["越", "说", "越", "离谱"], &["yue", "shuo", "yue", "li pu"]) - 4.5).abs() < 1e-6);
+    assert!((score(&["拿", "他", "当", "傻子"], &["na", "ta", "dang", "sha zi"]) - 4.5).abs() < 1e-6);
+    assert!((score(&["拿", "我", "开涮"], &["na", "wo", "kai shuan"]) - 4.5).abs() < 1e-6);
+    assert!((score(&["把", "门", "关", "上"], &["ba", "men", "guan", "shang"]) - 3.2).abs() < 1e-6);
+    assert!((score(&["把", "土", "压实"], &["ba", "tu", "ya shi"]) - 3.2).abs() < 1e-6);
+    assert!((score(&["给", "我", "看看"], &["gei", "wo", "kan kan"]) - 2.8).abs() < 1e-6);
+    assert!((score(&["往", "桌子", "上", "放"], &["wang", "zhuo zi", "shang", "fang"]) - 3.4).abs() < 1e-6);
+    assert!((score(&["好好", "儿"], &["hao hao", "er"]) - 5.8).abs() < 1e-6);
+    assert!((score(&["一点", "儿"], &["yi dian", "er"]) - 1.2).abs() < 1e-6);
+
+    // Formal/technical anti-examples MUST score 0.0 (zero false hijacks & G3/SA-04 guards)
+    let anti_examples: &[(&[&str], &[&str])] = &[
+        (&["那", "我", "先", "走了"], &["na", "wo", "xian", "zou le"]),
+        (&["拿", "我", "先", "走了"], &["na", "wo", "xian", "zou le"]),
+        (&["拿", "点", "事", "说"], &["na", "dian", "shi", "shuo"]),
+        (&["拿", "个", "地方", "开"], &["na", "ge", "di fang", "kai"]),
+        (&["那", "个人", "是", "谁"], &["na", "ge ren", "shi", "shei"]),
+        (&["那天", "很好"], &["na tian", "hen hao"]),
+        (&["跟", "但", "终止", "原因"], &["gen", "dan", "zhong zhi", "yuan yin"]),
+        (&["跟单", "终止", "原因"], &["gen dan", "zhong zhi", "yuan yin"]),
+        (&["替代", "方案"], &["ti dai", "fang an"]),
+        (&["送给", "你", "朋友", "吧"], &["song gei", "ni", "peng you", "ba"]),
+        (&["送", "给", "大家", "吧"], &["song", "gei", "da jia", "ba"]),
+        (&["过去", "帮", "把", "手", "吧"], &["guo qu", "bang", "ba", "shou", "ba"]),
+        (&["过去", "帮", "把", "手", "把"], &["guo qu", "bang", "ba", "shou", "ba"]),
+        (&["一", "把", "手", "的"], &["yi", "ba", "shou", "de"]),
+        (&["把", "我", "核心", "架构"], &["ba", "wo", "he xin", "jia gou"]),
+        (&["把", "空", "项目", "风险"], &["ba", "kong", "xiang mu", "feng xian"]),
+        (&["把握", "核心", "架构"], &["ba wo", "he xin", "jia gou"]),
+        (&["协会", "儿", "把", "咱", "再", "继续"], &["xie hui", "er", "ba", "zan", "zai", "ji xu"]),
+        (&["几把", "椅子", "儿", "一"], &["ji ba", "yi zi", "er", "yi"]),
+        (&["连接", "都市"], &["lian jie", "du shi"]),
+        (&["连夜", "赶工"], &["lian ye", "gan gong"]),
+        (&["非常", "不可思议"], &["fei chang", "bu ke si yi"]),
+        (&["一", "个", "就", "是"], &["yi", "ge", "jiu", "shi"]),
+        (&["一定", "就", "是"], &["yi ding", "jiu", "shi"]),
+        (&["一", "会儿", "就", "来"], &["yi", "hui er", "jiu", "lai"]),
+        (&["超越", "越南"], &["chao yue", "yue nan"]),
+        (&["往往", "会", "导致"], &["wang wang", "hui", "dao zhi"]),
+        (&["朝着", "目标"], &["chao zhe", "mu biao"]),
+        (&["总而言之"], &["zong er yan zhi"]),
+        (&["显而易见"], &["xian er yi jian"]),
+        (&["视而不见"], &["shi er bu jian"]),
+        (&["一分为二"], &["yi fen wei er"]),
+        (&["而且", "还是"], &["er qie", "hai shi"]),
+        (&["而是", "这样"], &["er shi", "zhe yang"]),
+        (&["然", "儿"], &["ran", "er"]),
+        (&["第", "儿"], &["di", "er"]),
+    ];
+    for (terms, readings) in anti_examples {
+        assert_eq!(
+            score(terms, readings),
+            0.0,
+            "formal anti-example must get 0.0: {terms:?}"
+        );
+    }
+
+    // Strict prefix monotonicity & exact equivalence with zero-alloc `with_tail`
+    let sequences: &[(&[&str], &[&str])] = &[
+        (&["别", "拿", "他", "当", "傻子", "看"], &["bie", "na", "ta", "dang", "sha zi", "kan"]),
+        (&["连", "把", "门", "关", "上", "都", "忘了"], &["lian", "ba", "men", "guan", "shang", "dou", "wang le"]),
+        (&["给", "我", "好好", "儿", "看看"], &["gei", "wo", "hao hao", "er", "kan kan"]),
+        (&["一", "看", "就", "懂", "了"], &["yi", "kan", "jiu", "dong", "le"]),
+    ];
+    for (terms, readings) in sequences {
+        let mut prev = 0.0_f32;
+        for k in 1..=terms.len() {
+            let full = monotonic_construction_bonus(&terms[..k], &readings[..k]);
+            let tail = monotonic_construction_bonus_with_tail(
+                &terms[..k - 1],
+                &readings[..k - 1],
+                terms[k - 1],
+                readings[k - 1],
+            );
+            assert!(
+                (full - tail).abs() < 1e-6,
+                "with_tail mismatch at k={k} for {terms:?}: full={full}, tail={tail}"
+            );
+            assert!(
+                full + 1e-6 >= prev,
+                "monotonicity violated at k={k} for {terms:?}: prev={prev}, full={full}"
+            );
+            assert!(full <= 7.5 + 1e-6, "cap exceeded: {full}");
+            prev = full;
+        }
+    }
+}
+
+#[test]
+fn in_beam_monotonic_construction_preserves_path_lexical_score_and_incremental_cache_identity() {
+    struct FlatScorer;
+    impl ContinuationScorer for FlatScorer {
+        fn continuation_log_probability(&self, _history: &str, text: &str) -> f32 {
+            -1.5 * text.chars().count() as f32
+        }
+        fn history_characters(&self) -> usize {
+            2
+        }
+    }
+
+    let entries = vec![
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "拿".into(), pinyin: "na".into(), weight: 80_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "那".into(), pinyin: "na".into(), weight: 300_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "他".into(), pinyin: "ta".into(), weight: 500_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "那他".into(), pinyin: "na ta".into(), weight: 12_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "开涮".into(), pinyin: "kai shuan".into(), weight: 15_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "好好".into(), pinyin: "hao hao".into(), weight: 60_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "儿".into(), pinyin: "er".into(), weight: 50_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "而".into(), pinyin: "er".into(), weight: 300_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "干".into(), pinyin: "gan".into(), weight: 40_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "干".into(), pinyin: "gan".into(), weight: 999_999.0 },
+            role: LexiconLayerRole::RecallOnly,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "着".into(), pinyin: "zhe".into(), weight: 120_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "着".into(), pinyin: "zhao".into(), weight: 40_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "着".into(), pinyin: "zhuo".into(), weight: 10_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+    ];
+    let lexicon = Lexicon::from_bytes(encode_layered(&entries).unwrap()).unwrap();
+
+    // O(1) top_trusted_readings_for_char keeps top-2 trusted readings sorted by weight
+    let (readings, cnt) = lexicon.top_trusted_readings_for_char('着').unwrap();
+    assert_eq!(cnt, 2);
+    assert_eq!(readings[0].0, "zhe");
+    assert_eq!(readings[1].0, "zhao");
+    assert!(readings[0].1 > readings[1].1);
+
+    // peek_top_weight & single_char_entry_weight
+    let (top_w, trusted) = lexicon.peek_top_weight("na").unwrap().unwrap();
+    assert!(trusted && top_w > 250_000.0);
+    let (na_w, na_top) = lexicon.single_char_entry_weight('拿', "na").unwrap().unwrap();
+    assert!(na_w < 0.85 * na_top);
+
+    // 5-way score identity (< 1e-6): plain decode, incremental cache (append+backspace),
+    // decode_language_guided, compose_exact_path, and path_lexical_score
+    let full_input = "natakaishuan";
+    let syls: Vec<String> = ["na", "ta", "kai", "shuan"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let plain = lexicon.decode(full_input, 16, 32).unwrap();
+    let guided = lexicon
+        .decode_language_guided(
+            &syls,
+            "",
+            &FlatScorer,
+            LanguageGuidedOptions {
+                beam_width: 16,
+                edge_limit: 12,
+                language_weight: 0.9,
+                top_k: 8,
+            },
+        )
+        .unwrap();
+
+    let mut inc = IncrementalDecoder::default();
+    let mut last_inc = None;
+    for end in 1..=full_input.len() {
+        last_inc = inc.resolve(&lexicon, &full_input[..end], 16, 32).unwrap();
+    }
+    // Append extra then backspace to verify PathDecodeCache prefix reuse
+    let _ = inc
+        .resolve(&lexicon, "natakaishuaner", 16, 32)
+        .unwrap();
+    let after_bs = inc.resolve(&lexicon, full_input, 16, 32).unwrap().unwrap();
+    let inc_res = last_inc.unwrap();
+    assert_eq!(inc_res.candidates.len(), after_bs.candidates.len());
+
+    for res in plain.iter().chain(&guided) {
+        let own = lexicon
+            .path_lexical_score(&res.terms, &res.term_pinyin, syls.len())
+            .unwrap()
+            .unwrap();
+        assert!(
+            (own - res.score).abs() < 1e-6,
+            "score identity drift for {}: own={own}, res={}",
+            res.text,
+            res.score
+        );
+    }
+
+    let composed = lexicon
+        .compose_exact_path(
+            &["拿".into(), "他".into(), "开涮".into()],
+            &["na".into(), "ta".into(), "kai shuan".into()],
+        )
+        .unwrap()
+        .unwrap();
+    let own_composed = lexicon
+        .path_lexical_score(&composed.terms, &composed.term_pinyin, syls.len())
+        .unwrap()
+        .unwrap();
+    assert!(
+        (composed.weight - own_composed).abs() < 1e-6,
+        "compose_exact_path drift: composed={}, own={own_composed}",
+        composed.weight
+    );
+    for (a, b) in inc_res.candidates.iter().zip(&after_bs.candidates) {
+        assert_eq!(a.term, b.term);
+        assert!((a.weight - b.weight).abs() < 1e-6);
+    }
+
+    // Zero-allocation hot-loop latency bound for monotonic_construction_bonus_with_tail
+    let pref_t = ["别", "拿", "他", "当", "傻子"];
+    let pref_r = ["bie", "na", "ta", "dang", "sha zi"];
+    let start = std::time::Instant::now();
+    let mut acc = 0.0_f32;
+    for _ in 0..2_000 {
+        acc += monotonic_construction_bonus_with_tail(&pref_t, &pref_r, "看", "kan");
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    assert!(acc > 0.0);
+    assert!(
+        elapsed_ms < 50.0,
+        "2000 zero-alloc bonus evaluations took too long: {elapsed_ms:.2} ms"
+    );
+}
+
+#[test]
+fn round3_f1d_yue_lexicalized_leg_f2c_role_nouns_and_selectable_recall_only_compose() {
+    struct FlatScorer;
+    impl ContinuationScorer for FlatScorer {
+        fn continuation_log_probability(&self, _history: &str, text: &str) -> f32 {
+            -1.5 * text.chars().count() as f32
+        }
+        fn history_characters(&self) -> usize {
+            3
+        }
+    }
+
+    // A2.2: F1d `越X ... 越` lexicalized leg symmetry + proper-noun guards + monotonicity
+    let yue_lex_t = ["越想", "这件事", "越", "憋屈"];
+    let yue_lex_r = ["yue xiang", "zhe jian shi", "yue", "bie qu"];
+    let mut prev_b = 0.0_f32;
+    for end in 1..=yue_lex_t.len() {
+        let cur = monotonic_construction_bonus_with_tail(
+            &yue_lex_t[..end - 1],
+            &yue_lex_r[..end - 1],
+            yue_lex_t[end - 1],
+            yue_lex_r[end - 1],
+        );
+        assert!(cur >= prev_b, "F1d lexicalized leg must be prefix-monotonic");
+        prev_b = cur;
+    }
+    assert!((prev_b - 4.5).abs() < 1e-6, "expected symmetric +4.5 for 越想…越, got {prev_b}");
+
+    // Two single-char `越` keeps +4.5
+    let yue_single = monotonic_construction_bonus(
+        &["越", "想", "越", "憋屈"],
+        &["yue", "xiang", "yue", "bie qu"],
+    );
+    assert!((yue_single - 4.5).abs() < 1e-6);
+
+    // Proper nouns / excluded `越X` compounds must NOT trigger F1d
+    for (bad_word, bad_py) in [
+        ("越南", "yue nan"),
+        ("越剧", "yue ju"),
+        ("越狱", "yue yu"),
+        ("越野", "yue ye"),
+        ("越权", "yue quan"),
+        ("越界", "yue jie"),
+    ] {
+        let b = monotonic_construction_bonus(
+            &[bad_word, "后", "越", "慌"],
+            &[bad_py, "hou", "yue", "huang"],
+        );
+        assert_eq!(b, 0.0, "{bad_word} must not trigger F1d");
+    }
+
+    // A5.3: F2c human role nouns (`新同事`, `老实人`) trigger +2.8 while homophone `心同时` does not
+    assert!(
+        (monotonic_construction_bonus(
+            &["给", "新同事", "穿小鞋"],
+            &["gei", "xin tong shi", "chuan xiao xie"],
+        ) - 2.8)
+            .abs()
+            < 1e-6
+    );
+    assert!(
+        (monotonic_construction_bonus(
+            &["给", "老实人", "安排"],
+            &["gei", "lao shi ren", "an pai"],
+        ) - 2.8)
+            .abs()
+            < 1e-6
+    );
+    assert_eq!(
+        monotonic_construction_bonus(
+            &["给", "心同时", "穿小鞋"],
+            &["gei", "xin tong shi", "chuan xiao xie"],
+        ),
+        0.0
+    );
+
+    // A3.1: `compose_selectable_path_with_min_syls` admits high-weight RecallOnly multi-syl words
+    // while keeping `compose_exact_path` trusted-only and rejecting low-weight/1-syl RecallOnly.
+    let entries = vec![
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "别".into(), pinyin: "bie".into(), weight: 500_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "莫及".into(), pinyin: "mo ji".into(), weight: 3_388.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "磨叽".into(), pinyin: "mo ji".into(), weight: 9_999.0 },
+            role: LexiconLayerRole::RecallOnly,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "末级".into(), pinyin: "mo ji".into(), weight: 800.0 },
+            role: LexiconLayerRole::RecallOnly,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "叻".into(), pinyin: "le".into(), weight: 99_999.0 },
+            role: LexiconLayerRole::RecallOnly,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "了".into(), pinyin: "le".into(), weight: 5_000_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "越想".into(), pinyin: "yue xiang".into(), weight: 30_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "越".into(), pinyin: "yue".into(), weight: 400_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "想".into(), pinyin: "xiang".into(), weight: 800_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+        LayeredSourceEntry {
+            entry: SourceEntry { term: "憋屈".into(), pinyin: "bie qu".into(), weight: 12_000.0 },
+            role: LexiconLayerRole::Trusted,
+        },
+    ];
+    let lexicon = Lexicon::from_bytes(encode_layered(&entries).unwrap()).unwrap();
+
+    // `compose_exact_path` still rejects RecallOnly `"磨叽"`
+    assert!(
+        lexicon
+            .compose_exact_path(
+                &["别".into(), "磨叽".into(), "了".into()],
+                &["bie".into(), "mo ji".into(), "le".into()],
+            )
+            .unwrap()
+            .is_none()
+    );
+    // `compose_selectable_path_with_min_syls` accepts `"磨叽"` (`9_999.0 >= 1_500.0`)
+    let selectable = lexicon
+        .compose_selectable_path_with_min_syls(
+            &["别".into(), "磨叽".into(), "了".into()],
+            &["bie".into(), "mo ji".into(), "le".into()],
+            4,
+            1_500.0,
+        )
+        .unwrap()
+        .expect("RecallOnly 2-syl word above floor must be selectable");
+    assert_eq!(selectable.term, "别磨叽了");
+    assert_eq!(selectable.source_role, LexiconLayerRole::RecallOnly);
+    assert_eq!(selectable.lexical_coverage.covered_syllables, 2);
+
+    // Rejects RecallOnly 2-syl word below floor (`800.0 < 1_500.0`)
+    assert!(
+        lexicon
+            .compose_selectable_path_with_min_syls(
+                &["别".into(), "末级".into(), "了".into()],
+                &["bie".into(), "mo ji".into(), "le".into()],
+                4,
+                1_500.0,
+            )
+            .unwrap()
+            .is_none()
+    );
+    // Rejects RecallOnly 1-syl char regardless of weight
+    assert!(
+        lexicon
+            .compose_selectable_path_with_min_syls(
+                &["别".into(), "莫及".into(), "叻".into()],
+                &["bie".into(), "mo ji".into(), "le".into()],
+                4,
+                1_500.0,
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // `decode_language_guided` counts selectable RecallOnly multi-syllable words in
+    // `lexical_coverage` while preserving `trusted_lexical_coverage` strictly for
+    // `trusted_for_correction` entries (docs/170 §5.2 L4 / §8.2 A3).
+    let guided_moji = lexicon
+        .decode_language_guided(
+            &["bie".into(), "mo".into(), "ji".into(), "le".into()],
+            "",
+            &FlatScorer,
+            LanguageGuidedOptions {
+                beam_width: 8,
+                edge_limit: 8,
+                language_weight: 0.9,
+                top_k: 4,
+            },
+        )
+        .unwrap();
+    let moji_res = guided_moji
+        .iter()
+        .find(|r| r.text == "别磨叽了")
+        .expect("decode_language_guided must recall high-weight RecallOnly word 磨叽");
+    assert_eq!(moji_res.lexical_coverage.covered_syllables, 2);
+    assert_eq!(moji_res.trusted_lexical_coverage.covered_syllables, 0);
+
+    // P0 #1: F2a must NOT hijack everyday `那<Pron>...` predicates and must differentiate
+    // 2-char `拿<Pron>` (+1.2) from single-char `拿` (+4.5) on genuine disposal pivots.
+    let f2a_non_disposal_cases: &[(&[&str], &[&str])] = &[
+        (&["拿他", "去了"], &["na ta", "qu le"]),
+        (&["拿他", "没来"], &["na ta", "mei lai"]),
+        (&["拿他", "怎么办"], &["na ta", "zen me ban"]),
+        (&["拿他", "怎么了"], &["na ta", "zen me le"]),
+        (&["拿他", "无所谓"], &["na ta", "wu suo wei"]),
+        (&["拿他", "出来了"], &["na ta", "chu lai le"]),
+        (&["拿他", "当然"], &["na ta", "dang ran"]),
+        (&["拿他", "开始了"], &["na ta", "kai shi le"]),
+        (&["拿我", "办证"], &["na wo", "ban zheng"]),
+        (&["拿他", "作业"], &["na ta", "zuo ye"]),
+        (&["拿他", "试过", "了"], &["na ta", "shi guo", "le"]),
+        (&["拿", "他", "去", "了"], &["na", "ta", "qu", "le"]),
+        (&["拿", "他", "当然"], &["na", "ta", "dang ran"]),
+    ];
+    for (terms, readings) in f2a_non_disposal_cases {
+        assert_eq!(
+            monotonic_construction_bonus(terms, readings),
+            0.0,
+            "everyday non-disposal predicate {:?} must get 0.0 F2a bonus",
+            terms
+        );
+    }
+    assert!(
+        (monotonic_construction_bonus(
+            &["拿他", "一点", "办法", "没有"],
+            &["na ta", "yi dian", "ban fa", "mei you"],
+        ) - 2.8)
+            .abs()
+            < 1e-6,
+        "2-char 拿他 with genuine helplessness frame must receive calibrated +2.8"
+    );
+    assert!(
+        (monotonic_construction_bonus(
+            &["拿", "他", "一点", "办法", "没有"],
+            &["na", "ta", "yi dian", "ban fa", "mei you"],
+        ) - 4.5)
+            .abs()
+            < 1e-6,
+        "1-char 拿 with genuine helplessness frame must receive +4.5"
+    );
+    assert!(
+        (monotonic_construction_bonus(
+            &["别", "拿我", "开玩笑"],
+            &["bie", "na wo", "kai wan xiao"],
+        ) - 2.8)
+            .abs()
+            < 1e-6,
+        "2-char 拿我 with genuine disposal pivot 开玩笑 must receive calibrated +2.8"
+    );
+    assert!(
+        (monotonic_construction_bonus(
+            &["拿", "别人", "开涮"],
+            &["na", "bie ren", "kai shuan"],
+        ) - 4.5)
+            .abs()
+            < 1e-6,
+        "1-char 拿 with genuine disposal pivot 开涮 must receive +4.5"
+    );
+
+    // 5-way score identity (< 1e-6) with lexicalized F1d `越想越憋屈`
+    let syls: Vec<String> = ["yue", "xiang", "yue", "bie", "qu"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let plain = lexicon.decode("yuexiangyuebiequ", 16, 32).unwrap();
+    let guided = lexicon
+        .decode_language_guided(
+            &syls,
+            "",
+            &FlatScorer,
+            LanguageGuidedOptions {
+                beam_width: 16,
+                edge_limit: 12,
+                language_weight: 0.9,
+                top_k: 8,
+            },
+        )
+        .unwrap();
+    let mut inc = IncrementalDecoder::default();
+    let mut last_inc = None;
+    for end in 1..="yuexiangyuebiequ".len() {
+        last_inc = inc
+            .resolve(&lexicon, &"yuexiangyuebiequ"[..end], 16, 32)
+            .unwrap();
+    }
+    let inc_res = last_inc.unwrap();
+    for res in plain.iter().chain(&guided) {
+        let own = lexicon
+            .path_lexical_score(&res.terms, &res.term_pinyin, syls.len())
+            .unwrap()
+            .unwrap();
+        assert!((own - res.score).abs() < 1e-6, "drift for {}", res.text);
+    }
+    for cand in &inc_res.candidates {
+        let own = lexicon
+            .path_lexical_score(&cand.terms, &cand.term_pinyin, syls.len())
+            .unwrap()
+            .unwrap();
+        assert!((own - cand.weight).abs() < 1e-6, "inc drift for {}", cand.term);
+    }
+}
+
+#[test]
+fn round5_s2_s4_s5_erhua_two_char_stems_na_pronoun_f2a_and_lm_helpers() {
+    // S2.3: F3 allows general 2-char erhua stems (`聊天儿`, `门口儿`, `歇会儿`) while blocking
+    // non-deictic `*X会儿` (`协会儿`, `社会儿`) and `*X子儿` (`椅子儿`).
+    assert!(
+        (monotonic_construction_bonus(&["聊天", "儿"], &["liao tian", "er"]) - 1.2).abs() < 1e-6
+    );
+    assert!(
+        (monotonic_construction_bonus(&["门口", "儿"], &["men kou", "er"]) - 1.2).abs() < 1e-6
+    );
+    assert!(
+        (monotonic_construction_bonus(&["歇会", "儿"], &["xie hui", "er"]) - 1.2).abs() < 1e-6
+    );
+    assert_eq!(
+        monotonic_construction_bonus(&["协会", "儿"], &["xie hui", "er"]),
+        0.0
+    );
+    assert_eq!(
+        monotonic_construction_bonus(&["社会", "儿"], &["she hui", "er"]),
+        0.0
+    );
+    assert_eq!(
+        monotonic_construction_bonus(&["椅子", "儿"], &["yi zi", "er"]),
+        0.0
+    );
+
+    // S5.1: F2a matches 2-char lexicalized `拿<Pron>` (`拿他/拿我`) with prefix monotonicity
+    // while keeping formal/non-pivot `那我先走了` / `那咱就这么定` at 0.0.
+    let na_t = ["拿他", "一点", "办法", "没有"];
+    let na_r = ["na ta", "yi dian", "ban fa", "mei you"];
+    let mut prev = 0.0_f32;
+    for end in 1..=na_t.len() {
+        let cur = monotonic_construction_bonus_with_tail(
+            &na_t[..end - 1],
+            &na_r[..end - 1],
+            na_t[end - 1],
+            na_r[end - 1],
+        );
+        assert!(cur >= prev, "2-char F2a must be prefix-monotonic");
+        prev = cur;
+    }
+    assert!((prev - 2.8).abs() < 1e-6);
+    assert!(
+        (monotonic_construction_bonus(&["拿我", "开玩笑"], &["na wo", "kai wan xiao"]) - 2.8).abs()
+            < 1e-6
+    );
+    assert_eq!(
+        monotonic_construction_bonus(&["那我", "先", "走了"], &["na wo", "xian", "zou le"]),
+        0.0
+    );
+    assert_eq!(
+        monotonic_construction_bonus(&["那咱", "就", "这么定"], &["na zan", "jiu", "zhe me ding"]),
+        0.0
+    );
+
+    // 5-way score identity (< 1e-6) for 2-char `拿他` F2a construction
+    struct FlatScorer;
+    impl ContinuationScorer for FlatScorer {
+        fn continuation_log_probability(&self, _history: &str, text: &str) -> f32 {
+            -1.5 * text.chars().count() as f32
+        }
+        fn history_characters(&self) -> usize {
+            3
+        }
+    }
+    let entries = vec![
+        SourceEntry { term: "拿他".into(), pinyin: "na ta".into(), weight: 17_115.0 },
+        SourceEntry { term: "那他".into(), pinyin: "na ta".into(), weight: 19_850.0 },
+        SourceEntry { term: "一点".into(), pinyin: "yi dian".into(), weight: 200_000.0 },
+        SourceEntry { term: "办法".into(), pinyin: "ban fa".into(), weight: 180_000.0 },
+        SourceEntry { term: "没有".into(), pinyin: "mei you".into(), weight: 400_000.0 },
+    ];
+    let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+    let syls: Vec<String> = ["na", "ta", "yi", "dian", "ban", "fa", "mei", "you"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let plain = lexicon.decode("natayidianbanfameiyou", 16, 32).unwrap();
+    let guided = lexicon
+        .decode_language_guided(
+            &syls,
+            "",
+            &FlatScorer,
+            LanguageGuidedOptions {
+                beam_width: 16,
+                edge_limit: 12,
+                language_weight: 0.9,
+                top_k: 8,
+            },
+        )
+        .unwrap();
+    for res in plain.iter().chain(&guided) {
+        let own = lexicon
+            .path_lexical_score(&res.terms, &res.term_pinyin, syls.len())
+            .unwrap()
+            .unwrap();
+        assert!((own - res.score).abs() < 1e-6, "drift for {}", res.text);
+    }
+}

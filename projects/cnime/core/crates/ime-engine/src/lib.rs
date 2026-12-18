@@ -12,10 +12,17 @@ pub use t9::{T9EngineRequest, rank_t9_and_format};
 use ime_context::{
     ContextFeaturesV2, StructuredBoundaryExtractor, StructuredContextSlots,
 };
-use ime_lexicon::hybrid_lm::HybridLanguageModel;
+use ime_lexicon::hybrid_lm::{
+    COMMA_CHAR_ALPHA, COMMA_WORD_ALPHA, ClauseAwareContinuationScorer, HybridLanguageModel,
+    extract_intra_sentence_pre_comma_han, is_clause_final_modal_clitic,
+    is_medial_structural_particle,
+};
+use ime_lexicon::standalone_table::lookup_measured_standalone;
 use ime_lexicon::{
     Candidate, CandidateResolution, CandidateResolutionKind, CandidateScoreKind, DecodeResult,
-    LanguageGuidedOptions, Lexicon, LexiconLayerRole, stable_candidate_id,
+    LanguageGuidedOptions, Lexicon, LexiconLayerRole, has_f2b_ba_disposal_at,
+    has_na_disposal_pivot, monotonic_construction_bonus, stable_candidate_id,
+    starts_with_demonstrative_classifier,
 };
 #[cfg(feature = "ort")]
 use ime_model_ort::{MAX_NEURAL_CANDIDATE_CHARACTERS, MAX_NEURAL_CANDIDATES, NeuralLanguageModel};
@@ -82,6 +89,17 @@ pub(crate) enum CandidateSource {
     Recall,
     Guided,
     Substitution,
+}
+
+const STAGE1_RECALL_ONLY_MIN_WEIGHT: f32 = 1_500.0;
+
+#[derive(Default)]
+struct Stage1Hints {
+    #[cfg_attr(not(feature = "ort"), allow(dead_code))]
+    priority_neural_terms: HashSet<String>,
+    /// Maps a `Primary` candidate term to its non-aspect low-weight (`< 8_000.0`) `>= 3`-syllable
+    /// sub-terms `(sub_term, weight)` so shared long idioms are excluded at promotion time.
+    low_weight_long_terms: HashMap<String, Vec<(String, f32)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -239,10 +257,12 @@ pub fn rank_and_format_with_soft_carry(
         );
     }
 
-    let (mut ranked, whole_trusted) = stage1_collect_and_score(
+    let (mut ranked, whole_trusted, stage1_hints) = stage1_collect_and_score(
         &req,
         &complete_rows,
         &combined_ctx,
+        &soft_clause,
+        soft_weight,
         han_ctx,
         soft_active,
         syllables,
@@ -261,8 +281,9 @@ pub fn rank_and_format_with_soft_carry(
         syllables,
         han_ctx,
         &structured_slots,
+        &stage1_hints,
     );
-    let top_idx = select_top_candidate_with_soft_carry(
+    let top_idx = select_top_candidate_with_soft_carry_and_hints(
         &req,
         &ranked,
         &whole_trusted,
@@ -271,6 +292,7 @@ pub fn rank_and_format_with_soft_carry(
         soft_weight,
         syllables,
         &structured_slots,
+        &stage1_hints,
     );
     let top_idx = apply_document_right_context(
         &req,
@@ -335,29 +357,57 @@ pub(crate) fn association_clause(context: &str) -> String {
     chars[chars.len().saturating_sub(24)..].iter().collect()
 }
 
+// Pure bound morphemes & bound disyllabic fragments that cannot stand alone as a sentence-final
+// single-character word (33 free modal particles, separable V-O objects/classifiers, and
+// resultative/potential complements were removed per docs/170 L1.1).
 const BOUND_CHARS: &str = "\
-     哈国天子生学发成分家行定们自作现度法方化面电同动机理主合体应部明性经公物间样工实\
-     关进什力量然业数种位次民十特结安文重制期系觉知政意通代谢情产直气平海形感员入利果\
-     喜乐计场己怎建提程设立常欢接影管教世反门保候品件流身运解些活统质战色口务友几空院\
-     试构示级规交目认料记格模界据校研布标导展资准收始油司服节持师术联传具复演温究视题\
+     国子生学发成分家行们自作现度法方化电同机主合体应部明性经公物间样工\
+     进什力量然业数种民十特结安文重制期系知政意代情产直海形感员入利果\
+     喜乐计己怎建提程设立常欢接影管教世反保候品流身运解些统质战色口务友几院\
+     试构示级规交目认料记格模界据校研布标导展资收始油司服节持师术联传具复演温究视题\
      义测府广列备调造技社香士增论效参证确速验权办响显音思注首观议整根存决专容必游眼告\
-     置赛素阳续支朋曲积京商湾领材失境命望步采许害息致际限象况降历推纪密言委价例域施育\
-     护职精营呵艺划射功终识农击引居客织嘿消析围案优医控移适济吸孩责般粒举附预征创检防\
-     争午助协律评简幸括继念衣止承企嘻绝监异录似洲独势婚陆众落述航突稳诉紧印担察毕溶批\
-     径皇严遇宣习肯督昨估颗户序典激污险执择慕讨劳审坚销沉警财扩损浓筑束舍策免央频革探\
+     置赛素阳续支朋曲积京商湾领材失境望采许害息致际限象况降历推纪密言委例域施育\
+     护职精营艺划射功终识农击引居织消析围案优医控移适济吸孩责般粒举附预征创检防\
+     争午助协律评简幸括继念衣止承企绝监异录似洲独势婚陆众落述航突稳诉紧印担察毕溶批\
+     径皇严遇宣习肯督昨估户序典激污险执择慕讨劳审坚销沉警财扩损浓筑束舍策免央频革探\
      遗努闻释予尺厉裂逐羡临益训概弃符申购渐竟虑误阻刻旋否络辑盟股暴拥售植漂乎拟餐迎鲜\
      授判顾疗缩答触描阴违亡阵础默献玻呼融恭惜途综摄凝貌庭挥燃婆衡寸漫塑轨址秘操璃危陷\
-     汽恐幕娘促迹循享障罚疑避映竞睛妇徒访殖税讯隙螺刑趣侵腐迫蚀涉措伙媒耗励援械梯忆龄\
+     汽恐幕娘促迹循享障罚疑避映竞睛妇徒访殖税讯隙螺刑趣侵腐迫蚀涉措媒耗励援械梯忆龄\
      递壤毫眠荐稀扰匀趋姨倾绩肚暂夺驱贡怜册偿殊辐辈厦恢爵刊捕繁鉴肤贸垃疫圾俗圳逝愉炼\
      衍详谋忽糕萄纤灾幻纠彼欺暑患颁腊览誉诞诱旦抑疾碍杭奋绪袖宵遵慰烷苹矩浙悔篮妒啡谐\
      疆跃询娱阅宙履乳嫉滋辩擦矿怖畜棉羞筹乏株荧悉纷厘瞬谅疲胁逻舶燥狱悠揭诊尴厨侦叛陕\
-     荡隧寂骤胀厕禽涯践踪缴饺拾淀掘歉萃搅郊寞榴媳泄膨悄擅惑勉歧驳账丈侣溃讼姻噪饲恼蜗\
+     荡隧寂骤胀厕禽涯践踪缴饺拾淀掘萃搅郊寞榴媳泄膨悄擅惑勉歧驳丈侣溃讼姻噪饲恼蜗\
      橡拘乾咨脾漠憾潇巾焚晰粹蔽惧氛愤俯骄掩唤谊矫谣玫凰斥耦瑰擎膀厢慨惩俘辱募讽蔬孢茫\
-     愧汰牲鄙缔蹈耻肪唧贷寓汕厥嘲琐纺阐簧倡馈拯稣奠椭奢姥葩酵酬牺菩浏匆匙溯柠祷馏翌谎\
+     愧汰牲鄙缔蹈耻肪唧贷寓汕厥嘲琐纺阐簧倡馈拯稣奠椭奢姥葩酵酬牺菩浏匆匙溯柠祷馏翌\
      摧哺骚睫犀锚弛翡蕉猥啮檬腺沦腓伺恍葫缆顷菠衷嗓蝴妨昧馒柬瑚蠕噩烛莞惚僚";
 
 fn is_bound_han(ch: char) -> bool {
     BOUND_CHARS.contains(ch)
+}
+
+fn is_hard_bound_lianmian_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '刹' | '尴'
+            | '尬'
+            | '萄'
+            | '葡'
+            | '圾'
+            | '垃'
+            | '圳'
+            | '惚'
+            | '僚'
+            | '彷'
+            | '徨'
+            | '徘'
+            | '徊'
+            | '蝴'
+            | '蝶'
+            | '蜘'
+            | '蛛'
+            | '蟑'
+            | '螂'
+    )
 }
 
 pub(crate) fn ends_stranded(terms: &[String]) -> bool {
@@ -366,6 +416,23 @@ pub(crate) fn ends_stranded(terms: &[String]) -> bool {
             let mut chars = last.chars();
             matches!((chars.next(), chars.next()), (Some(only), None) if is_bound_han(only))
         })
+}
+
+pub(crate) fn ends_stranded_with_lm(terms: &[String], lm: &HybridLanguageModel) -> bool {
+    if !ends_stranded(terms) {
+        return false;
+    }
+    let Some(last_ch) = terms.last().and_then(|t| t.chars().next()) else {
+        return true;
+    };
+    let prev = terms[terms.len() - 2].as_str();
+    if matches!(prev, "的" | "得" | "不" | "个" | "点" | "些" | "这" | "那" | "哪")
+        && !is_hard_bound_lianmian_char(last_ch)
+        && lm.char_unigram_log_prob(last_ch).is_some_and(|lp| lp >= -9.2)
+    {
+        return false;
+    }
+    true
 }
 
 pub(crate) fn whole_entry(candidate: &Candidate) -> bool {
@@ -410,6 +477,36 @@ pub(crate) fn representation_score(
     lexicon.path_lexical_score(&candidate.terms, &candidate.term_pinyin, min_syllables)
 }
 
+fn representation_score_cached(
+    lexicon: &Lexicon,
+    candidate: &Candidate,
+    min_syllables: usize,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+) -> io::Result<Option<f32>> {
+    if candidate.term.is_empty()
+        || !candidate.term.chars().all(han)
+        || candidate.terms.concat() != candidate.term
+        || candidate.terms.is_empty()
+        || candidate.terms.len() != candidate.term_pinyin.len()
+    {
+        return Ok(None);
+    }
+    lexicon.path_lexical_score_with(
+        &candidate.terms,
+        &candidate.term_pinyin,
+        min_syllables,
+        |term, reading| {
+            let key = (term.to_owned(), reading.to_owned());
+            if let Some(&cached) = weight_cache.get(&key) {
+                return Ok(cached);
+            }
+            let w = lexicon.term_weight(term, reading)?;
+            weight_cache.insert(key, w);
+            Ok(w)
+        },
+    )
+}
+
 #[cfg(feature = "ort")]
 pub(crate) fn run_neural_tree(
     neural_opt: Option<&Mutex<NeuralLanguageModel>>,
@@ -418,7 +515,31 @@ pub(crate) fn run_neural_tree(
     stage1_order: &[usize],
     top_k: usize,
     edge_budget: usize,
+    syllables: usize,
+) -> bool {
+    run_neural_tree_with_hints(
+        neural_opt,
+        context,
+        candidates,
+        stage1_order,
+        top_k,
+        edge_budget,
+        syllables,
+        &Stage1Hints::default(),
+    )
+}
+
+#[cfg(feature = "ort")]
+#[allow(clippy::too_many_arguments)]
+fn run_neural_tree_with_hints(
+    neural_opt: Option<&Mutex<NeuralLanguageModel>>,
+    context: &str,
+    candidates: &mut [RankedCandidate],
+    stage1_order: &[usize],
+    top_k: usize,
+    edge_budget: usize,
     _syllables: usize,
+    hints: &Stage1Hints,
 ) -> bool {
     if candidates.len() < 2 {
         return false;
@@ -518,10 +639,55 @@ pub(crate) fn run_neural_tree(
     let s1_top = stage1_order
         .first()
         .map_or(0.0, |&idx| candidates[idx].stage1_score);
-    let with_diversity_cap = (effective_top_k + 2).min(MAX_NEURAL_CANDIDATES);
+    let cold_long = context.is_empty() && _syllables >= 7;
+    let with_diversity_cap = if cold_long {
+        effective_top_k.min(MAX_NEURAL_CANDIDATES)
+    } else {
+        (effective_top_k + 2).min(MAX_NEURAL_CANDIDATES)
+    };
+    let mut cold_long_swapped = false;
+    let rank0_chimera_penalized = chosen.first().is_some_and(|&idx| {
+        candidates[idx].primary_rank == Some(0) && candidates[idx].chimera_penalized
+    });
+    if let Some(&prio_idx) = stage1_order.iter().find(|&&i| {
+        let cand = &candidates[i];
+        let n = cand.candidate.term.chars().count();
+        !chosen.contains(&i)
+            && n > 0
+            && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
+            && cand.candidate.pinyin == r0_py
+            && !cand.unknown_chars
+            && (hints.priority_neural_terms.contains(&cand.candidate.term)
+                || (rank0_chimera_penalized && !cand.chimera_penalized))
+    }) {
+        if cold_long && chosen.len() >= 5 {
+            let last_slot = chosen.len() - 1;
+            chosen[last_slot] = prio_idx;
+            cold_long_swapped = true;
+        } else if chosen.len() < with_diversity_cap {
+            chosen.push(prio_idx);
+        }
+    }
+    let mut seen_first_terms = HashSet::<&str>::new();
+    let mut seen_multi_terms = HashSet::<&str>::new();
+    for &c_idx in &chosen {
+        if let Some(first) = candidates[c_idx].candidate.terms.first() {
+            seen_first_terms.insert(first.as_str());
+        }
+        for t in &candidates[c_idx].candidate.terms {
+            if t.chars().count() >= 2 {
+                seen_multi_terms.insert(t.as_str());
+            }
+        }
+    }
+    let max_diversity = if cold_long { 1 } else { 2 };
     let mut diversity_added = 0_usize;
     for &i in stage1_order {
-        if diversity_added >= 2 || chosen.len() >= with_diversity_cap {
+        if cold_long {
+            if cold_long_swapped || diversity_added >= 1 || chosen.len() < 5 {
+                break;
+            }
+        } else if diversity_added >= max_diversity || chosen.len() >= with_diversity_cap {
             break;
         }
         if chosen.contains(&i) {
@@ -532,9 +698,22 @@ pub(crate) fn run_neural_tree(
         if n == 0 || n > MAX_NEURAL_CANDIDATE_CHARACTERS || cand.candidate.pinyin != r0_py {
             continue;
         }
-        let is_full_word_coverage = cand.covered_syllables == _syllables
+        let has_novel_word = cand
+            .candidate
+            .terms
+            .first()
+            .is_some_and(|first| !seen_first_terms.contains(first.as_str()))
+            || cand
+                .candidate
+                .terms
+                .iter()
+                .any(|t| t.chars().count() >= 2 && !seen_multi_terms.contains(t.as_str()));
+        let is_high_cov_novel = cand.covered_syllables + 1 >= _syllables
             && cand.candidate.terms.len() >= 2
-            && (s1_top - cand.stage1_score) <= 4.5;
+            && (s1_top - cand.stage1_score) <= 10.5
+            && !cand.unknown_chars
+            && !cand.chimera_penalized
+            && has_novel_word;
         let is_na_twin = _syllables >= 3
             && cand.candidate.terms.len() >= 2
             && cand.covered_syllables * 3 >= _syllables * 2
@@ -543,9 +722,94 @@ pub(crate) fn run_neural_tree(
                 .terms
                 .iter()
                 .any(|t| t.starts_with('哪') || t.starts_with('那'));
-        if is_full_word_coverage || is_na_twin {
-            chosen.push(i);
+        if is_high_cov_novel || is_na_twin {
+            if cold_long {
+                let last_slot = chosen.len() - 1;
+                chosen[last_slot] = i;
+                cold_long_swapped = true;
+            } else {
+                chosen.push(i);
+            }
+            if let Some(first) = cand.candidate.terms.first() {
+                seen_first_terms.insert(first.as_str());
+            }
+            for t in &cand.candidate.terms {
+                if t.chars().count() >= 2 {
+                    seen_multi_terms.insert(t.as_str());
+                }
+            }
             diversity_added += 1;
+        }
+    }
+    // Zero-overhead in-place slot swap: ensure a top fluency-guided path or `拿` competitor gets
+    // evaluated by the neural tree WITHOUT expanding `chosen.len()` (0 extra ONNX tree nodes).
+    // Skipped on `cold_long` (7+ syllable cold start) to strictly avoid full-pool scan & keep P95 tight.
+    if !cold_long && chosen.len() >= 5 && _syllables >= 4 {
+        let protected_prefix = 4.min(chosen.len());
+        let mut replace_slot = chosen.len() - 1;
+        // 1. Fluency-guided candidate (high MKN char_lp) that was crowded out of Stage-1 top-K
+        if let Some(best_fluent) = (0..candidates.len())
+            .filter(|&i| {
+                let c = &candidates[i];
+                let n = c.candidate.term.chars().count();
+                !chosen.contains(&i)
+                    && c.candidate.pinyin == r0_py
+                    && n > 0
+                    && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
+                    && !c.unknown_chars
+                    && !c.chimera_penalized
+                    && c.covered_syllables * 2 >= _syllables
+                    && (s1_top - c.stage1_score) <= 14.0
+            })
+            .max_by(|&a, &b| {
+                candidates[a]
+                    .char_lp
+                    .total_cmp(&candidates[b].char_lp)
+                    .then_with(|| {
+                        candidates[a]
+                            .stage1_score
+                            .total_cmp(&candidates[b].stage1_score)
+                    })
+            })
+        {
+            let tail_idx = chosen[replace_slot];
+            if candidates[best_fluent].char_lp > candidates[tail_idx].char_lp + 1.0 {
+                chosen[replace_slot] = best_fluent;
+                if replace_slot > protected_prefix {
+                    replace_slot -= 1;
+                }
+            }
+        }
+        // 2. Instrumental `拿` competitor swap when reading contains `na`
+        if replace_slot >= protected_prefix
+            && r0_py.split_ascii_whitespace().any(|s| s == "na")
+            && let Some(&best_na) = stage1_order.iter().find(|&&i| {
+                let c = &candidates[i];
+                let n = c.candidate.term.chars().count();
+                !chosen.contains(&i)
+                    && c.candidate.pinyin == r0_py
+                    && n > 0
+                    && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
+                    && !c.unknown_chars
+                    && !c.chimera_penalized
+                    && (c.covered_syllables + 2) * 3 >= _syllables * 2
+                    && (s1_top - c.stage1_score) <= 10.0
+                    && c.candidate
+                        .terms
+                        .iter()
+                        .zip(&c.candidate.term_pinyin)
+                        .enumerate()
+                        .any(|(idx, (t, r))| {
+                            t == "拿"
+                                && r == "na"
+                                && c.candidate.terms.get(idx + 1).is_none_or(|next_t| {
+                                    !is_personal_pronoun_term(next_t)
+                                        || has_na_disposal_pivot(&c.candidate.terms, idx, false)
+                                })
+                        })
+            })
+        {
+            chosen[replace_slot] = best_na;
         }
     }
     if chosen.len() < 2 {
@@ -619,6 +883,21 @@ pub(crate) fn run_neural_tree(
     _top_k: usize,
     _edge_budget: usize,
     _syllables: usize,
+) -> bool {
+    false
+}
+
+#[cfg(not(feature = "ort"))]
+#[allow(clippy::too_many_arguments)]
+fn run_neural_tree_with_hints(
+    _neural_opt: Option<&Mutex<NeuralLanguageModel>>,
+    _context: &str,
+    _candidates: &mut [RankedCandidate],
+    _stage1_order: &[usize],
+    _top_k: usize,
+    _edge_budget: usize,
+    _syllables: usize,
+    _hints: &Stage1Hints,
 ) -> bool {
     false
 }
@@ -791,20 +1070,1426 @@ fn rank_single_syllable(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn is_grammatical_singleton(ch: char) -> bool {
+fn trailing_han_tail_slice(text: &str, max_chars: usize) -> &str {
+    let trimmed = text.trim_end_matches(['，', ',', '、', ' ', '\u{3000}']);
+    let mut start = trimmed.len();
+    for (taken, (idx, ch)) in trimmed.char_indices().rev().enumerate() {
+        if !han(ch) || taken >= max_chars {
+            break;
+        }
+        start = idx;
+    }
+    &trimmed[start..]
+}
+
+fn trusted_two_syl_top_weight_cached(
+    lexicon: &Lexicon,
+    pair_reading: &str,
+    min_weight: f32,
+    cache: &mut HashMap<String, Option<f32>>,
+) -> io::Result<Option<f32>> {
+    if let Some(&cached) = cache.get(pair_reading) {
+        return Ok(cached.filter(|&w| w >= min_weight));
+    }
+    let top_opt = match lexicon.peek_top_weight(pair_reading)? {
+        None => None,
+        Some((top_w, true)) if top_w >= 400.0 => Some(top_w),
+        Some((top_w, false)) if top_w >= 400.0 => lexicon
+            .query_dictionary_key(pair_reading, 4)?
+            .into_iter()
+            .find(|e| {
+                e.source_role.is_trusted() && e.weight >= 400.0 && e.term.chars().count() == 2
+            })
+            .map(|e| e.weight),
+        _ => None,
+    };
+    cache.insert(pair_reading.to_owned(), top_opt);
+    Ok(top_opt.filter(|&w| w >= min_weight))
+}
+
+fn has_trusted_erhua_pair_cached(
+    lexicon: &Lexicon,
+    prev_syl: &str,
+    prev_ch: char,
+    cache: &mut HashMap<(String, char), bool>,
+) -> io::Result<bool> {
+    if prev_ch == '子' {
+        return Ok(false);
+    }
+    let key = (prev_syl.to_owned(), prev_ch);
+    if let Some(&cached) = cache.get(&key) {
+        return Ok(cached);
+    }
+    let er_key = format!("{prev_syl} er");
+    let found = if lexicon.peek_top_weight(&er_key)?.is_some() {
+        let er_term = format!("{prev_ch}儿");
+        lexicon
+            .query_dictionary_key(&er_key, 8)?
+            .iter()
+            .any(|e| e.source_role.is_trusted() && e.term == er_term)
+    } else {
+        false
+    };
+    cache.insert(key, found);
+    Ok(found)
+}
+
+fn is_high_weight_non_erhua_er_compound(
+    lexicon: &Lexicon,
+    next_syl: &str,
+    cache: &mut HashMap<String, bool>,
+) -> io::Result<bool> {
+    if let Some(&cached) = cache.get(next_syl) {
+        return Ok(cached);
+    }
+    let key = format!("er {next_syl}");
+    let is_compound = match lexicon.peek_top_weight(&key)? {
+        Some((w, _)) if w >= 15_000.0 => lexicon
+            .query_dictionary_key(&key, 4)?
+            .iter()
+            .any(|e| {
+                e.source_role.is_trusted()
+                    && e.weight >= 15_000.0
+                    && e.term.chars().count() == 2
+                    && e.term.chars().next().is_some_and(|c| matches!(c, '而' | '二'))
+            }),
+        _ => false,
+    };
+    cache.insert(next_syl.to_owned(), is_compound);
+    Ok(is_compound)
+}
+
+const SPOKEN_LIGHT_VERBS_AND_PREPS: &str =
+    "拿把被给替跟往冲向朝让叫使帮找带搞弄整搁骑赖怪怨嫌怕欠趁顺照按凭赶";
+
+fn is_sentence_final_blocked_prep(ch: char) -> bool {
     matches!(
         ch,
-        '的' | '了' | '过' | '着' | '吗' | '呢' | '吧' | '啊' | '呀' | '们' | '地' | '得'
+        '把' | '被' | '替' | '跟' | '往' | '冲' | '向' | '朝' | '趁' | '顺' | '照' | '按' | '凭'
     )
 }
 
+fn is_dangling_prep_pronoun_word(term: &str, reading: &str) -> bool {
+    if term.chars().count() != 2 || reading.split_ascii_whitespace().count() != 2 {
+        return false;
+    }
+    let mut chars = term.chars();
+    let (Some(c0), Some(c1), None) = (chars.next(), chars.next(), chars.next()) else {
+        return false;
+    };
+    (matches!(c0, '把' | '被' | '替' | '冲') || is_clause_final_modal_clitic(c0))
+        && matches!(c1, '我' | '你' | '他' | '她' | '它' | '咱')
+}
+
+fn is_demonstrative_pronoun_glue_word(term: &str) -> bool {
+    let mut chars = term.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (
+            Some('那' | '哪'),
+            Some('我' | '你' | '他' | '她' | '它' | '咱' | '谁'),
+            None
+        )
+    )
+}
+
+fn is_function_glue_long_term(term: &str) -> bool {
+    let mut chars = term.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if matches!(first, '拿' | '那' | '哪' | '这') {
+        let rest = &term[first.len_utf8()..];
+        if starts_with_demonstrative_classifier(rest) {
+            return true;
+        }
+    }
+    if matches!(first, '那' | '哪' | '把' | '被' | '替' | '冲')
+        && chars
+            .next()
+            .is_some_and(|c1| matches!(c1, '我' | '你' | '他' | '她' | '它' | '咱'))
+    {
+        return true;
+    }
+    // Only treat trailing clause-final modal clitics as function-glue long terms, excluding `'呵'`
+    // and ABB reduplicated adjective tails (`笑呵呵`, `乐呵呵`, `笑哈哈`) as well as mid-word
+    // lexical morphemes (`细心呵护`, `摇旗呐喊`, `啦啦队`).
+    let mut rev = term.chars().rev();
+    let Some(last) = rev.next() else {
+        return false;
+    };
+    if last == '呵' || !is_clause_final_modal_clitic(last) {
+        return false;
+    }
+    if rev.next() == Some(last) {
+        return false;
+    }
+    true
+}
+
+#[inline]
+fn is_personal_pronoun_term(term: &str) -> bool {
+    matches!(term, "我" | "你" | "您" | "他" | "她" | "它" | "咱" | "谁")
+}
+
+fn trusted_ba_headed_two_syl_top_weight_cached(
+    lexicon: &Lexicon,
+    pair_reading: &str,
+    min_weight: f32,
+    cache: &mut HashMap<String, Option<f32>>,
+) -> io::Result<Option<f32>> {
+    if let Some(&cached) = cache.get(pair_reading) {
+        return Ok(cached.filter(|&w| w >= min_weight));
+    }
+    let top_opt = match lexicon.peek_top_weight(pair_reading)? {
+        Some((top_w, _)) if top_w >= 9_500.0 => lexicon
+            .query_dictionary_key(pair_reading, 8)?
+            .into_iter()
+            .filter(|e| {
+                e.source_role.is_trusted()
+                    && e.weight >= 9_500.0
+                    && e.term.chars().count() == 2
+                    && e.term.starts_with('把')
+                    && e.term.chars().all(han)
+                    && !is_dangling_prep_pronoun_word(&e.term, pair_reading)
+                    && !matches!(e.term.as_str(), "把门" | "把书" | "把家" | "把头")
+            })
+            .map(|e| e.weight)
+            .fold(None, |acc: Option<f32>, w| Some(acc.map_or(w, |old| old.max(w)))),
+        _ => None,
+    };
+    cache.insert(pair_reading.to_owned(), top_opt);
+    Ok(top_opt.filter(|&w| w >= min_weight))
+}
+
+fn non_dangling_two_syl_top_weight_cached(
+    lexicon: &Lexicon,
+    pair_reading: &str,
+    min_weight: f32,
+    cache: &mut HashMap<String, Option<f32>>,
+) -> io::Result<Option<f32>> {
+    if let Some(&cached) = cache.get(pair_reading) {
+        return Ok(cached.filter(|&w| w >= min_weight));
+    }
+    let top_opt = match lexicon.peek_top_weight(pair_reading)? {
+        Some((top_w, _)) if top_w >= 2_500.0 => lexicon
+            .query_dictionary_key(pair_reading, 6)?
+            .into_iter()
+            .filter(|e| {
+                e.source_role.is_trusted()
+                    && e.weight >= 2_500.0
+                    && e.term.chars().count() == 2
+                    && e.term.chars().all(han)
+                    && !is_dangling_prep_pronoun_word(&e.term, pair_reading)
+            })
+            .map(|e| e.weight)
+            .fold(None, |acc: Option<f32>, w| Some(acc.map_or(w, |old| old.max(w)))),
+        _ => None,
+    };
+    cache.insert(pair_reading.to_owned(), top_opt);
+    Ok(top_opt.filter(|&w| w >= min_weight))
+}
+
+fn has_locative_tail_after(terms: &[String], start: usize) -> bool {
+    terms.get(start..).is_some_and(|slice| {
+        slice.iter().any(|t| {
+            t.chars().next_back().is_some_and(|c| {
+                matches!(c, '上' | '里' | '下' | '边' | '头' | '中' | '内' | '外' | '旁')
+            })
+        })
+    })
+}
+
+fn is_non_spatial_verb_zai_word(term: &str) -> bool {
+    matches!(
+        term,
+        "其在" | "正在"
+            | "现在"
+            | "潜在"
+            | "存在"
+            | "实在"
+            | "自在"
+            | "所在"
+            | "内在"
+            | "外在"
+            | "健在"
+            | "好在"
+            | "同在"
+            | "意在"
+            | "贵在"
+            | "重在"
+            | "志在"
+            | "旨在"
+            | "乐在"
+            | "胜在"
+            | "败在"
+            | "难在"
+            | "妙在"
+            | "不在"
+            | "还在"
+            | "都在"
+            | "也在"
+            | "就在"
+            | "只在"
+            | "总在"
+            | "常在"
+            | "老在"
+            | "全在"
+            | "已在"
+            | "曾在"
+            | "又在"
+            | "再在"
+            | "别在"
+            | "没在"
+            | "仅在"
+            | "多在"
+            | "均在"
+            | "皆在"
+            | "俱在"
+            | "尚在"
+            | "仍在"
+            | "尤在"
+    )
+}
+
+fn trusted_verb_zai_words_cached<'a>(
+    lexicon: &Lexicon,
+    syl0: &str,
+    cache: &'a mut HashMap<String, Vec<(String, f32)>>,
+) -> io::Result<&'a [(String, f32)]> {
+    if !cache.contains_key(syl0) {
+        let key = format!("{syl0} zai");
+        let entries = if lexicon.peek_top_weight(&key)?.is_some() {
+            lexicon
+                .query_dictionary_key(&key, 8)?
+                .into_iter()
+                .filter(|e| {
+                    e.source_role.is_trusted()
+                        && e.term.chars().count() == 2
+                        && e.term.ends_with('在')
+                        && e.term.chars().all(han)
+                        && !is_non_spatial_verb_zai_word(&e.term)
+                })
+                .map(|e| (e.term, e.weight))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        cache.insert(syl0.to_owned(), entries);
+    }
+    Ok(cache.get(syl0).map_or(&[], Vec::as_slice))
+}
+
+fn suppressed_standalone_verb_bonus(
+    lexicon: &Lexicon,
+    terms: &[String],
+    term_pinyin: &[String],
+    two_syl_word_starts: &HashSet<usize>,
+    syllables: usize,
+) -> io::Result<f32> {
+    if syllables < 3 || terms.len() < 2 || terms.len() != term_pinyin.len() {
+        return Ok(0.0);
+    }
+    let mut total = 0.0_f32;
+    let mut syl_offset = 0_usize;
+    for i in 0..terms.len() {
+        let term = &terms[i];
+        let reading = &term_pinyin[i];
+        let cur_syls = reading.split_ascii_whitespace().count();
+        if cur_syls == 1 {
+            let mut chars = term.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next())
+                && SPOKEN_LIGHT_VERBS_AND_PREPS.contains(ch)
+                && !(i + 1 == terms.len() && is_sentence_final_blocked_prep(ch))
+            {
+                // Never subsidize a 1+1 split that directly breaks an attested 2-syllable word
+                // in the candidate pool (prevents `别|去` breaking `憋屈` or `门|起` breaking `闷气`).
+                let next_is_one = i + 1 < terms.len() && !term_pinyin[i + 1].contains(' ');
+                let prev_is_one = i > 0 && !term_pinyin[i - 1].contains(' ');
+                let breaks_two_syl_word =
+                    (next_is_one && two_syl_word_starts.contains(&syl_offset))
+                        || (prev_is_one
+                            && syl_offset > 0
+                            && two_syl_word_starts.contains(&(syl_offset - 1)));
+                let na_before_classifier = ch == '拿'
+                    && terms
+                        .get(i + 1)
+                        .is_some_and(|next_t| starts_with_demonstrative_classifier(next_t));
+                let na_before_unpivoted_pronoun = ch == '拿'
+                    && terms
+                        .get(i + 1)
+                        .is_some_and(|next_t| is_personal_pronoun_term(next_t))
+                    && !has_na_disposal_pivot(terms, i, false);
+                if !breaks_two_syl_word
+                    && !na_before_classifier
+                    && !na_before_unpivoted_pronoun
+                    && let Some((entry_weight, top1_weight)) =
+                        lexicon.single_char_entry_weight(ch, reading)?
+                    && entry_weight < 0.85 * top1_weight
+                {
+                    let entry_ln = entry_weight.max(0.0001).ln();
+                    if let Some(measured) = lookup_measured_standalone(ch)
+                        && measured.change > 0.0
+                        && (entry_ln - measured.weight_ln).abs() <= 0.75
+                    {
+                        total += (measured.change + 0.55).clamp(0.65, 1.35);
+                    } else {
+                        total += 0.95;
+                    }
+                }
+            }
+        }
+        syl_offset += cur_syls;
+    }
+    Ok(total.min(2.4))
+}
+
+fn verb_pivot_pmi_calibration(
+    lexicon: &Lexicon,
+    lm: &HybridLanguageModel,
+    terms: &[String],
+    term_pinyin: &[String],
+    zai_word_cache: &mut HashMap<String, Vec<(String, f32)>>,
+) -> io::Result<f32> {
+    if terms.len() < 2 || terms.len() != term_pinyin.len() {
+        return Ok(0.0);
+    }
+    let mut bonus = 0.0_f32;
+    for i in 0..(terms.len() - 1) {
+        let u = &terms[i];
+        let v = &terms[i + 1];
+        if u.chars().count() == 2
+            && u.ends_with('在')
+            && term_pinyin[i].ends_with(" zai")
+            && term_pinyin[i].split_ascii_whitespace().count() == 2
+            && !is_non_spatial_verb_zai_word(u)
+            && has_locative_tail_after(terms, i + 1)
+        {
+            bonus += 2.5;
+            continue;
+        }
+        if u.chars().count() == 1 && !term_pinyin[i].contains(' ') {
+            let pivot_key = if matches!(v.as_str(), "在" | "得" | "着" | "到" | "哪儿" | "这儿" | "那儿") {
+                Some(v.as_str())
+            } else if v.starts_with('在') {
+                Some("在")
+            } else if v.starts_with('得') {
+                Some("得")
+            } else if v.starts_with('着') {
+                Some("着")
+            } else if v.starts_with('到') {
+                Some("到")
+            } else {
+                None
+            };
+            if let Some(pivot) = pivot_key
+                && let Some(pmi) = lm.pair_empirical_pmi(u, pivot)
+                && pmi >= 1.0
+            {
+                bonus += (0.85 * (pmi - 0.5)).clamp(0.0, 2.8);
+            }
+            if (v == "在" || v.starts_with('在'))
+                && has_locative_tail_after(terms, i + 1)
+                && let Some(c0) = u.chars().next()
+                && !matches!(
+                    c0,
+                    '都' | '也'
+                        | '就'
+                        | '还'
+                        | '只'
+                        | '全'
+                        | '正'
+                        | '现'
+                        | '没'
+                        | '不'
+                        | '别'
+                        | '再'
+                        | '又'
+                        | '已'
+                        | '曾'
+                        | '总'
+                        | '常'
+                        | '老'
+                )
+            {
+                let zai_words = trusted_verb_zai_words_cached(lexicon, &term_pinyin[i], zai_word_cache)?;
+                let has_own_word = zai_words.iter().any(|(w, _)| w.starts_with(c0));
+                let has_strong_other = zai_words
+                    .iter()
+                    .any(|(w, wt)| !w.starts_with(c0) && *wt >= 5_000.0);
+                if !has_own_word && has_strong_other {
+                    bonus -= 1.6;
+                }
+            }
+        }
+    }
+    Ok(bonus)
+}
+
+fn empirical_erhua_adhesion_bonus(
+    lexicon: &Lexicon,
+    terms: &[String],
+    term_pinyin: &[String],
+    erhua_cache: &mut HashMap<(String, char), bool>,
+    er_compound_cache: &mut HashMap<String, bool>,
+) -> io::Result<f32> {
+    if terms.len() < 2 || terms.len() != term_pinyin.len() {
+        return Ok(0.0);
+    }
+    for i in 1..terms.len() {
+        if terms[i] == "儿" && term_pinyin[i] == "er" {
+            let prev = &terms[i - 1];
+            let Some(prev_ch) = prev.chars().next_back() else {
+                continue;
+            };
+            if matches!(
+                prev_ch,
+                '子' | '然'
+                    | '因'
+                    | '从'
+                    | '进'
+                    | '转'
+                    | '继'
+                    | '反'
+                    | '甚'
+                    | '幸'
+                    | '故'
+                    | '第'
+                    | '而'
+            ) || is_clause_final_modal_clitic(prev_ch)
+            {
+                continue;
+            }
+            let prev_len = prev.chars().count();
+            let valid_stem_for_cross_word_erhua = prev_len == 1
+                || (prev_len == 2
+                    && (prev_ch != '会'
+                        || prev.chars().next().is_some_and(|c| {
+                            matches!(
+                                c,
+                                '一' | '这' | '那' | '哪' | '多' | '半' | '几' | '待' | '等' | '歇'
+                            )
+                        })));
+            let Some(prev_syl) = term_pinyin[i - 1].split_ascii_whitespace().next_back() else {
+                continue;
+            };
+            if valid_stem_for_cross_word_erhua
+                && has_trusted_erhua_pair_cached(lexicon, prev_syl, prev_ch, erhua_cache)?
+            {
+                return Ok(4.2);
+            }
+            // Cancel blind in-beam F3 (+1.2) ONLY when F3 actually awarded +1.2
+            // (`valid_stem_for_cross_word_erhua && !aa_redup`) and `er + next_syl` is a
+            // high-weight non-erhua word (`而已/而且/而是/儿童/二十`) with no trusted erhua pair.
+            let prev_is_aa = {
+                let mut chs = prev.chars();
+                matches!((chs.next(), chs.next(), chs.next()), (Some(a), Some(b), None) if a == b)
+            };
+            if valid_stem_for_cross_word_erhua
+                && !prev_is_aa
+                && let Some(next_r) = term_pinyin.get(i + 1)
+                && !next_r.contains(' ')
+                && is_high_weight_non_erhua_er_compound(lexicon, next_r, er_compound_cache)?
+            {
+                return Ok(-1.2);
+            }
+        }
+    }
+    Ok(0.0)
+}
+
+fn slice_terms_from_syllable(
+    base: &Candidate,
+    start_syl: usize,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut offset = 0_usize;
+    let mut out_terms = Vec::new();
+    let mut out_readings = Vec::new();
+    for (term, reading) in base.terms.iter().zip(&base.term_pinyin) {
+        let syls: Vec<&str> = reading.split_ascii_whitespace().collect();
+        let end = offset + syls.len();
+        if end <= start_syl {
+            offset = end;
+            continue;
+        }
+        if offset >= start_syl {
+            out_terms.push(term.clone());
+            out_readings.push(reading.clone());
+        } else {
+            let skip = start_syl - offset;
+            let chars: Vec<char> = term.chars().collect();
+            if chars.len() != syls.len() || skip >= chars.len() {
+                return None;
+            }
+            if chars.len() - skip == 1 {
+                out_terms.push(chars[skip].to_string());
+                out_readings.push(syls[skip].to_owned());
+            } else {
+                for idx in skip..chars.len() {
+                    out_terms.push(chars[idx].to_string());
+                    out_readings.push(syls[idx].to_owned());
+                }
+            }
+        }
+        offset = end;
+    }
+    Some((out_terms, out_readings))
+}
+
+fn slice_terms_before_syllable(
+    base: &Candidate,
+    end_syl: usize,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut offset = 0_usize;
+    let mut out_terms = Vec::new();
+    let mut out_readings = Vec::new();
+    for (term, reading) in base.terms.iter().zip(&base.term_pinyin) {
+        if offset >= end_syl {
+            break;
+        }
+        let syls: Vec<&str> = reading.split_ascii_whitespace().collect();
+        let end = offset + syls.len();
+        if end <= end_syl {
+            out_terms.push(term.clone());
+            out_readings.push(reading.clone());
+        } else {
+            let keep = end_syl - offset;
+            let chars: Vec<char> = term.chars().collect();
+            if chars.len() != syls.len() || keep == 0 || keep >= chars.len() {
+                return None;
+            }
+            let prefix_term: String = chars[..keep].iter().collect();
+            let prefix_reading = syls[..keep].join(" ");
+            out_terms.push(prefix_term);
+            out_readings.push(prefix_reading);
+        }
+        offset = end;
+    }
+    Some((out_terms, out_readings))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage1_modal_merge_recall(
+    req: &EngineRequest<'_>,
+    min_syls: usize,
+    syllables: usize,
+    pool: &mut Vec<(Candidate, CandidateSource, Option<usize>, f32, bool)>,
+    best_idx_by_term: &mut HashMap<String, usize>,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+    two_syl_cache: &mut HashMap<String, Option<f32>>,
+) -> io::Result<()> {
+    // S1.2: Select up to 6 Primary bases deduplicated by first character so diverse prefixes
+    // (e.g. `Primary #5 赶|模版吧|是|回家`) are repaired before 1-word substitution runs.
+    let mut bases = Vec::<Candidate>::with_capacity(6);
+    let mut seen_first = HashSet::<char>::new();
+    let mut picked_indices = HashSet::<usize>::new();
+    for (idx, (cand, source, _, _, _)) in pool.iter().enumerate() {
+        if *source != CandidateSource::Primary {
+            continue;
+        }
+        if let Some(first_ch) = cand.term.chars().next()
+            && seen_first.insert(first_ch)
+        {
+            bases.push(cand.clone());
+            picked_indices.insert(idx);
+            if bases.len() >= 6 {
+                break;
+            }
+        }
+    }
+    if bases.len() < 6 {
+        for (idx, (cand, _, _, _, _)) in pool.iter().enumerate() {
+            if picked_indices.insert(idx) {
+                bases.push(cand.clone());
+                if bases.len() >= 6 {
+                    break;
+                }
+            }
+        }
+    }
+    let mut inserted = 0_usize;
+    'outer: for base in &bases {
+        if base.terms.len() < 2 || base.terms.len() != base.term_pinyin.len() {
+            continue;
+        }
+        // Pattern C (A1.2): sentence-tail 2-char dangling prep+pronoun word (e.g. `把我` -> `把握`)
+        if syllables >= 4 {
+            let last_idx = base.terms.len() - 1;
+            let last_term = &base.terms[last_idx];
+            let last_reading = &base.term_pinyin[last_idx];
+            if is_dangling_prep_pronoun_word(last_term, last_reading)
+                && trusted_two_syl_top_weight_cached(
+                    req.lexicon,
+                    last_reading,
+                    2_500.0,
+                    two_syl_cache,
+                )?
+                .is_some()
+            {
+                for entry in req.lexicon.query_dictionary_key(last_reading, 6)? {
+                    if !entry.source_role.is_trusted()
+                        || entry.weight < 2_500.0
+                        || entry.term == *last_term
+                        || entry.term.chars().count() != 2
+                        || !entry.term.chars().all(han)
+                        || is_dangling_prep_pronoun_word(&entry.term, last_reading)
+                    {
+                        continue;
+                    }
+                    let mut preview = String::with_capacity(base.term.len());
+                    for t in &base.terms[..last_idx] {
+                        preview.push_str(t);
+                    }
+                    preview.push_str(&entry.term);
+                    if let Some(&existing_idx) = best_idx_by_term.get(&preview)
+                        && pool[existing_idx].0.term_pinyin == base.term_pinyin
+                    {
+                        continue;
+                    }
+                    let mut new_terms = base.terms.clone();
+                    new_terms[last_idx] = entry.term;
+                    if let Ok(Some(rebuilt)) = req.lexicon.compose_selectable_path_with_min_syls(
+                        &new_terms,
+                        &base.term_pinyin,
+                        min_syls,
+                        STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                    ) {
+                        insert_pool_cand(
+                            req.lexicon,
+                            req.raw_pinyin,
+                            min_syls,
+                            pool,
+                            best_idx_by_term,
+                            weight_cache,
+                            rebuilt,
+                            CandidateSource::Recall,
+                            None,
+                        )?;
+                        inserted += 1;
+                        if inserted >= 8 {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..(base.terms.len() - 1) {
+            let is_last_pair = i + 1 == base.terms.len() - 1;
+            let u = &base.terms[i];
+            let v = &base.terms[i + 1];
+            let u_syls: Vec<&str> = base.term_pinyin[i].split_ascii_whitespace().collect();
+            let v_syls: Vec<&str> = base.term_pinyin[i + 1].split_ascii_whitespace().collect();
+
+            // Pattern A: modal_clitic(1) + non_modal(1), OR sentence-tail dangling prep (`把/被/替/冲/拿`) + pronoun(1)
+            if u_syls.len() == 1
+                && v_syls.len() == 1
+                && u.chars().count() == 1
+                && v.chars().count() == 1
+                && let (Some(u_ch), Some(v_ch)) = (u.chars().next(), v.chars().next())
+                && ((is_clause_final_modal_clitic(u_ch) && !is_clause_final_modal_clitic(v_ch))
+                    || (is_last_pair
+                        && matches!(u_ch, '把' | '被' | '替' | '冲' | '拿')
+                        && matches!(v_ch, '我' | '你' | '他' | '她' | '它')))
+            {
+                let is_dangling_prep_pair = is_last_pair
+                    && !is_clause_final_modal_clitic(u_ch)
+                    && matches!(u_ch, '把' | '被' | '替' | '冲' | '拿');
+                let pair_reading = format!("{} {}", u_syls[0], v_syls[0]);
+                let min_w = if is_last_pair && is_clause_final_modal_clitic(u_ch) {
+                    400.0
+                } else {
+                    2_500.0
+                };
+                if trusted_two_syl_top_weight_cached(req.lexicon, &pair_reading, min_w, two_syl_cache)?
+                    .is_some()
+                {
+                    for entry in req.lexicon.query_dictionary_key(&pair_reading, 6)? {
+                        if !entry.source_role.is_trusted()
+                            || entry.weight < min_w
+                            || entry.term.chars().count() != 2
+                            || !entry.term.chars().all(han)
+                            || (is_dangling_prep_pair
+                                && is_dangling_prep_pronoun_word(&entry.term, &pair_reading))
+                        {
+                            continue;
+                        }
+                        let mut preview = String::with_capacity(base.term.len());
+                        for t in &base.terms[..i] {
+                            preview.push_str(t);
+                        }
+                        preview.push_str(&entry.term);
+                        for t in &base.terms[i + 2..] {
+                            preview.push_str(t);
+                        }
+                        if best_idx_by_term.contains_key(&preview) {
+                            continue;
+                        }
+                        let mut new_terms = Vec::with_capacity(base.terms.len() - 1);
+                        let mut new_readings = Vec::with_capacity(base.term_pinyin.len() - 1);
+                        new_terms.extend_from_slice(&base.terms[..i]);
+                        new_readings.extend_from_slice(&base.term_pinyin[..i]);
+                        new_terms.push(entry.term);
+                        new_readings.push(pair_reading.clone());
+                        new_terms.extend_from_slice(&base.terms[i + 2..]);
+                        new_readings.extend_from_slice(&base.term_pinyin[i + 2..]);
+                        if let Ok(Some(rebuilt)) = req.lexicon.compose_selectable_path_with_min_syls(
+                            &new_terms,
+                            &new_readings,
+                            min_syls,
+                            STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                        ) {
+                            insert_pool_cand(
+                                req.lexicon,
+                                req.raw_pinyin,
+                                min_syls,
+                                pool,
+                                best_idx_by_term,
+                                weight_cache,
+                                rebuilt,
+                                CandidateSource::Recall,
+                                None,
+                            )?;
+                            inserted += 1;
+                            if inserted >= 8 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+            // Pattern B: multi-char word ending in modal clitic (`啥吧|我`) at sentence tail, OR
+            // >=3-char word swallowing the first syllable of a following 2-char word leaving residual `是/时/事`
+            else if u_syls.len() >= 2
+                && u.chars().count() == u_syls.len()
+                && v_syls.len() == 1
+                && v.chars().count() == 1
+                && ((is_last_pair
+                    && u.chars().next_back().is_some_and(is_clause_final_modal_clitic)
+                    && v.chars().next().is_some_and(|c| !is_clause_final_modal_clitic(c)))
+                    || (u_syls.len() >= 3 && matches!(v.as_str(), "是" | "时" | "事")))
+            {
+                let k = u_syls.len();
+                let u_chars: Vec<char> = u.chars().collect();
+                let head_term: String = u_chars[..k - 1].iter().collect();
+                let head_reading = u_syls[..k - 1].join(" ");
+                let pair_reading = format!("{} {}", u_syls[k - 1], v_syls[0]);
+                let min_w = if is_last_pair { 400.0 } else { 2_500.0 };
+                if trusted_two_syl_top_weight_cached(req.lexicon, &pair_reading, min_w, two_syl_cache)?
+                    .is_some()
+                {
+                    for entry in req.lexicon.query_dictionary_key(&pair_reading, 4)? {
+                        if !entry.source_role.is_trusted()
+                            || entry.weight < min_w
+                            || entry.term.chars().count() != 2
+                            || !entry.term.chars().all(han)
+                        {
+                            continue;
+                        }
+                        let mut preview = String::with_capacity(base.term.len());
+                        for t in &base.terms[..i] {
+                            preview.push_str(t);
+                        }
+                        preview.push_str(&head_term);
+                        preview.push_str(&entry.term);
+                        for t in &base.terms[i + 2..] {
+                            preview.push_str(t);
+                        }
+                        if best_idx_by_term.contains_key(&preview) {
+                            continue;
+                        }
+                        let mut new_terms = Vec::with_capacity(base.terms.len());
+                        let mut new_readings = Vec::with_capacity(base.term_pinyin.len());
+                        new_terms.extend_from_slice(&base.terms[..i]);
+                        new_readings.extend_from_slice(&base.term_pinyin[..i]);
+                        new_terms.push(head_term.clone());
+                        new_readings.push(head_reading.clone());
+                        new_terms.push(entry.term);
+                        new_readings.push(pair_reading.clone());
+                        new_terms.extend_from_slice(&base.terms[i + 2..]);
+                        new_readings.extend_from_slice(&base.term_pinyin[i + 2..]);
+                        if let Ok(Some(rebuilt)) = req.lexicon.compose_selectable_path_with_min_syls(
+                            &new_terms,
+                            &new_readings,
+                            min_syls,
+                            STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                        ) {
+                            insert_pool_cand(
+                                req.lexicon,
+                                req.raw_pinyin,
+                                min_syls,
+                                pool,
+                                best_idx_by_term,
+                                weight_cache,
+                                rebuilt,
+                                CandidateSource::Recall,
+                                None,
+                            )?;
+                            inserted += 1;
+                            if inserted >= 8 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage1_verb_zai_locative_recall(
+    req: &EngineRequest<'_>,
+    min_syls: usize,
+    pool: &mut Vec<(Candidate, CandidateSource, Option<usize>, f32, bool)>,
+    best_idx_by_term: &mut HashMap<String, usize>,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+    zai_word_cache: &mut HashMap<String, Vec<(String, f32)>>,
+) -> io::Result<()> {
+    let bases: Vec<Candidate> = pool.iter().take(4).map(|p| p.0.clone()).collect();
+    let mut inserted = 0_usize;
+    'outer: for base in &bases {
+        if base.terms.len() < 3 || base.terms.len() != base.term_pinyin.len() {
+            continue;
+        }
+        let mut syl_offset = 0_usize;
+        for i in 0..(base.terms.len() - 1) {
+            let cur_syls = base.term_pinyin[i].split_ascii_whitespace().count();
+            if cur_syls == 1
+                && base.terms[i].chars().count() == 1
+                && (base.terms[i + 1] == "在" || base.terms[i + 1].starts_with('在'))
+                && base.term_pinyin[i + 1]
+                    .split_ascii_whitespace()
+                    .next()
+                    == Some("zai")
+                && has_locative_tail_after(&base.terms, i + 1)
+            {
+                // 1. Whole-word `<V>在` 2-char splice recall (e.g. `起|在|老板|头上` -> `骑在|老板|头上`)
+                let vz_words: Vec<String> =
+                    trusted_verb_zai_words_cached(req.lexicon, &base.term_pinyin[i], zai_word_cache)?
+                        .iter()
+                        .take(6)
+                        .map(|(w, _)| w.clone())
+                        .collect();
+                if !vz_words.is_empty()
+                    && let (Some((pre_t_base, pre_r_base)), Some((suf_t_base, suf_r_base))) = (
+                        slice_terms_before_syllable(base, syl_offset),
+                        slice_terms_from_syllable(base, syl_offset + 2),
+                    )
+                {
+                    let vz_reading = format!("{} zai", base.term_pinyin[i]);
+                    for vz_word in vz_words {
+                        let mut preview = String::with_capacity(base.term.len());
+                        for t in &pre_t_base {
+                            preview.push_str(t);
+                        }
+                        preview.push_str(&vz_word);
+                        for t in &suf_t_base {
+                            preview.push_str(t);
+                        }
+                        if best_idx_by_term.contains_key(&preview) {
+                            continue;
+                        }
+                        let mut new_terms =
+                            Vec::with_capacity(pre_t_base.len() + 1 + suf_t_base.len());
+                        let mut new_readings =
+                            Vec::with_capacity(pre_r_base.len() + 1 + suf_r_base.len());
+                        new_terms.extend(pre_t_base.iter().cloned());
+                        new_readings.extend(pre_r_base.iter().cloned());
+                        new_terms.push(vz_word);
+                        new_readings.push(vz_reading.clone());
+                        new_terms.extend(suf_t_base.iter().cloned());
+                        new_readings.extend(suf_r_base.iter().cloned());
+                        if let Ok(Some(rebuilt)) =
+                            req.lexicon.compose_selectable_path_with_min_syls(
+                                &new_terms,
+                                &new_readings,
+                                min_syls,
+                                STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                            )
+                        {
+                            insert_pool_cand(
+                                req.lexicon,
+                                req.raw_pinyin,
+                                min_syls,
+                                pool,
+                                best_idx_by_term,
+                                weight_cache,
+                                rebuilt,
+                                CandidateSource::Recall,
+                                None,
+                            )?;
+                            inserted += 1;
+                            if inserted >= 10 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+
+                // 2. Single-char verb substitution recall before `在`
+                let alts = req.lexicon.query_dictionary_key(&base.term_pinyin[i], 12)?;
+                let mut tried = 0_usize;
+                for alt in alts {
+                    if !alt.source_role.is_trusted()
+                        || alt.term == base.terms[i]
+                        || alt.term.chars().count() != 1
+                        || !alt.term.chars().all(han)
+                    {
+                        continue;
+                    }
+                    tried += 1;
+                    let mut preview = String::with_capacity(base.term.len());
+                    for (slot, t) in base.terms.iter().enumerate() {
+                        if slot == i {
+                            preview.push_str(&alt.term);
+                        } else {
+                            preview.push_str(t);
+                        }
+                    }
+                    if best_idx_by_term.contains_key(&preview) {
+                        if tried >= 6 {
+                            break;
+                        }
+                        continue;
+                    }
+                    let mut new_terms = base.terms.clone();
+                    new_terms[i] = alt.term;
+                    if let Ok(Some(rebuilt)) = req.lexicon.compose_selectable_path_with_min_syls(
+                        &new_terms,
+                        &base.term_pinyin,
+                        min_syls,
+                        STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                    ) {
+                        insert_pool_cand(
+                            req.lexicon,
+                            req.raw_pinyin,
+                            min_syls,
+                            pool,
+                            best_idx_by_term,
+                            weight_cache,
+                            rebuilt,
+                            CandidateSource::Substitution,
+                            None,
+                        )?;
+                        inserted += 1;
+                        if inserted >= 10 {
+                            break 'outer;
+                        }
+                    }
+                    if tried >= 6 {
+                        break;
+                    }
+                }
+            }
+            syl_offset += cur_syls;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage1_erhua_bridge_recall(
+    req: &EngineRequest<'_>,
+    min_syls: usize,
+    pool: &mut Vec<(Candidate, CandidateSource, Option<usize>, f32, bool)>,
+    best_idx_by_term: &mut HashMap<String, usize>,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+    er_compound_cache: &mut HashMap<String, bool>,
+) -> io::Result<()> {
+    let bases: Vec<Candidate> = pool.iter().take(4).map(|p| p.0.clone()).collect();
+    let mut inserted = 0_usize;
+    'outer: for base in &bases {
+        if base.terms.len() != base.term_pinyin.len() || base.terms.is_empty() {
+            continue;
+        }
+        let flat_syls: Vec<&str> = base.pinyin.split_ascii_whitespace().collect();
+        let flat_chars: Vec<char> = base.term.chars().collect();
+        if flat_syls.len() != flat_chars.len() || flat_syls.len() < 3 {
+            continue;
+        }
+        for k in 1..flat_syls.len() {
+            if flat_syls[k] != "er" || !matches!(flat_chars[k], '而' | '二') {
+                continue;
+            }
+            let prev_syl = flat_syls[k - 1];
+            let prev_ch = flat_chars[k - 1];
+            // Morphology guard: `*X子儿` is ungrammatical in standard Mandarin (`几把椅子而已`).
+            if prev_ch == '子' {
+                continue;
+            }
+            let is_aa_prev = k >= 2 && flat_chars[k - 2] == flat_chars[k - 1];
+            let er_key = format!("{prev_syl} er");
+            let trusted_er_entries: Vec<Candidate> = if req.lexicon.peek_top_weight(&er_key)?.is_some()
+            {
+                req.lexicon
+                    .query_dictionary_key(&er_key, 8)?
+                    .into_iter()
+                    .filter(|e| {
+                        e.source_role.is_trusted()
+                            && e.term.chars().count() == 2
+                            && e.term.ends_with('儿')
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let has_matching_er = trusted_er_entries.iter().any(|e| e.term.starts_with(prev_ch));
+            if !is_aa_prev && trusted_er_entries.is_empty() {
+                continue;
+            }
+            // Do not break high-weight `而/二` 2-char words (`而已/而且/而是/儿童/二十`) unless
+            // the preceding syllable actually forms an attested erhua word or AA reduplication.
+            if !is_aa_prev
+                && !has_matching_er
+                && k + 1 < flat_syls.len()
+                && is_high_weight_non_erhua_er_compound(
+                    req.lexicon,
+                    flat_syls[k + 1],
+                    er_compound_cache,
+                )?
+            {
+                continue;
+            }
+
+            // Variant 1: [..., prefix(0..k), "儿", suffix(k+1..)]
+            if let (Some((mut pre_t, mut pre_r)), Some((suf_t, suf_r))) = (
+                slice_terms_before_syllable(base, k),
+                slice_terms_from_syllable(base, k + 1),
+            ) {
+                pre_t.push("儿".to_owned());
+                pre_r.push("er".to_owned());
+                pre_t.extend(suf_t);
+                pre_r.extend(suf_r);
+                let preview = pre_t.concat();
+                if !best_idx_by_term.contains_key(&preview)
+                    && let Ok(Some(rebuilt)) =
+                        req.lexicon.compose_selectable_path_with_min_syls(
+                            &pre_t,
+                            &pre_r,
+                            min_syls,
+                            STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                        )
+                {
+                    insert_pool_cand(
+                        req.lexicon,
+                        req.raw_pinyin,
+                        min_syls,
+                        pool,
+                        best_idx_by_term,
+                        weight_cache,
+                        rebuilt,
+                        CandidateSource::Recall,
+                        None,
+                    )?;
+                    inserted += 1;
+                    if inserted >= 4 {
+                        break 'outer;
+                    }
+                }
+            }
+
+            // Variant 2: [..., prefix(0..k-1), "X儿", suffix(k+1..)]
+            let matching_er = trusted_er_entries
+                .iter()
+                .find(|e| e.term.starts_with(prev_ch))
+                .or_else(|| trusted_er_entries.first());
+            if let Some(er_entry) = matching_er
+                && let (Some((mut pre_t, mut pre_r)), Some((suf_t, suf_r))) = (
+                    slice_terms_before_syllable(base, k - 1),
+                    slice_terms_from_syllable(base, k + 1),
+                )
+            {
+                pre_t.push(er_entry.term.clone());
+                pre_r.push(er_key.clone());
+                pre_t.extend(suf_t);
+                pre_r.extend(suf_r);
+                let preview = pre_t.concat();
+                if !best_idx_by_term.contains_key(&preview)
+                    && let Ok(Some(rebuilt)) =
+                        req.lexicon.compose_selectable_path_with_min_syls(
+                            &pre_t,
+                            &pre_r,
+                            min_syls,
+                            STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                        )
+                {
+                    insert_pool_cand(
+                        req.lexicon,
+                        req.raw_pinyin,
+                        min_syls,
+                        pool,
+                        best_idx_by_term,
+                        weight_cache,
+                        rebuilt,
+                        CandidateSource::Recall,
+                        None,
+                    )?;
+                    inserted += 1;
+                    if inserted >= 4 {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage1_cross_commit_prefix_bridge(
+    req: &EngineRequest<'_>,
+    combined_ctx: &str,
+    primary_syls: &[String],
+    min_syls: usize,
+    pool: &mut Vec<(Candidate, CandidateSource, Option<usize>, f32, bool)>,
+    best_idx_by_term: &mut HashMap<String, usize>,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+) -> io::Result<Vec<(String, f32)>> {
+    let mut rev_han = combined_ctx.chars().rev().take_while(|&c| han(c));
+    let Some(c_last) = rev_han.next() else {
+        return Ok(Vec::new());
+    };
+    let c_prev = rev_han.next();
+    let allow_m1 = c_prev.is_none_or(|cp| !req.hybrid_lm.is_locked_char_pair(cp, c_last));
+
+    let (last_readings, last_cnt) = req.lexicon.top_trusted_readings_for_char(c_last)?;
+    if last_cnt == 0 {
+        return Ok(Vec::new());
+    }
+    let prev_readings_opt = if let Some(cp) = c_prev {
+        let (r, cnt) = req.lexicon.top_trusted_readings_for_char(cp)?;
+        (cnt > 0).then_some((cp, r, cnt))
+    } else {
+        None
+    };
+
+    let mut matched_heads = HashMap::<String, (usize, f32)>::new();
+    let mut probe = |ctx_suffix: &str, ctx_py: &str, m: usize, p: usize| -> io::Result<()> {
+        let min_w = if m + p == 3 { 1_200.0 } else { 400.0 };
+        let head_py = primary_syls[..p].join(" ");
+        let bridge_key = format!("{ctx_py} {head_py}");
+        let Some((top_w, _)) = req.lexicon.peek_top_weight(&bridge_key)? else {
+            return Ok(());
+        };
+        if top_w < min_w {
+            return Ok(());
+        }
+        for entry in req.lexicon.query_dictionary_key(&bridge_key, 8)? {
+            if !entry.source_role.is_trusted()
+                || entry.weight < min_w
+                || entry.term.chars().count() != m + p
+            {
+                continue;
+            }
+            if let Some(rest) = entry.term.strip_prefix(ctx_suffix)
+                && rest.chars().count() == p
+                && rest.chars().all(han)
+            {
+                matched_heads
+                    .entry(rest.to_owned())
+                    .and_modify(|(_, w)| *w = w.max(entry.weight))
+                    .or_insert((p, entry.weight));
+            }
+        }
+        Ok(())
+    };
+
+    if allow_m1 {
+        let mut suffix_buf = [0_u8; 4];
+        let ctx_suffix: &str = c_last.encode_utf8(&mut suffix_buf);
+        for &(r_last, _) in &last_readings[..last_cnt] {
+            for p in [2_usize, 3_usize] {
+                if p <= primary_syls.len() && (3..=4).contains(&(1 + p)) {
+                    probe(ctx_suffix, r_last, 1, p)?;
+                }
+            }
+        }
+    }
+    if let Some((cp, prev_readings, prev_cnt)) = prev_readings_opt {
+        let mut ctx_suffix = String::with_capacity(8);
+        ctx_suffix.push(cp);
+        ctx_suffix.push(c_last);
+        let p = 2_usize; // m=2 => 3 <= 2+p <= 4 => p=2 only
+        if p <= primary_syls.len() {
+            for &(r_prev, _) in &prev_readings[..prev_cnt] {
+                for &(r_last, _) in &last_readings[..last_cnt] {
+                    let ctx_py = format!("{r_prev} {r_last}");
+                    probe(&ctx_suffix, &ctx_py, 2, p)?;
+                }
+            }
+        }
+    }
+
+    if matched_heads.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut ordered_heads: Vec<(String, usize, f32)> = matched_heads
+        .into_iter()
+        .map(|(head, (p, w))| (head, p, w))
+        .collect();
+    ordered_heads.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+    let bases: Vec<Candidate> = pool.iter().take(3).map(|p| p.0.clone()).collect();
+    let mut inserted = 0_usize;
+    'bridge_outer: for (head, p, _) in &ordered_heads {
+        let p = *p;
+        let head_reading = primary_syls[..p].join(" ");
+        let head_chars: Vec<String> = head.chars().map(|c| c.to_string()).collect();
+        let head_char_readings: Vec<String> = primary_syls[..p].to_vec();
+
+        if p == primary_syls.len() {
+            if best_idx_by_term.contains_key(head) {
+                continue;
+            }
+            let built = req
+                .lexicon
+                .compose_selectable_path_with_min_syls(
+                    std::slice::from_ref(head),
+                    std::slice::from_ref(&head_reading),
+                    min_syls,
+                    STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                )?
+                .or(req.lexicon.compose_selectable_path_with_min_syls(
+                    &head_chars,
+                    &head_char_readings,
+                    min_syls,
+                    STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                )?);
+            if let Some(rebuilt) = built {
+                insert_pool_cand(
+                    req.lexicon,
+                    req.raw_pinyin,
+                    min_syls,
+                    pool,
+                    best_idx_by_term,
+                    weight_cache,
+                    rebuilt,
+                    CandidateSource::Recall,
+                    None,
+                )?;
+                inserted += 1;
+                if inserted >= 4 {
+                    break 'bridge_outer;
+                }
+            }
+            continue;
+        }
+
+        for base in &bases {
+            let base_syls: Vec<&str> = base.pinyin.split_ascii_whitespace().collect();
+            if base_syls.len() < p
+                || !base_syls[..p]
+                    .iter()
+                    .zip(&primary_syls[..p])
+                    .all(|(a, b)| *a == b.as_str())
+            {
+                continue;
+            }
+            let Some((tail_terms, tail_readings)) = slice_terms_from_syllable(base, p) else {
+                continue;
+            };
+            let mut preview = String::with_capacity(base.term.len());
+            preview.push_str(head);
+            for t in &tail_terms {
+                preview.push_str(t);
+            }
+            if best_idx_by_term.contains_key(&preview) {
+                continue;
+            }
+            let mut whole_t = Vec::with_capacity(1 + tail_terms.len());
+            let mut whole_r = Vec::with_capacity(1 + tail_readings.len());
+            whole_t.push(head.clone());
+            whole_r.push(head_reading.clone());
+            whole_t.extend(tail_terms.iter().cloned());
+            whole_r.extend(tail_readings.iter().cloned());
+            let mut built = req.lexicon.compose_selectable_path_with_min_syls(
+                &whole_t,
+                &whole_r,
+                min_syls,
+                STAGE1_RECALL_ONLY_MIN_WEIGHT,
+            )?;
+            if built.is_none() {
+                let mut split_t = Vec::with_capacity(head_chars.len() + tail_terms.len());
+                let mut split_r = Vec::with_capacity(head_char_readings.len() + tail_readings.len());
+                split_t.extend(head_chars.iter().cloned());
+                split_r.extend(head_char_readings.iter().cloned());
+                split_t.extend(tail_terms);
+                split_r.extend(tail_readings);
+                built = req.lexicon.compose_selectable_path_with_min_syls(
+                    &split_t,
+                    &split_r,
+                    min_syls,
+                    STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                )?;
+            }
+            if let Some(rebuilt) = built {
+                insert_pool_cand(
+                    req.lexicon,
+                    req.raw_pinyin,
+                    min_syls,
+                    pool,
+                    best_idx_by_term,
+                    weight_cache,
+                    rebuilt,
+                    CandidateSource::Recall,
+                    None,
+                )?;
+                inserted += 1;
+                if inserted >= 4 {
+                    break 'bridge_outer;
+                }
+            }
+        }
+    }
+
+    Ok(ordered_heads.into_iter().map(|(h, _, w)| (h, w)).collect())
+}
+
+fn rank0_has_function_glue_word(cand: &Candidate) -> bool {
+    cand.terms.iter().zip(&cand.term_pinyin).any(|(term, reading)| {
+        if term.chars().count() != 2 || reading.split_ascii_whitespace().count() != 2 {
+            return false;
+        }
+        let mut chars = term.chars();
+        let (Some(c0), Some(c1)) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        if matches!(c0, '那' | '哪') && matches!(c1, '我' | '你' | '他' | '她' | '它' | '咱' | '谁') {
+            return true;
+        }
+        is_clause_final_modal_clitic(c0)
+            || is_clause_final_modal_clitic(c1)
+            || matches!(
+                c0,
+                '把' | '拿' | '给' | '替' | '跟' | '冲' | '往' | '朝' | '连' | '非' | '越'
+            )
+            || matches!(
+                c1,
+                '我' | '你' | '他' | '她' | '它' | '的' | '了' | '着' | '过' | '都' | '也' | '就' | '而'
+            )
+    })
+}
+
+fn soft_exact_yield_margin(base_margin: f32, soft_weight: f32) -> f32 {
+    let s = soft_weight.clamp(0.35, 1.0);
+    base_margin + 2.5 * (1.0 - s)
+}
+
+fn soft_exact_lexicon_margin(soft_weight: f32) -> f32 {
+    let s = soft_weight.clamp(0.35, 1.0);
+    2.0 + 1.5 * ((1.0 - s) / 0.65)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn insert_pool_cand(
     lexicon: &Lexicon,
     raw_pinyin: &str,
     min_syls: usize,
     pool: &mut Vec<(Candidate, CandidateSource, Option<usize>, f32, bool)>,
     best_idx_by_term: &mut HashMap<String, usize>,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
     cand: Candidate,
     source: CandidateSource,
     primary_rank: Option<usize>,
@@ -816,7 +2501,7 @@ fn insert_pool_cand(
         return Ok(());
     }
     let cand_is_whole = whole_entry(&cand);
-    let lex_score = match representation_score(lexicon, &cand, min_syls)? {
+    let lex_score = match representation_score_cached(lexicon, &cand, min_syls, weight_cache)? {
         Some(score) => score,
         None if source == CandidateSource::Primary && primary_rank.is_some() => {
             (cand.base_log_score() as f32).clamp(-50.0, 50.0)
@@ -833,15 +2518,28 @@ fn insert_pool_cand(
         } else {
             pool[existing_idx].1
         };
-        if lex_score > pool[existing_idx].3 {
+        let allow_replace_repr = if pool[existing_idx].1 == CandidateSource::Primary
+            && source != CandidateSource::Primary
+        {
+            (cand.lexical_coverage.covered_syllables
+                > pool[existing_idx].0.lexical_coverage.covered_syllables
+                && lex_score >= pool[existing_idx].3)
+                || lex_score > pool[existing_idx].3 + 1.0
+        } else {
+            lex_score > pool[existing_idx].3
+        };
+        if allow_replace_repr {
             let mut merged = cand;
-            if merged.pinyin == pool[existing_idx].0.pinyin {
+            let keep_lex = if merged.pinyin == pool[existing_idx].0.pinyin {
                 merged.lexical_coverage.covered_syllables = merged
                     .lexical_coverage
                     .covered_syllables
                     .max(pool[existing_idx].0.lexical_coverage.covered_syllables);
-            }
-            pool[existing_idx] = (merged, keep_source, keep_rank, lex_score, keep_whole);
+                pool[existing_idx].3.max(lex_score)
+            } else {
+                lex_score
+            };
+            pool[existing_idx] = (merged, keep_source, keep_rank, keep_lex, keep_whole);
         } else {
             if cand.pinyin == pool[existing_idx].0.pinyin {
                 pool[existing_idx].0.lexical_coverage.covered_syllables = pool[existing_idx]
@@ -849,6 +2547,7 @@ fn insert_pool_cand(
                     .lexical_coverage
                     .covered_syllables
                     .max(cand.lexical_coverage.covered_syllables);
+                pool[existing_idx].3 = pool[existing_idx].3.max(lex_score);
             }
             pool[existing_idx].1 = keep_source;
             pool[existing_idx].2 = keep_rank;
@@ -912,15 +2611,18 @@ fn query_engages_non_han_struct(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage1_collect_and_score(
     req: &EngineRequest<'_>,
     complete_rows: &[(usize, &Candidate)],
     combined_ctx: &str,
+    soft_clause: &str,
+    soft_weight: f32,
     han_ctx: bool,
     soft_active: bool,
     syllables: usize,
     structured_slots: &StructuredContextSlots,
-) -> io::Result<(Vec<RankedCandidate>, HashMap<String, bool>)> {
+) -> io::Result<(Vec<RankedCandidate>, HashMap<String, bool>, Stage1Hints)> {
     let seg_paths = req
         .lexicon
         .segment(req.raw_pinyin, ime_lexicon::MAX_SEGMENTATION_PATHS)
@@ -964,6 +2666,14 @@ fn stage1_collect_and_score(
 
     let mut pool = Vec::<(Candidate, CandidateSource, Option<usize>, f32, bool)>::new();
     let mut best_idx_by_term = HashMap::<String, usize>::new();
+    let mut weight_cache = HashMap::<(String, String), Option<f32>>::with_capacity(64);
+    let mut two_syl_cache = HashMap::<String, Option<f32>>::new();
+    let mut non_dangling_two_syl_cache = HashMap::<String, Option<f32>>::new();
+    let mut ba_headed_two_syl_cache = HashMap::<String, Option<f32>>::new();
+    let mut erhua_cache = HashMap::<(String, char), bool>::new();
+    let mut er_compound_cache = HashMap::<String, bool>::new();
+    let mut zai_word_cache = HashMap::<String, Vec<(String, f32)>>::new();
+    let mut stage1_hints = Stage1Hints::default();
 
     for &(rank, cand) in complete_rows {
         insert_pool_cand(
@@ -972,6 +2682,7 @@ fn stage1_collect_and_score(
             min_syls,
             &mut pool,
             &mut best_idx_by_term,
+            &mut weight_cache,
             cand.clone(),
             CandidateSource::Primary,
             Some(rank),
@@ -986,6 +2697,7 @@ fn stage1_collect_and_score(
                 min_syls,
                 &mut pool,
                 &mut best_idx_by_term,
+                &mut weight_cache,
                 cand.clone(),
                 CandidateSource::Recall,
                 None,
@@ -1013,6 +2725,7 @@ fn stage1_collect_and_score(
                     min_syls,
                     &mut pool,
                     &mut best_idx_by_term,
+                    &mut weight_cache,
                     entry,
                     CandidateSource::Recall,
                     None,
@@ -1021,6 +2734,36 @@ fn stage1_collect_and_score(
             }
         }
     }
+
+    let decayed_pre_clause: Option<(&str, f32, f32, f32)> = if !held_by_dictionary
+        && !han_ctx
+        && !req.locks_first
+        && !req.locks_homepage
+        && !req.explicit_literal_in_context
+    {
+        if let Some(pre_han) = extract_intra_sentence_pre_comma_han(combined_ctx) {
+            Some((pre_han, COMMA_CHAR_ALPHA, COMMA_WORD_ALPHA, f32::INFINITY))
+        } else if combined_ctx.is_empty() && !soft_clause.is_empty() && soft_weight > 0.0 {
+            let soft_han = trailing_han_tail_slice(soft_clause, 12);
+            if soft_han.chars().count() >= 2 {
+                let s = soft_weight.clamp(0.35, 1.0);
+                Some((soft_han, 0.22 * s, 0.30 * s, 0.8))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let primary_syls: Vec<String> = complete_rows[0]
+        .1
+        .pinyin
+        .split_ascii_whitespace()
+        .map(str::to_owned)
+        .collect();
 
     let run_guided = (use_pools
         || (exact_res
@@ -1032,13 +2775,7 @@ fn stage1_collect_and_score(
                 || (syllables == 3 && complete_rows.len() == 1))))
         && (3..=24).contains(&syllables);
     if run_guided {
-        let primary_syls: Vec<String> = complete_rows[0]
-            .1
-            .pinyin
-            .split_ascii_whitespace()
-            .map(str::to_owned)
-            .collect();
-        let mut guided_paths = vec![primary_syls];
+        let mut guided_paths = vec![primary_syls.clone()];
         if let Some(paths) = seg_paths.as_ref() {
             for path in paths {
                 if guided_paths.len() >= 3 {
@@ -1054,17 +2791,25 @@ fn stage1_collect_and_score(
         }
         for syl_vec in &guided_paths {
             let path_syls = syl_vec.len();
-            if let Ok(guided) = req.lexicon.decode_language_guided(
-                syl_vec,
-                combined_ctx,
-                req.hybrid_lm,
-                LanguageGuidedOptions {
-                    beam_width: if path_syls >= 10 { 12 } else { 16 },
-                    edge_limit: 12,
-                    language_weight: req.weights.guided_language_weight,
-                    top_k: 8,
-                },
-            ) {
+            let options = LanguageGuidedOptions {
+                beam_width: if path_syls >= 10 { 12 } else { 16 },
+                edge_limit: 12,
+                language_weight: req.weights.guided_language_weight,
+                top_k: 8,
+            };
+            let guided_res = if let Some((pre_han, char_alpha, _, _)) = decayed_pre_clause {
+                let scorer = ClauseAwareContinuationScorer::new(
+                    req.hybrid_lm,
+                    Some(pre_han),
+                    char_alpha,
+                );
+                req.lexicon
+                    .decode_language_guided(syl_vec, "", &scorer, options)
+            } else {
+                req.lexicon
+                    .decode_language_guided(syl_vec, combined_ctx, req.hybrid_lm, options)
+            };
+            if let Ok(guided) = guided_res {
                 for res in guided {
                     let py = res.pinyin.clone();
                     let cand = decode_result_to_candidate(res, py);
@@ -1074,6 +2819,57 @@ fn stage1_collect_and_score(
                         min_syls,
                         &mut pool,
                         &mut best_idx_by_term,
+                        &mut weight_cache,
+                        cand,
+                        CandidateSource::Guided,
+                        None,
+                    )?;
+                }
+            }
+        }
+        // A5.1 / S1.3 / C6: Narrow high-language-weight guided pass for incomplete 5..=8 syllable
+        // primary decodes (skipped on >= 7-syllable cold-start where context is absent).
+        if use_pools
+            && (5..=8).contains(&syllables)
+            && (effective_ctx || soft_active || syllables <= 6)
+            && complete_rows[0].1.lexical_coverage.covered_syllables < syllables
+        {
+            let strong_options = LanguageGuidedOptions {
+                beam_width: 4,
+                edge_limit: 6,
+                language_weight: 1.75,
+                top_k: 2,
+            };
+            let strong_res = if let Some((pre_han, char_alpha, _, _)) = decayed_pre_clause {
+                let scorer = ClauseAwareContinuationScorer::new(
+                    req.hybrid_lm,
+                    Some(pre_han),
+                    char_alpha,
+                );
+                req.lexicon
+                    .decode_language_guided(&primary_syls, "", &scorer, strong_options)
+            } else {
+                req.lexicon.decode_language_guided(
+                    &primary_syls,
+                    combined_ctx,
+                    req.hybrid_lm,
+                    strong_options,
+                )
+            };
+            if let Ok(guided) = strong_res {
+                for (idx, res) in guided.into_iter().enumerate() {
+                    if idx == 0 {
+                        stage1_hints.priority_neural_terms.insert(res.text.clone());
+                    }
+                    let py = res.pinyin.clone();
+                    let cand = decode_result_to_candidate(res, py);
+                    insert_pool_cand(
+                        req.lexicon,
+                        req.raw_pinyin,
+                        min_syls,
+                        &mut pool,
+                        &mut best_idx_by_term,
+                        &mut weight_cache,
                         cand,
                         CandidateSource::Guided,
                         None,
@@ -1101,7 +2897,11 @@ fn stage1_collect_and_score(
                     continue;
                 }
                 let sub_terms = [chars[0].to_string(), chars[1].to_string()];
-                if let Ok(Some(rebuilt)) = req.lexicon.compose_exact_path(&sub_terms, &readings) {
+                if let Ok(Some(rebuilt)) = req.lexicon.compose_exact_path_with_min_syls(
+                    &sub_terms,
+                    &readings,
+                    min_syls,
+                ) {
                     let prev_len = pool.len();
                     insert_pool_cand(
                         req.lexicon,
@@ -1109,6 +2909,7 @@ fn stage1_collect_and_score(
                         min_syls,
                         &mut pool,
                         &mut best_idx_by_term,
+                        &mut weight_cache,
                         rebuilt,
                         CandidateSource::Recall,
                         None,
@@ -1123,48 +2924,155 @@ fn stage1_collect_and_score(
         }
     }
 
-    // 1-word homophone substitution recall over top-2 pool candidates plus 1 distinct-segmentation base
-    if use_pools && pool.len() < 32 {
-        let base_count = pool.len().min(2);
-        let mut bases: Vec<Candidate> = pool[..base_count].iter().map(|p| p.0.clone()).collect();
-        for (cand, _, _, _, _) in pool.iter().skip(base_count).take(6) {
-            if cand.terms.len() >= 2
-                && cand.terms.len() == cand.term_pinyin.len()
-                && !bases.iter().any(|b| b.term_pinyin == cand.term_pinyin)
-            {
-                bases.push(cand.clone());
-                break;
+    // S1.2 (L1.2): Targeted 2-char whole-word merge recall runs BEFORE 1-word substitution so
+    // repaired segmentations (e.g. `赶|模版吧|是|回家` -> `赶|模版|巴士|回家`) feed into 1-word substitution.
+    let modal_merge_start = pool.len();
+    if !held_by_dictionary && !req.locks_homepage && syllables >= 3 {
+        stage1_modal_merge_recall(
+            req,
+            min_syls,
+            syllables,
+            &mut pool,
+            &mut best_idx_by_term,
+            &mut weight_cache,
+            &mut two_syl_cache,
+        )?;
+    }
+
+    // S1.1 & S1.3 & C6: Bounded 1-word homophone substitution over at most 3 bases (`rank0` +
+    // 1 distinct-segmentation Guided + 1 distinct-segmentation Recall). When `pool.len() >= 32`
+    // or `syllables >= 7`, only multi-syllable slots (`expected_syls >= 2`) are substituted.
+    if use_pools && !pool.is_empty() {
+        let dense_pool = pool.len() >= 32 || syllables >= 7;
+        let sub_cap = if dense_pool { 6_usize } else { 12_usize };
+        let mut bases = Vec::<Candidate>::with_capacity(3);
+        bases.push(pool[0].0.clone());
+        if let Some((guided_cand, _, _, _, _)) = pool
+            .iter()
+            .skip(1)
+            .filter(|(cand, source, _, _, _)| {
+                *source == CandidateSource::Guided
+                    && cand.terms.len() >= 2
+                    && cand.terms.len() == cand.term_pinyin.len()
+                    && !bases.iter().any(|b| b.term_pinyin == cand.term_pinyin)
+            })
+            .max_by(|a, b| a.3.total_cmp(&b.3))
+        {
+            bases.push(guided_cand.clone());
+        }
+        let modal_recall_base = pool
+            .get(modal_merge_start..)
+            .unwrap_or(&[])
+            .iter()
+            .find(|(cand, source, _, _, _)| {
+                *source == CandidateSource::Recall
+                    && cand.terms.len() >= 2
+                    && cand.terms.len() == cand.term_pinyin.len()
+                    && !bases.iter().any(|b| b.term_pinyin == cand.term_pinyin)
+            })
+            .or_else(|| {
+                pool.get(1..modal_merge_start)
+                    .unwrap_or(&[])
+                    .iter()
+                    .find(|(cand, source, _, _, _)| {
+                        *source == CandidateSource::Recall
+                            && cand.terms.len() >= 2
+                            && cand.terms.len() == cand.term_pinyin.len()
+                            && !bases.iter().any(|b| b.term_pinyin == cand.term_pinyin)
+                    })
+            });
+        if let Some((recall_cand, _, _, _, _)) = modal_recall_base {
+            bases.push(recall_cand.clone());
+        }
+        if bases.len() < 3 {
+            for (cand, _, _, _, _) in pool.iter().skip(1).take(12) {
+                if cand.terms.len() >= 2
+                    && cand.terms.len() == cand.term_pinyin.len()
+                    && !bases.iter().any(|b| b.term_pinyin == cand.term_pinyin)
+                {
+                    bases.push(cand.clone());
+                    if bases.len() >= 3 {
+                        break;
+                    }
+                }
             }
         }
-        for base in &bases {
+
+        let mut sub_inserted = 0_usize;
+        let mut sub_key_cache = HashMap::<(String, usize), Vec<Candidate>>::new();
+        'sub_outer: for base in &bases {
             if base.terms.len() <= 1 || base.terms.len() != base.term_pinyin.len() {
                 continue;
             }
             for (slot, reading) in base.term_pinyin.iter().enumerate() {
-                if let Ok(alts) = req.lexicon.query_dictionary_key(reading, 7) {
-                    let expected_syls = reading.split_ascii_whitespace().count();
-                    for alt in alts {
-                        if alt.term == base.terms[slot]
-                            || alt.term.chars().count() != expected_syls
-                            || !alt.term.chars().all(han)
-                        {
-                            continue;
+                let expected_syls = reading.split_ascii_whitespace().count();
+                if dense_pool && expected_syls < 2 {
+                    continue;
+                }
+                let alt_limit = if dense_pool {
+                    6
+                } else if expected_syls >= 2 {
+                    8
+                } else {
+                    6
+                };
+                let cache_key = (reading.clone(), alt_limit);
+                if !sub_key_cache.contains_key(&cache_key) {
+                    let fetched = req
+                        .lexicon
+                        .query_dictionary_key(reading, alt_limit)
+                        .unwrap_or_default();
+                    sub_key_cache.insert(cache_key.clone(), fetched);
+                }
+                let alts: Vec<Candidate> = sub_key_cache
+                    .get(&cache_key)
+                    .cloned()
+                    .unwrap_or_default();
+                for alt in alts {
+                    if alt.term == base.terms[slot]
+                        || alt.term.chars().count() != expected_syls
+                        || !alt.term.chars().all(han)
+                        || (!alt.source_role.is_trusted()
+                            && (expected_syls < 2
+                                || alt.weight < STAGE1_RECALL_ONLY_MIN_WEIGHT))
+                    {
+                        continue;
+                    }
+                    let mut preview = String::with_capacity(base.term.len());
+                    for (idx, t) in base.terms.iter().enumerate() {
+                        if idx == slot {
+                            preview.push_str(&alt.term);
+                        } else {
+                            preview.push_str(t);
                         }
-                        let mut new_terms = base.terms.clone();
-                        new_terms[slot] = alt.term;
-                        if let Ok(Some(rebuilt)) =
-                            req.lexicon.compose_exact_path(&new_terms, &base.term_pinyin)
-                        {
-                            insert_pool_cand(
-                                req.lexicon,
-                                req.raw_pinyin,
-                                min_syls,
-                                &mut pool,
-                                &mut best_idx_by_term,
-                                rebuilt,
-                                CandidateSource::Substitution,
-                                None,
-                            )?;
+                    }
+                    if let Some(&existing_idx) = best_idx_by_term.get(&preview)
+                        && pool[existing_idx].0.term_pinyin == base.term_pinyin
+                    {
+                        continue;
+                    }
+                    let mut new_terms = base.terms.clone();
+                    new_terms[slot] = alt.term;
+                    if let Ok(Some(rebuilt)) = req.lexicon.compose_selectable_path_with_min_syls(
+                        &new_terms,
+                        &base.term_pinyin,
+                        min_syls,
+                        STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                    ) {
+                        insert_pool_cand(
+                            req.lexicon,
+                            req.raw_pinyin,
+                            min_syls,
+                            &mut pool,
+                            &mut best_idx_by_term,
+                            &mut weight_cache,
+                            rebuilt,
+                            CandidateSource::Substitution,
+                            None,
+                        )?;
+                        sub_inserted += 1;
+                        if sub_inserted >= sub_cap {
+                            break 'sub_outer;
                         }
                     }
                 }
@@ -1172,51 +3080,300 @@ fn stage1_collect_and_score(
         }
     }
 
-    // Twin recall for `那X` / `哪X` demonstrative-interrogative classifier phrases
-    if use_pools {
-        let base_count = pool.len().min(24);
+    let has_na_syl = primary_syls.iter().any(|s| s == "na");
+    let has_er_after_first = primary_syls.iter().skip(1).any(|s| s == "er");
+    let has_zai_after_first = primary_syls.iter().skip(1).any(|s| s == "zai");
+
+    // Three-way `拿 / 那 / 哪` competition recall (O(1) pre-gated on `has_na_syl`)
+    if has_na_syl && (use_pools || (!held_by_dictionary && !req.locks_homepage && syllables >= 4)) {
+        let base_count = pool.len().min(8);
         let bases: Vec<Candidate> = pool[..base_count].iter().map(|p| p.0.clone()).collect();
         let mut twin_inserted = 0_usize;
+        let mut disposal_inserted = 0_usize;
         'twin_outer: for base in &bases {
             if base.terms.len() < 2 || base.terms.len() != base.term_pinyin.len() {
                 continue;
             }
             for (slot, reading) in base.term_pinyin.iter().enumerate() {
-                if !reading.starts_with("na ") {
-                    continue;
-                }
                 let term = &base.terms[slot];
-                let twin_term = if let Some(rest) = term.strip_prefix('那') {
-                    format!("哪{rest}")
-                } else if let Some(rest) = term.strip_prefix('哪') {
-                    format!("那{rest}")
-                } else {
-                    continue;
-                };
-                let mut new_terms = base.terms.clone();
-                new_terms[slot] = twin_term;
-                if let Ok(Some(rebuilt)) =
-                    req.lexicon.compose_exact_path(&new_terms, &base.term_pinyin)
-                    && !best_idx_by_term.contains_key(&rebuilt.term)
-                {
-                    insert_pool_cand(
-                        req.lexicon,
-                        req.raw_pinyin,
-                        min_syls,
-                        &mut pool,
-                        &mut best_idx_by_term,
-                        rebuilt,
-                        CandidateSource::Substitution,
-                        None,
-                    )?;
-                    twin_inserted += 1;
-                    if twin_inserted >= 6 {
+                if reading.starts_with("na ") {
+                    if twin_inserted < 4 {
+                        let twin_term = if let Some(rest) = term.strip_prefix('那') {
+                            Some(format!("哪{rest}"))
+                        } else if let Some(rest) = term.strip_prefix('哪') {
+                            Some(format!("那{rest}"))
+                        } else {
+                            None
+                        };
+                        if let Some(twin_term) = twin_term {
+                            let mut preview = String::with_capacity(base.term.len());
+                            for (idx, t) in base.terms.iter().enumerate() {
+                                if idx == slot {
+                                    preview.push_str(&twin_term);
+                                } else {
+                                    preview.push_str(t);
+                                }
+                            }
+                            if !best_idx_by_term.contains_key(&preview) {
+                                let mut new_terms = base.terms.clone();
+                                new_terms[slot] = twin_term;
+                                if let Ok(Some(rebuilt)) =
+                                    req.lexicon.compose_selectable_path_with_min_syls(
+                                        &new_terms,
+                                        &base.term_pinyin,
+                                        min_syls,
+                                        STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                                    )
+                                {
+                                    insert_pool_cand(
+                                        req.lexicon,
+                                        req.raw_pinyin,
+                                        min_syls,
+                                        &mut pool,
+                                        &mut best_idx_by_term,
+                                        &mut weight_cache,
+                                        rebuilt,
+                                        CandidateSource::Substitution,
+                                        None,
+                                    )?;
+                                    twin_inserted += 1;
+                                }
+                            }
+                        }
+                    }
+                    // S5.1 / C1: Demonstrative-pronoun glued 2-char swap (`那他/那我/...` -> 2-char
+                    // `拿他/拿我`), strictly gated on a genuine `F2a` disposal/helplessness pivot.
+                    if disposal_inserted < 4
+                        && syllables >= 4
+                        && term.chars().count() == 2
+                        && has_na_disposal_pivot(&base.terms, slot, true)
+                    {
+                        let mut syl_it = reading.split_ascii_whitespace();
+                        let (Some("na"), Some(pron_py), None) =
+                            (syl_it.next(), syl_it.next(), syl_it.next())
+                        else {
+                            continue;
+                        };
+                        let mut ch_it = term.chars();
+                        if let (Some(c0), Some(pron), None) =
+                            (ch_it.next(), ch_it.next(), ch_it.next())
+                            && matches!(c0, '那' | '哪')
+                            && matches!(pron, '我' | '你' | '您' | '他' | '她' | '它' | '咱' | '谁')
+                        {
+                            let mut preview = String::with_capacity(base.term.len());
+                            for (idx, t) in base.terms.iter().enumerate() {
+                                if idx == slot {
+                                    preview.push('拿');
+                                    preview.push(pron);
+                                } else {
+                                    preview.push_str(t);
+                                }
+                            }
+                            if let Some(&existing_idx) = best_idx_by_term.get(&preview)
+                                && pool[existing_idx].0.term_pinyin == base.term_pinyin
+                            {
+                                continue;
+                            }
+                            let mut whole_terms = base.terms.clone();
+                            whole_terms[slot] = format!("拿{pron}");
+                            let mut built = req.lexicon.compose_selectable_path_with_min_syls(
+                                &whole_terms,
+                                &base.term_pinyin,
+                                min_syls,
+                                STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                            )?;
+                            if built.is_none() && !best_idx_by_term.contains_key(&preview) {
+                                let mut new_terms = Vec::with_capacity(base.terms.len() + 1);
+                                let mut new_readings =
+                                    Vec::with_capacity(base.term_pinyin.len() + 1);
+                                new_terms.extend_from_slice(&base.terms[..slot]);
+                                new_readings.extend_from_slice(&base.term_pinyin[..slot]);
+                                new_terms.push("拿".to_owned());
+                                new_readings.push("na".to_owned());
+                                new_terms.push(pron.to_string());
+                                new_readings.push(pron_py.to_owned());
+                                new_terms.extend_from_slice(&base.terms[slot + 1..]);
+                                new_readings.extend_from_slice(&base.term_pinyin[slot + 1..]);
+                                built = req.lexicon.compose_selectable_path_with_min_syls(
+                                    &new_terms,
+                                    &new_readings,
+                                    min_syls,
+                                    STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                                )?;
+                            }
+                            if let Some(rebuilt) = built {
+                                insert_pool_cand(
+                                    req.lexicon,
+                                    req.raw_pinyin,
+                                    min_syls,
+                                    &mut pool,
+                                    &mut best_idx_by_term,
+                                    &mut weight_cache,
+                                    rebuilt,
+                                    CandidateSource::Substitution,
+                                    None,
+                                )?;
+                                disposal_inserted += 1;
+                            }
+                        }
+                    }
+                    if twin_inserted >= 4 && disposal_inserted >= 4 {
                         break 'twin_outer;
+                    }
+                } else if syllables >= 4
+                    && reading == "na"
+                    && matches!(term.as_str(), "那" | "哪")
+                    && base.terms.get(slot + 1).is_none_or(|next_t| {
+                        !starts_with_demonstrative_classifier(next_t)
+                            && (!is_personal_pronoun_term(next_t)
+                                || has_na_disposal_pivot(&base.terms, slot, false))
+                    })
+                    && (slot == 0
+                        || matches!(
+                            base.terms[slot - 1].as_str(),
+                            "别" | "不"
+                                | "没"
+                                | "真"
+                                | "真是"
+                                | "总"
+                                | "总是"
+                                | "又"
+                                | "还"
+                                | "光"
+                                | "净"
+                                | "老"
+                                | "就"
+                                | "也"
+                                | "再"
+                        ))
+                {
+                    let mut preview = String::with_capacity(base.term.len());
+                    for (idx, t) in base.terms.iter().enumerate() {
+                        if idx == slot {
+                            preview.push('拿');
+                        } else {
+                            preview.push_str(t);
+                        }
+                    }
+                    // When `那/哪` + 1-char personal pronoun has a genuine disposal pivot, also
+                    // compose the merged 2-char `拿<Pron>` path so full lexical coverage & 2-char
+                    // F2a score upgrade an existing 1+1 `拿|他` representation in `pool`.
+                    if let Some(next_t) = base.terms.get(slot + 1)
+                        && is_personal_pronoun_term(next_t)
+                        && !base.term_pinyin[slot + 1].contains(' ')
+                        && has_na_disposal_pivot(&base.terms, slot, false)
+                    {
+                        let mut merged_terms = Vec::with_capacity(base.terms.len() - 1);
+                        let mut merged_readings = Vec::with_capacity(base.term_pinyin.len() - 1);
+                        merged_terms.extend_from_slice(&base.terms[..slot]);
+                        merged_readings.extend_from_slice(&base.term_pinyin[..slot]);
+                        merged_terms.push(format!("拿{next_t}"));
+                        merged_readings.push(format!("na {}", base.term_pinyin[slot + 1]));
+                        merged_terms.extend_from_slice(&base.terms[slot + 2..]);
+                        merged_readings.extend_from_slice(&base.term_pinyin[slot + 2..]);
+                        if let Ok(Some(rebuilt_2)) =
+                            req.lexicon.compose_selectable_path_with_min_syls(
+                                &merged_terms,
+                                &merged_readings,
+                                min_syls,
+                                STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                            )
+                        {
+                            insert_pool_cand(
+                                req.lexicon,
+                                req.raw_pinyin,
+                                min_syls,
+                                &mut pool,
+                                &mut best_idx_by_term,
+                                &mut weight_cache,
+                                rebuilt_2,
+                                CandidateSource::Substitution,
+                                None,
+                            )?;
+                            twin_inserted += 1;
+                            if twin_inserted >= 6 {
+                                break 'twin_outer;
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(&existing_idx) = best_idx_by_term.get(&preview)
+                        && pool[existing_idx].0.term_pinyin == base.term_pinyin
+                    {
+                        continue;
+                    }
+                    let mut new_terms = base.terms.clone();
+                    new_terms[slot] = "拿".to_owned();
+                    if let Ok(Some(rebuilt)) = req.lexicon.compose_selectable_path_with_min_syls(
+                        &new_terms,
+                        &base.term_pinyin,
+                        min_syls,
+                        STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                    ) {
+                        insert_pool_cand(
+                            req.lexicon,
+                            req.raw_pinyin,
+                            min_syls,
+                            &mut pool,
+                            &mut best_idx_by_term,
+                            &mut weight_cache,
+                            rebuilt,
+                            CandidateSource::Substitution,
+                            None,
+                        )?;
+                        twin_inserted += 1;
+                        if twin_inserted >= 6 {
+                            break 'twin_outer;
+                        }
                     }
                 }
             }
         }
     }
+
+    // L1.4(3): Single-char verb slot homophone + `<V>在` splice recall before locative tail (O(1) pre-gated)
+    if has_zai_after_first && use_pools && syllables >= 4 {
+        stage1_verb_zai_locative_recall(
+            req,
+            min_syls,
+            &mut pool,
+            &mut best_idx_by_term,
+            &mut weight_cache,
+            &mut zai_word_cache,
+        )?;
+    }
+
+    // L1.4(3): Erhua cross-word bridge recall (`而/二` -> `儿` / `X儿`, O(1) pre-gated)
+    if has_er_after_first && !held_by_dictionary && !req.locks_homepage && syllables >= 3 {
+        stage1_erhua_bridge_recall(
+            req,
+            min_syls,
+            &mut pool,
+            &mut best_idx_by_term,
+            &mut weight_cache,
+            &mut er_compound_cache,
+        )?;
+    }
+
+    // L2.1: Cross-commit 3~4 char trusted prefix dictionary bridge (strictly direct Han tail only)
+    let bridge_heads = if han_ctx
+        && syllables >= 2
+        && !req.locks_first
+        && !req.locks_homepage
+        && !req.explicit_literal_in_context
+    {
+        stage1_cross_commit_prefix_bridge(
+            req,
+            combined_ctx,
+            &primary_syls,
+            min_syls,
+            &mut pool,
+            &mut best_idx_by_term,
+            &mut weight_cache,
+        )?
+    } else {
+        Vec::new()
+    };
 
     let mut overlap_pivots = HashSet::<(usize, char)>::new();
     let mut two_syl_word_starts = HashSet::<usize>::new();
@@ -1227,7 +3384,15 @@ fn stage1_collect_and_score(
         let mut offset = 0_usize;
         for (term, reading) in cand.terms.iter().zip(&cand.term_pinyin) {
             let syls = reading.split_ascii_whitespace().count();
-            if syls == 2 && term.chars().count() == 2 {
+            if syls == 2
+                && term.chars().count() == 2
+                && !is_demonstrative_pronoun_glue_word(term)
+                && term.chars().nth(1).is_some_and(|c1| {
+                    !is_medial_structural_particle(c1)
+                        && !is_clause_final_modal_clitic(c1)
+                        && !matches!(c1, '在' | '我' | '你' | '您' | '他' | '她' | '它' | '咱' | '谁')
+                })
+            {
                 two_syl_word_starts.insert(offset);
             }
             if syls >= 2
@@ -1247,22 +3412,49 @@ fn stage1_collect_and_score(
     let clause = association_clause(combined_ctx);
     let (c1, c2) = req.hybrid_lm.char_context_state(combined_ctx);
     let (w1, w2) = req.hybrid_lm.word_context_state(combined_ctx);
+    let decayed_pre_states = decayed_pre_clause.map(|(pre_han, char_alpha, word_alpha, word_cap)| {
+        let (pre_c1, pre_c2) = req.hybrid_lm.char_context_state(pre_han);
+        let (pre_w1, pre_w2) = req.hybrid_lm.word_context_state(pre_han);
+        (pre_c1, pre_c2, char_alpha, pre_w1, pre_w2, word_alpha, word_cap)
+    });
     let mut ranked = Vec::with_capacity(pool.len());
     for (cand, source, primary_rank, lex_score, has_whole_entry) in pool {
-        let (char_lp, unknown_chars) = req
-            .hybrid_lm
-            .score_char_with_state(c1, c2, &cand.term);
-        let word_pmi = req
+        let (char_lp, unknown_chars) = if let Some((pre_c1, pre_c2, char_alpha, _, _, _, _)) =
+            decayed_pre_states
+        {
+            req.hybrid_lm.score_char_with_decayed_pre_clause_state(
+                pre_c1,
+                pre_c2,
+                char_alpha,
+                &cand.term,
+            )
+        } else {
+            req.hybrid_lm.score_char_with_state(c1, c2, &cand.term)
+        };
+        let mut word_pmi = req
             .hybrid_lm
             .score_word_pmi_with_state(w1, w2, &cand.terms);
+        if let Some((_, _, _, pre_w1, pre_w2, word_alpha, word_cap)) = decayed_pre_states {
+            word_pmi += req
+                .hybrid_lm
+                .score_first_word_cross_clause_pmi_with_state(
+                    pre_w1,
+                    pre_w2,
+                    word_alpha,
+                    &cand.terms,
+                )
+                .min(word_cap);
+        }
         let assoc = req
             .association_scorer
             .map_or(0.0, |scorer| scorer(&cand.term, &clause));
         let mut chimera_penalty = 0.0_f32;
+        let mut ba_lexical_cancel = 0.0_f32;
         if cand.terms.len() >= 2 && cand.terms.len() == cand.term_pinyin.len() {
             let mut syl_offset = 0_usize;
             let mut prev_tail_char = combined_ctx.chars().next_back().filter(|&c| han(c));
             for i in 0..(cand.terms.len() - 1) {
+                let is_last_pair = i + 1 == cand.terms.len() - 1;
                 let u = &cand.terms[i];
                 let v = &cand.terms[i + 1];
                 let u_syls = cand.term_pinyin[i].split_ascii_whitespace().count();
@@ -1272,29 +3464,385 @@ fn stage1_collect_and_score(
                     && let Some(u_last_ch) = u.chars().next_back()
                     && let Some(v_ch) = v.chars().next()
                     && v.chars().count() == 1
-                    && !is_grammatical_singleton(v_ch)
-                    && overlap_pivots.contains(&(syl_offset + u_syls - 1, u_last_ch))
-                    && let Some((intra_lp, bigram_theft)) =
-                        req.hybrid_lm
-                            .unattested_locked_boundary_stats(prev_tail_char, u, v_ch)
                 {
-                    let excess = (1.80 * (intra_lp - (-4.2))).clamp(0.0, 8.0)
-                        + bigram_theft.clamp(0.0, 3.8);
-                    chimera_penalty += excess;
+                    if is_last_pair
+                        && is_clause_final_modal_clitic(u_last_ch)
+                        && !is_clause_final_modal_clitic(v_ch)
+                        && let Some(u_last_syl) = cand.term_pinyin[i].split_ascii_whitespace().last()
+                    {
+                        let pair_reading = format!("{u_last_syl} {}", cand.term_pinyin[i + 1]);
+                        if let Some(w2) = trusted_two_syl_top_weight_cached(
+                            req.lexicon,
+                            &pair_reading,
+                            400.0,
+                            &mut two_syl_cache,
+                        )? {
+                            chimera_penalty += (0.65 * (w2.ln() - 3.5)).clamp(3.0, 6.2);
+                        }
+                    } else if !is_medial_structural_particle(v_ch)
+                        && !is_clause_final_modal_clitic(v_ch)
+                    {
+                        let mut locked_excess = 0.0_f32;
+                        if overlap_pivots.contains(&(syl_offset + u_syls - 1, u_last_ch))
+                            && let Some((intra_lp, bigram_theft)) =
+                                req.hybrid_lm
+                                    .unattested_locked_boundary_stats(prev_tail_char, u, v_ch)
+                        {
+                            locked_excess = (1.80 * (intra_lp - (-4.2))).clamp(0.0, 8.0)
+                                + bigram_theft.clamp(0.0, 3.8);
+                            chimera_penalty += locked_excess;
+                        }
+                        // S4.2: Sentence-final `u(>=2) + v(1)$` unattested cross-boundary char-bigram
+                        // backoff theft countermeasure (e.g. `能拉|斯` borrowing foreign `拉+斯`).
+                        // Check the cheap in-memory LM excess FIRST so lexicon lookup only triggers
+                        // on the rare tail pairs with positive unattested backoff excess (< 0.01 ms).
+                        if locked_excess == 0.0
+                            && is_last_pair
+                            && !is_clause_final_modal_clitic(u_last_ch)
+                            && !is_medial_structural_particle(u_last_ch)
+                            && !matches!(
+                                u_last_ch,
+                                '个' | '点'
+                                    | '些'
+                                    | '次'
+                                    | '顿'
+                                    | '番'
+                                    | '阵'
+                                    | '场'
+                                    | '笔'
+                                    | '把'
+                                    | '口'
+                                    | '句'
+                                    | '声'
+                                    | '下'
+                                    | '不'
+                                    | '没'
+                            )
+                            && !is_clause_final_modal_clitic(v_ch)
+                            && !is_medial_structural_particle(v_ch)
+                            && v_ch != '儿'
+                            && let Some(u_last_syl) =
+                                cand.term_pinyin[i].split_ascii_whitespace().last()
+                        {
+                            let tail_excess = req
+                                .hybrid_lm
+                                .unattested_tail_char_bigram_backoff_excess(u, v_ch);
+                            if tail_excess > 0.0 {
+                                let pair_reading =
+                                    format!("{u_last_syl} {}", cand.term_pinyin[i + 1]);
+                                let has_pair_word = trusted_two_syl_top_weight_cached(
+                                    req.lexicon,
+                                    &pair_reading,
+                                    STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                                    &mut two_syl_cache,
+                                )?
+                                .is_some()
+                                    || req
+                                        .lexicon
+                                        .peek_top_weight(&pair_reading)?
+                                        .is_some_and(|(w, _)| w >= STAGE1_RECALL_ONLY_MIN_WEIGHT);
+                                if has_pair_word {
+                                    let joined_pair = format!("{u_last_ch}{v_ch}");
+                                    let joined_w = if let Some(&cached) = weight_cache
+                                        .get(&(joined_pair.clone(), pair_reading.clone()))
+                                    {
+                                        cached
+                                    } else {
+                                        let fetched =
+                                            req.lexicon.term_weight(&joined_pair, &pair_reading)?;
+                                        weight_cache.insert((joined_pair, pair_reading), fetched);
+                                        fetched
+                                    };
+                                    if joined_w.unwrap_or(0.0) < STAGE1_RECALL_ONLY_MIN_WEIGHT {
+                                        chimera_penalty += tail_excess;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else if u_syls == 1
                     && v_syls == 1
-                    && two_syl_word_starts.contains(&syl_offset)
                     && let Some(u_ch) = u.chars().next()
                     && u.chars().count() == 1
                     && let Some(v_ch) = v.chars().next()
                     && v.chars().count() == 1
-                    && !is_grammatical_singleton(u_ch)
-                    && !is_grammatical_singleton(v_ch)
                 {
-                    chimera_penalty += req.hybrid_lm.repelling_singleton_pair_deficit(u_ch, v_ch);
+                    let u_modal = is_clause_final_modal_clitic(u_ch);
+                    let v_modal = is_clause_final_modal_clitic(v_ch);
+                    let u_medial_exempt = is_medial_structural_particle(u_ch)
+                        && !(u_ch == '过' && prev_tail_char == Some('的'));
+                    let v_medial_exempt = is_medial_structural_particle(v_ch);
+
+                    // G3 lexical protection (C2): ONLY when this `把` actually earned in-beam F2b
+                    // (+3.2, single source of truth from `ime-lexicon`) AND `pair_reading` has a
+                    // high-weight (>= 9_500.0) trusted `把`-headed non-pronoun, non-glued-object
+                    // lexical verb (`把握/把控/把关/...`, never `巴士/把式/把门/把我`), cancel F2b.
+                    if u_ch == '把'
+                        && cand.term_pinyin[i] == "ba"
+                        && ba_lexical_cancel == 0.0
+                        && has_f2b_ba_disposal_at(&cand.terms, &cand.term_pinyin, i)
+                    {
+                        let pair_reading =
+                            format!("{} {}", cand.term_pinyin[i], cand.term_pinyin[i + 1]);
+                        if trusted_ba_headed_two_syl_top_weight_cached(
+                            req.lexicon,
+                            &pair_reading,
+                            9_500.0,
+                            &mut ba_headed_two_syl_cache,
+                        )?
+                        .is_some()
+                        {
+                            ba_lexical_cancel =
+                                3.2_f32.min(monotonic_construction_bonus(&cand.terms, &cand.term_pinyin));
+                        }
+                    }
+
+                    if u_modal && !v_modal {
+                        // Directional pseudo-modal split guard (L1.2 + SA-01)
+                        let pair_reading =
+                            format!("{} {}", cand.term_pinyin[i], cand.term_pinyin[i + 1]);
+                        let min_w = if is_last_pair { 400.0 } else { 2_500.0 };
+                        if let Some(w2) = trusted_two_syl_top_weight_cached(
+                            req.lexicon,
+                            &pair_reading,
+                            min_w,
+                            &mut two_syl_cache,
+                        )? {
+                            let base_pen = if is_last_pair {
+                                (0.65 * (w2.ln() - 3.5)).clamp(2.8, 6.0)
+                            } else {
+                                (0.45 * (w2.ln() - 7.5)).clamp(1.8, 4.8)
+                            };
+                            if is_last_pair {
+                                chimera_penalty += base_pen;
+                            } else {
+                                let next_is_non_modal_pred = cand
+                                    .terms
+                                    .get(i + 2)
+                                    .is_some_and(|next_t| {
+                                        !(next_t.chars().count() == 1
+                                            && next_t
+                                                .chars()
+                                                .next()
+                                                .is_some_and(is_clause_final_modal_clitic))
+                                    });
+                                let is_subject_clause_start =
+                                    matches!(v_ch, '我' | '你' | '他' | '她' | '咱')
+                                        && next_is_non_modal_pred;
+                                if !is_subject_clause_start {
+                                    chimera_penalty += 0.5 * base_pen;
+                                }
+                            }
+                        }
+                    } else if is_last_pair
+                        && matches!(u_ch, '把' | '被' | '替' | '冲' | '拿')
+                        && matches!(v_ch, '我' | '你' | '他' | '她' | '它')
+                    {
+                        // Dangling sentence-final preposition + pronoun competing with a non-dangling 2-char word (`把握`)
+                        let pair_reading =
+                            format!("{} {}", cand.term_pinyin[i], cand.term_pinyin[i + 1]);
+                        if let Some(w2) = non_dangling_two_syl_top_weight_cached(
+                            req.lexicon,
+                            &pair_reading,
+                            2_500.0,
+                            &mut non_dangling_two_syl_cache,
+                        )? {
+                            chimera_penalty += (0.45 * (w2.ln() - 6.0)).clamp(1.8, 4.5);
+                        }
+                    } else if two_syl_word_starts.contains(&syl_offset)
+                        && !u_modal
+                        && !(is_last_pair && v_modal)
+                        && !u_medial_exempt
+                        && !v_medial_exempt
+                    {
+                        chimera_penalty +=
+                            req.hybrid_lm.repelling_singleton_pair_deficit(u_ch, v_ch);
+                    }
                 }
                 prev_tail_char = u.chars().next_back().filter(|&c| han(c));
                 syl_offset += u_syls;
+            }
+            // A1.1 & A1.2: Dangling sentence-final `把` (`过去帮把手把`) and 2-char dangling prep+pronoun tail (`心里没啥把我`)
+            if syllables >= 4 {
+                let last_idx = cand.terms.len() - 1;
+                let last_term = &cand.terms[last_idx];
+                let last_reading = &cand.term_pinyin[last_idx];
+                if last_term == "把" && last_reading == "ba" {
+                    let prev_last_ch = cand
+                        .terms
+                        .get(last_idx.saturating_sub(1))
+                        .and_then(|t| t.chars().next_back());
+                    let is_classifier_ba = prev_last_ch.is_some_and(|c| {
+                        matches!(
+                            c,
+                            '一' | '两'
+                                | '三'
+                                | '四'
+                                | '五'
+                                | '六'
+                                | '七'
+                                | '八'
+                                | '九'
+                                | '十'
+                                | '几'
+                                | '每'
+                                | '这'
+                                | '那'
+                                | '哪'
+                                | '个'
+                        )
+                    });
+                    if !is_classifier_ba {
+                        chimera_penalty += 2.0;
+                    }
+                } else if is_dangling_prep_pronoun_word(last_term, last_reading)
+                    && let Some(w2) = non_dangling_two_syl_top_weight_cached(
+                        req.lexicon,
+                        last_reading,
+                        2_500.0,
+                        &mut non_dangling_two_syl_cache,
+                    )?
+                {
+                    chimera_penalty += (0.60 * (w2.ln() - 4.5)).clamp(2.6, 5.5);
+                }
+            }
+        }
+        let standalone_comp_bonus = suppressed_standalone_verb_bonus(
+            req.lexicon,
+            &cand.terms,
+            &cand.term_pinyin,
+            &two_syl_word_starts,
+            syllables,
+        )?;
+        let verb_pivot_bonus = verb_pivot_pmi_calibration(
+            req.lexicon,
+            req.hybrid_lm,
+            &cand.terms,
+            &cand.term_pinyin,
+            &mut zai_word_cache,
+        )?;
+        let erhua_adhesion = empirical_erhua_adhesion_bonus(
+            req.lexicon,
+            &cand.terms,
+            &cand.term_pinyin,
+            &mut erhua_cache,
+            &mut er_compound_cache,
+        )?;
+        let bridge_bonus = bridge_heads
+            .iter()
+            .filter(|(head, _)| cand.term.starts_with(head.as_str()))
+            .map(|(_, w)| (0.45 * (w.ln() - 5.5)).clamp(1.6, 3.8))
+            .fold(0.0_f32, f32::max);
+        if bridge_bonus > 0.0 {
+            stage1_hints.priority_neural_terms.insert(cand.term.clone());
+        }
+        if source == CandidateSource::Primary
+            && cand.terms.len() == cand.term_pinyin.len()
+        {
+            let mut low_longs = Vec::<(String, f32)>::new();
+            for (t, r) in cand.terms.iter().zip(&cand.term_pinyin) {
+                let syls_cnt = r.split_ascii_whitespace().count();
+                if syls_cnt >= 3 {
+                    let w = if let Some(&cached) = weight_cache.get(&(t.clone(), r.clone())) {
+                        cached
+                    } else {
+                        let fetched = req.lexicon.term_weight(t, r)?;
+                        weight_cache.insert((t.clone(), r.clone()), fetched);
+                        fetched
+                    };
+                    if let Some(val) = w
+                        && val < 8_000.0
+                    {
+                        // S3.1: Regular aspect/plural inflections (`<trusted >=2500> + 了/着/过/们`,
+                        // e.g. `丢尽了`) are well-formed compounds and must not unlock the 0.04 moat.
+                        let is_regular_aspect_suffix = t
+                            .chars()
+                            .next_back()
+                            .is_some_and(|c| matches!(c, '了' | '着' | '过' | '们'))
+                            && {
+                                let chars: Vec<char> = t.chars().collect();
+                                let syls_vec: Vec<&str> = r.split_ascii_whitespace().collect();
+                                if chars.len() == syls_vec.len() && chars.len() >= 3 {
+                                    let stem: String = chars[..chars.len() - 1].iter().collect();
+                                    let stem_r = syls_vec[..syls_vec.len() - 1].join(" ");
+                                    let stem_w = if let Some(&cached) =
+                                        weight_cache.get(&(stem.clone(), stem_r.clone()))
+                                    {
+                                        cached
+                                    } else {
+                                        let fetched = req.lexicon.term_weight(&stem, &stem_r)?;
+                                        weight_cache.insert((stem, stem_r), fetched);
+                                        fetched
+                                    };
+                                    stem_w.is_some_and(|sw| sw >= 2_500.0)
+                                } else {
+                                    false
+                                }
+                            };
+                        if !is_regular_aspect_suffix {
+                            low_longs.push((t.clone(), val));
+                        }
+                    }
+                }
+            }
+            if !low_longs.is_empty() {
+                stage1_hints
+                    .low_weight_long_terms
+                    .insert(cand.term.clone(), low_longs);
+            }
+        }
+        // S3.3: Non-initial low-weight `拿<classifier>...` pullback (-1.25, keeps chimera_penalized=false)
+        let mut non_initial_na_pullback = 0.0_f32;
+        if cand.terms.len() == cand.term_pinyin.len() {
+            for (term_idx, (t, r)) in cand.terms.iter().zip(&cand.term_pinyin).enumerate() {
+                if term_idx > 0
+                    && t.starts_with('拿')
+                    && r.starts_with("na ")
+                    && r.split_ascii_whitespace().count() >= 3
+                {
+                    let tw = if let Some(&cached) = weight_cache.get(&(t.clone(), r.clone())) {
+                        cached
+                    } else {
+                        let fetched = req.lexicon.term_weight(t, r)?;
+                        weight_cache.insert((t.clone(), r.clone()), fetched);
+                        fetched
+                    };
+                    if tw.is_some_and(|w| w < 1_500.0) {
+                        let rest = &t['拿'.len_utf8()..];
+                        if starts_with_demonstrative_classifier(rest)
+                            && let (Some(c1), Some(syl1)) =
+                                (rest.chars().next(), r.split_ascii_whitespace().nth(1))
+                        {
+                            let pair_key = format!("na {syl1}");
+                            let dem_term = format!("那{c1}");
+                            let verb_term = format!("拿{c1}");
+                            let dem_w = if let Some(&cached) =
+                                weight_cache.get(&(dem_term.clone(), pair_key.clone()))
+                            {
+                                cached
+                            } else {
+                                let fetched = req.lexicon.term_weight(&dem_term, &pair_key)?;
+                                weight_cache.insert((dem_term, pair_key.clone()), fetched);
+                                fetched
+                            };
+                            let verb_w = if let Some(&cached) =
+                                weight_cache.get(&(verb_term.clone(), pair_key.clone()))
+                            {
+                                cached
+                            } else {
+                                let fetched = req.lexicon.term_weight(&verb_term, &pair_key)?;
+                                weight_cache.insert((verb_term, pair_key), fetched);
+                                fetched
+                            };
+                            if let Some(dw) = dem_w
+                                && dw > 0.0
+                                && dw >= 2.5 * verb_w.unwrap_or(0.0)
+                            {
+                                non_initial_na_pullback += 1.25;
+                            }
+                        }
+                    }
+                }
             }
         }
         let struct_bonus = structured_adjacency::score_candidate(
@@ -1307,9 +3855,31 @@ fn stage1_collect_and_score(
             + req.weights.collocation_weight * word_pmi
             + req.weights.association_weight * assoc
             + struct_bonus
+            + standalone_comp_bonus
+            + verb_pivot_bonus
+            + erhua_adhesion
+            + bridge_bonus
+            - non_initial_na_pullback
+            - ba_lexical_cancel
             - chimera_penalty;
         let is_personal = req.personal_term_ids.contains(&cand.stable_id);
-        let covered_syllables = cand.lexical_coverage.covered_syllables;
+        let mut covered_syllables = cand.lexical_coverage.covered_syllables;
+        if cand.terms.len() == cand.term_pinyin.len() {
+            let mut selectable_covered = 0_usize;
+            for (t, r) in cand.terms.iter().zip(&cand.term_pinyin) {
+                let syls = r.split_ascii_whitespace().count();
+                if syls >= 2
+                    && weight_cache
+                        .get(&(t.clone(), r.clone()))
+                        .copied()
+                        .flatten()
+                        .is_some_and(|w| w >= STAGE1_RECALL_ONLY_MIN_WEIGHT)
+                {
+                    selectable_covered += syls;
+                }
+            }
+            covered_syllables = covered_syllables.max(selectable_covered);
+        }
 
         ranked.push(RankedCandidate {
             candidate: cand,
@@ -1330,7 +3900,7 @@ fn stage1_collect_and_score(
         });
     }
 
-    Ok((ranked, whole_trusted))
+    Ok((ranked, whole_trusted, stage1_hints))
 }
 
 fn ephemeral_penalty(req: &EngineRequest<'_>, stable_id: u64) -> f32 {
@@ -1350,6 +3920,7 @@ fn has_engaged_non_han_struct(
             .any(|c| c.struct_bonus >= 1.5 || c.struct_bonus <= -1.5)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stage2_score_contextual(
     req: &EngineRequest<'_>,
     candidates: &mut [RankedCandidate],
@@ -1359,6 +3930,7 @@ fn stage2_score_contextual(
     syllables: usize,
     han_ctx: bool,
     structured_slots: &StructuredContextSlots,
+    stage1_hints: &Stage1Hints,
 ) {
     let mut stage1_order: Vec<usize> = (0..candidates.len()).collect();
     stage1_order.sort_by(|&a, &b| {
@@ -1380,7 +3952,7 @@ fn stage2_score_contextual(
     let skip_unk_boundary_neural =
         !han_ctx && !soft_active && non_han_struct && syllables <= 2;
     if effective_neural_weight > 0.0 && !skip_unk_boundary_neural {
-        run_neural_tree(
+        run_neural_tree_with_hints(
             req.neural,
             neural_ctx,
             candidates,
@@ -1388,6 +3960,7 @@ fn stage2_score_contextual(
             req.weights.neural_top_k,
             req.weights.neural_edge_budget,
             syllables,
+            stage1_hints,
         );
     }
 
@@ -1459,7 +4032,7 @@ fn entry_holds(
     if !han_ctx {
         if soft_weight > 0.0 {
             let fluent = !rank0_trusted || per_syl_lp >= weights.exact_yield_fluency_per_syl;
-            let req_lead = weights.exact_yield_margin / soft_weight.clamp(0.35, 1.0);
+            let req_lead = soft_exact_yield_margin(weights.exact_yield_margin, soft_weight);
             return !(lead >= req_lead && fluent);
         }
         if rank0_trusted {
@@ -1491,7 +4064,32 @@ pub(crate) fn select_top_candidate(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn select_top_candidate_with_soft_carry(
+    req: &EngineRequest<'_>,
+    candidates: &[RankedCandidate],
+    whole_trusted: &HashMap<String, bool>,
+    combined_ctx: &str,
+    han_ctx: bool,
+    soft_weight: f32,
+    syllables: usize,
+    structured_slots: &StructuredContextSlots,
+) -> usize {
+    select_top_candidate_with_soft_carry_and_hints(
+        req,
+        candidates,
+        whole_trusted,
+        combined_ctx,
+        han_ctx,
+        soft_weight,
+        syllables,
+        structured_slots,
+        &Stage1Hints::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_top_candidate_with_soft_carry_and_hints(
     req: &EngineRequest<'_>,
     candidates: &[RankedCandidate],
     whole_trusted: &HashMap<String, bool>,
@@ -1500,6 +4098,7 @@ pub(crate) fn select_top_candidate_with_soft_carry(
     soft_weight: f32,
     syllables: usize,
     structured_slots: &StructuredContextSlots,
+    stage1_hints: &Stage1Hints,
 ) -> usize {
     let rank0_idx = candidates
         .iter()
@@ -1597,45 +4196,141 @@ pub(crate) fn select_top_candidate_with_soft_carry(
         if cand.unknown_chars {
             continue;
         }
-        if cand.source != CandidateSource::Primary && ends_stranded(&cand.candidate.terms) {
+        if cand.source != CandidateSource::Primary
+            && ends_stranded_with_lm(&cand.candidate.terms, req.hybrid_lm)
+        {
             continue;
         }
         let soft_active = soft_weight > 0.0;
         let is_lexicon_backed = cand.source == CandidateSource::Primary
             || cand.has_whole_entry
             || is_trusted_whole(whole_trusted, &cand.candidate.term);
+        let rank0_trusted = is_trusted_whole(whole_trusted, &rank0.candidate.term);
         let lead = cand.final_score - rank0.final_score;
-        let mut required = if soft_active {
-            let scale = soft_weight.clamp(0.35, 1.0);
-            if is_lexicon_backed {
-                (if exact_res {
-                    2.0
-                } else {
-                    req.weights.promotion_margin
-                }) / scale
+        let neural_delta = cand.neural_score - rank0.neural_score;
+        let rank0_modal_tail = rank0
+            .candidate
+            .term
+            .chars()
+            .next_back()
+            .is_some_and(is_clause_final_modal_clitic);
+        let cand_modal_tail = cand
+            .candidate
+            .term
+            .chars()
+            .next_back()
+            .is_some_and(is_clause_final_modal_clitic);
+        let protect_rank0_modal = rank0_modal_tail && !cand_modal_tail;
+        let rank0_unshared_longs = stage1_hints
+            .low_weight_long_terms
+            .get(&rank0.candidate.term);
+        let rank0_has_very_low_glue = rank0_unshared_longs.is_some_and(|subs| {
+            subs.iter().any(|(sub_t, w)| {
+                !cand.candidate.terms.contains(sub_t)
+                    && *w < 1_500.0
+                    && is_function_glue_long_term(sub_t)
+            })
+        });
+        let rank0_has_any_unshared_low = rank0_unshared_longs.is_some_and(|subs| {
+            subs.iter()
+                .any(|(sub_t, w)| !cand.candidate.terms.contains(sub_t) && *w < 8_000.0)
+        });
+        let cand_has_glue_long = cand
+            .candidate
+            .terms
+            .iter()
+            .any(|t| t.chars().count() >= 3 && is_function_glue_long_term(t));
+        let rank0_low_weight_very_low = !exact_res
+            && syllables >= 4
+            && !cand.chimera_penalized
+            && !cand_has_glue_long
+            && !protect_rank0_modal
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && cand.covered_syllables + 1 >= rank0.covered_syllables
+            && rank0_has_very_low_glue
+            && neural_delta >= 1.2;
+        let rank0_low_weight_mid = !exact_res
+            && syllables >= 4
+            && !cand.chimera_penalized
+            && !cand_has_glue_long
+            && !protect_rank0_modal
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && cand.covered_syllables >= rank0.covered_syllables
+            && rank0_has_any_unshared_low
+            && neural_delta >= 1.8;
+        let rank0_chimera_relief = !exact_res
+            && rank0.chimera_penalized
+            && !cand.chimera_penalized
+            && !protect_rank0_modal
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && cand.covered_syllables >= rank0.covered_syllables;
+        let cand_construction =
+            monotonic_construction_bonus(&cand.candidate.terms, &cand.candidate.term_pinyin);
+        let rank0_construction =
+            monotonic_construction_bonus(&rank0.candidate.terms, &rank0.candidate.term_pinyin);
+        let mut required = if !exact_res {
+            if rank0_low_weight_very_low {
+                0.04
+            } else if rank0_chimera_relief {
+                0.25
+            } else if rank0_low_weight_mid {
+                0.45
             } else {
-                (if exact_res {
-                    req.weights.exact_yield_margin
-                } else {
-                    req.weights.promotion_margin
-                }) / scale
+                req.weights.promotion_margin
             }
-        } else if exact_res {
-            2.0
+        } else if soft_active {
+            if is_lexicon_backed {
+                soft_exact_lexicon_margin(soft_weight)
+            } else {
+                soft_exact_yield_margin(req.weights.exact_yield_margin, soft_weight)
+            }
         } else {
-            req.weights.promotion_margin
+            2.0
         };
-        if !cand.has_whole_entry && cand.covered_syllables < rank0.covered_syllables {
+        // S3.2 / C2: Fair arbitration between sibling candidates sharing the same monotonic
+        // construction frame (>= 3.2 covers F2b `把` disposal as well as F1a~F1d / F2a / F2d).
+        if !exact_res
+            && syllables >= 5
+            && !cand.chimera_penalized
+            && !protect_rank0_modal
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && cand.covered_syllables >= rank0.covered_syllables
+            && rank0_construction >= 3.2
+            && cand_construction >= 3.2
+        {
+            required = required.min(0.50);
+        }
+        // When BOTH syntactic construction frame (>= 3.2 vs 0.0) AND Stage-2 neural LM
+        // (`neural_delta < 0.0`) agree on `rank0`, prevent uncontextualized BOS char-LM skew
+        // (e.g. `那他一点办法没有` vs `拿他一点办法没有`) from overthrowing `rank0` on Stage-1 prior alone.
+        if !exact_res
+            && !rank0.chimera_penalized
+            && rank0_construction >= 3.2
+            && cand_construction == 0.0
+            && neural_delta < 0.0
+        {
+            required += 1.0;
+        }
+        let construction_exempt_frag = cand_construction >= 2.8
+            && rank0
+                .covered_syllables
+                .saturating_sub(cand.covered_syllables)
+                <= 2
+            && rank0_has_function_glue_word(&rank0.candidate);
+        if !cand.has_whole_entry
+            && cand.covered_syllables < rank0.covered_syllables
+            && !construction_exempt_frag
+            && !rank0_low_weight_very_low
+        {
             required += req.weights.fragmentation_margin;
         }
-        let rank0_trusted = is_trusted_whole(whole_trusted, &rank0.candidate.term);
         let lex_deficit = rank0.lexical_score - cand.lexical_score;
         if exact_res && syllables >= 3 && rank0_trusted && lex_deficit >= 3.0 {
             if !effective_ctx && !soft_active {
                 continue;
             }
             let strong_req = if soft_active {
-                req.weights.exact_yield_margin / soft_weight.clamp(0.35, 1.0)
+                soft_exact_yield_margin(req.weights.exact_yield_margin, soft_weight)
             } else {
                 req.weights.exact_yield_margin
             };
@@ -1664,7 +4359,7 @@ pub(crate) fn select_top_candidate_with_soft_carry(
                 } else {
                     let per_syl_lp =
                         cand.char_lp / cand.candidate.term.chars().count().max(1) as f32;
-                    lead >= (req.weights.exact_yield_margin / soft_weight.clamp(0.35, 1.0))
+                    lead >= soft_exact_yield_margin(req.weights.exact_yield_margin, soft_weight)
                         && (cand.final_score - max_primary_whole) >= 2.0
                         && per_syl_lp >= req.weights.exact_yield_fluency_per_syl
                 }
@@ -1681,9 +4376,49 @@ pub(crate) fn select_top_candidate_with_soft_carry(
         } else if cand.source != CandidateSource::Primary {
             // Non-exact recalled candidate must dominate every better-covered Primary candidate
             let dominates_primary = candidates.iter().all(|other| {
+                let other_protect_modal = other
+                    .candidate
+                    .term
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_clause_final_modal_clitic)
+                    && !cand_modal_tail;
+                let other_neural_delta = cand.neural_score - other.neural_score;
+                let other_has_very_low_glue = stage1_hints
+                    .low_weight_long_terms
+                    .get(&other.candidate.term)
+                    .is_some_and(|subs| {
+                        subs.iter().any(|(sub_t, w)| {
+                            !cand.candidate.terms.contains(sub_t)
+                                && *w < 1_500.0
+                                && is_function_glue_long_term(sub_t)
+                        })
+                    });
+                let other_low_weight_very_low = !exact_res
+                    && syllables >= 4
+                    && !cand.chimera_penalized
+                    && !cand_has_glue_long
+                    && !other_protect_modal
+                    && cand.candidate.pinyin == other.candidate.pinyin
+                    && cand.covered_syllables + 1 >= other.covered_syllables
+                    && other_has_very_low_glue
+                    && other_neural_delta >= 1.2;
+                let other_exempt = cand_construction >= 2.8
+                    && other
+                        .covered_syllables
+                        .saturating_sub(cand.covered_syllables)
+                        <= 2
+                    && rank0_has_function_glue_word(&other.candidate);
+                let margin = if other_low_weight_very_low {
+                    0.04
+                } else if other_exempt {
+                    req.weights.promotion_margin
+                } else {
+                    req.weights.fragmentation_margin
+                };
                 other.source != CandidateSource::Primary
                     || other.covered_syllables <= cand.covered_syllables
-                    || (cand.final_score - other.final_score) >= req.weights.fragmentation_margin
+                    || (cand.final_score - other.final_score) >= margin
             });
             if !dominates_primary {
                 continue;
@@ -1742,10 +4477,11 @@ fn apply_document_right_context(
         let eligible_source = cand.source == CandidateSource::Primary
             || cand.has_whole_entry
             || is_trusted_whole(whole_trusted, &cand.candidate.term)
-            || (cand.covered_syllables == syllables && !ends_stranded(&cand.candidate.terms));
+            || (cand.covered_syllables == syllables
+                && !ends_stranded_with_lm(&cand.candidate.terms, req.hybrid_lm));
         if idx == current_top
             || (eligible_source
-                && !ends_stranded(&cand.candidate.terms)
+                && !ends_stranded_with_lm(&cand.candidate.terms, req.hybrid_lm)
                 && !entry_holds(
                     true,
                     0.0,
@@ -1948,7 +4684,8 @@ fn stage3_format_window(
             .filter(|rc| {
                 !rc.unknown_chars
                     && !rc.chimera_penalized
-                    && (rc.source == CandidateSource::Primary || !ends_stranded(&rc.candidate.terms))
+                    && (rc.source == CandidateSource::Primary
+                        || !ends_stranded_with_lm(&rc.candidate.terms, req.hybrid_lm))
             })
             .map(|rc| rc.final_score)
             .fold(top_score, f32::max)
@@ -2022,7 +4759,7 @@ fn stage3_format_window(
                     && !whole_entry(&rc.candidate)
                     && rc.covered_syllables == 3
                     && rc.candidate.terms.len() == 2
-                    && !ends_stranded(&rc.candidate.terms)
+                    && !ends_stranded_with_lm(&rc.candidate.terms, req.hybrid_lm)
                     && (rc.is_personal || (window_ref_score - rc.final_score) <= 4.2)
             })
             .max_by(|&a, &b| {
@@ -2063,7 +4800,7 @@ fn stage3_format_window(
                     && !rc.has_whole_entry
                     && !whole_entry(&rc.candidate)
                     && (rc.source == CandidateSource::Primary
-                        || !ends_stranded(&rc.candidate.terms))
+                        || !ends_stranded_with_lm(&rc.candidate.terms, req.hybrid_lm))
                     && (rc.is_personal || (window_ref_score - rc.final_score) <= alt_seg_window)
             })
         })
@@ -2081,7 +4818,9 @@ fn stage3_format_window(
         if rc.unknown_chars {
             continue;
         }
-        if rc.source != CandidateSource::Primary && ends_stranded(&rc.candidate.terms) {
+        if rc.source != CandidateSource::Primary
+            && ends_stranded_with_lm(&rc.candidate.terms, req.hybrid_lm)
+        {
             continue;
         }
         let gap = window_ref_score - rc.final_score;
@@ -3715,6 +6454,3640 @@ mod tests {
         assert!(
             out_unlocked.iter().all(|(c, _)| c.term != "床前明月逛"),
             "unlocked ranking must also exclude low-quality composed alternative"
+        );
+    }
+
+    fn build_mini_lm(
+        words: &[(&str, f64)],
+        chars: &[(char, f64)],
+        word_bigrams: &[(usize, usize, f64)],
+        char_bigrams: &[(usize, usize, f64)],
+        char_trigrams: &[(usize, usize, usize, f64)],
+    ) -> HybridLanguageModel {
+        let mut w = vec![
+            ("<unk>".to_owned(), 1e-8, 1.0),
+            ("<s>".to_owned(), 1e-4, 1.0),
+        ];
+        for &(s, p) in words {
+            w.push((s.to_owned(), p, 0.5));
+        }
+        let mut c = vec![('\0', 1e-6, 1.0), ('\x01', 1e-4, 1.0)];
+        for &(ch, p) in chars {
+            c.push((ch, p, 0.5));
+        }
+        let bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: w,
+            chars: c,
+            word_bigrams: word_bigrams
+                .iter()
+                .map(|&(a, b, p)| ((a + 2) as u16, (b + 2) as u16, p, 0.5))
+                .collect(),
+            word_trigrams: Vec::new(),
+            char_bigrams: char_bigrams
+                .iter()
+                .map(|&(a, b, p)| ((a + 2) as u16, (b + 2) as u16, p, 0.5))
+                .collect(),
+            char_trigrams: char_trigrams
+                .iter()
+                .map(|&(a, b, d, p)| ((a + 2) as u16, (b + 2) as u16, (d + 2) as u16, p))
+                .collect(),
+        })
+        .expect("encode mini lm");
+        HybridLanguageModel::from_bytes(bytes).expect("open mini lm")
+    }
+
+    #[test]
+    fn l1_1_bound_chars_cleanup_and_ends_stranded_syntactic_exemption() {
+        let freed_33 = [
+            '哈', '呵', '嘿', '嘻', '气', '觉', '面', '天', '门', '活', '客', '步', '账', '歉',
+            '谎', '空', '场', '关', '理', '谢', '命', '价', '伙', '次', '件', '位', '颗', '动',
+            '定', '通', '准', '平', '实',
+        ];
+        assert_eq!(freed_33.len(), 33);
+        for ch in freed_33 {
+            assert!(!is_bound_han(ch), "freed char '{ch}' must not remain in BOUND_CHARS");
+        }
+        for bound in ['尴', '萄', '圾', '圳', '统', '制', '技', '系', '政', '府', '际', '惚', '僚'] {
+            assert!(is_bound_han(bound), "true bound morpheme '{bound}' must remain in BOUND_CHARS");
+        }
+
+        // Separable V-O object `气`, potential complement `动`, modal `哈` are not stranded
+        assert!(!ends_stranded(&["生".into(), "他".into(), "的".into(), "气".into()]));
+        assert!(!ends_stranded(&["走".into(), "不".into(), "动".into()]));
+        assert!(!ends_stranded(&["好".into(), "哈".into()]));
+
+        // Syntactic slot exemption after `的/得/不/个/这/那` requires non-lianmian & char_uni_ln >= -9.2
+        let lm = build_mini_lm(
+            &[],
+            &[
+                ('国', 0.005), // ln ~ -5.3 >= -9.2 (in BOUND_CHARS, non-lianmian)
+                ('尴', 0.005), // hard-locked lianmian char: MUST stay stranded even if frequent
+                ('僚', 1e-5),  // ln ~ -11.5 < -9.2: MUST stay stranded
+            ],
+            &[],
+            &[],
+            &[],
+        );
+        assert!(ends_stranded_with_lm(&["我们".into(), "国".into()], &lm));
+        assert!(!ends_stranded_with_lm(&["我们".into(), "的".into(), "国".into()], &lm));
+        assert!(ends_stranded_with_lm(&["非常".into(), "的".into(), "尴".into()], &lm));
+        assert!(ends_stranded_with_lm(&["一".into(), "个".into(), "僚".into()], &lm));
+    }
+
+    #[test]
+    fn l1_2_directional_modal_anti_split_recovers_words_while_sparing_two_clause_sentence() {
+        let entries = vec![
+            SourceEntry { term: "没啥".into(), pinyin: "mei sha".into(), weight: 20_000.0 },
+            SourceEntry { term: "吧".into(), pinyin: "ba".into(), weight: 2_000_000.0 },
+            SourceEntry { term: "我".into(), pinyin: "wo".into(), weight: 8_000_000.0 },
+            SourceEntry { term: "把握".into(), pinyin: "ba wo".into(), weight: 30_000.0 },
+            SourceEntry { term: "去".into(), pinyin: "qu".into(), weight: 2_000_000.0 },
+            SourceEntry { term: "等你".into(), pinyin: "deng ni".into(), weight: 50_000.0 },
+            SourceEntry { term: "你的".into(), pinyin: "ni de".into(), weight: 400_000.0 },
+            SourceEntry { term: "过".into(), pinyin: "guo".into(), weight: 4_000_000.0 },
+            SourceEntry { term: "是".into(), pinyin: "shi".into(), weight: 10_000_000.0 },
+            SourceEntry { term: "过失".into(), pinyin: "guo shi".into(), weight: 18_000.0 },
+            SourceEntry { term: "走了".into(), pinyin: "zou le".into(), weight: 100_000.0 },
+            SourceEntry { term: "走".into(), pinyin: "zou".into(), weight: 600_000.0 },
+            SourceEntry { term: "了".into(), pinyin: "le".into(), weight: 9_000_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        // Chars: 0=没, 1=啥, 2=吧, 3=我, 4=把, 5=握, 6=去, 7=等, 8=你, 9=的, 10=过, 11=是, 12=失, 13=走, 14=了
+        // Words: 0=没啥, 1=吧, 2=我, 3=把握, 4=去, 5=等你, 6=你的, 7=过, 8=是, 9=过失
+        let lm = build_mini_lm(
+            &[
+                ("没啥", 0.002),
+                ("吧", 0.015),
+                ("我", 0.030),
+                ("把握", 0.005),
+                ("去", 0.015),
+                ("等你", 0.004),
+                ("你的", 0.010),
+                ("过", 0.015),
+                ("是", 0.040),
+                ("过失", 0.003),
+            ],
+            &[
+                ('没', 0.015),
+                ('啥', 0.003),
+                ('吧', 0.015),
+                ('我', 0.030),
+                ('把', 0.010),
+                ('握', 0.004),
+                ('去', 0.015),
+                ('等', 0.008),
+                ('你', 0.025),
+                ('的', 0.050),
+                ('过', 0.015),
+                ('是', 0.040),
+                ('失', 0.005),
+                ('走', 0.010),
+                ('了', 0.045),
+            ],
+            &[
+                (0, 3, 0.25), // 没啥 -> 把握
+                (4, 1, 0.25), // 去 -> 吧
+                (1, 2, 0.12), // 吧 -> 我
+                (2, 5, 0.30), // 我 -> 等你
+                (6, 9, 0.20), // 你的 -> 过失
+            ],
+            &[
+                (0, 1, 0.25),
+                (1, 4, 0.15),
+                (4, 5, 0.55), // 把->握
+                (6, 2, 0.30), // 去->吧
+                (2, 3, 0.18), // 吧->我
+                (3, 7, 0.35), // 我->等
+                (7, 8, 0.50), // 等->你
+                (8, 9, 0.40), // 你->的
+                (9, 10, 0.20),
+                (10, 12, 0.35), // 过->失
+                (10, 11, 0.0005), // 过->是 repelling
+                (13, 14, 0.40),
+                (14, 2, 0.30), // 了->吧
+            ],
+            &[
+                (6, 2, 3, 0.35), // 去吧我
+                (2, 3, 7, 0.40), // 吧我等
+                (1, 4, 5, 0.50), // 啥把握
+                (9, 10, 12, 0.45), // 的过失
+            ],
+        );
+        let personal = HashSet::new();
+
+        // 1. Positive anti-split at sentence tail: `没啥|吧|我` yields to merged `没啥|把握`
+        let bad_split = lexicon
+            .compose_exact_path(
+                &["没啥".into(), "吧".into(), "我".into()],
+                &["mei sha".into(), "ba".into(), "wo".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base_tail = CandidateResolution {
+            consumed_input_bytes: "meishabawo".len(),
+            candidates: vec![bad_split.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_tail = vec![(bad_split, "meishabawo".len())];
+        let out_tail = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "meishabawo",
+            &base_tail,
+            &rows_tail,
+        ))
+        .unwrap();
+        assert_eq!(out_tail[0].0.term, "没啥把握");
+
+        // 2. SA-01 negative guard: unpunctuated two-clause `去吧我等你` MUST NOT hijack to `去把握等你`
+        let two_clause = lexicon
+            .compose_exact_path(
+                &["去".into(), "吧".into(), "我".into(), "等你".into()],
+                &["qu".into(), "ba".into(), "wo".into(), "deng ni".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let bad_merge = lexicon
+            .compose_exact_path(
+                &["去".into(), "把握".into(), "等你".into()],
+                &["qu".into(), "ba wo".into(), "deng ni".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base_sa01 = CandidateResolution {
+            consumed_input_bytes: "qubawodengni".len(),
+            candidates: vec![two_clause.clone(), bad_merge.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_sa01 = vec![
+            (two_clause, "qubawodengni".len()),
+            (bad_merge, "qubawodengni".len()),
+        ];
+        let out_sa01 = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "qubawodengni",
+            &base_sa01,
+            &rows_sa01,
+        ))
+        .unwrap();
+        assert_eq!(
+            out_sa01[0].0.term, "去吧我等你",
+            "SA-01 guard failed: two-clause sentence was hijacked"
+        );
+
+        // 3. `的 + 过 + 是` revokes `过` aspectual exemption so `你的过失` beats `你的|过|是`
+        let bad_guoshi = lexicon
+            .compose_exact_path(
+                &["你的".into(), "过".into(), "是".into()],
+                &["ni de".into(), "guo".into(), "shi".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let good_guoshi = lexicon
+            .compose_exact_path(
+                &["你的".into(), "过失".into()],
+                &["ni de".into(), "guo shi".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base_gs = CandidateResolution {
+            consumed_input_bytes: "nideguoshi".len(),
+            candidates: vec![bad_guoshi.clone(), good_guoshi.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_gs = vec![
+            (bad_guoshi, "nideguoshi".len()),
+            (good_guoshi, "nideguoshi".len()),
+        ];
+        let out_gs = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "nideguoshi",
+            &base_gs,
+            &rows_gs,
+        ))
+        .unwrap();
+        assert_eq!(out_gs[0].0.term, "你的过失");
+    }
+
+    #[test]
+    fn l1_3_na_three_way_recall_and_suppressed_standalone_bonus_with_formal_guards() {
+        let entries = vec![
+            SourceEntry { term: "那他".into(), pinyin: "na ta".into(), weight: 20_000.0 },
+            SourceEntry { term: "那我".into(), pinyin: "na wo".into(), weight: 30_000.0 },
+            SourceEntry { term: "那".into(), pinyin: "na".into(), weight: 300_000.0 },
+            SourceEntry { term: "哪".into(), pinyin: "na".into(), weight: 100_000.0 },
+            SourceEntry { term: "拿".into(), pinyin: "na".into(), weight: 80_000.0 },
+            SourceEntry { term: "他".into(), pinyin: "ta".into(), weight: 500_000.0 },
+            SourceEntry { term: "我".into(), pinyin: "wo".into(), weight: 800_000.0 },
+            SourceEntry { term: "开涮".into(), pinyin: "kai shuan".into(), weight: 18_000.0 },
+            SourceEntry { term: "先".into(), pinyin: "xian".into(), weight: 400_000.0 },
+            SourceEntry { term: "走了".into(), pinyin: "zou le".into(), weight: 120_000.0 },
+            SourceEntry { term: "跟单".into(), pinyin: "gen dan".into(), weight: 25_000.0 },
+            SourceEntry { term: "跟".into(), pinyin: "gen".into(), weight: 150_000.0 },
+            SourceEntry { term: "但".into(), pinyin: "dan".into(), weight: 300_000.0 },
+            SourceEntry { term: "终止".into(), pinyin: "zhong zhi".into(), weight: 40_000.0 },
+            SourceEntry { term: "原因".into(), pinyin: "yuan yin".into(), weight: 80_000.0 },
+            // Suppressed standalone verb test (`搞` measured weight_ln=12.60 -> ~296k, behind `高` 900k)
+            SourceEntry { term: "高".into(), pinyin: "gao".into(), weight: 900_000.0 },
+            SourceEntry { term: "搞".into(), pinyin: "gao".into(), weight: 300_000.0 },
+            SourceEntry { term: "好".into(), pinyin: "hao".into(), weight: 500_000.0 },
+            SourceEntry { term: "了".into(), pinyin: "le".into(), weight: 5_000_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        // Chars: 0=那, 1=拿, 2=他, 3=我, 4=开, 5=涮, 6=先, 7=走, 8=了, 9=跟, 10=单, 11=但, 12=终, 13=止, 14=原, 15=因
+        // Words: 0=那他, 1=那我, 2=拿, 3=他, 4=我, 5=开涮, 6=先, 7=走了, 8=跟单, 9=终止, 10=原因
+        let lm = build_mini_lm(
+            &[
+                ("那他", 0.002),
+                ("那我", 0.006),
+                ("拿", 0.008),
+                ("他", 0.020),
+                ("我", 0.030),
+                ("开涮", 0.002),
+                ("先", 0.010),
+                ("走了", 0.008),
+                ("跟单", 0.004),
+                ("终止", 0.006),
+                ("原因", 0.008),
+            ],
+            &[
+                ('那', 0.025),
+                ('拿', 0.008),
+                ('他', 0.020),
+                ('我', 0.030),
+                ('开', 0.010),
+                ('涮', 0.001),
+                ('先', 0.010),
+                ('走', 0.010),
+                ('了', 0.040),
+                ('跟', 0.008),
+                ('单', 0.008),
+                ('但', 0.015),
+                ('终', 0.005),
+                ('止', 0.005),
+                ('原', 0.008),
+                ('因', 0.008),
+            ],
+            &[
+                (2, 3, 0.25),  // 拿 -> 他
+                (3, 5, 0.20),  // 他 -> 开涮
+                (1, 6, 0.30),  // 那我 -> 先
+                (6, 7, 0.35),  // 先 -> 走了
+                (8, 9, 0.25),  // 跟单 -> 终止
+                (9, 10, 0.40), // 终止 -> 原因
+            ],
+            &[
+                (1, 2, 0.25),  // 拿->他
+                (2, 4, 0.25),  // 他->开
+                (4, 5, 0.40),  // 开->涮
+                (0, 3, 0.30),  // 那->我
+                (3, 6, 0.30),  // 我->先
+                (6, 7, 0.35),  // 先->走
+                (7, 8, 0.50),  // 走->了
+                (9, 10, 0.35), // 跟->单
+                (10, 12, 0.30),
+                (12, 13, 0.60),
+                (13, 14, 0.35),
+                (14, 15, 0.65),
+            ],
+            &[
+                (1, 2, 4, 0.45), // 拿他开
+                (0, 3, 6, 0.45), // 那我先
+                (9, 10, 12, 0.40),
+            ],
+        );
+        let personal = HashSet::new();
+
+        // 1. Positive: `那他|开涮` recalls `拿|他|开涮` and promotes `拿他开涮`
+        let glued_nata = lexicon
+            .compose_exact_path(
+                &["那他".into(), "开涮".into()],
+                &["na ta".into(), "kai shuan".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base_nata = CandidateResolution {
+            consumed_input_bytes: "natakaishuan".len(),
+            candidates: vec![glued_nata.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_nata = vec![(glued_nata, "natakaishuan".len())];
+        let out_nata = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "natakaishuan",
+            &base_nata,
+            &rows_nata,
+        ))
+        .unwrap();
+        assert_eq!(out_nata[0].0.term, "拿他开涮");
+
+        // 2. Formal guard: `那我先走了` MUST NOT be hijacked to `拿我先走了`
+        let nawo = lexicon
+            .compose_exact_path(
+                &["那我".into(), "先".into(), "走了".into()],
+                &["na wo".into(), "xian".into(), "zou le".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base_nawo = CandidateResolution {
+            consumed_input_bytes: "nawoxianzoule".len(),
+            candidates: vec![nawo.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_nawo = vec![(nawo, "nawoxianzoule".len())];
+        let out_nawo = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "nawoxianzoule",
+            &base_nawo,
+            &rows_nawo,
+        ))
+        .unwrap();
+        assert_eq!(out_nawo[0].0.term, "那我先走了");
+
+        // 3. Formal guard: `跟单终止原因` MUST NOT be hijacked to `跟但终止原因`
+        let gendan = lexicon
+            .compose_exact_path(
+                &["跟单".into(), "终止".into(), "原因".into()],
+                &["gen dan".into(), "zhong zhi".into(), "yuan yin".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base_gd = CandidateResolution {
+            consumed_input_bytes: "gendanzhongzhiyuanyin".len(),
+            candidates: vec![gendan.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_gd = vec![(gendan, "gendanzhongzhiyuanyin".len())];
+        let out_gd = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "gendanzhongzhiyuanyin",
+            &base_gd,
+            &rows_gd,
+        ))
+        .unwrap();
+        assert_eq!(out_gd[0].0.term, "跟单终止原因");
+
+        // 4. Suppressed non-top-1 standalone verb bonus (`搞` under `gao`, `syllables >= 3`)
+        let empty_two_syl = HashSet::new();
+        let gao_bonus = suppressed_standalone_verb_bonus(
+            &lexicon,
+            &["搞".into(), "好".into(), "了".into()],
+            &["gao".into(), "hao".into(), "le".into()],
+            &empty_two_syl,
+            3,
+        )
+        .unwrap();
+        assert!(
+            (0.60..=1.35).contains(&gao_bonus),
+            "expected bounded bonus for suppressed verb 搞, got {gao_bonus}"
+        );
+        // Must be 0.0 when 1+1 overlaps a competing 2-char dictionary word (`憋屈` vs `别|去`)
+        let competing_two_syl = HashSet::from([0_usize]);
+        assert_eq!(
+            suppressed_standalone_verb_bonus(
+                &lexicon,
+                &["搞".into(), "好".into(), "了".into()],
+                &["gao".into(), "hao".into(), "le".into()],
+                &competing_two_syl,
+                3,
+            )
+            .unwrap(),
+            0.0
+        );
+        // Must be 0.0 for 2-syllable paths and for excluded high-freq particles (`了`)
+        assert_eq!(
+            suppressed_standalone_verb_bonus(
+                &lexicon,
+                &["搞".into(), "好".into()],
+                &["gao".into(), "hao".into()],
+                &empty_two_syl,
+                2,
+            )
+            .unwrap(),
+            0.0
+        );
+    }
+
+    #[test]
+    fn l1_4_verb_pivot_pmi_and_erhua_bridge_recall_with_literary_guards() {
+        let entries = vec![
+            SourceEntry { term: "起".into(), pinyin: "qi".into(), weight: 500_000.0 },
+            SourceEntry { term: "骑".into(), pinyin: "qi".into(), weight: 60_000.0 },
+            SourceEntry { term: "在".into(), pinyin: "zai".into(), weight: 5_000_000.0 },
+            SourceEntry { term: "老板".into(), pinyin: "lao ban".into(), weight: 80_000.0 },
+            SourceEntry { term: "头上".into(), pinyin: "tou shang".into(), weight: 40_000.0 },
+            SourceEntry { term: "这事".into(), pinyin: "zhe shi".into(), weight: 30_000.0 },
+            SourceEntry { term: "这".into(), pinyin: "zhe".into(), weight: 5_000_000.0 },
+            SourceEntry { term: "事儿".into(), pinyin: "shi er".into(), weight: 25_000.0 },
+            SourceEntry { term: "而不".into(), pinyin: "er bu".into(), weight: 45_000.0 },
+            SourceEntry { term: "儿".into(), pinyin: "er".into(), weight: 100_000.0 },
+            SourceEntry { term: "不".into(), pinyin: "bu".into(), weight: 8_000_000.0 },
+            SourceEntry { term: "行".into(), pinyin: "xing".into(), weight: 400_000.0 },
+            SourceEntry { term: "总而言之".into(), pinyin: "zong er yan zhi".into(), weight: 50_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        // Chars: 0=起, 1=骑, 2=在, 3=老, 4=板, 5=头, 6=上, 7=这, 8=事, 9=儿, 10=而, 11=不, 12=行
+        // Words: 0=起, 1=骑, 2=在, 3=老板, 4=头上, 5=这, 6=事儿, 7=而不, 8=不, 9=行
+        let lm = build_mini_lm(
+            &[
+                ("起", 0.012),
+                ("骑", 0.002),
+                ("在", 0.030),
+                ("老板", 0.005),
+                ("头上", 0.003),
+                ("这", 0.025),
+                ("事儿", 0.004),
+                ("而不", 0.004),
+                ("不", 0.030),
+                ("行", 0.010),
+            ],
+            &[
+                ('起', 0.012),
+                ('骑', 0.002),
+                ('在', 0.030),
+                ('老', 0.008),
+                ('板', 0.005),
+                ('头', 0.008),
+                ('上', 0.020),
+                ('这', 0.025),
+                ('事', 0.012),
+                ('儿', 0.006),
+                ('而', 0.015),
+                ('不', 0.030),
+                ('行', 0.010),
+            ],
+            &[
+                (1, 2, 0.35), // 骑 -> 在 strong empirical PMI
+                (0, 2, 0.003), // 起 -> 在 negative PMI
+                (2, 3, 0.15),
+                (3, 4, 0.30),
+                (5, 6, 0.25), // 这 -> 事儿
+                (6, 8, 0.25), // 事儿 -> 不
+                (8, 9, 0.35), // 不 -> 行
+            ],
+            &[
+                (1, 2, 0.35),
+                (0, 2, 0.003),
+                (2, 3, 0.15),
+                (3, 4, 0.55),
+                (4, 5, 0.25),
+                (5, 6, 0.50),
+                (7, 8, 0.25),
+                (8, 9, 0.30),
+                (9, 11, 0.25),
+                (11, 12, 0.35),
+            ],
+            &[(1, 2, 3, 0.30), (7, 8, 9, 0.40)],
+        );
+        let personal = HashSet::new();
+
+        // 1. Verb pivot PMI + `X + 在 + ... + 方位尾` recall promotes `骑在老板头上`
+        let bad_qi = lexicon
+            .compose_exact_path(
+                &["起".into(), "在".into(), "老板".into(), "头上".into()],
+                &["qi".into(), "zai".into(), "lao ban".into(), "tou shang".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base_qi = CandidateResolution {
+            consumed_input_bytes: "qizailaobantoushang".len(),
+            candidates: vec![bad_qi.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_qi = vec![(bad_qi, "qizailaobantoushang".len())];
+        let out_qi = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "qizailaobantoushang",
+            &base_qi,
+            &rows_qi,
+        ))
+        .unwrap();
+        assert_eq!(out_qi[0].0.term, "骑在老板头上");
+
+        // 2. Erhua cross-word bridge recall rescues `这事儿不行` from `这事|而不|行`
+        let bad_er = lexicon
+            .compose_exact_path(
+                &["这事".into(), "而不".into(), "行".into()],
+                &["zhe shi".into(), "er bu".into(), "xing".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base_er = CandidateResolution {
+            consumed_input_bytes: "zheshierbuxing".len(),
+            candidates: vec![bad_er.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_er = vec![(bad_er, "zheshierbuxing".len())];
+        let out_er = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "zheshierbuxing",
+            &base_er,
+            &rows_er,
+        ))
+        .unwrap();
+        assert_eq!(out_er[0].0.term, "这事儿不行");
+
+        // 3. Literary idiom `总而言之` gets zero erhua adhesion bonus
+        let mut erhua_cache = HashMap::new();
+        let mut er_compound_cache = HashMap::new();
+        assert_eq!(
+            empirical_erhua_adhesion_bonus(
+                &lexicon,
+                &["总而言之".into()],
+                &["zong er yan zhi".into()],
+                &mut erhua_cache,
+                &mut er_compound_cache,
+            )
+            .unwrap(),
+            0.0
+        );
+    }
+
+    #[test]
+    fn g3_formal_guards_block_ba_splits_erhua_hijacks_and_na_classifier_swaps() {
+        let entries = vec![
+            SourceEntry { term: "把握".into(), pinyin: "ba wo".into(), weight: 50_000.0 },
+            SourceEntry { term: "把控".into(), pinyin: "ba kong".into(), weight: 30_000.0 },
+            SourceEntry { term: "把".into(), pinyin: "ba".into(), weight: 2_000_000.0 },
+            SourceEntry { term: "吧".into(), pinyin: "ba".into(), weight: 1_500_000.0 },
+            SourceEntry { term: "我".into(), pinyin: "wo".into(), weight: 8_000_000.0 },
+            SourceEntry { term: "空".into(), pinyin: "kong".into(), weight: 500_000.0 },
+            SourceEntry { term: "核心".into(), pinyin: "he xin".into(), weight: 120_000.0 },
+            SourceEntry { term: "架构".into(), pinyin: "jia gou".into(), weight: 90_000.0 },
+            SourceEntry { term: "项目".into(), pinyin: "xiang mu".into(), weight: 180_000.0 },
+            SourceEntry { term: "风险".into(), pinyin: "feng xian".into(), weight: 120_000.0 },
+            SourceEntry { term: "过去".into(), pinyin: "guo qu".into(), weight: 200_000.0 },
+            SourceEntry { term: "帮".into(), pinyin: "bang".into(), weight: 300_000.0 },
+            SourceEntry { term: "把手".into(), pinyin: "ba shou".into(), weight: 25_000.0 },
+            SourceEntry { term: "手".into(), pinyin: "shou".into(), weight: 600_000.0 },
+            SourceEntry { term: "几把".into(), pinyin: "ji ba".into(), weight: 15_000.0 },
+            SourceEntry { term: "椅子".into(), pinyin: "yi zi".into(), weight: 40_000.0 },
+            SourceEntry { term: "而已".into(), pinyin: "er yi".into(), weight: 80_000.0 },
+            SourceEntry { term: "儿".into(), pinyin: "er".into(), weight: 100_000.0 },
+            SourceEntry { term: "一".into(), pinyin: "yi".into(), weight: 9_000_000.0 },
+            SourceEntry { term: "歇会儿".into(), pinyin: "xie hui er".into(), weight: 18_000.0 },
+            SourceEntry { term: "协会".into(), pinyin: "xie hui".into(), weight: 150_000.0 },
+            SourceEntry { term: "会儿".into(), pinyin: "hui er".into(), weight: 25_000.0 },
+            SourceEntry { term: "咱".into(), pinyin: "zan".into(), weight: 200_000.0 },
+            SourceEntry { term: "再".into(), pinyin: "zai".into(), weight: 1_500_000.0 },
+            SourceEntry { term: "继续".into(), pinyin: "ji xu".into(), weight: 180_000.0 },
+            SourceEntry { term: "没啥".into(), pinyin: "mei sha".into(), weight: 25_000.0 },
+            SourceEntry { term: "没".into(), pinyin: "mei".into(), weight: 2_000_000.0 },
+            SourceEntry { term: "啥吧".into(), pinyin: "sha ba".into(), weight: 4_000.0 },
+            SourceEntry { term: "那".into(), pinyin: "na".into(), weight: 2_000_000.0 },
+            SourceEntry { term: "拿".into(), pinyin: "na".into(), weight: 150_000.0 },
+            SourceEntry { term: "点".into(), pinyin: "dian".into(), weight: 600_000.0 },
+            SourceEntry { term: "事".into(), pinyin: "shi".into(), weight: 800_000.0 },
+            SourceEntry { term: "算".into(), pinyin: "suan".into(), weight: 300_000.0 },
+            SourceEntry { term: "什么".into(), pinyin: "shen me".into(), weight: 1_000_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm = build_mini_lm(
+            &[
+                ("把握", 0.006),
+                ("核心", 0.008),
+                ("架构", 0.006),
+                ("把控", 0.004),
+                ("项目", 0.008),
+                ("风险", 0.006),
+                ("过去", 0.008),
+                ("帮", 0.006),
+                ("把手", 0.004),
+                ("吧", 0.015),
+                ("几把", 0.003),
+                ("椅子", 0.005),
+                ("而已", 0.008),
+                ("歇会儿", 0.003),
+                ("咱", 0.006),
+                ("再", 0.012),
+                ("继续", 0.008),
+                ("没啥", 0.003),
+                ("那", 0.025),
+                ("点", 0.012),
+                ("事", 0.015),
+                ("算", 0.008),
+                ("什么", 0.020),
+            ],
+            &[
+                ('把', 0.012), ('握', 0.006), ('核', 0.006), ('心', 0.010), ('架', 0.005),
+                ('构', 0.005), ('控', 0.005), ('项', 0.006), ('目', 0.006), ('风', 0.008),
+                ('险', 0.005), ('过', 0.015), ('去', 0.015), ('帮', 0.006), ('手', 0.010),
+                ('吧', 0.015), ('我', 0.030), ('空', 0.008), ('几', 0.008), ('椅', 0.003),
+                ('子', 0.015), ('而', 0.015), ('已', 0.010), ('儿', 0.006), ('一', 0.040),
+                ('歇', 0.003), ('会', 0.015), ('协', 0.005), ('咱', 0.006), ('再', 0.012),
+                ('继', 0.006), ('续', 0.006), ('没', 0.015), ('啥', 0.003), ('那', 0.025),
+                ('拿', 0.006), ('点', 0.012), ('事', 0.015), ('算', 0.008), ('什', 0.015),
+                ('么', 0.015),
+            ],
+            &[
+                (0, 1, 0.30), (1, 2, 0.45), // 把握 -> 核心 -> 架构
+                (3, 4, 0.30), (4, 5, 0.45), // 把控 -> 项目 -> 风险
+                (6, 7, 0.25), (7, 8, 0.30), (8, 9, 0.30), // 过去 -> 帮 -> 把手 -> 吧
+                (10, 11, 0.35), (11, 12, 0.35), // 几把 -> 椅子 -> 而已
+                (13, 9, 0.30), (9, 14, 0.25), (14, 15, 0.30), (15, 16, 0.40), // 歇会儿 -> 吧 -> 咱 -> 再 -> 继续
+                (17, 0, 0.30), // 没啥 -> 把握
+            ],
+            &[
+                (0, 1, 0.55), (0, 6, 0.45), (14, 15, 0.35), (20, 21, 0.30), (21, 22, 0.55),
+                (25, 26, 0.45), (26, 23, 0.40), (23, 15, 0.30), (34, 36, 0.35),
+            ],
+            &[],
+        );
+        let personal = HashSet::new();
+
+        // 1. `把握核心架构` MUST NOT be hijacked to `把我核心架构`
+        let c_bawo = lexicon
+            .compose_exact_path(
+                &["把握".into(), "核心".into(), "架构".into()],
+                &["ba wo".into(), "he xin".into(), "jia gou".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_bawo = CandidateResolution {
+            consumed_input_bytes: "bawohexinjiagou".len(),
+            candidates: vec![c_bawo.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_bawo = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "bawohexinjiagou",
+            &b_bawo,
+            &[(c_bawo, "bawohexinjiagou".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_bawo[0].0.term, "把握核心架构");
+
+        // 2. `把控项目风险` MUST NOT be hijacked to `把空项目风险`
+        let c_bakong = lexicon
+            .compose_exact_path(
+                &["把控".into(), "项目".into(), "风险".into()],
+                &["ba kong".into(), "xiang mu".into(), "feng xian".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_bakong = CandidateResolution {
+            consumed_input_bytes: "bakongxiangmufengxian".len(),
+            candidates: vec![c_bakong.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_bakong = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "bakongxiangmufengxian",
+            &b_bakong,
+            &[(c_bakong, "bakongxiangmufengxian".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_bakong[0].0.term, "把控项目风险");
+
+        // 3. `过去帮把手吧` MUST NOT replace trailing `吧` with `把`
+        let c_bang = lexicon
+            .compose_exact_path(
+                &["过去".into(), "帮".into(), "把手".into(), "吧".into()],
+                &["guo qu".into(), "bang".into(), "ba shou".into(), "ba".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_bang = CandidateResolution {
+            consumed_input_bytes: "guoqubangbashouba".len(),
+            candidates: vec![c_bang.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_bang = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "guoqubangbashouba",
+            &b_bang,
+            &[(c_bang, "guoqubangbashouba".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_bang[0].0.term, "过去帮把手吧");
+
+        // 4. `几把椅子而已` MUST NOT be hijacked to `几把椅子儿一`
+        let c_yizi = lexicon
+            .compose_exact_path(
+                &["几把".into(), "椅子".into(), "而已".into()],
+                &["ji ba".into(), "yi zi".into(), "er yi".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_yizi = CandidateResolution {
+            consumed_input_bytes: "jibayizieryi".len(),
+            candidates: vec![c_yizi.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_yizi = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "jibayizieryi",
+            &b_yizi,
+            &[(c_yizi, "jibayizieryi".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_yizi[0].0.term, "几把椅子而已");
+
+        // 5. `歇会儿吧咱再继续` MUST NOT be hijacked to `协会儿把咱再继续`
+        let c_xie = lexicon
+            .compose_exact_path(
+                &["歇会儿".into(), "吧".into(), "咱".into(), "再".into(), "继续".into()],
+                &["xie hui er".into(), "ba".into(), "zan".into(), "zai".into(), "ji xu".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_xie = CandidateResolution {
+            consumed_input_bytes: "xiehuierbazanzaijixu".len(),
+            candidates: vec![c_xie.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_xie = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "xiehuierbazanzaijixu",
+            &b_xie,
+            &[(c_xie, "xiehuierbazanzaijixu".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_xie[0].0.term, "歇会儿吧咱再继续");
+
+        // 6. Sentence-tail dangling preposition `没啥|把|我` & modal-tail word `没|啥吧|我` both merge to `没啥把握`
+        let c_dangling = lexicon
+            .compose_exact_path(
+                &["没啥".into(), "把".into(), "我".into()],
+                &["mei sha".into(), "ba".into(), "wo".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_dangling = CandidateResolution {
+            consumed_input_bytes: "meishabawo".len(),
+            candidates: vec![c_dangling.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_dangling = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "meishabawo",
+            &b_dangling,
+            &[(c_dangling, "meishabawo".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_dangling[0].0.term, "没啥把握");
+
+        // 7. Demonstrative + classifier `那|点|事|算|什么` MUST NOT swap `那` -> `拿`
+        let c_nadian = lexicon
+            .compose_exact_path(
+                &["那".into(), "点".into(), "事".into(), "算".into(), "什么".into()],
+                &["na".into(), "dian".into(), "shi".into(), "suan".into(), "shen me".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_nadian = CandidateResolution {
+            consumed_input_bytes: "nadianshisuanshenme".len(),
+            candidates: vec![c_nadian.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_nadian = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "nadianshisuanshenme",
+            &b_nadian,
+            &[(c_nadian, "nadianshisuanshenme".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_nadian[0].0.term, "那点事算什么");
+    }
+
+    #[test]
+    fn l2_1_cross_commit_prefix_bridge_and_anti_lock_guard() {
+        let entries = vec![
+            SourceEntry { term: "打".into(), pinyin: "da".into(), weight: 400_000.0 },
+            SourceEntry { term: "个".into(), pinyin: "ge".into(), weight: 1_500_000.0 },
+            SourceEntry { term: "原厂".into(), pinyin: "yuan chang".into(), weight: 30_000.0 },
+            SourceEntry { term: "圆场".into(), pinyin: "yuan chang".into(), weight: 8_000.0 },
+            SourceEntry { term: "打个圆场".into(), pinyin: "da ge yuan chang".into(), weight: 5_000.0 },
+            SourceEntry { term: "刹".into(), pinyin: "cha".into(), weight: 5_000.0 },
+            SourceEntry { term: "那".into(), pinyin: "na".into(), weight: 400_000.0 },
+            SourceEntry { term: "那圆场".into(), pinyin: "na yuan chang".into(), weight: 5_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        // Chars: 0=打, 1=个, 2=原, 3=厂, 4=圆, 5=场, 6=刹, 7=那
+        // Words: 0=打个, 1=原厂, 2=圆场
+        let lm = build_mini_lm(
+            &[("打个", 0.005), ("原厂", 0.004), ("圆场", 0.003)],
+            &[
+                ('打', 0.010),
+                ('个', 0.025),
+                ('原', 0.008),
+                ('厂', 0.006),
+                ('圆', 0.005),
+                ('场', 0.008),
+                ('刹', 0.0005),
+                ('那', 0.015),
+            ],
+            &[(0, 2, 0.30)], // 打个 -> 圆场
+            &[
+                (0, 1, 0.35),
+                (1, 4, 0.25),
+                (4, 5, 0.45),
+                (2, 3, 0.35),
+                (6, 7, 0.92), // 刹 -> 那 locked pair!
+            ],
+            &[(0, 1, 4, 0.50)],
+        );
+        let personal = HashSet::new();
+
+        let base = CandidateResolution {
+            consumed_input_bytes: "yuanchang".len(),
+            candidates: lexicon.query("yuanchang", 4).unwrap(),
+            kind: CandidateResolutionKind::Exact,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows: Vec<(Candidate, usize)> = base
+            .candidates
+            .iter()
+            .cloned()
+            .map(|c| (c, "yuanchang".len()))
+            .collect();
+        assert_eq!(rows[0].0.term, "原厂");
+
+        // 1. Direct Han left context `"打个"` bridges via `"打个圆场"` and promotes `"圆场"`
+        let mut req_ctx = base_request(&lexicon, &lm, &personal, "yuanchang", &base, &rows);
+        req_ctx.context = "打个";
+        let out_ctx = rank_and_format(req_ctx).unwrap();
+        assert_eq!(out_ctx[0].0.term, "圆场");
+
+        // 2. Comma or period after `"打个"` MUST NOT trigger L2.1 cross-commit bridge
+        let mut req_comma = base_request(&lexicon, &lm, &personal, "yuanchang", &base, &rows);
+        req_comma.context = "打个，";
+        let out_comma = rank_and_format(req_comma).unwrap();
+        assert_eq!(out_comma[0].0.term, "原厂");
+
+        // 3. Anti-lock guard: `"刹那"` has `is_locked_char_pair('刹', '那') == true`, so m=1
+        // bridge on `'那'` alone (`那圆场`) MUST NOT fire
+        assert!(lm.is_locked_char_pair('刹', '那'));
+        let mut req_locked = base_request(&lexicon, &lm, &personal, "yuanchang", &base, &rows);
+        req_locked.context = "刹那";
+        let out_locked = rank_and_format(req_locked).unwrap();
+        assert_eq!(out_locked[0].0.term, "原厂");
+    }
+
+    #[test]
+    fn l2_2_comma_passthrough_and_apple_guoran_guard() {
+        let entries = vec![
+            SourceEntry { term: "果然".into(), pinyin: "guo ran".into(), weight: 60_000.0 },
+            SourceEntry { term: "果肉".into(), pinyin: "guo rou".into(), weight: 20_000.0 },
+            SourceEntry { term: "果".into(), pinyin: "guo".into(), weight: 300_000.0 },
+            SourceEntry { term: "然".into(), pinyin: "ran".into(), weight: 200_000.0 },
+            SourceEntry { term: "肉".into(), pinyin: "rou".into(), weight: 150_000.0 },
+            SourceEntry { term: "果然".into(), pinyin: "guo ran".into(), weight: 60_000.0 },
+            SourceEntry { term: "过染".into(), pinyin: "guo ran".into(), weight: 4_000.0 },
+            SourceEntry { term: "但是".into(), pinyin: "dan shi".into(), weight: 80_000.0 },
+            SourceEntry { term: "单室".into(), pinyin: "dan shi".into(), weight: 120_000.0 },
+            SourceEntry { term: "很好".into(), pinyin: "hen hao".into(), weight: 100_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        // Chars: 0=苹, 1=果, 2=然, 3=肉, 4=过, 5=染, 6=虽, 7=但, 8=是, 9=单, 10=室, 11=很, 12=好
+        // Words: 0=苹果, 1=果然, 2=过染, 3=虽然, 4=但是, 5=单室, 6=很好
+        let lm = build_mini_lm(
+            &[
+                ("苹果", 0.005),
+                ("果然", 0.008),
+                ("过染", 0.001),
+                ("虽然", 0.008),
+                ("但是", 0.012),
+                ("单室", 0.002),
+                ("很好", 0.008),
+            ],
+            &[
+                ('苹', 0.003),
+                ('果', 0.008),
+                ('然', 0.008),
+                ('肉', 0.004),
+                ('过', 0.010),
+                ('染', 0.002),
+                ('虽', 0.005),
+                ('但', 0.012),
+                ('是', 0.030),
+                ('单', 0.008),
+                ('室', 0.005),
+                ('很', 0.015),
+                ('好', 0.020),
+            ],
+            &[
+                (3, 4, 0.45), // 虽然 -> 但是 strong cross-clause discourse link
+                (4, 6, 0.30), // 但是 -> 很好
+            ],
+            &[
+                (0, 1, 0.85),
+                (1, 2, 0.45),
+                (7, 8, 0.55),
+                (8, 11, 0.30),
+                (11, 12, 0.60),
+                (9, 10, 0.25),
+            ],
+            &[
+                (0, 1, 3, 0.90), // 苹+果 -> 肉 huge bleed if comma erased
+                (6, 7, 8, 0.40),
+            ],
+        );
+        let personal = HashSet::new();
+
+        // 1. Negative guard: `"苹果，"` + `guoran` keeps `"果然"` #1 (2-syl exact stays held & bounded)
+        let base_gr = CandidateResolution {
+            consumed_input_bytes: "guoran".len(),
+            candidates: lexicon.query("guoran", 4).unwrap(),
+            kind: CandidateResolutionKind::Exact,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_gr: Vec<(Candidate, usize)> = base_gr
+            .candidates
+            .iter()
+            .cloned()
+            .map(|c| (c, "guoran".len()))
+            .collect();
+        let mut req_gr = base_request(&lexicon, &lm, &personal, "guoran", &base_gr, &rows_gr);
+        req_gr.context = "苹果，";
+        let out_gr = rank_and_format(req_gr).unwrap();
+        assert_eq!(out_gr[0].0.term, "果然");
+
+        // 2. Positive intra-sentence comma passthrough: `"虽然，"` + `danshihenhao` promotes `但是很好`
+        let bad_ds = lexicon
+            .compose_exact_path(
+                &["单室".into(), "很好".into()],
+                &["dan shi".into(), "hen hao".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base_ds = CandidateResolution {
+            consumed_input_bytes: "danshihenhao".len(),
+            candidates: vec![bad_ds.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_ds = vec![(bad_ds, "danshihenhao".len())];
+        let mut req_ds = base_request(&lexicon, &lm, &personal, "danshihenhao", &base_ds, &rows_ds);
+        req_ds.context = "虽然，";
+        let out_ds = rank_and_format(req_ds).unwrap();
+        assert_eq!(out_ds[0].0.term, "但是很好");
+    }
+
+    #[test]
+    fn l2_3_soft_clause_stage1_monotonic_margin_and_sensitive_base_only_short_circuit() {
+        // 1. Monotonicity & bounds of soft_exact_yield_margin / soft_exact_lexicon_margin
+        let m_low = soft_exact_yield_margin(6.0, 0.35);
+        let m_mid = soft_exact_yield_margin(6.0, 0.65);
+        let m_high = soft_exact_yield_margin(6.0, 1.0);
+        assert!((m_high - 6.0).abs() < 1e-6);
+        assert!((m_low - 7.625).abs() < 1e-6);
+        assert!(m_low > m_mid && m_mid > m_high);
+        assert!(m_low < 8.0, "soft exact yield must never exceed cold-start 8.0");
+
+        let l_low = soft_exact_lexicon_margin(0.35);
+        let l_high = soft_exact_lexicon_margin(1.0);
+        assert!((l_high - 2.0).abs() < 1e-6);
+        assert!((l_low - 3.5).abs() < 1e-6);
+
+        // 2. Soft carry guides Stage-1 decode_language_guided AND SensitiveBaseOnly short-circuits L2
+        let entries = vec![
+            SourceEntry { term: "项目".into(), pinyin: "xiang mu".into(), weight: 95_000.0 },
+            SourceEntry { term: "橡木".into(), pinyin: "xiang mu".into(), weight: 100_000.0 },
+            SourceEntry { term: "进度".into(), pinyin: "jin du".into(), weight: 80_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        // Chars: 0=聊, 1=到, 2=项, 3=目, 4=橡, 5=木, 6=进, 7=度
+        // Words: 0=聊到, 1=项目, 2=橡木, 3=进度
+        let lm = build_mini_lm(
+            &[
+                ("聊到", 0.005),
+                ("项目", 0.008),
+                ("橡木", 0.008),
+                ("进度", 0.006),
+            ],
+            &[
+                ('聊', 0.005),
+                ('到', 0.015),
+                ('项', 0.008),
+                ('目', 0.008),
+                ('橡', 0.008),
+                ('木', 0.008),
+                ('进', 0.008),
+                ('度', 0.008),
+            ],
+            &[
+                (0, 1, 0.45), // 聊到 -> 项目
+                (1, 3, 0.50), // 项目 -> 进度
+                (2, 3, 0.03), // 橡木 -> 进度 (weak; cold lead ~1.35 < 1.6, soft lead ~1.68 >= 1.6)
+            ],
+            &[
+                (0, 1, 0.40),
+                (1, 2, 0.35),
+                (2, 3, 0.45),
+                (4, 5, 0.45),
+                (3, 6, 0.25),
+                (5, 6, 0.25),
+                (6, 7, 0.50),
+            ],
+            &[(0, 1, 2, 0.55)],
+        );
+        let personal = HashSet::new();
+
+        let primary_bad = lexicon
+            .compose_exact_path(
+                &["橡木".into(), "进度".into()],
+                &["xiang mu".into(), "jin du".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let base = CandidateResolution {
+            consumed_input_bytes: "xiangmujindu".len(),
+            candidates: vec![primary_bad.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows = vec![(primary_bad, "xiangmujindu".len())];
+
+        // SensitiveBaseOnly / empty context (ctx="", soft="", weight=0.0): L2 fully short-circuited
+        let out_sensitive = rank_and_format_with_soft_carry(
+            base_request(&lexicon, &lm, &personal, "xiangmujindu", &base, &rows),
+            "",
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            out_sensitive[0].0.term, "橡木进度",
+            "empty/SensitiveBaseOnly context must short-circuit L2 and stay at static baseline"
+        );
+
+        // With decayed soft carry (`soft_weight = 0.45`), soft_clause enters Stage-1 and
+        // Decoded promotion uses flat `promotion_margin` (not divided by 0.45) to promote `项目进度`
+        let out_soft = rank_and_format_with_soft_carry(
+            base_request(&lexicon, &lm, &personal, "xiangmujindu", &base, &rows),
+            "刚刚聊到",
+            0.45,
+        )
+        .unwrap();
+        assert_eq!(out_soft[0].0.term, "项目进度");
+    }
+
+    #[test]
+    fn round3_a1_a5_modal_guard_dangling_two_char_light_verbs_recall_only_locative_and_low_weight_long_term()
+    {
+        use ime_lexicon::{LayeredSourceEntry, encode_layered};
+
+        let entries = vec![
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "心里".into(), pinyin: "xin li".into(), weight: 200_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "没啥".into(), pinyin: "mei sha".into(), weight: 25_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "把我".into(), pinyin: "ba wo".into(), weight: 376_960.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "把握".into(), pinyin: "ba wo".into(), weight: 90_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "别".into(), pinyin: "bie".into(), weight: 500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "莫及".into(), pinyin: "mo ji".into(), weight: 3_388.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "磨叽".into(), pinyin: "mo ji".into(), weight: 9_999.0 },
+                role: LexiconLayerRole::RecallOnly,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "了".into(), pinyin: "le".into(), weight: 5_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "通".into(), pinyin: "tong".into(), weight: 500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "桶".into(), pinyin: "tong".into(), weight: 40_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "发".into(), pinyin: "fa".into(), weight: 600_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "一".into(), pinyin: "yi".into(), weight: 9_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "脾气".into(), pinyin: "pi qi".into(), weight: 40_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "干".into(), pinyin: "gan".into(), weight: 800_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "赶".into(), pinyin: "gan".into(), weight: 60_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "末班".into(), pinyin: "mo ban".into(), weight: 20_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "起".into(), pinyin: "qi".into(), weight: 5_820_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "骑".into(), pinyin: "qi".into(), weight: 60_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "在".into(), pinyin: "zai".into(), weight: 25_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "骑在".into(), pinyin: "qi zai".into(), weight: 17_595.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "正在".into(), pinyin: "zheng zai".into(), weight: 200_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "都".into(), pinyin: "dou".into(), weight: 8_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "老板".into(), pinyin: "lao ban".into(), weight: 80_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "头上".into(), pinyin: "tou shang".into(), weight: 40_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "屋里".into(), pinyin: "wu li".into(), weight: 30_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "过去".into(), pinyin: "guo qu".into(), weight: 200_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "帮".into(), pinyin: "bang".into(), weight: 300_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "把手".into(), pinyin: "ba shou".into(), weight: 25_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "吧".into(), pinyin: "ba".into(), weight: 1_500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "把".into(), pinyin: "ba".into(), weight: 2_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "稀罕你".into(), pinyin: "xi han ni".into(), weight: 12_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "拿点东西".into(), pinyin: "na dian dong xi".into(), weight: 400.8 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "那".into(), pinyin: "na".into(), weight: 2_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "点东西".into(), pinyin: "dian dong xi".into(), weight: 15_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+        ];
+        let lexicon = Lexicon::from_bytes(encode_layered(&entries).unwrap()).unwrap();
+        let lm = build_mini_lm(
+            &[
+                ("心里", 0.008),
+                ("没啥", 0.004),
+                ("把握", 0.006),
+                ("把我", 0.004),
+                ("别", 0.015),
+                ("磨叽", 0.005),
+                ("莫及", 0.001),
+                ("了", 0.040),
+                ("骑在", 0.004),
+                ("老板", 0.008),
+                ("头上", 0.006),
+            ],
+            &[
+                ('心', 0.012), ('里', 0.015), ('没', 0.015), ('啥', 0.004), ('把', 0.012),
+                ('握', 0.006), ('我', 0.030), ('别', 0.015), ('磨', 0.004), ('叽', 0.002),
+                ('莫', 0.003), ('及', 0.008), ('了', 0.040), ('起', 0.012), ('骑', 0.004),
+                ('在', 0.030), ('老', 0.008), ('板', 0.006), ('头', 0.008), ('上', 0.020),
+            ],
+            &[
+                (0, 1, 0.30), (1, 2, 0.35), // 心里 -> 没啥 -> 把握
+                (4, 5, 0.35), (5, 7, 0.40), // 别 -> 磨叽 -> 了
+                (8, 9, 0.30), (9, 10, 0.35), // 骑在 -> 老板 -> 头上
+            ],
+            &[
+                (0, 1, 0.45), (2, 3, 0.35), (4, 5, 0.50), (7, 8, 0.30), (8, 9, 0.45), (9, 12, 0.40),
+                (14, 15, 0.35), (15, 16, 0.25), (16, 17, 0.55), (17, 18, 0.25), (18, 19, 0.50),
+            ],
+            &[],
+        );
+        let personal = HashSet::new();
+
+        // A1.2: 2-char dangling prep+pronoun tail word `心里|没啥|把我` recovers `心里没啥把握`
+        let c_bawo_bad = lexicon
+            .compose_exact_path(
+                &["心里".into(), "没啥".into(), "把我".into()],
+                &["xin li".into(), "mei sha".into(), "ba wo".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_bawo = CandidateResolution {
+            consumed_input_bytes: "xinlimeishabawo".len(),
+            candidates: vec![c_bawo_bad.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_bawo = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "xinlimeishabawo",
+            &b_bawo,
+            &[(c_bawo_bad, "xinlimeishabawo".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_bawo[0].0.term, "心里没啥把握");
+
+        // A2.1: `'桶'` (noun/classifier) gets 0.0 bonus while light verb `'赶'` before 2-syl `'末班'`
+        // still receives bounded bonus even when `two_syl_word_starts` contains 0.
+        let empty_starts = HashSet::new();
+        assert_eq!(
+            suppressed_standalone_verb_bonus(
+                &lexicon,
+                &["发".into(), "了".into(), "一".into(), "桶".into(), "脾气".into()],
+                &["fa".into(), "le".into(), "yi".into(), "tong".into(), "pi qi".into()],
+                &empty_starts,
+                6,
+            )
+            .unwrap(),
+            0.0,
+            "noun/classifier 桶 must NOT receive standalone light-verb bonus"
+        );
+        let starts_at_zero = HashSet::from([0_usize]);
+        let gan_bonus = suppressed_standalone_verb_bonus(
+            &lexicon,
+            &["赶".into(), "末班".into()],
+            &["gan".into(), "mo ban".into()],
+            &starts_at_zero,
+            3,
+        )
+        .unwrap();
+        assert!(
+            (0.65..=1.35).contains(&gan_bonus),
+            "light verb 赶 followed by 2-syl 末班 must receive bounded bonus, got {gan_bonus}"
+        );
+
+        // A3.1: High-weight RecallOnly 2-char word `磨叽` is recalled over `莫及` and wins Top-1
+        let c_moji_bad = lexicon
+            .compose_exact_path(
+                &["别".into(), "莫及".into(), "了".into()],
+                &["bie".into(), "mo ji".into(), "le".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_moji = CandidateResolution {
+            consumed_input_bytes: "biemojile".len(),
+            candidates: vec![c_moji_bad.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_moji = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "biemojile",
+            &b_moji,
+            &[(c_moji_bad, "biemojile".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_moji[0].0.term, "别磨叽了");
+
+        // A4.1: Dual-form `[V+在] + NP + 方位尾` calibration (+2.5 whole word, -1.6 split mismatch, 0.0 adverbs)
+        let mut zai_cache = HashMap::new();
+        let whole_zai_bonus = verb_pivot_pmi_calibration(
+            &lexicon,
+            &lm,
+            &["骑在".into(), "老板".into(), "头上".into()],
+            &["qi zai".into(), "lao ban".into(), "tou shang".into()],
+            &mut zai_cache,
+        )
+        .unwrap();
+        assert!((whole_zai_bonus - 2.5).abs() < 1e-6);
+
+        let adverb_zai = verb_pivot_pmi_calibration(
+            &lexicon,
+            &lm,
+            &["正在".into(), "屋里".into()],
+            &["zheng zai".into(), "wu li".into()],
+            &mut zai_cache,
+        )
+        .unwrap();
+        assert_eq!(adverb_zai, 0.0, "正在 must be excluded from locative verb+zai bonus");
+
+        let split_mismatch = verb_pivot_pmi_calibration(
+            &lexicon,
+            &lm,
+            &["起".into(), "在".into(), "老板".into(), "头上".into()],
+            &["qi".into(), "zai".into(), "lao ban".into(), "tou shang".into()],
+            &mut zai_cache,
+        )
+        .unwrap();
+        assert!(
+            split_mismatch <= -1.6,
+            "split 起+在 with trusted 骑在 must receive -1.6 mismatch penalty, got {split_mismatch}"
+        );
+
+        let dou_zai = verb_pivot_pmi_calibration(
+            &lexicon,
+            &lm,
+            &["都".into(), "在".into(), "屋里".into()],
+            &["dou".into(), "zai".into(), "wu li".into()],
+            &mut zai_cache,
+        )
+        .unwrap();
+        assert_eq!(dou_zai, 0.0, "adverb 都+在 must not be penalized");
+
+        // A1.1 & A5.2 direct selection guard verification:
+        // (1) Modal-tail rank0 `过去帮把手吧` MUST NOT yield to non-modal `过去帮把手把` at lead=1.075 even with neural_delta=2.5
+        let c_modal = lexicon
+            .compose_exact_path(
+                &["过去".into(), "帮".into(), "把手".into(), "吧".into()],
+                &["guo qu".into(), "bang".into(), "ba shou".into(), "ba".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let c_non_modal = lexicon
+            .compose_exact_path(
+                &["过去".into(), "帮".into(), "把手".into(), "把".into()],
+                &["guo qu".into(), "bang".into(), "ba shou".into(), "ba".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_modal = CandidateResolution {
+            consumed_input_bytes: "guoqubangbashouba".len(),
+            candidates: vec![c_modal.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_modal = vec![(c_modal.clone(), "guoqubangbashouba".len())];
+        let req_modal = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "guoqubangbashouba",
+            &b_modal,
+            &rows_modal,
+        );
+        let modal_cands = vec![
+            RankedCandidate {
+                candidate: c_modal,
+                source: CandidateSource::Primary,
+                primary_rank: Some(0),
+                lexical_score: 0.0,
+                char_lp: -10.0,
+                unknown_chars: false,
+                covered_syllables: 4,
+                stage1_score: -10.0,
+                struct_bonus: 0.0,
+                neural_score: -30.0,
+                user_score: 0.0,
+                final_score: -49.116,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+            RankedCandidate {
+                candidate: c_non_modal,
+                source: CandidateSource::Substitution,
+                primary_rank: None,
+                lexical_score: 0.0,
+                char_lp: -10.0,
+                unknown_chars: false,
+                covered_syllables: 4,
+                stage1_score: -10.0,
+                struct_bonus: 0.0,
+                neural_score: -27.5, // neural_delta = +2.5
+                user_score: 0.0,
+                final_score: -48.041, // lead = +1.075 (< 1.6)
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+        ];
+        let picked_modal = select_top_candidate_with_soft_carry_and_hints(
+            &req_modal,
+            &modal_cands,
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            6,
+            &StructuredContextSlots::default(),
+            &Stage1Hints::default(),
+        );
+        assert_eq!(picked_modal, 0, "modal-tail rank0 过去帮把手吧 must resist 0.6 relaxation");
+
+        // (2) A5.2: Low-weight >=3-char Primary phrase `稀罕你拿点东西` yields at lead=0.052 >= 0.04
+        // when neural_delta >= 1.8 and covered+1 >= rank0.covered, but holds without low_weight_long_terms
+        let c_long_bad = lexicon
+            .compose_exact_path(
+                &["稀罕你".into(), "拿点东西".into()],
+                &["xi han ni".into(), "na dian dong xi".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let c_long_good = lexicon
+            .compose_exact_path(
+                &["稀罕你".into(), "那".into(), "点东西".into()],
+                &["xi han ni".into(), "na".into(), "dian dong xi".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_long = CandidateResolution {
+            consumed_input_bytes: "xihanninadiandongxi".len(),
+            candidates: vec![c_long_bad.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_long = vec![(c_long_bad.clone(), "xihanninadiandongxi".len())];
+        let req_long = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "xihanninadiandongxi",
+            &b_long,
+            &rows_long,
+        );
+        let long_cands = vec![
+            RankedCandidate {
+                candidate: c_long_bad,
+                source: CandidateSource::Primary,
+                primary_rank: Some(0),
+                lexical_score: 0.0,
+                char_lp: -10.0,
+                unknown_chars: false,
+                covered_syllables: 7,
+                stage1_score: -10.0,
+                struct_bonus: 0.0,
+                neural_score: -20.0,
+                user_score: 0.0,
+                final_score: -29.848,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+            RankedCandidate {
+                candidate: c_long_good,
+                source: CandidateSource::Substitution,
+                primary_rank: None,
+                lexical_score: 0.0,
+                char_lp: -10.0,
+                unknown_chars: false,
+                covered_syllables: 6,
+                stage1_score: -10.0,
+                struct_bonus: 0.0,
+                neural_score: -18.0, // neural_delta = +2.0 >= 1.8
+                user_score: 0.0,
+                final_score: -29.796, // lead = +0.052 >= 0.04
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+        ];
+        let mut hints_long = Stage1Hints::default();
+        hints_long
+            .low_weight_long_terms
+            .insert("稀罕你拿点东西".to_owned(), vec![("拿点东西".to_owned(), 400.8)]);
+        let picked_unlocked = select_top_candidate_with_soft_carry_and_hints(
+            &req_long,
+            &long_cands,
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            7,
+            &StructuredContextSlots::default(),
+            &hints_long,
+        );
+        assert_eq!(picked_unlocked, 1, "low-weight >=3-char Primary must yield at lead=0.052");
+
+        // Very low-weight (< 1_500.0) long phrase also yields at cold-start neural_delta=1.3 (>= 1.2),
+        // whereas mid-low weight (5_200.0) still requires neural_delta >= 1.8
+        let mut cold_long_cands = long_cands.clone();
+        cold_long_cands[1].neural_score = -18.7; // neural_delta = +1.3
+        let picked_cold_very_low = select_top_candidate_with_soft_carry_and_hints(
+            &req_long,
+            &cold_long_cands,
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            7,
+            &StructuredContextSlots::default(),
+            &hints_long,
+        );
+        assert_eq!(
+            picked_cold_very_low, 1,
+            "very low-weight (<1500) >=3-char Primary must yield at neural_delta=1.3"
+        );
+        let mut hints_mid_low = Stage1Hints::default();
+        hints_mid_low
+            .low_weight_long_terms
+            .insert("稀罕你拿点东西".to_owned(), vec![("拿点东西".to_owned(), 5_200.0)]);
+        let picked_cold_mid_low = select_top_candidate_with_soft_carry_and_hints(
+            &req_long,
+            &cold_long_cands,
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            7,
+            &StructuredContextSlots::default(),
+            &hints_mid_low,
+        );
+        assert_eq!(
+            picked_cold_mid_low, 0,
+            "mid-low weight (5200) Primary must still require neural_delta >= 1.8"
+        );
+
+        let picked_normal = select_top_candidate_with_soft_carry_and_hints(
+            &req_long,
+            &long_cands,
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            7,
+            &StructuredContextSlots::default(),
+            &Stage1Hints::default(),
+        );
+        assert_eq!(picked_normal, 0, "high-weight Primary without low-weight long term must keep moat");
+    }
+
+    #[test]
+    fn round4_g3_bashou_guard_d2_protections_symmetric_yue_and_recall_only_guided_coverage() {
+        use ime_lexicon::{LayeredSourceEntry, encode_layered};
+
+        let entries = vec![
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "过去".into(), pinyin: "guo qu".into(), weight: 200_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "帮".into(), pinyin: "bang".into(), weight: 300_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "把手".into(), pinyin: "ba shou".into(), weight: 25_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "罢手".into(), pinyin: "ba shou".into(), weight: 12_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "吧".into(), pinyin: "ba".into(), weight: 1_500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "丢尽".into(), pinyin: "diu jin".into(), weight: 15_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "丢进".into(), pinyin: "diu jin".into(), weight: 12_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "了".into(), pinyin: "le".into(), weight: 5_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "人".into(), pinyin: "ren".into(), weight: 4_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "心里".into(), pinyin: "xin li".into(), weight: 200_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "没啥".into(), pinyin: "mei sha".into(), weight: 25_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "吧我".into(), pinyin: "ba wo".into(), weight: 120_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "把握".into(), pinyin: "ba wo".into(), weight: 90_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "别".into(), pinyin: "bie".into(), weight: 500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "在这".into(), pinyin: "zai zhe".into(), weight: 40_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "在".into(), pinyin: "zai".into(), weight: 5_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "这".into(), pinyin: "zhe".into(), weight: 5_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "莫".into(), pinyin: "mo".into(), weight: 150_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "及".into(), pinyin: "ji".into(), weight: 300_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "磨叽".into(), pinyin: "mo ji".into(), weight: 9_999.0 },
+                role: LexiconLayerRole::RecallOnly,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "越想".into(), pinyin: "yue xiang".into(), weight: 35_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "越".into(), pinyin: "yue".into(), weight: 500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "想".into(), pinyin: "xiang".into(), weight: 800_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "这件事".into(), pinyin: "zhe jian shi".into(), weight: 60_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "去".into(), pinyin: "qu".into(), weight: 1_500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "憋屈".into(), pinyin: "bie qu".into(), weight: 12_000.0 },
+                role: LexiconLayerRole::RecallOnly,
+            },
+        ];
+        let lexicon = Lexicon::from_bytes(encode_layered(&entries).unwrap()).unwrap();
+        let lm = build_mini_lm(
+            &[
+                ("心里", 0.008),
+                ("没啥", 0.004),
+                ("把握", 0.006),
+                ("别", 0.015),
+                ("在这", 0.008),
+                ("磨叽", 0.005),
+                ("越想", 0.006),
+                ("这件事", 0.006),
+                ("越", 0.012),
+                ("憋屈", 0.005),
+            ],
+            &[
+                ('心', 0.012), ('里', 0.015), ('没', 0.015), ('啥', 0.004), ('吧', 0.015),
+                ('把', 0.012), ('握', 0.006), ('我', 0.030), ('别', 0.015), ('在', 0.030),
+                ('这', 0.025), ('莫', 0.005), ('及', 0.008), ('磨', 0.004), ('叽', 0.002),
+                ('越', 0.012), ('想', 0.015), ('件', 0.010), ('事', 0.015), ('憋', 0.003),
+                ('屈', 0.003), ('去', 0.015),
+            ],
+            &[
+                (0, 1, 0.30), (1, 2, 0.35), // 心里 -> 没啥 -> 把握
+                (3, 4, 0.35), (4, 5, 0.40), // 别 -> 在这 -> 磨叽
+                (6, 7, 0.30), (7, 8, 0.30), (8, 9, 0.35), // 越想 -> 这件事 -> 越 -> 憋屈
+            ],
+            &[
+                (0, 1, 0.45), (2, 3, 0.35), (5, 6, 0.50),
+                (8, 9, 0.30), (9, 10, 0.40), (10, 13, 0.30), (13, 14, 0.50),
+                (15, 16, 0.40), (16, 10, 0.25), (10, 17, 0.40), (17, 18, 0.45),
+                (18, 15, 0.30), (15, 19, 0.35), (19, 20, 0.55),
+            ],
+            &[],
+        );
+        let personal = HashSet::new();
+
+        // 1. G3 FG_045 regression guard: `过去帮把手吧` vs `过去帮罢手吧` at lead=1.564 (< 1.60)
+        // MUST stay on `过去帮把手吧` now that `same_pinyin_strong_neural = 0.6` is removed!
+        let c_bashou = lexicon
+            .compose_exact_path(
+                &["过去".into(), "帮".into(), "把手".into(), "吧".into()],
+                &["guo qu".into(), "bang".into(), "ba shou".into(), "ba".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let c_bashou_bad = lexicon
+            .compose_exact_path(
+                &["过去".into(), "帮".into(), "罢手".into(), "吧".into()],
+                &["guo qu".into(), "bang".into(), "ba shou".into(), "ba".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_bashou = CandidateResolution {
+            consumed_input_bytes: "guoqubangbashouba".len(),
+            candidates: vec![c_bashou.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_bashou = vec![(c_bashou.clone(), "guoqubangbashouba".len())];
+        let req_bashou = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "guoqubangbashouba",
+            &b_bashou,
+            &rows_bashou,
+        );
+        let bashou_cands = vec![
+            RankedCandidate {
+                candidate: c_bashou,
+                source: CandidateSource::Primary,
+                primary_rank: Some(0),
+                lexical_score: 0.0,
+                char_lp: -10.0,
+                unknown_chars: false,
+                covered_syllables: 4,
+                stage1_score: -10.0,
+                struct_bonus: 0.0,
+                neural_score: -30.0,
+                user_score: 0.0,
+                final_score: -49.116,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+            RankedCandidate {
+                candidate: c_bashou_bad,
+                source: CandidateSource::Substitution,
+                primary_rank: None,
+                lexical_score: 0.0,
+                char_lp: -10.0,
+                unknown_chars: false,
+                covered_syllables: 4,
+                stage1_score: -10.0,
+                struct_bonus: 0.0,
+                neural_score: -27.5, // neural_delta = +2.5
+                user_score: 0.0,
+                final_score: -47.552, // lead = +1.564 (< 1.60)
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+        ];
+        assert_eq!(
+            select_top_candidate_with_soft_carry_and_hints(
+                &req_bashou,
+                &bashou_cands,
+                &HashMap::new(),
+                "",
+                false,
+                0.0,
+                6,
+                &StructuredContextSlots::default(),
+                &Stage1Hints::default(),
+            ),
+            0,
+            "FG_045: 过去帮把手吧 must not flip to 过去帮罢手吧 at lead=1.564 < 1.60"
+        );
+
+        // 2. D2 regression guard: `丢尽了人` vs `丢进了人` at lead=1.40 (< 1.60) holds
+        let c_diujin = lexicon
+            .compose_exact_path(
+                &["丢尽".into(), "了".into(), "人".into()],
+                &["diu jin".into(), "le".into(), "ren".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let c_diujin_bad = lexicon
+            .compose_exact_path(
+                &["丢进".into(), "了".into(), "人".into()],
+                &["diu jin".into(), "le".into(), "ren".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_diujin = CandidateResolution {
+            consumed_input_bytes: "diujinleren".len(),
+            candidates: vec![c_diujin.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_diujin = vec![(c_diujin.clone(), "diujinleren".len())];
+        let req_diujin = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "diujinleren",
+            &b_diujin,
+            &rows_diujin,
+        );
+        let diujin_cands = vec![
+            RankedCandidate {
+                candidate: c_diujin,
+                source: CandidateSource::Primary,
+                primary_rank: Some(0),
+                lexical_score: 0.0,
+                char_lp: -8.0,
+                unknown_chars: false,
+                covered_syllables: 2,
+                stage1_score: -8.0,
+                struct_bonus: 0.0,
+                neural_score: -20.0,
+                user_score: 0.0,
+                final_score: -30.0,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+            RankedCandidate {
+                candidate: c_diujin_bad,
+                source: CandidateSource::Substitution,
+                primary_rank: None,
+                lexical_score: 0.0,
+                char_lp: -8.0,
+                unknown_chars: false,
+                covered_syllables: 2,
+                stage1_score: -8.0,
+                struct_bonus: 0.0,
+                neural_score: -17.5,
+                user_score: 0.0,
+                final_score: -28.6, // lead = +1.40 (< 1.60)
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+        ];
+        assert_eq!(
+            select_top_candidate_with_soft_carry_and_hints(
+                &req_diujin,
+                &diujin_cands,
+                &HashMap::new(),
+                "",
+                false,
+                0.0,
+                4,
+                &StructuredContextSlots::default(),
+                &Stage1Hints::default(),
+            ),
+            0,
+            "D2: 丢尽了人 must not flip to 丢进了人 at lead=1.40 < 1.60"
+        );
+
+        // 3. Cold-start 2-char modal+pronoun tail word `心里|没啥|吧我` recovers `心里没啥把握`
+        let c_bawo_modal = lexicon
+            .compose_exact_path(
+                &["心里".into(), "没啥".into(), "吧我".into()],
+                &["xin li".into(), "mei sha".into(), "ba wo".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_bawo_modal = CandidateResolution {
+            consumed_input_bytes: "xinlimeishabawo".len(),
+            candidates: vec![c_bawo_modal.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_bawo_modal = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "xinlimeishabawo",
+            &b_bawo_modal,
+            &[(c_bawo_modal, "xinlimeishabawo".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_bawo_modal[0].0.term, "心里没啥把握");
+
+        // 4. Adjacent 1+1 split `别|在这|莫|及` rescues high-weight RecallOnly `磨叽` -> Top-1 `别在这磨叽`
+        let c_moji_split = lexicon
+            .compose_exact_path(
+                &["别".into(), "在这".into(), "莫".into(), "及".into()],
+                &["bie".into(), "zai zhe".into(), "mo".into(), "ji".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_moji_split = CandidateResolution {
+            consumed_input_bytes: "biezaizhemoji".len(),
+            candidates: vec![c_moji_split.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_moji_split = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "biezaizhemoji",
+            &b_moji_split,
+            &[(c_moji_split, "biezaizhemoji".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_moji_split[0].0.term, "别在这磨叽");
+
+        // 5. Symmetric F1d + RecallOnly multi-syllable coverage promotes `越想这件事越憋屈` over `越|想|这件事|越|别|去`
+        let c_yue_bad = lexicon
+            .compose_exact_path(
+                &["越".into(), "想".into(), "这件事".into(), "越".into(), "别".into(), "去".into()],
+                &["yue".into(), "xiang".into(), "zhe jian shi".into(), "yue".into(), "bie".into(), "qu".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_yue = CandidateResolution {
+            consumed_input_bytes: "yuexiangzhejianshiyuebiequ".len(),
+            candidates: vec![c_yue_bad.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_yue = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "yuexiangzhejianshiyuebiequ",
+            &b_yue,
+            &[(c_yue_bad, "yuexiangzhejianshiyuebiequ".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_yue[0].0.term, "越想这件事越憋屈");
+    }
+
+    #[test]
+    fn round5_s1_s5_synthesis_modal_before_sub_shared_long_exclusion_same_frame_and_tail_backoff() {
+        use ime_lexicon::{LayeredSourceEntry, encode_layered};
+
+        let entries = vec![
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "赶".into(), pinyin: "gan".into(), weight: 60_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "模版吧".into(), pinyin: "mo ban ba".into(), weight: 5_241.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "模版".into(), pinyin: "mo ban".into(), weight: 30_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "末班".into(), pinyin: "mo ban".into(), weight: 20_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "巴士".into(), pinyin: "ba shi".into(), weight: 40_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "是".into(), pinyin: "shi".into(), weight: 10_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "回家".into(), pinyin: "hui jia".into(), weight: 150_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "弄得".into(), pinyin: "nong de".into(), weight: 126_660.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "弄的".into(), pinyin: "nong de".into(), weight: 80_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "里外不是人".into(), pinyin: "li wai bu shi ren".into(), weight: 1_095.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "丢尽".into(), pinyin: "diu jin".into(), weight: 4_945.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "丢尽了".into(), pinyin: "diu jin le".into(), weight: 4_857.4 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "丢进".into(), pinyin: "diu jin".into(), weight: 4_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "了".into(), pinyin: "le".into(), weight: 5_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "人".into(), pinyin: "ren".into(), weight: 4_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "拔丝地瓜".into(), pinyin: "ba si di gua".into(), weight: 10_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "能拉".into(), pinyin: "neng la".into(), weight: 8_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "能".into(), pinyin: "neng".into(), weight: 2_000_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "拉丝".into(), pinyin: "la si".into(), weight: 2_985.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "斯".into(), pinyin: "si".into(), weight: 600_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "那他".into(), pinyin: "na ta".into(), weight: 19_850.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "拿他".into(), pinyin: "na ta".into(), weight: 17_115.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "一点".into(), pinyin: "yi dian".into(), weight: 200_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "办法".into(), pinyin: "ban fa".into(), weight: 180_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "没有".into(), pinyin: "mei you".into(), weight: 400_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "聊天".into(), pinyin: "liao tian".into(), weight: 80_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "天儿".into(), pinyin: "tian er".into(), weight: 8_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "儿".into(), pinyin: "er".into(), weight: 100_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "协会".into(), pinyin: "xie hui".into(), weight: 150_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "会儿".into(), pinyin: "hui er".into(), weight: 25_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "越想".into(), pinyin: "yue xiang".into(), weight: 35_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "这件事".into(), pinyin: "zhe jian shi".into(), weight: 60_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "越".into(), pinyin: "yue".into(), weight: 500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "憋屈".into(), pinyin: "bie qu".into(), weight: 12_000.0 },
+                role: LexiconLayerRole::RecallOnly,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "别".into(), pinyin: "bie".into(), weight: 500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+            LayeredSourceEntry {
+                entry: SourceEntry { term: "去".into(), pinyin: "qu".into(), weight: 1_500_000.0 },
+                role: LexiconLayerRole::Trusted,
+            },
+        ];
+        let lexicon = Lexicon::from_bytes(encode_layered(&entries).unwrap()).unwrap();
+        let lm = build_mini_lm(
+            &[
+                ("赶", 0.006),
+                ("末班", 0.005),
+                ("巴士", 0.005),
+                ("回家", 0.012),
+                ("拔丝地瓜", 0.003),
+                ("能", 0.020),
+                ("拉丝", 0.004),
+                ("能拉", 0.002),
+                ("斯", 0.006),
+                ("拿他", 0.004),
+                ("一点", 0.015),
+                ("办法", 0.012),
+                ("没有", 0.025),
+            ],
+            &[
+                ('赶', 0.006), ('末', 0.006), ('班', 0.008), ('巴', 0.008), ('士', 0.008),
+                ('回', 0.012), ('家', 0.015), ('模', 0.006), ('版', 0.006), ('吧', 0.015),
+                ('是', 0.030), ('拔', 0.004), ('丝', 0.005), ('地', 0.015), ('瓜', 0.004),
+                ('能', 0.020), ('拉', 0.008), ('斯', 0.004), ('那', 0.025), ('拿', 0.008),
+                ('他', 0.030), ('一', 0.040), ('点', 0.015), ('办', 0.010), ('法', 0.012),
+                ('没', 0.020), ('有', 0.030),
+            ],
+            &[
+                (0, 1, 0.30), (1, 2, 0.35), (2, 3, 0.35), // 赶 -> 末班 -> 巴士 -> 回家
+                (4, 5, 0.30), (5, 6, 0.35), // 拔丝地瓜 -> 能 -> 拉丝
+                (9, 10, 0.25), (10, 11, 0.35), (11, 12, 0.35), // 拿他 -> 一点 -> 办法 -> 没有
+            ],
+            &[
+                (0, 1, 0.30), (1, 2, 0.45), (2, 3, 0.30), (3, 4, 0.45), (4, 5, 0.30), (5, 6, 0.50),
+                (11, 12, 0.35), (12, 13, 0.30), (13, 14, 0.45), (14, 15, 0.25), (15, 16, 0.30),
+                (16, 12, 0.25), (16, 17, 0.45), // ('拉','斯') foreign transliteration bigram
+                (19, 20, 0.30), (20, 21, 0.25), (21, 22, 0.45), (22, 23, 0.25), (23, 24, 0.50),
+                (24, 25, 0.25), (25, 26, 0.55),
+            ],
+            &[],
+        );
+        let personal = HashSet::new();
+
+        // S1: `stage1_modal_merge_recall` runs BEFORE 1-word sub so `赶|模版吧|是|回家` -> `赶|模版|巴士|回家` -> `赶|末班|巴士|回家`
+        let c_gan_bad = lexicon
+            .compose_exact_path(
+                &["赶".into(), "模版吧".into(), "是".into(), "回家".into()],
+                &["gan".into(), "mo ban ba".into(), "shi".into(), "hui jia".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_gan = CandidateResolution {
+            consumed_input_bytes: "ganmobanbashihuijia".len(),
+            candidates: vec![c_gan_bad.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_gan = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "ganmobanbashihuijia",
+            &b_gan,
+            &[(c_gan_bad, "ganmobanbashihuijia".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_gan[0].0.term, "赶末班巴士回家");
+
+        // S2.3: 2-char erhua stem `聊天|儿` gets +4.2 while `*协会|儿` gets 0.0
+        let mut erhua_cache = HashMap::new();
+        let mut er_compound_cache = HashMap::new();
+        assert_eq!(
+            empirical_erhua_adhesion_bonus(
+                &lexicon,
+                &["聊天".into(), "儿".into()],
+                &["liao tian".into(), "er".into()],
+                &mut erhua_cache,
+                &mut er_compound_cache,
+            )
+            .unwrap(),
+            4.2
+        );
+        assert_eq!(
+            empirical_erhua_adhesion_bonus(
+                &lexicon,
+                &["协会".into(), "儿".into()],
+                &["xie hui".into(), "er".into()],
+                &mut erhua_cache,
+                &mut er_compound_cache,
+            )
+            .unwrap(),
+            0.0
+        );
+
+        // S3.1: Shared low-weight 5-char idiom `里外不是人` MUST NOT unlock 0.04 moat for `弄的|里外不是人`
+        let c_nongde = lexicon
+            .compose_exact_path(
+                &["弄得".into(), "里外不是人".into()],
+                &["nong de".into(), "li wai bu shi ren".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let c_nongde_bad = lexicon
+            .compose_exact_path(
+                &["弄的".into(), "里外不是人".into()],
+                &["nong de".into(), "li wai bu shi ren".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_nong = CandidateResolution {
+            consumed_input_bytes: "nongdeliwaibushiren".len(),
+            candidates: vec![c_nongde.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_nong = vec![(c_nongde.clone(), "nongdeliwaibushiren".len())];
+        let req_nong = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "nongdeliwaibushiren",
+            &b_nong,
+            &rows_nong,
+        );
+        let nong_cands = vec![
+            RankedCandidate {
+                candidate: c_nongde,
+                source: CandidateSource::Primary,
+                primary_rank: Some(0),
+                lexical_score: 0.0,
+                char_lp: -12.0,
+                unknown_chars: false,
+                covered_syllables: 7,
+                stage1_score: -12.0,
+                struct_bonus: 0.0,
+                neural_score: -25.0,
+                user_score: 0.0,
+                final_score: -41.797,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+            RankedCandidate {
+                candidate: c_nongde_bad,
+                source: CandidateSource::Substitution,
+                primary_rank: None,
+                lexical_score: 0.0,
+                char_lp: -12.0,
+                unknown_chars: false,
+                covered_syllables: 7,
+                stage1_score: -12.0,
+                struct_bonus: 0.0,
+                neural_score: -23.0,
+                user_score: 0.0,
+                final_score: -41.603, // lead = +0.194
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+        ];
+        let mut hints_shared = Stage1Hints::default();
+        hints_shared.low_weight_long_terms.insert(
+            "弄得里外不是人".to_owned(),
+            vec![("里外不是人".to_owned(), 1_095.0)],
+        );
+        assert_eq!(
+            select_top_candidate_with_soft_carry_and_hints(
+                &req_nong,
+                &nong_cands,
+                &HashMap::new(),
+                "",
+                false,
+                0.0,
+                7,
+                &StructuredContextSlots::default(),
+                &hints_shared,
+            ),
+            0,
+            "shared low-weight idiom 里外不是人 must not unlock 0.04 moat for 弄的"
+        );
+
+        // S3.1: Regular aspect compound `丢尽了` (`丢尽` 4945 >= 2500 + `了`) is excluded from low_weight_long_terms
+        let c_diujinle = lexicon
+            .compose_exact_path(
+                &["丢尽了".into(), "人".into()],
+                &["diu jin le".into(), "ren".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_diujinle = CandidateResolution {
+            consumed_input_bytes: "diujinleren".len(),
+            candidates: vec![c_diujinle.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_diujinle = vec![(c_diujinle, "diujinleren".len())];
+        let req_diujinle = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "diujinleren",
+            &b_diujinle,
+            &rows_diujinle,
+        );
+        let (_, _, hints_diu) = stage1_collect_and_score(
+            &req_diujinle,
+            &[(0, &rows_diujinle[0].0)],
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            4,
+            &StructuredContextSlots::default(),
+        )
+        .unwrap();
+        assert!(
+            !hints_diu.low_weight_long_terms.contains_key("丢尽了人"),
+            "regular aspect compound 丢尽了 must not be flagged in low_weight_long_terms"
+        );
+
+        // S3.2: Same-frame sibling (`越想|这件事|越|憋屈` vs `越想|这件事|越|别|去`, both F1d=4.5) wins at lead=1.368 >= 0.50
+        let c_yue_r0 = lexicon
+            .compose_exact_path(
+                &["越想".into(), "这件事".into(), "越".into(), "别".into(), "去".into()],
+                &["yue xiang".into(), "zhe jian shi".into(), "yue".into(), "bie".into(), "qu".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let c_yue_win = lexicon
+            .compose_selectable_path_with_min_syls(
+                &["越想".into(), "这件事".into(), "越".into(), "憋屈".into()],
+                &["yue xiang".into(), "zhe jian shi".into(), "yue".into(), "bie qu".into()],
+                8,
+                STAGE1_RECALL_ONLY_MIN_WEIGHT,
+            )
+            .unwrap()
+            .unwrap();
+        let b_yue_sib = CandidateResolution {
+            consumed_input_bytes: "yuexiangzhejianshiyuebiequ".len(),
+            candidates: vec![c_yue_r0.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_yue_sib = vec![(c_yue_r0.clone(), "yuexiangzhejianshiyuebiequ".len())];
+        let req_yue_sib = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "yuexiangzhejianshiyuebiequ",
+            &b_yue_sib,
+            &rows_yue_sib,
+        );
+        let yue_sib_cands = vec![
+            RankedCandidate {
+                candidate: c_yue_r0,
+                source: CandidateSource::Primary,
+                primary_rank: Some(0),
+                lexical_score: 0.0,
+                char_lp: -12.0,
+                unknown_chars: false,
+                covered_syllables: 5,
+                stage1_score: -12.0,
+                struct_bonus: 0.0,
+                neural_score: -25.0,
+                user_score: 0.0,
+                final_score: -49.106,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+            RankedCandidate {
+                candidate: c_yue_win,
+                source: CandidateSource::Substitution,
+                primary_rank: None,
+                lexical_score: 0.0,
+                char_lp: -12.0,
+                unknown_chars: false,
+                covered_syllables: 7,
+                stage1_score: -12.0,
+                struct_bonus: 0.0,
+                neural_score: -23.5,
+                user_score: 0.0,
+                final_score: -47.738, // lead = +1.368 >= 0.50
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+        ];
+        assert_eq!(
+            select_top_candidate_with_soft_carry_and_hints(
+                &req_yue_sib,
+                &yue_sib_cands,
+                &HashMap::new(),
+                "",
+                false,
+                0.0,
+                8,
+                &StructuredContextSlots::default(),
+                &Stage1Hints::default(),
+            ),
+            1,
+            "same-frame sibling 越想这件事越憋屈 must win at lead=1.368 >= 0.50"
+        );
+
+        // S4.2: Tail unattested char-bigram backoff countermeasure flips `拔丝地瓜|能拉|斯` -> `拔丝地瓜能拉丝`
+        let c_lasi_bad = lexicon
+            .compose_exact_path(
+                &["拔丝地瓜".into(), "能拉".into(), "斯".into()],
+                &["ba si di gua".into(), "neng la".into(), "si".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_lasi = CandidateResolution {
+            consumed_input_bytes: "basidiguanenglasi".len(),
+            candidates: vec![c_lasi_bad.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_lasi = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "basidiguanenglasi",
+            &b_lasi,
+            &[(c_lasi_bad, "basidiguanenglasi".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_lasi[0].0.term, "拔丝地瓜能拉丝");
+
+        // S5.1: Cold-start 2-char `那他` -> `拿他` with F2a +4.5 wins `拿他一点办法没有`
+        let c_nata_bad = lexicon
+            .compose_exact_path(
+                &["那他".into(), "一点".into(), "办法".into(), "没有".into()],
+                &["na ta".into(), "yi dian".into(), "ban fa".into(), "mei you".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_nata = CandidateResolution {
+            consumed_input_bytes: "natayidianbanfameiyou".len(),
+            candidates: vec![c_nata_bad.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_nata = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "natayidianbanfameiyou",
+            &b_nata,
+            &[(c_nata_bad, "natayidianbanfameiyou".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_nata[0].0.term, "拿他一点办法没有");
+    }
+
+    #[test]
+    fn round6_g3_four_guards_and_d1_xintongshi_low_weight_long() {
+        let entries = vec![
+            SourceEntry { term: "把握".into(), pinyin: "ba wo".into(), weight: 90_000.0 },
+            SourceEntry { term: "把我".into(), pinyin: "ba wo".into(), weight: 376_960.0 },
+            SourceEntry { term: "发展".into(), pinyin: "fa zhan".into(), weight: 200_000.0 },
+            SourceEntry { term: "方向".into(), pinyin: "fang xiang".into(), weight: 180_000.0 },
+            SourceEntry { term: "歇会儿".into(), pinyin: "xie hui er".into(), weight: 18_000.0 },
+            SourceEntry { term: "吧".into(), pinyin: "ba".into(), weight: 1_500_000.0 },
+            SourceEntry { term: "咱".into(), pinyin: "zan".into(), weight: 200_000.0 },
+            SourceEntry { term: "再".into(), pinyin: "zai".into(), weight: 1_500_000.0 },
+            SourceEntry { term: "在".into(), pinyin: "zai".into(), weight: 25_000_000.0 },
+            SourceEntry { term: "继续".into(), pinyin: "ji xu".into(), weight: 180_000.0 },
+            SourceEntry { term: "汇报".into(), pinyin: "hui bao".into(), weight: 80_000.0 },
+            SourceEntry { term: "回报".into(), pinyin: "hui bao".into(), weight: 60_000.0 },
+            SourceEntry { term: "给".into(), pinyin: "gei".into(), weight: 1_200_000.0 },
+            SourceEntry { term: "心同时".into(), pinyin: "xin tong shi".into(), weight: 5_745.0 },
+            SourceEntry { term: "新同事".into(), pinyin: "xin tong shi".into(), weight: 255.0 },
+            SourceEntry { term: "穿小鞋".into(), pinyin: "chuan xiao xie".into(), weight: 12_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm = build_mini_lm(
+            &[
+                ("把握", 0.008),
+                ("发展", 0.012),
+                ("方向", 0.010),
+                ("歇会儿", 0.004),
+                ("吧", 0.015),
+                ("咱", 0.006),
+                ("再", 0.015),
+                ("继续", 0.010),
+                ("今天", 0.015),
+                ("汇报", 0.008),
+                ("回报", 0.005),
+                ("给", 0.020),
+                ("新同事", 0.005),
+                ("穿小鞋", 0.004),
+            ],
+            &[
+                ('把', 0.012), ('握', 0.006), ('我', 0.030), ('发', 0.015), ('展', 0.010),
+                ('方', 0.012), ('向', 0.012), ('歇', 0.003), ('会', 0.015), ('儿', 0.006),
+                ('吧', 0.015), ('咱', 0.006), ('再', 0.015), ('在', 0.030), ('继', 0.006),
+                ('续', 0.006), ('今', 0.015), ('天', 0.018), ('汇', 0.006), ('回', 0.012),
+                ('报', 0.010), ('给', 0.020), ('心', 0.012), ('新', 0.015), ('同', 0.012),
+                ('时', 0.015), ('事', 0.015), ('穿', 0.008), ('小', 0.015), ('鞋', 0.004),
+            ],
+            &[
+                (0, 1, 0.35), (1, 2, 0.45), // 把握 -> 发展 -> 方向
+                (3, 4, 0.30), (4, 5, 0.25), (5, 6, 0.35), (6, 7, 0.40), // 歇会儿 -> 吧 -> 咱 -> 再 -> 继续
+                (8, 9, 0.35), // 今天 -> 汇报
+                (11, 12, 0.30), (12, 13, 0.35), // 给 -> 新同事 -> 穿小鞋
+            ],
+            &[
+                (0, 1, 0.55), (3, 4, 0.50), (5, 6, 0.50),
+                (11, 12, 0.35), (12, 14, 0.35), (14, 15, 0.55),
+                (16, 17, 0.55), (17, 18, 0.25), (18, 20, 0.50),
+            ],
+            &[],
+        );
+        let personal = HashSet::new();
+
+        // 1. FG_049: `把握发展方向` stays Top-1
+        let c_fg049 = lexicon
+            .compose_exact_path(
+                &["把握".into(), "发展".into(), "方向".into()],
+                &["ba wo".into(), "fa zhan".into(), "fang xiang".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_fg049 = CandidateResolution {
+            consumed_input_bytes: "bawofazhanfangxiang".len(),
+            candidates: vec![c_fg049.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_fg049 = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "bawofazhanfangxiang",
+            &b_fg049,
+            &[(c_fg049, "bawofazhanfangxiang".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_fg049[0].0.term, "把握发展方向");
+
+        // 2. FG_063: `歇会儿吧咱再继续` stays Top-1 (no standalone bonus hijacking `再` -> `在`)
+        let c_fg063 = lexicon
+            .compose_exact_path(
+                &["歇会儿".into(), "吧".into(), "咱".into(), "再".into(), "继续".into()],
+                &["xie hui er".into(), "ba".into(), "zan".into(), "zai".into(), "ji xu".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_fg063 = CandidateResolution {
+            consumed_input_bytes: "xiehuierbazanzaijixu".len(),
+            candidates: vec![c_fg063.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let out_fg063 = rank_and_format(base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "xiehuierbazanzaijixu",
+            &b_fg063,
+            &[(c_fg063, "xiehuierbazanzaijixu".len())],
+        ))
+        .unwrap();
+        assert_eq!(out_fg063[0].0.term, "歇会儿吧咱再继续");
+
+        // 3. FG_134: `今天` + `huibao` stays `汇报`
+        let base_hb = CandidateResolution {
+            consumed_input_bytes: "huibao".len(),
+            candidates: lexicon.query("huibao", 4).unwrap(),
+            kind: CandidateResolutionKind::Exact,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_hb: Vec<(Candidate, usize)> = base_hb
+            .candidates
+            .iter()
+            .cloned()
+            .map(|c| (c, "huibao".len()))
+            .collect();
+        let mut req_hb = base_request(&lexicon, &lm, &personal, "huibao", &base_hb, &rows_hb);
+        req_hb.context = "今天";
+        let out_hb = rank_and_format(req_hb).unwrap();
+        assert_eq!(out_hb[0].0.term, "汇报");
+
+        // 4. D1_frame_20: `给心同时穿小鞋` retains `心同时` (5745 < 8000) in `low_weight_long_terms`
+        let c_xts = lexicon
+            .compose_exact_path(
+                &["给".into(), "心同时".into(), "穿小鞋".into()],
+                &["gei".into(), "xin tong shi".into(), "chuan xiao xie".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_xts = CandidateResolution {
+            consumed_input_bytes: "geixintongshichuanxiaoxie".len(),
+            candidates: vec![c_xts.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_xts = vec![(c_xts, "geixintongshichuanxiaoxie".len())];
+        let req_xts = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "geixintongshichuanxiaoxie",
+            &b_xts,
+            &rows_xts,
+        );
+        let (_, _, hints_xts) = stage1_collect_and_score(
+            &req_xts,
+            &[(0, &rows_xts[0].0)],
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            7,
+            &StructuredContextSlots::default(),
+        )
+        .unwrap();
+        assert!(
+            hints_xts
+                .low_weight_long_terms
+                .get("给心同时穿小鞋")
+                .is_some_and(|subs| subs.iter().any(|(t, _)| t == "心同时")),
+            "low-weight 3-char 心同时 must be tracked in low_weight_long_terms"
+        );
+    }
+
+    #[test]
+    fn round7_s4_2_tail_particle_erhua_immunity_and_tiered_low_weight_long_thresholds() {
+        let entries = vec![
+            SourceEntry { term: "过去".into(), pinyin: "guo qu".into(), weight: 200_000.0 },
+            SourceEntry { term: "帮把手".into(), pinyin: "bang ba shou".into(), weight: 3_200.0 },
+            SourceEntry { term: "帮".into(), pinyin: "bang".into(), weight: 300_000.0 },
+            SourceEntry { term: "罢手".into(), pinyin: "ba shou".into(), weight: 12_000.0 },
+            SourceEntry { term: "手把".into(), pinyin: "shou ba".into(), weight: 15_000.0 },
+            SourceEntry { term: "吧".into(), pinyin: "ba".into(), weight: 1_500_000.0 },
+            SourceEntry { term: "聊天".into(), pinyin: "liao tian".into(), weight: 80_000.0 },
+            SourceEntry { term: "儿".into(), pinyin: "er".into(), weight: 100_000.0 },
+            SourceEntry { term: "天而".into(), pinyin: "tian er".into(), weight: 8_000.0 },
+            SourceEntry { term: "给".into(), pinyin: "gei".into(), weight: 1_200_000.0 },
+            SourceEntry { term: "心同时".into(), pinyin: "xin tong shi".into(), weight: 5_745.0 },
+            SourceEntry { term: "新同事".into(), pinyin: "xin tong shi".into(), weight: 2_500.0 },
+            SourceEntry { term: "穿小鞋".into(), pinyin: "chuan xiao xie".into(), weight: 12_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm = build_mini_lm(
+            &[
+                ("过去", 0.008),
+                ("帮把手", 0.002),
+                ("吧", 0.015),
+                ("聊天", 0.006),
+                ("儿", 0.006),
+                ("给", 0.020),
+                ("心同时", 0.002),
+                ("新同事", 0.004),
+                ("穿小鞋", 0.004),
+            ],
+            &[
+                ('过', 0.015), ('去', 0.015), ('帮', 0.008), ('把', 0.012), ('手', 0.010),
+                ('吧', 0.015), ('聊', 0.004), ('天', 0.018), ('儿', 0.006), ('给', 0.020),
+                ('心', 0.012), ('新', 0.015), ('同', 0.012), ('时', 0.015), ('事', 0.015),
+                ('穿', 0.008), ('小', 0.015), ('鞋', 0.004), ('罢', 0.004),
+            ],
+            &[],
+            &[
+                (4, 5, 0.35), // ('手','吧') strong char bigram without word bigram ("帮把手","吧")
+                (7, 8, 0.40), // ('天','儿') strong char bigram without word bigram ("聊天","儿")
+            ],
+            &[],
+        );
+        let personal = HashSet::new();
+
+        // 1. S4.2 immunity: `过去|帮把手|吧` and `聊天|儿` MUST NOT be chimera_penalized
+        let c_fg045 = lexicon
+            .compose_exact_path(
+                &["过去".into(), "帮把手".into(), "吧".into()],
+                &["guo qu".into(), "bang ba shou".into(), "ba".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_fg045 = CandidateResolution {
+            consumed_input_bytes: "guoqubangbashouba".len(),
+            candidates: vec![c_fg045.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_fg045 = vec![(c_fg045.clone(), "guoqubangbashouba".len())];
+        let req_fg045 = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "guoqubangbashouba",
+            &b_fg045,
+            &rows_fg045,
+        );
+        let (ranked_fg045, _, _) = stage1_collect_and_score(
+            &req_fg045,
+            &[(0, &rows_fg045[0].0)],
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            6,
+            &StructuredContextSlots::default(),
+        )
+        .unwrap();
+        assert!(
+            !ranked_fg045[0].chimera_penalized,
+            "过去|帮把手|吧 must be immune to S4.2 tail backoff penalty"
+        );
+
+        let c_erhua = lexicon
+            .compose_exact_path(
+                &["聊天".into(), "儿".into()],
+                &["liao tian".into(), "er".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_erhua = CandidateResolution {
+            consumed_input_bytes: "liaotianer".len(),
+            candidates: vec![c_erhua.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_erhua = vec![(c_erhua, "liaotianer".len())];
+        let req_erhua = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "liaotianer",
+            &b_erhua,
+            &rows_erhua,
+        );
+        let (ranked_erhua, _, _) = stage1_collect_and_score(
+            &req_erhua,
+            &[(0, &rows_erhua[0].0)],
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            3,
+            &StructuredContextSlots::default(),
+        )
+        .unwrap();
+        assert!(
+            !ranked_erhua[0].chimera_penalized,
+            "聊天|儿 must be immune to S4.2 tail backoff penalty"
+        );
+
+        // 2. Non-glue low-weight 3-char idiom (`帮把手`, even when weight < 1_500.0!) MUST NOT
+        // allow lower-coverage fragmentation (`过去|帮把手|吧` cov=5 vs `过去|帮|罢手|吧` cov=4)
+        assert!(!is_function_glue_long_term("帮把手"));
+        assert!(is_function_glue_long_term("拿点东西"));
+        assert!(is_function_glue_long_term("模版吧"));
+        let c_fg045_bad = lexicon
+            .compose_exact_path(
+                &["过去".into(), "帮".into(), "罢手".into(), "吧".into()],
+                &["guo qu".into(), "bang".into(), "ba shou".into(), "ba".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let fg045_cands = vec![
+            RankedCandidate {
+                candidate: c_fg045,
+                source: CandidateSource::Primary,
+                primary_rank: Some(0),
+                lexical_score: 0.0,
+                char_lp: -10.0,
+                unknown_chars: false,
+                covered_syllables: 5,
+                stage1_score: -10.0,
+                struct_bonus: 0.0,
+                neural_score: -30.0,
+                user_score: 0.0,
+                final_score: -49.116,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+            RankedCandidate {
+                candidate: c_fg045_bad,
+                source: CandidateSource::Substitution,
+                primary_rank: None,
+                lexical_score: 0.0,
+                char_lp: -10.0,
+                unknown_chars: false,
+                covered_syllables: 4, // lower coverage than rank0 (5)
+                stage1_score: -10.0,
+                struct_bonus: 0.0,
+                neural_score: -27.5, // neural_delta = +2.5 >= 1.8
+                user_score: 0.0,
+                final_score: -47.552, // lead = +1.564
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+        ];
+        for sample_w in [800.0_f32, 3_200.0_f32] {
+            let mut hints_fg045 = Stage1Hints::default();
+            hints_fg045.low_weight_long_terms.insert(
+                "过去帮把手吧".to_owned(),
+                vec![("帮把手".to_owned(), sample_w)],
+            );
+            assert_eq!(
+                select_top_candidate_with_soft_carry_and_hints(
+                    &req_fg045,
+                    &fg045_cands,
+                    &HashMap::new(),
+                    "",
+                    false,
+                    0.0,
+                    6,
+                    &StructuredContextSlots::default(),
+                    &hints_fg045,
+                ),
+                0,
+                "non-glue 帮把手 (weight={sample_w}) must not allow lower-coverage 过去帮罢手吧 to win"
+            );
+        }
+
+        // 3. Mid-low tier [1_500, 8_000) requires lead >= 0.45 at equal coverage (blocks 0.30 noise, allows 0.50 `给新同事穿小鞋`)
+        let c_xts_r0 = lexicon
+            .compose_exact_path(
+                &["给".into(), "心同时".into(), "穿小鞋".into()],
+                &["gei".into(), "xin tong shi".into(), "chuan xiao xie".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let c_xts_good = lexicon
+            .compose_exact_path(
+                &["给".into(), "新同事".into(), "穿小鞋".into()],
+                &["gei".into(), "xin tong shi".into(), "chuan xiao xie".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let b_xts = CandidateResolution {
+            consumed_input_bytes: "geixintongshichuanxiaoxie".len(),
+            candidates: vec![c_xts_r0.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_xts = vec![(c_xts_r0.clone(), "geixintongshichuanxiaoxie".len())];
+        let req_xts = base_request(
+            &lexicon,
+            &lm,
+            &personal,
+            "geixintongshichuanxiaoxie",
+            &b_xts,
+            &rows_xts,
+        );
+        let mut xts_cands = vec![
+            RankedCandidate {
+                candidate: c_xts_r0,
+                source: CandidateSource::Primary,
+                primary_rank: Some(0),
+                lexical_score: 0.0,
+                char_lp: -12.0,
+                unknown_chars: false,
+                covered_syllables: 6,
+                stage1_score: -12.0,
+                struct_bonus: 0.0,
+                neural_score: -25.0,
+                user_score: 0.0,
+                final_score: -49.50,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+            RankedCandidate {
+                candidate: c_xts_good,
+                source: CandidateSource::Substitution,
+                primary_rank: None,
+                lexical_score: 0.0,
+                char_lp: -12.0,
+                unknown_chars: false,
+                covered_syllables: 6,
+                stage1_score: -12.0,
+                struct_bonus: 0.0,
+                neural_score: -23.0, // neural_delta = +2.0 >= 1.8
+                user_score: 0.0,
+                final_score: -49.20, // lead = +0.30 (< 0.45)
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+            },
+        ];
+        let mut hints_xts = Stage1Hints::default();
+        hints_xts.low_weight_long_terms.insert(
+            "给心同时穿小鞋".to_owned(),
+            vec![("心同时".to_owned(), 5_745.0)],
+        );
+        assert_eq!(
+            select_top_candidate_with_soft_carry_and_hints(
+                &req_xts,
+                &xts_cands,
+                &HashMap::new(),
+                "",
+                false,
+                0.0,
+                7,
+                &StructuredContextSlots::default(),
+                &hints_xts,
+            ),
+            0,
+            "mid-low [1500,8000) tier must block tiny noise lead=0.30 < 0.45"
+        );
+        xts_cands[1].final_score = -49.00; // lead = +0.50 >= 0.45
+        assert_eq!(
+            select_top_candidate_with_soft_carry_and_hints(
+                &req_xts,
+                &xts_cands,
+                &HashMap::new(),
+                "",
+                false,
+                0.0,
+                7,
+                &StructuredContextSlots::default(),
+                &hints_xts,
+            ),
+            1,
+            "mid-low [1500,8000) tier must allow equal-coverage 给新同事穿小鞋 at lead=0.50 >= 0.45"
+        );
+    }
+
+    #[test]
+    fn real_assets_guoqubangbashouba_selects_past_help_hand_ba() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../data-local/cache/build-assets");
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            return;
+        };
+        let mut asset_dir = None;
+        for entry in entries.flatten() {
+            let files = entry.path().join("files");
+            if files.join("system.lexicon").is_file()
+                && files.join("model-runtime/lattice-lm.bin").is_file()
+            {
+                asset_dir = Some(files);
+                break;
+            }
+        }
+        let Some(files) = asset_dir else {
+            return;
+        };
+        let mut lexicon =
+            Lexicon::open(&files.join("system.lexicon")).expect("open system.lexicon");
+        let lm = std::sync::Arc::new(
+            HybridLanguageModel::open(&files.join("model-runtime/lattice-lm.bin"))
+                .expect("open lattice-lm.bin"),
+        );
+        let rule = ime_lexicon::standalone_table::DEFAULT_STANDALONE_TERMS;
+        lexicon.set_standalone_extension(Some(ime_lexicon::StandaloneExtension {
+            characters: ime_lexicon::standalone_table::characters(&rule),
+            reach: ime_lexicon::standalone_table::STANDALONE_REACH,
+            edges: rule.edges,
+            results: rule.results,
+        }));
+        lexicon.set_word_transition_model(
+            std::sync::Arc::clone(&lm) as std::sync::Arc<dyn ime_lexicon::WordTransitionModel>
+        );
+
+        #[cfg(feature = "ort")]
+        let neural_model: Option<Mutex<NeuralLanguageModel>> = {
+            let mut dll_path = None;
+            if let Ok(vers) = std::fs::read_dir(r"C:\Program Files\MaNongIme\versions") {
+                for v in vers.flatten() {
+                    let cand = v.path().join("model-runtime/onnxruntime.dll");
+                    if cand.is_file() {
+                        dll_path = Some(cand);
+                        break;
+                    }
+                }
+            }
+            dll_path.and_then(|dll| {
+                NeuralLanguageModel::load(
+                    &dll,
+                    &files.join("model-runtime/primary-neural.onnx"),
+                    &files.join("model-runtime/primary-neural-vocab.json"),
+                    1,
+                )
+                .ok()
+                .map(Mutex::new)
+            })
+        };
+        #[cfg(not(feature = "ort"))]
+        let neural_model: Option<Mutex<NeuralLanguageModel>> = None;
+
+        let raw = "guoqubangbashouba";
+        let mut inc = ime_lexicon::IncrementalDecoder::default();
+        let baseline = inc
+            .resolve(&lexicon, raw, 16, 24)
+            .expect("resolve")
+            .expect("resolution");
+        let rows: Vec<(Candidate, usize)> = baseline
+            .candidates
+            .iter()
+            .cloned()
+            .map(|c| (c, raw.len()))
+            .collect();
+        let personal = HashSet::new();
+        if neural_model.is_some() {
+            let mut req = base_request(&lexicon, lm.as_ref(), &personal, raw, &baseline, &rows);
+            req.neural = neural_model.as_ref();
+            let out = rank_and_format(req).expect("rank_and_format");
+            assert_eq!(
+                out[0].0.term, "过去帮把手吧",
+                "real system.lexicon + ORT cold-start guoqubangbashouba must select 过去帮把手吧, got {:?}",
+                out.iter().take(4).map(|(c, _)| c.term.as_str()).collect::<Vec<_>>()
+            );
+        }
+
+        // Verify that `is_function_glue_long_term` classifies `帮把手` as a content idiom (false)
+        // and modal-glued `罢手吧` as a function-glue long term (true), and that `过去帮把手吧`
+        // preserves the maximum lexical score across alternate segmentations of the same surface.
+        assert!(!is_function_glue_long_term("帮把手"));
+        assert!(is_function_glue_long_term("罢手吧"));
+        assert!(is_function_glue_long_term("拿个车"));
+        assert!(is_function_glue_long_term("那我先"));
+        let complete_rows: Vec<(usize, &Candidate)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (c, cons))| *cons == raw.len() && c.term.chars().all(han))
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let req2 = base_request(&lexicon, lm.as_ref(), &personal, raw, &baseline, &rows);
+        let (ranked, _, _) = stage1_collect_and_score(
+            &req2,
+            &complete_rows,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            6,
+            &StructuredContextSlots::default(),
+        )
+        .expect("stage1");
+        let r0 = ranked
+            .iter()
+            .find(|rc| rc.primary_rank == Some(0))
+            .expect("rank0");
+        assert_eq!(r0.candidate.term, "过去帮把手吧");
+        assert!(
+            r0.lexical_score >= 23.0,
+            "same-surface dedup must retain max lexical score (>=23.0), got {:.3}",
+            r0.lexical_score
+        );
+
+        // Verify Neon Round 1 real-asset everyday counterexamples when ORT is loaded:
+        // P0 #1 (`那他...`), P1 #2 (`把事处理好/完`), P1 #4 (`我的` + `qianzaibaoli -> 钱在包里`).
+        if neural_model.is_some() {
+            let real_cases: &[(&str, &str, &str)] = &[
+                ("", "nataqule", "那他去了"),
+                ("开会的时候，", "nataqule", "那他去了"),
+                ("", "natameilai", "那他没来"),
+                ("今天活动，", "natameilai", "那他没来"),
+                ("", "natazenmeban", "那他怎么办"),
+                ("项目延期了，", "natazenmeban", "那他怎么办"),
+                ("", "natazenmele", "那他怎么了"),
+                ("", "natawusuowei", "那他无所谓"),
+                ("", "natachulaile", "那他出来了"),
+                ("", "natadangran", "那他当然"),
+                ("", "natakaishile", "那他开始了"),
+                ("", "nawobanzheng", "那我办证"),
+                ("", "natazuoye", "那他作业"),
+                ("", "bashichulihao", "把事处理好"),
+                ("", "bashichuliwan", "把事处理完"),
+                ("我的零花", "qianzaibaoli", "钱在包里"),
+                ("", "natayidianbanfameiyou", "拿他一点办法没有"),
+                ("", "bienawokaiwanxiao", "别拿我开玩笑"),
+                ("", "nabierenkaishuan", "拿别人开涮"),
+            ];
+            for &(ctx, py, expected) in real_cases {
+                let mut dec = ime_lexicon::IncrementalDecoder::default();
+                let base = dec
+                    .resolve_with_policy(
+                        &lexicon,
+                        py,
+                        16,
+                        ime_lexicon::DEFAULT_BEAM_WIDTH,
+                        TolerancePolicy::joint_v1(),
+                    )
+                    .expect("resolve")
+                    .expect("resolution");
+                let recall: Vec<Candidate> = dec.cached_recall_candidates(32);
+                let r: Vec<(Candidate, usize)> = base
+                    .candidates
+                    .iter()
+                    .cloned()
+                    .map(|c| (c, py.len()))
+                    .collect();
+                let mut q = base_request(&lexicon, lm.as_ref(), &personal, py, &base, &r);
+                q.recall_candidates = &recall;
+                q.context = ctx;
+                q.neural = neural_model.as_ref();
+                let out = rank_and_format(q).expect("rank_and_format");
+                assert_eq!(
+                    out[0].0.term,
+                    expected,
+                    "real system.lexicon + ORT (ctx={ctx:?}, py={py}) expected {expected}, got {:?}",
+                    out.iter().take(4).map(|(c, _)| c.term.as_str()).collect::<Vec<_>>()
+                );
+            }
+            // Also verify `ctx="我的", py="qianzaibaoli"` ranks `钱在包里` strictly ahead of `潜在包里`,
+            // and cold-start `py="natashiguole"` never hijacks `那` into `拿`.
+            {
+                let mut dec = ime_lexicon::IncrementalDecoder::default();
+                let base = dec
+                    .resolve(&lexicon, "qianzaibaoli", 16, 24)
+                    .unwrap()
+                    .unwrap();
+                let r: Vec<(Candidate, usize)> = base
+                    .candidates
+                    .iter()
+                    .cloned()
+                    .map(|c| (c, "qianzaibaoli".len()))
+                    .collect();
+                let mut q = base_request(&lexicon, lm.as_ref(), &personal, "qianzaibaoli", &base, &r);
+                q.context = "我的";
+                q.neural = neural_model.as_ref();
+                let out = rank_and_format(q).unwrap();
+                let pos_qian = out
+                    .iter()
+                    .position(|(c, _)| c.term == "钱在包里")
+                    .expect("钱在包里 present");
+                let pos_qianzai = out
+                    .iter()
+                    .position(|(c, _)| c.term == "潜在包里")
+                    .unwrap_or(usize::MAX);
+                assert!(
+                    pos_qian < pos_qianzai,
+                    "我的 + qianzaibaoli must rank 钱在包里 ahead of 潜在包里, got {:?}",
+                    out.iter().take(5).map(|(c, _)| c.term.as_str()).collect::<Vec<_>>()
+                );
+
+                let base_sg = dec
+                    .resolve(&lexicon, "natashiguole", 16, 24)
+                    .unwrap()
+                    .unwrap();
+                let r_sg: Vec<(Candidate, usize)> = base_sg
+                    .candidates
+                    .iter()
+                    .cloned()
+                    .map(|c| (c, "natashiguole".len()))
+                    .collect();
+                let mut q_sg =
+                    base_request(&lexicon, lm.as_ref(), &personal, "natashiguole", &base_sg, &r_sg);
+                q_sg.neural = neural_model.as_ref();
+                let out_sg = rank_and_format(q_sg).unwrap();
+                assert!(
+                    out_sg[0].0.term.starts_with("那他"),
+                    "cold-start natashiguole must preserve 那他 prefix, got {:?}",
+                    out_sg.iter().take(4).map(|(c, _)| c.term.as_str()).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn neon_round1_review_regression_guards() {
+        // 1. P2 #6c / C5: `is_function_glue_long_term` only flags trailing modal clitics, excluding
+        // `'呵'`, ABB reduplicated adjective tails (`笑呵呵`, `乐呵呵`, `笑哈哈`), and mid-word
+        // lexical morphemes (`细心呵护`, `摇旗呐喊`, `啦啦队`).
+        assert!(!is_function_glue_long_term("细心呵护"));
+        assert!(!is_function_glue_long_term("摇旗呐喊"));
+        assert!(!is_function_glue_long_term("啦啦队"));
+        assert!(!is_function_glue_long_term("笑呵呵"));
+        assert!(!is_function_glue_long_term("乐呵呵"));
+        assert!(!is_function_glue_long_term("笑哈哈"));
+        assert!(is_function_glue_long_term("罢手吧"));
+        assert!(is_function_glue_long_term("模版吧"));
+
+        // 2. P1 #2 / C2 (`ba_lexical_cancel` >= 9_500.0 & excludes `把式/把门`), P1 #4 / C4,
+        // P2 #6d / C5 (`empirical_erhua_adhesion_bonus` zero net penalty when F3 == 0.0),
+        // P2 #5 / C5 (`held_by_dictionary` blocks comma/soft carry leak into `< 3`-syl exact words).
+        let entries = vec![
+            SourceEntry { term: "把".into(), pinyin: "ba".into(), weight: 200_000.0 },
+            SourceEntry { term: "事".into(), pinyin: "shi".into(), weight: 150_000.0 },
+            SourceEntry { term: "巴士".into(), pinyin: "ba shi".into(), weight: 80_000.0 },
+            SourceEntry { term: "把式".into(), pinyin: "ba shi".into(), weight: 4_790.0 },
+            SourceEntry { term: "把门".into(), pinyin: "ba men".into(), weight: 36_200.0 },
+            SourceEntry { term: "把握".into(), pinyin: "ba wo".into(), weight: 90_000.0 },
+            SourceEntry { term: "把我".into(), pinyin: "ba wo".into(), weight: 100_000.0 },
+            SourceEntry { term: "处理".into(), pinyin: "chu li".into(), weight: 120_000.0 },
+            SourceEntry { term: "好".into(), pinyin: "hao".into(), weight: 200_000.0 },
+            SourceEntry { term: "说明白".into(), pinyin: "shuo ming bai".into(), weight: 30_000.0 },
+            SourceEntry { term: "钱".into(), pinyin: "qian".into(), weight: 100_000.0 },
+            SourceEntry { term: "在".into(), pinyin: "zai".into(), weight: 300_000.0 },
+            SourceEntry { term: "潜在".into(), pinyin: "qian zai".into(), weight: 150_000.0 },
+            SourceEntry { term: "包里".into(), pinyin: "bao li".into(), weight: 50_000.0 },
+            SourceEntry { term: "协会".into(), pinyin: "xie hui".into(), weight: 90_000.0 },
+            SourceEntry { term: "儿".into(), pinyin: "er".into(), weight: 20_000.0 },
+            SourceEntry { term: "且".into(), pinyin: "qie".into(), weight: 40_000.0 },
+            SourceEntry { term: "而且".into(), pinyin: "er qie".into(), weight: 200_000.0 },
+            SourceEntry { term: "果然".into(), pinyin: "guo ran".into(), weight: 180_000.0 },
+            SourceEntry { term: "果燃".into(), pinyin: "guo ran".into(), weight: 12_000.0 },
+        ];
+        let bytes = encode(&entries).unwrap();
+        let lex = Lexicon::from_bytes(bytes).unwrap();
+        let lm = build_mini_lm(
+            &[
+                ("钱", 0.01),
+                ("在", 0.05),
+                ("包里", 0.005),
+                ("潜在", 0.02),
+                ("苹果", 0.01),
+                ("果然", 0.01),
+                ("果燃", 0.001),
+            ],
+            &[
+                ('把', 0.01),
+                ('事', 0.01),
+                ('处', 0.01),
+                ('理', 0.01),
+                ('好', 0.02),
+                ('说', 0.01),
+                ('明', 0.01),
+                ('白', 0.01),
+                ('钱', 0.01),
+                ('在', 0.04),
+                ('潜', 0.005),
+                ('包', 0.01),
+                ('里', 0.02),
+                ('苹', 0.005),
+                ('果', 0.01),
+                ('然', 0.01),
+                ('燃', 0.001),
+            ],
+            &[],
+            &[(14, 15, 0.05), (14, 16, 0.85)],
+            &[],
+        );
+
+        // P1 #2 / C2: `把|事|处理|好` must NOT have `ba_lexical_cancel` triggered by `巴士` or low-weight `把式` (4790 < 9500) or glued nominal `把门`
+        let mut ba_cache = HashMap::new();
+        assert!(
+            trusted_ba_headed_two_syl_top_weight_cached(&lex, "ba shi", 9_500.0, &mut ba_cache)
+                .unwrap()
+                .is_none(),
+            "巴士 and low-weight 把式(4790) must never trigger ba_lexical_cancel"
+        );
+        assert!(
+            trusted_ba_headed_two_syl_top_weight_cached(&lex, "ba men", 9_500.0, &mut ba_cache)
+                .unwrap()
+                .is_none(),
+            "glued nominal object 把门 must never trigger ba_lexical_cancel"
+        );
+        assert!(
+            trusted_ba_headed_two_syl_top_weight_cached(&lex, "ba wo", 9_500.0, &mut ba_cache)
+                .unwrap()
+                .is_some(),
+            "把握 (>=9500, 把-headed, non-pronoun) legitimately triggers ba_lexical_cancel"
+        );
+        // `把|事|说明白` does NOT earn F2b (`白` is not a disposal resultative tail)
+        assert!(!has_f2b_ba_disposal_at(
+            &["把", "事", "说明白"],
+            &["ba", "shi", "shuo ming bai"],
+            0,
+        ));
+        assert!(has_f2b_ba_disposal_at(
+            &["把", "事", "处理", "好"],
+            &["ba", "shi", "chu li", "hao"],
+            0,
+        ));
+
+        // P1 #4: Non-spatial `潜在` must get 0.0 bonus and must NOT penalize `钱|在|包里`
+        let mut zai_cache = HashMap::new();
+        let qianzai_bonus = verb_pivot_pmi_calibration(
+            &lex,
+            &lm,
+            &["潜在".into(), "包里".into()],
+            &["qian zai".into(), "bao li".into()],
+            &mut zai_cache,
+        )
+        .unwrap();
+        assert_eq!(qianzai_bonus, 0.0, "non-spatial adjective 潜在 must receive 0.0");
+        let qian_zai_bonus = verb_pivot_pmi_calibration(
+            &lex,
+            &lm,
+            &["钱".into(), "在".into(), "包里".into()],
+            &["qian".into(), "zai".into(), "bao li".into()],
+            &mut zai_cache,
+        )
+        .unwrap();
+        assert!(
+            qian_zai_bonus >= 0.0,
+            "钱|在|包里 must NOT be penalized by non-spatial homophone 潜在, got {qian_zai_bonus}"
+        );
+
+        // P2 #6d: `协会|儿|且` (`valid_stem_for_cross_word_erhua == false`, F3 == 0.0) must return 0.0
+        let mut erhua_cache = HashMap::new();
+        let mut er_comp_cache = HashMap::new();
+        let erhua_b = empirical_erhua_adhesion_bonus(
+            &lex,
+            &["协会".into(), "儿".into(), "且".into()],
+            &["xie hui".into(), "er".into(), "qie".into()],
+            &mut erhua_cache,
+            &mut er_comp_cache,
+        )
+        .unwrap();
+        assert_eq!(
+            erhua_b, 0.0,
+            "empirical_erhua_adhesion_bonus must not apply -1.2 when F3 did not fire"
+        );
+
+        // P2 #5: `< 3`-syllable held_by_dictionary exact word must get identical char_lp with/without comma
+        let raw_2 = "guoran";
+        let c_gr = lex
+            .compose_exact_path(&["果然".into()], &["guo ran".into()])
+            .unwrap()
+            .unwrap();
+        let c_gr2 = lex
+            .compose_exact_path(&["果燃".into()], &["guo ran".into()])
+            .unwrap()
+            .unwrap();
+        let base_2 = CandidateResolution {
+            consumed_input_bytes: raw_2.len(),
+            candidates: vec![c_gr.clone(), c_gr2.clone()],
+            kind: CandidateResolutionKind::Exact,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_2 = vec![(c_gr, raw_2.len()), (c_gr2, raw_2.len())];
+        let personal = HashSet::new();
+        let complete_2: Vec<(usize, &Candidate)> = rows_2
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let req_plain = base_request(&lex, &lm, &personal, raw_2, &base_2, &rows_2);
+        let mut req_comma = base_request(&lex, &lm, &personal, raw_2, &base_2, &rows_2);
+        req_comma.context = "苹果，";
+        let (r_plain, _, _) = stage1_collect_and_score(
+            &req_plain,
+            &complete_2,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            2,
+            &StructuredContextSlots::default(),
+        )
+        .unwrap();
+        let (r_comma, _, _) = stage1_collect_and_score(
+            &req_comma,
+            &complete_2,
+            "苹果，",
+            "",
+            0.0,
+            false,
+            false,
+            2,
+            &StructuredContextSlots::default(),
+        )
+        .unwrap();
+        assert!(
+            (r_plain[1].char_lp - r_comma[1].char_lp).abs() < 1e-6,
+            "held_by_dictionary <3-syl exact word must receive zero pre-comma char_lp bleed"
+        );
+    }
+
+    #[test]
+    fn s42_tail_backoff_exempts_separable_classifier_and_particle_tails() {
+        // S4.2 must NOT falsely mark separable V+了+classifier|object (`道了个|歉$`) as a
+        // chimera even when `ge qian` has an attested 2-char word (`搁浅`) and `'个'->'歉'`
+        // has a high unattested char-bigram backoff.
+        let entries = vec![
+            SourceEntry { term: "道了个".into(), pinyin: "dao le ge".into(), weight: 4_000.0 },
+            SourceEntry { term: "道了".into(), pinyin: "dao le".into(), weight: 2_500.0 },
+            SourceEntry { term: "搁浅".into(), pinyin: "ge qian".into(), weight: 8_000.0 },
+            SourceEntry { term: "道".into(), pinyin: "dao".into(), weight: 5_000.0 },
+            SourceEntry { term: "了".into(), pinyin: "le".into(), weight: 9_000.0 },
+            SourceEntry { term: "个".into(), pinyin: "ge".into(), weight: 8_000.0 },
+            SourceEntry { term: "歉".into(), pinyin: "qian".into(), weight: 3_000.0 },
+        ];
+        let bytes = encode(&entries).unwrap();
+        let lex = Lexicon::from_bytes(bytes).unwrap();
+        let lm = build_mini_lm(
+            &[("道了个", 0.002), ("道了", 0.002), ("搁浅", 0.005), ("歉", 0.001)],
+            &[
+                ('道', 0.004),
+                ('了', 0.050),
+                ('个', 0.040),
+                ('歉', 0.0009),
+                ('搁', 0.0005),
+                ('浅', 0.0009),
+            ],
+            &[],
+            &[(1, 2, 0.30), (2, 3, 0.65), (4, 5, 0.45)],
+            &[],
+        );
+        let raw = "daolegeqian";
+        let cand_sep = lex
+            .compose_exact_path(
+                &["道了个".into(), "歉".into()],
+                &["dao le ge".into(), "qian".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let cand_alt = lex
+            .compose_exact_path(
+                &["道了".into(), "搁浅".into()],
+                &["dao le".into(), "ge qian".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let baseline = CandidateResolution {
+            consumed_input_bytes: raw.len(),
+            candidates: vec![cand_sep.clone(), cand_alt.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows = vec![(cand_sep, raw.len()), (cand_alt, raw.len())];
+        let personal = HashSet::new();
+        let req = base_request(&lex, &lm, &personal, raw, &baseline, &rows);
+        let complete_rows: Vec<(usize, &Candidate)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked, _, _) = stage1_collect_and_score(
+            &req,
+            &complete_rows,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            4,
+            &StructuredContextSlots::default(),
+        )
+        .expect("stage1");
+        let sep_rc = ranked
+            .iter()
+            .find(|rc| rc.candidate.term == "道了个歉")
+            .expect("道了个歉");
+        assert!(
+            !sep_rc.chimera_penalized,
+            "S4.2 must not penalize classifier-ending separable V+了+个|歉 tail"
         );
     }
 }

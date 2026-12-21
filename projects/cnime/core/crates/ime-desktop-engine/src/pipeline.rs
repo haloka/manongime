@@ -3736,12 +3736,8 @@ pub(crate) fn process_decode_request_with_classics(
             if let Some(view) = typo {
                 println!("typo_repair_rewrite request_id={}", frame.header.request_id);
                 literal = view;
-            } else if repairing
-                && !TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
-                && !SOFT_TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
-                // A literal first the user chose before (by picking it back over a repair) is
-                // what they type; it is not repaired again.
-                && !literal.response.candidates.first().is_some_and(|first| {
+            } else {
+                let user_chose_first = literal.response.candidates.first().is_some_and(|first| {
                     models.personalization.is_some_and(|personalization| {
                         user_chose(
                             &personalization.snapshot(),
@@ -3749,45 +3745,58 @@ pub(crate) fn process_decode_request_with_classics(
                             current_learning_time_bucket(),
                         )
                     })
-                })
-                && let Some(soft) = soft_typo_repair_view(
-                    &payload,
-                    &format!("{immediate_context}{}", payload.converted_prefix),
-                    lexicon,
-                    decoder,
-                    &literal,
-                    |raw, decoder| decode(Some(raw), decoder),
-                )?
-            {
-                println!("soft_typo_rewrite request_id={}", frame.header.request_id);
-                literal = soft;
-            } else if !sensitive_base_only
-                && repairing
-                && !TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
-                && !SOFT_TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
-                && !literal.response.candidates.first().is_some_and(|first| {
-                    models.personalization.is_some_and(|personalization| {
-                        user_chose(
-                            &personalization.snapshot(),
-                            first.stable_id,
-                            current_learning_time_bucket(),
-                        )
-                    })
-                })
-                && let Some(rescued) = context_gated_typo_rescue_view(
-                    &payload,
-                    &format!("{immediate_context}{}", payload.converted_prefix),
-                    lexicon,
-                    decoder,
-                    &literal,
-                    |raw, decoder| decode(Some(raw), decoder),
-                )?
-            {
-                println!(
-                    "context_typo_rescue_rewrite request_id={}",
-                    frame.header.request_id
-                );
-                literal = rescued;
+                });
+                if allows_soft_repair_lanes(sensitive_base_only, repairing, user_chose_first) {
+                    let repair_context =
+                        format!("{immediate_context}{}", payload.converted_prefix);
+                    if let Some(soft) = soft_typo_repair_view(
+                        &payload,
+                        &repair_context,
+                        lexicon,
+                        decoder,
+                        &literal,
+                        |raw, decoder| decode(Some(raw), decoder),
+                    )? {
+                        println!("soft_typo_rewrite request_id={}", frame.header.request_id);
+                        literal = soft;
+                    } else {
+                        match uv_soft_repair_view(
+                            &payload,
+                            &repair_context,
+                            lexicon,
+                            decoder,
+                            &mut literal,
+                            |raw, decoder| decode(Some(raw), decoder),
+                        )? {
+                            UvSoftRepairOutcome::Promoted(uv_view) => {
+                                println!("uv_soft_rewrite request_id={}", frame.header.request_id);
+                                literal = uv_view;
+                            }
+                            UvSoftRepairOutcome::InjectedSecondary => {
+                                println!(
+                                    "uv_soft_secondary request_id={}",
+                                    frame.header.request_id
+                                );
+                            }
+                            UvSoftRepairOutcome::None => {
+                                if let Some(rescued) = context_gated_typo_rescue_view(
+                                    &payload,
+                                    &repair_context,
+                                    lexicon,
+                                    decoder,
+                                    &literal,
+                                    |raw, decoder| decode(Some(raw), decoder),
+                                )? {
+                                    println!(
+                                        "context_typo_rescue_rewrite request_id={}",
+                                        frame.header.request_id
+                                    );
+                                    literal = rescued;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let vowel = (rewriting && VOWEL_REWRITE.load(std::sync::atomic::Ordering::Relaxed))
                 .then(|| {
@@ -4042,6 +4051,11 @@ pub fn typo_repair_view(
             break;
         }
         let view = decode(&repair.corrected, decoder)?;
+        // Never overwrite an already-complete single-edit literal decode with a stacked second
+        // correction inside `decode(&repair.corrected)` (e.g. `zvpai -> xvpai -> xvlai`).
+        if literal_complete && view.response.correction != DecodeCorrectionKind::None {
+            continue;
+        }
         let Some(text) = view
             .response
             .candidates
@@ -4117,8 +4131,58 @@ pub const SOFT_TYPO_EMPTY_SHORT_PROMOTE_MARGIN: f64 = 6.5;
 pub const SOFT_TYPO_MAX_REPAIRS: usize = 24;
 pub const SOFT_TYPO_PREFILTER_BUDGET: Duration = Duration::from_millis(8);
 
+/// Single-fragment (`lit_single_terms == 1 && total_syls <= 4`, e.g. `1+2`/`1+3` accidental
+/// valid-syllable typos like `杂|排序 -> 再|排序`) strict anti-hijack gates. Sentences with
+/// `total_syls >= 5` and a single isolated function/verb character already have `>= 80%`
+/// multi-char word coverage and must never enter single-fragment rewriting.
+const SOFT_TYPO_SINGLE_FRAG_MAX_SYLLABLES: usize = 4;
+const SOFT_TYPO_SINGLE_FRAG_MAX_LIT_PER_CHAR_LP: f64 = -7.0;
+const SOFT_TYPO_SINGLE_FRAG_MIN_REP_PER_CHAR_LP: f64 = -6.0;
+const SOFT_TYPO_SINGLE_FRAG_PREFILTER_MARGIN: f64 = 1.8;
+const SOFT_TYPO_SINGLE_FRAG_MERGE_EMPTY_SHORT_MARGIN: f64 = 2.5;
+const SOFT_TYPO_SINGLE_FRAG_MERGE_PROMOTE_MARGIN: f64 = 2.0;
+const SOFT_TYPO_SINGLE_FRAG_KEEP_EMPTY_SHORT_MARGIN: f64 = 3.0;
+const SOFT_TYPO_SINGLE_FRAG_KEEP_PROMOTE_MARGIN: f64 = 2.2;
+
+/// Layer-3 ambiguous `lu <-> lv` / `nu <-> nv` soft-repair gates.
+const UV_SOFT_MIN_INPUT_BYTES: usize = 4;
+const UV_SOFT_STRONG_EXACT_WEIGHT: f32 = 20_000.0;
+const UV_SOFT_MIN_PROMOTE_EXACT_WEIGHT: f32 = 50_000.0;
+const UV_SOFT_DOMINANCE_RATIO: f32 = 10.0;
+const UV_SOFT_WEAK_LIT_MIN_LM_DIFF: f64 = 3.6;
+const UV_SOFT_DOMINANCE_MIN_LM_DIFF: f64 = 0.5;
+const UV_SOFT_MIN_REP_PER_CHAR_LP: f64 = -6.0;
+const UV_SOFT_STRONG_LIT_CONTEXT_LM_DIFF: f64 = 4.5;
+const UV_SOFT_STRONG_LIT_CONTEXT_REP_PER_CHAR: f64 = -4.5;
+const UV_SOFT_SECONDARY_MIN_LM_DIFF: f64 = -1.5;
+
+/// Unified privacy & setting gate for post-decode soft-repair lanes (`SAFE-001`).
+///
+/// Under `SensitiveBaseOnly` (password / PIN fields), all soft typo rewrites, Layer-3 `u/v`
+/// promotion/injection, and context-gated typo rescue are strictly short-circuited.
+#[must_use]
+pub(crate) fn allows_soft_repair_lanes(
+    sensitive_base_only: bool,
+    repairing: bool,
+    user_chose_first: bool,
+) -> bool {
+    !sensitive_base_only
+        && repairing
+        && !TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
+        && !SOFT_TYPO_REPAIR_OFF.load(std::sync::atomic::Ordering::Relaxed)
+        && !user_chose_first
+}
+
+/// Outcome of the Layer-3 ambiguous `lu <-> lv` / `nu <-> nv` soft-repair pass.
+pub enum UvSoftRepairOutcome {
+    None,
+    Promoted(DecodeView),
+    InjectedSecondary,
+}
+
 /// Soft-gated single-key repair for "accidental-valid-syllable" typos whose literal decode is
-/// complete and uncorrected, yet highly fragmented and implausible (`henbangxixie -> 很棒谢谢`).
+/// complete and uncorrected, yet highly fragmented and implausible (`henbangxixie -> 很棒谢谢`,
+/// or a severely implausible `1+multi` single-fragment reading such as `杂|排序 -> 再|排序`).
 ///
 /// Only finished `Decoded` input is repaired (not a completion still being typed), never a first
 /// the user's own learning put there or one the character model cannot score, and only within
@@ -4129,7 +4193,31 @@ pub fn soft_typo_repair_view(
     lexicon: &Lexicon,
     decoder: &mut IncrementalDecoder,
     literal: &DecodeView,
+    decode: impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<Option<DecodeView>, Box<dyn Error>> {
+    if !has_host_language_model() {
+        return Ok(None);
+    }
+    let mut cache = std::collections::HashMap::new();
+    soft_typo_repair_view_with_scorer(
+        payload,
+        context,
+        lexicon,
+        decoder,
+        literal,
+        decode,
+        |ctx, text| score_host_text(ctx, text, &mut cache),
+    )
+}
+
+fn soft_typo_repair_view_with_scorer(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &DecodeView,
     mut decode: impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+    mut score_text: impl FnMut(&str, &str) -> Option<HostTextScore>,
 ) -> Result<Option<DecodeView>, Box<dyn Error>> {
     let raw = payload.raw_pinyin.as_str();
     if !(SOFT_TYPO_MIN_INPUT_BYTES..=SOFT_TYPO_MAX_INPUT_BYTES).contains(&raw.len())
@@ -4156,18 +4244,20 @@ pub fn soft_typo_repair_view(
         &first_reading.term_pinyin,
         extra_classifier,
     );
-    if total_syls < 3 || lit_single_terms < 2 {
+    let single_fragment_mode =
+        lit_single_terms == 1 && total_syls <= SOFT_TYPO_SINGLE_FRAG_MAX_SYLLABLES;
+    if total_syls < 3 || (lit_single_terms < 2 && !single_fragment_mode) {
         return Ok(None);
     }
-    if !has_host_language_model() {
-        return Ok(None);
-    }
-    let mut cache = std::collections::HashMap::new();
-    let Some(lit_score) = score_host_text(context, &first_reading.text, &mut cache) else {
+    let Some(lit_score) = score_text(context, &first_reading.text) else {
         return Ok(None);
     };
-    let max_per_char_lp = -5.8;
     let lit_chars = first_reading.text.chars().count().max(1) as f64;
+    let max_per_char_lp = if single_fragment_mode {
+        SOFT_TYPO_SINGLE_FRAG_MAX_LIT_PER_CHAR_LP
+    } else {
+        -5.8
+    };
     // A literal the model cannot score is not implausible for it (character_language.rs).
     if lit_score.unknown_characters
         || lit_score.log_probability / lit_chars > max_per_char_lp
@@ -4187,43 +4277,62 @@ pub fn soft_typo_repair_view(
     if repairs.is_empty() {
         return Ok(None);
     }
+    let prefilter_margin = if single_fragment_mode {
+        SOFT_TYPO_SINGLE_FRAG_PREFILTER_MARGIN
+    } else {
+        SOFT_TYPO_PREFILTER_MARGIN
+    };
     let prefilter_started = Instant::now();
     let mut best_prefilter: Option<(f64, &typo_repair::Repair)> = None;
     for repair in &repairs {
         if prefilter_started.elapsed() > SOFT_TYPO_PREFILTER_BUDGET {
             break;
         }
-        let Ok(mut results) = lexicon.decode_bounded(
+        let prefilter_top_k = if single_fragment_mode {
+            typo_repair::FEATURE_BEAM
+        } else {
+            1
+        };
+        let Ok(results) = lexicon.decode_bounded(
             &repair.corrected,
-            1,
+            prefilter_top_k,
             typo_repair::FEATURE_BEAM,
             typo_repair::FEATURE_PATHS,
         ) else {
             continue;
         };
-        let Some(best) = (!results.is_empty()).then(|| results.swap_remove(0)) else {
-            continue;
-        };
-        let (_, rep_single_terms, _, _) = typo_repair::soft_typo_window(
-            &repair.corrected,
-            &best.text,
-            &best.term_pinyin,
-            extra_classifier,
-        );
-        if rep_single_terms >= lit_single_terms {
-            continue;
-        }
-        let Some(s) = score_host_text(context, &best.text, &mut cache) else {
-            continue;
-        };
-        if s.unknown_characters {
-            continue;
-        }
-        let adj = typo_repair::score(s.log_probability, repair.edit);
-        if adj - lit_score.log_probability >= SOFT_TYPO_PREFILTER_MARGIN
-            && best_prefilter.is_none_or(|(kept, _)| adj > kept)
-        {
-            best_prefilter = Some((adj, repair));
+        for best in results {
+            let (rep_syls, rep_single_terms, _, _) = typo_repair::soft_typo_window(
+                &repair.corrected,
+                &best.text,
+                &best.term_pinyin,
+                extra_classifier,
+            );
+            if single_fragment_mode {
+                if rep_syls != total_syls || rep_single_terms > 1 {
+                    continue;
+                }
+            } else if rep_single_terms >= lit_single_terms {
+                continue;
+            }
+            let Some(s) = score_text(context, &best.text) else {
+                continue;
+            };
+            if s.unknown_characters {
+                continue;
+            }
+            if single_fragment_mode {
+                let best_chars = best.text.chars().count().max(1) as f64;
+                if s.log_probability / best_chars < SOFT_TYPO_SINGLE_FRAG_MIN_REP_PER_CHAR_LP {
+                    continue;
+                }
+            }
+            let adj = typo_repair::score(s.log_probability, repair.edit);
+            if adj - lit_score.log_probability >= prefilter_margin
+                && best_prefilter.is_none_or(|(kept, _)| adj > kept)
+            {
+                best_prefilter = Some((adj, repair));
+            }
         }
     }
     let Some((_, repair)) = best_prefilter else {
@@ -4234,11 +4343,16 @@ pub fn soft_typo_repair_view(
         return Ok(None);
     };
     if rep_first.text == first_reading.text
+        || rep_view.response.correction != DecodeCorrectionKind::None
+        || !matches!(
+            rep_view.response.resolution,
+            DecodeResolutionKind::Exact | DecodeResolutionKind::Decoded
+        )
         || !repeated_key::has_complete_candidate(&rep_view.response, repair.corrected.len())
     {
         return Ok(None);
     }
-    let (_, rep_single_full, _, _) = typo_repair::soft_typo_window(
+    let (rep_syls_full, rep_single_full, _, _) = typo_repair::soft_typo_window(
         &repair.corrected,
         &rep_first.text,
         &rep_first.term_pinyin,
@@ -4246,22 +4360,43 @@ pub fn soft_typo_repair_view(
     );
     let rep_chars = rep_first.text.chars().count();
     let short_empty_ctx = context.trim().is_empty() && lit_chars <= 4.0;
-    let lattice_extra = 1.5;
-    let required_margin = if short_empty_ctx {
-        if rep_chars == 3 && rep_single_full > 0 {
+    let required_margin = if single_fragment_mode {
+        if rep_syls_full != total_syls || rep_single_full > 1 {
             return Ok(None);
         }
-        SOFT_TYPO_EMPTY_SHORT_PROMOTE_MARGIN + lattice_extra
+        if rep_single_full == 0 {
+            if short_empty_ctx {
+                SOFT_TYPO_SINGLE_FRAG_MERGE_EMPTY_SHORT_MARGIN
+            } else {
+                SOFT_TYPO_SINGLE_FRAG_MERGE_PROMOTE_MARGIN
+            }
+        } else if short_empty_ctx {
+            SOFT_TYPO_SINGLE_FRAG_KEEP_EMPTY_SHORT_MARGIN
+        } else {
+            SOFT_TYPO_SINGLE_FRAG_KEEP_PROMOTE_MARGIN
+        }
     } else {
-        SOFT_TYPO_PROMOTE_MARGIN + lattice_extra
+        let lattice_extra = 1.5;
+        let margin = if short_empty_ctx {
+            if rep_chars == 3 && rep_single_full > 0 {
+                return Ok(None);
+            }
+            SOFT_TYPO_EMPTY_SHORT_PROMOTE_MARGIN + lattice_extra
+        } else {
+            SOFT_TYPO_PROMOTE_MARGIN + lattice_extra
+        };
+        if rep_single_full >= lit_single_terms {
+            return Ok(None);
+        }
+        margin
     };
-    if rep_single_full >= lit_single_terms {
-        return Ok(None);
-    }
-    let Some(full_score) = score_host_text(context, &rep_first.text, &mut cache) else {
+    let Some(full_score) = score_text(context, &rep_first.text) else {
         return Ok(None);
     };
     if full_score.unknown_characters
+        || (single_fragment_mode
+            && full_score.log_probability / (rep_chars.max(1) as f64)
+                < SOFT_TYPO_SINGLE_FRAG_MIN_REP_PER_CHAR_LP)
         || typo_repair::score(full_score.log_probability, repair.edit) - lit_score.log_probability
             < required_margin
     {
@@ -4290,6 +4425,279 @@ pub fn soft_typo_repair_view(
         .clone()
         .map(|preview| repeated_key::rank_in(preview, &rep_view.response.candidates));
     Ok(Some(rep_view))
+}
+
+fn trusted_exact_reading_weight(lexicon: &Lexicon, reading: &repeated_key::Reading) -> f32 {
+    let key = reading.term_pinyin.join(" ");
+    let Ok(candidates) = lexicon.query_dictionary_key(&key, 8) else {
+        return 0.0;
+    };
+    candidates
+        .into_iter()
+        .find(|c| c.term == reading.text && c.source_role == LexiconLayerRole::Trusted)
+        .map_or(0.0, |c| c.weight)
+}
+
+/// Layer-3 high-confidence soft repair for ambiguous valid `lu <-> lv` / `nu <-> nv` syllables.
+///
+/// Anti-hijack design:
+/// - Fast-exits in nanoseconds unless `raw_pinyin` contains `"lu"`, `"lv"`, `"nu"`, or `"nv"`.
+/// - High-weight trusted exact words (e.g. `路口`, `努力`, `录音`, `路线`, `怒火`, `绿色`,
+///   `律师`, `女儿`) are never displaced in cold start; when a stronger `u<->v` exact twin exists
+///   (e.g. `路由` vs `旅游`), the twin is surfaced at row #2 in cold start and only promotes to
+///   Top-1 when active context gives an overwhelming LM advantage (`出去 + luyou -> 旅游`).
+/// - Low-weight / obscure exact words or fragmented decodes (e.g. `卢瑟 -> 绿色`, `奴性 -> 女性`,
+///   `路行 -> 旅行`, `努尔 -> 女儿`) promote to Top-1 with the literal reading preserved at row #2.
+pub fn uv_soft_repair_view(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &mut DecodeView,
+    decode: impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+) -> Result<UvSoftRepairOutcome, Box<dyn Error>> {
+    if !has_host_language_model() {
+        return Ok(UvSoftRepairOutcome::None);
+    }
+    let mut cache = std::collections::HashMap::new();
+    uv_soft_repair_view_with_scorer(
+        payload,
+        context,
+        lexicon,
+        decoder,
+        literal,
+        decode,
+        |ctx, text| score_host_text(ctx, text, &mut cache),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn uv_soft_repair_view_with_scorer(
+    payload: &DecodeRequestPayload,
+    context: &str,
+    lexicon: &Lexicon,
+    decoder: &mut IncrementalDecoder,
+    literal: &mut DecodeView,
+    mut decode: impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
+    mut score_text: impl FnMut(&str, &str) -> Option<HostTextScore>,
+) -> Result<UvSoftRepairOutcome, Box<dyn Error>> {
+    let raw = payload.raw_pinyin.as_str();
+    if !(raw.contains("lu") || raw.contains("lv") || raw.contains("nu") || raw.contains("nv")) {
+        return Ok(UvSoftRepairOutcome::None);
+    }
+    if !(UV_SOFT_MIN_INPUT_BYTES..=SOFT_TYPO_MAX_INPUT_BYTES).contains(&raw.len())
+        || !raw.bytes().all(|byte| byte.is_ascii_lowercase())
+        || literal.is_mixed_abbreviation
+        || literal.response.correction != DecodeCorrectionKind::None
+        || !matches!(
+            literal.response.resolution,
+            DecodeResolutionKind::Exact | DecodeResolutionKind::Decoded
+        )
+        || !repeated_key::has_complete_candidate(&literal.response, raw.len())
+        || literal.observed.as_ref().is_some_and(|observed| {
+            observed.personalization_changed_top1
+                || observed.exact_context_promoted
+                || observed.surface_recency_promoted
+        })
+    {
+        return Ok(UvSoftRepairOutcome::None);
+    }
+    let Some(first_reading) = literal.first_reading.as_ref() else {
+        return Ok(UvSoftRepairOutcome::None);
+    };
+    let repairs = typo_repair::uv_ambiguous_repairs(lexicon, raw, &first_reading.term_pinyin);
+    if repairs.is_empty() {
+        return Ok(UvSoftRepairOutcome::None);
+    }
+    let Some(lit_score) = score_text(context, &first_reading.text) else {
+        return Ok(UvSoftRepairOutcome::None);
+    };
+    if lit_score.unknown_characters {
+        return Ok(UvSoftRepairOutcome::None);
+    }
+    let lit_chars = first_reading.text.chars().count().max(1) as f64;
+    let lit_per_char = lit_score.log_probability / lit_chars;
+    let lit_exact_w = if literal.response.resolution == DecodeResolutionKind::Exact {
+        trusted_exact_reading_weight(lexicon, first_reading)
+    } else {
+        0.0
+    };
+    let has_context = !context.trim().is_empty();
+
+    let prefilter_started = Instant::now();
+    let mut best_prefilter: Option<(f64, &typo_repair::Repair)> = None;
+    for repair in &repairs {
+        if prefilter_started.elapsed() > SOFT_TYPO_PREFILTER_BUDGET {
+            break;
+        }
+        let (probe_text, probe_exact_w) = match lexicon.query(&repair.corrected, 1) {
+            Ok(mut exact) if !exact.is_empty() && exact[0].source_role == LexiconLayerRole::Trusted => {
+                let top = exact.swap_remove(0);
+                (top.term, top.weight)
+            }
+            _ => {
+                let Ok(mut results) = lexicon.decode_bounded(
+                    &repair.corrected,
+                    1,
+                    typo_repair::FEATURE_BEAM,
+                    typo_repair::FEATURE_PATHS,
+                ) else {
+                    continue;
+                };
+                let Some(best) = (!results.is_empty()).then(|| results.swap_remove(0)) else {
+                    continue;
+                };
+                (best.text, 0.0)
+            }
+        };
+        if probe_text == first_reading.text {
+            continue;
+        }
+        let Some(probe_score) = score_text(context, &probe_text) else {
+            continue;
+        };
+        if probe_score.unknown_characters {
+            continue;
+        }
+        let probe_chars = probe_text.chars().count().max(1) as f64;
+        let probe_per_char = probe_score.log_probability / probe_chars;
+        let probe_lm_diff = probe_score.log_probability - lit_score.log_probability;
+
+        let qualifies = if lit_exact_w < UV_SOFT_STRONG_EXACT_WEIGHT {
+            let lm_pass = probe_lm_diff >= UV_SOFT_WEAK_LIT_MIN_LM_DIFF - 0.5
+                && probe_per_char >= UV_SOFT_MIN_REP_PER_CHAR_LP - 0.5;
+            let dominance_pass = probe_exact_w >= UV_SOFT_MIN_PROMOTE_EXACT_WEIGHT
+                && probe_exact_w >= lit_exact_w * UV_SOFT_DOMINANCE_RATIO
+                && probe_lm_diff >= UV_SOFT_DOMINANCE_MIN_LM_DIFF - 0.2
+                && probe_per_char >= UV_SOFT_MIN_REP_PER_CHAR_LP - 0.5;
+            lm_pass || dominance_pass
+        } else {
+            let ctx_promote = has_context
+                && probe_lm_diff >= UV_SOFT_STRONG_LIT_CONTEXT_LM_DIFF - 0.5
+                && probe_per_char >= UV_SOFT_STRONG_LIT_CONTEXT_REP_PER_CHAR - 0.5;
+            let secondary = probe_exact_w >= UV_SOFT_MIN_PROMOTE_EXACT_WEIGHT
+                && probe_exact_w > lit_exact_w
+                && probe_lm_diff >= UV_SOFT_SECONDARY_MIN_LM_DIFF - 0.3;
+            ctx_promote || secondary
+        };
+        if !qualifies {
+            continue;
+        }
+        let adj = typo_repair::score(probe_score.log_probability, repair.edit);
+        if best_prefilter.is_none_or(|(kept, _)| adj > kept) {
+            best_prefilter = Some((adj, repair));
+        }
+    }
+
+    let Some((_, repair)) = best_prefilter else {
+        return Ok(UvSoftRepairOutcome::None);
+    };
+    let mut rep_view = decode(&repair.corrected, decoder)?;
+    let Some(rep_first) = rep_view.first_reading.as_ref() else {
+        return Ok(UvSoftRepairOutcome::None);
+    };
+    if rep_first.text == first_reading.text
+        || rep_view.response.correction != DecodeCorrectionKind::None
+        || !matches!(
+            rep_view.response.resolution,
+            DecodeResolutionKind::Exact | DecodeResolutionKind::Decoded
+        )
+        || !repeated_key::has_complete_candidate(&rep_view.response, repair.corrected.len())
+    {
+        return Ok(UvSoftRepairOutcome::None);
+    }
+    let Some(full_score) = score_text(context, &rep_first.text) else {
+        return Ok(UvSoftRepairOutcome::None);
+    };
+    if full_score.unknown_characters {
+        return Ok(UvSoftRepairOutcome::None);
+    }
+    let rep_chars = rep_first.text.chars().count().max(1) as f64;
+    let rep_per_char = full_score.log_probability / rep_chars;
+    let lm_diff = full_score.log_probability - lit_score.log_probability;
+    let rep_exact_w = if rep_view.response.resolution == DecodeResolutionKind::Exact {
+        trusted_exact_reading_weight(lexicon, rep_first)
+    } else {
+        0.0
+    };
+
+    let should_promote = if lit_exact_w < UV_SOFT_STRONG_EXACT_WEIGHT {
+        let required_lm_diff = if lit_per_char > UV_SOFT_MIN_REP_PER_CHAR_LP {
+            UV_SOFT_STRONG_LIT_CONTEXT_LM_DIFF
+        } else {
+            UV_SOFT_WEAK_LIT_MIN_LM_DIFF
+        };
+        let lm_promote = lm_diff >= required_lm_diff && rep_per_char >= UV_SOFT_MIN_REP_PER_CHAR_LP;
+        let dominance_promote = rep_exact_w >= UV_SOFT_MIN_PROMOTE_EXACT_WEIGHT
+            && rep_exact_w >= lit_exact_w * UV_SOFT_DOMINANCE_RATIO
+            && lm_diff >= UV_SOFT_DOMINANCE_MIN_LM_DIFF
+            && rep_per_char >= UV_SOFT_MIN_REP_PER_CHAR_LP;
+        lm_promote || dominance_promote
+    } else {
+        has_context
+            && lm_diff >= UV_SOFT_STRONG_LIT_CONTEXT_LM_DIFF
+            && rep_per_char >= UV_SOFT_STRONG_LIT_CONTEXT_REP_PER_CHAR
+    };
+
+    if should_promote {
+        if !repair.map_back(lexicon, raw.len(), &mut rep_view.response) {
+            return Ok(UvSoftRepairOutcome::None);
+        }
+        if let Some(lit_top) = literal
+            .response
+            .candidates
+            .first()
+            .filter(|c| usize::from(c.consumed_input_bytes) == raw.len())
+        {
+            typo_repair::preserve_literal_second_row(
+                &mut rep_view.response,
+                lit_top,
+                usize::from(payload.max_candidates),
+                candidate_page_size(),
+            );
+        }
+        observe_shown_rows(&mut rep_view, literal);
+        rep_view.response.rerank_preview = literal
+            .response
+            .rerank_preview
+            .clone()
+            .map(|preview| repeated_key::rank_in(preview, &rep_view.response.candidates));
+        return Ok(UvSoftRepairOutcome::Promoted(rep_view));
+    }
+
+    let should_inject_secondary = lit_exact_w >= UV_SOFT_STRONG_EXACT_WEIGHT
+        && usize::from(payload.max_candidates) >= 2
+        && rep_exact_w >= UV_SOFT_MIN_PROMOTE_EXACT_WEIGHT
+        && rep_exact_w > lit_exact_w
+        && lm_diff >= UV_SOFT_SECONDARY_MIN_LM_DIFF;
+    if should_inject_secondary {
+        if !repair.map_back(lexicon, raw.len(), &mut rep_view.response) {
+            return Ok(UvSoftRepairOutcome::None);
+        }
+        if let Some(rep_top) = rep_view
+            .response
+            .candidates
+            .first()
+            .filter(|c| usize::from(c.consumed_input_bytes) == raw.len())
+            .cloned()
+        {
+            typo_repair::preserve_literal_second_row(
+                &mut literal.response,
+                &rep_top,
+                usize::from(payload.max_candidates),
+                candidate_page_size(),
+            );
+            observe_shown_rows(literal, &rep_view);
+            literal.response.rerank_preview = literal
+                .response
+                .rerank_preview
+                .clone()
+                .map(|preview| repeated_key::rank_in(preview, &literal.response.candidates));
+            return Ok(UvSoftRepairOutcome::InjectedSecondary);
+        }
+    }
+
+    Ok(UvSoftRepairOutcome::None)
 }
 
 /// Makes a repaired view's observed decode describe the rows actually shown after the literal
@@ -6996,4 +7404,659 @@ pub fn organize_decoded_product_homepage(
 
 pub fn elapsed_us(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ime_ipc_protocol::{
+        DECODER_SCHEMA_VERSION, DecodeCandidatePayload, DecodeCorrectionKind, DecodeRequestPayload,
+        DecodeResolutionKind, DecodeResponsePayload, DecodeStatus, LEXICON_SCHEMA_VERSION,
+    };
+
+    fn make_payload(raw_pinyin: &str) -> DecodeRequestPayload {
+        DecodeRequestPayload {
+            context_epoch: 1,
+            deadline_ms: 50,
+            max_candidates: 5,
+            raw_pinyin: raw_pinyin.to_owned(),
+            left_context: String::new(),
+            converted_prefix: String::new(),
+            right_context: String::new(),
+            document_right_context: String::new(),
+            expected_engine_generation_id: None,
+        }
+    }
+
+    fn make_view(
+        raw: &str,
+        text: &str,
+        term_pinyin: &[&str],
+        resolution: DecodeResolutionKind,
+    ) -> DecodeView {
+        let pinyin = term_pinyin.join(" ");
+        let consumed = u16::try_from(raw.len()).expect("raw fits u16");
+        let cand = DecodeCandidatePayload {
+            stable_id: stable_candidate_id(text, &pinyin),
+            text: text.to_owned(),
+            score: 1.0,
+            base_rank: 0,
+            consumed_input_bytes: consumed,
+        };
+        DecodeView {
+            response: DecodeResponsePayload {
+                rerank_preview: None,
+                context_rank_ticket: 0,
+                status: DecodeStatus::Ready,
+                resolution,
+                correction: DecodeCorrectionKind::None,
+                correction_start: 0,
+                correction_end: 0,
+                corrected_syllable: String::new(),
+                context_epoch: 1,
+                elapsed_us: 0,
+                engine_generation_id: [1; 32],
+                lexicon_schema: LEXICON_SCHEMA_VERSION,
+                decoder_schema: DECODER_SCHEMA_VERSION,
+                consumed_input_bytes: consumed,
+                candidates: vec![cand],
+                candidate_subtitles: Vec::new(),
+            },
+            observed: None,
+            first_reading: Some(repeated_key::Reading {
+                text: text.to_owned(),
+                pinyin,
+                term_pinyin: term_pinyin.iter().map(|s| (*s).to_owned()).collect(),
+            }),
+            is_mixed_abbreviation: false,
+            mixed_abbr_tokens: 0,
+        }
+    }
+
+    #[test]
+    fn soft_typo_single_fragment_repairs_1plus2_and_guards_normal_phrases() {
+        let entries = [
+            ("杂", "za", 50.0),
+            ("咋", "za", 40.0),
+            ("再", "zai", 500.0),
+            ("大", "da", 500.0),
+            ("代", "dai", 400.0),
+            ("新", "xin", 500.0),
+            ("心", "xin", 400.0),
+            ("排序", "pai xu", 400.0),
+            ("一下", "yi xia", 400.0),
+            ("方案", "fang an", 400.0),
+            ("把", "ba", 500.0),
+            ("事", "shi", 400.0),
+            ("处理好", "chu li hao", 400.0),
+            ("过去", "guo qu", 400.0),
+            ("帮", "bang", 400.0),
+            ("把手", "ba shou", 300.0),
+            ("吧", "ba", 400.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).expect("encode"))
+            .expect("open lexicon");
+        let mut decoder = IncrementalDecoder::default();
+
+        let score_of = |_ctx: &str, text: &str| -> Option<HostTextScore> {
+            let lp = match text {
+                "杂排序" => -24.79,
+                "咋排序" => -24.32,
+                "再排序" => -16.57,
+                "咋排序一下" => -35.03,
+                "再排序一下" => -27.27,
+                "大排序" => -20.96,
+                "代排序" => -24.45,
+                "新方案" => -15.48,
+                "心方案" => -22.40,
+                "把事处理好" => -29.15,
+                "过去帮把手吧" => -27.00,
+                _ => -40.0,
+            };
+            Some(HostTextScore {
+                log_probability: lp,
+                unknown_characters: false,
+            })
+        };
+
+        // 1+2 (`杂|排序` -> `再|排序`, rep_single_full == 1): repairs to 再排序 with 杂排序 at row #2.
+        let payload = make_payload("zapaixu");
+        let lit = make_view(
+            "zapaixu",
+            "杂排序",
+            &["za", "pai xu"],
+            DecodeResolutionKind::Decoded,
+        );
+        let repaired = soft_typo_repair_view_with_scorer(
+            &payload,
+            "",
+            &lex,
+            &mut decoder,
+            &lit,
+            |raw, _| {
+                assert_eq!(raw, "zaipaixu");
+                Ok(make_view(
+                    raw,
+                    "再排序",
+                    &["zai", "pai xu"],
+                    DecodeResolutionKind::Decoded,
+                ))
+            },
+            score_of,
+        )
+        .expect("soft repair result")
+        .expect("zapaixu should repair to 再排序");
+        assert_eq!(repaired.response.candidates[0].text, "再排序");
+        assert_eq!(repaired.response.candidates[0].consumed_input_bytes, 7);
+        assert_eq!(repaired.response.candidates[1].text, "杂排序");
+        assert_eq!(repaired.response.candidates[1].consumed_input_bytes, 7);
+
+        // Syllable-count conservation: a `single_fragment_mode` repair that changes syllable count
+        // (`rep_syls != total_syls`) must be rejected.
+        let dropped = soft_typo_repair_view_with_scorer(
+            &payload,
+            "",
+            &lex,
+            &mut decoder,
+            &lit,
+            |raw, _| {
+                Ok(make_view(
+                    raw,
+                    "排序",
+                    &["pai xu"],
+                    DecodeResolutionKind::Decoded,
+                ))
+            },
+            |_ctx, text| {
+                let lp = match text {
+                    "杂排序" => -24.79,
+                    "再排序" => -16.57,
+                    "排序" => -9.0,
+                    _ => -40.0,
+                };
+                Some(HostTextScore {
+                    log_probability: lp,
+                    unknown_characters: false,
+                })
+            },
+        )
+        .expect("syllable drop check");
+        assert!(
+            dropped.is_none(),
+            "single_fragment_mode must reject repairs that change syllable count"
+        );
+
+        // Normal `1+2` phrases and 5+ syllable sentences with 1 single-char term (`>= 80%` multi-char
+        // word coverage, including `basidiguanenglasi` & `tilaobanbeiheiguo`) must never be hijacked.
+        for (raw, text, tp) in [
+            ("dapaixu", "大排序", &["da", "pai xu"][..]),
+            ("xinfangan", "新方案", &["xin", "fang an"][..]),
+            ("bashichulihao", "把事处理好", &["ba", "shi", "chu li hao"][..]),
+            (
+                "guoqubangbashouba",
+                "过去帮把手吧",
+                &["guo qu", "bang", "ba shou", "ba"][..],
+            ),
+            (
+                "basidiguanenglasi",
+                "拔丝地瓜能拉丝",
+                &["ba si", "di gua", "neng", "la si"][..],
+            ),
+            (
+                "tilaobanbeiheiguo",
+                "替老板背黑锅",
+                &["ti", "lao ban", "bei hei guo"][..],
+            ),
+        ] {
+            let p = make_payload(raw);
+            let l = make_view(raw, text, tp, DecodeResolutionKind::Decoded);
+            let out = soft_typo_repair_view_with_scorer(
+                &p,
+                "",
+                &lex,
+                &mut decoder,
+                &l,
+                |_, _| panic!("guard phrase {raw} must not invoke repair decode"),
+                |_ctx, s| {
+                    // Even with artificially poor LM scores on 5+ syllable sentences, the
+                    // `total_syls <= 4` structural bound must short-circuit before scoring.
+                    let lp = match s {
+                        "拔丝地瓜能拉丝" => -52.0,
+                        "替老板背黑锅" => -46.0,
+                        _ => score_of(_ctx, s).map_or(-40.0, |v| v.log_probability),
+                    };
+                    Some(HostTextScore {
+                        log_probability: lp,
+                        unknown_characters: false,
+                    })
+                },
+            )
+            .expect("guard check");
+            assert!(out.is_none(), "guard phrase {raw} ({text}) must not be repaired");
+        }
+    }
+
+    #[test]
+    fn uv_soft_repair_promotes_weak_literals_injects_secondary_and_guards_exact_words() {
+        let entries = [
+            ("卢瑟", "lu se", 124.0),
+            ("绿色", "lv se", 500_424.0),
+            ("奴性", "nu xing", 3_945.0),
+            ("女性", "nv xing", 500_648.0),
+            ("路行", "lu xing", 10_500.0),
+            ("旅行", "lv xing", 332_080.0),
+            ("努尔", "nu er", 6_505.0),
+            ("女儿", "nv er", 99_998.0),
+            ("路由", "lu you", 148_632.0),
+            ("旅游", "lv you", 500_976.0),
+            ("路口", "lu kou", 256_908.0),
+            ("绿", "lv", 500.0),
+            ("口", "kou", 500.0),
+            ("努力", "nu li", 500_976.0),
+            ("女", "nv", 500.0),
+            ("力", "li", 500.0),
+            ("录音", "lu yin", 320_232.0),
+            ("绿荫", "lv yin", 17_455.0),
+            ("路线", "lu xian", 421_312.0),
+            ("绿线", "lv xian", 6_305.0),
+            ("怒火", "nu huo", 38_465.0),
+            ("火", "huo", 500.0),
+            ("律师", "lv shi", 500_408.0),
+            ("炉石", "lu shi", 9_999.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).expect("encode"))
+            .expect("open lexicon");
+        let mut decoder = IncrementalDecoder::default();
+
+        let score_of = |ctx: &str, text: &str| -> Option<HostTextScore> {
+            let lp = match (ctx, text) {
+                ("", "卢瑟") => -14.31,
+                ("", "绿色") => -9.46,
+                ("", "奴性") => -21.87,
+                ("", "女性") => -9.87,
+                ("", "路行") => -15.79,
+                ("", "旅行") => -10.40,
+                ("", "努尔") => -10.94,
+                ("", "女儿") => -10.07,
+                ("", "路由") => -8.97,
+                ("", "旅游") => -9.81,
+                ("出去", "路由") => -11.67,
+                ("出去", "旅游") => -5.31,
+                ("路由器", "路由") => -14.12,
+                ("路由器", "旅游") => -13.00,
+                ("", "路口") => -13.91,
+                ("", "绿口") => -20.13,
+                ("", "努力") => -10.03,
+                ("", "女力") => -20.54,
+                ("", "录音") => -11.08,
+                ("", "绿荫") => -20.55,
+                ("", "路线") => -10.00,
+                ("", "绿线") => -15.81,
+                ("", "怒火") => -11.79,
+                ("", "女火") => -20.59,
+                ("", "律师") => -11.27,
+                ("", "炉石") => -20.43,
+                _ => -24.0,
+            };
+            Some(HostTextScore {
+                log_probability: lp,
+                unknown_characters: false,
+            })
+        };
+
+        // Weak-literal targets promote to Top-1 with literal preserved at row #2.
+        for (raw, lit_text, lit_py, rep_raw, rep_text, rep_py) in [
+            ("luse", "卢瑟", "lu se", "lvse", "绿色", "lv se"),
+            ("nuxing", "奴性", "nu xing", "nvxing", "女性", "nv xing"),
+            ("luxing", "路行", "lu xing", "lvxing", "旅行", "lv xing"),
+            ("nuer", "努尔", "nu er", "nver", "女儿", "nv er"),
+        ] {
+            let p = make_payload(raw);
+            let mut lit = make_view(raw, lit_text, &[lit_py], DecodeResolutionKind::Exact);
+            let outcome = uv_soft_repair_view_with_scorer(
+                &p,
+                "",
+                &lex,
+                &mut decoder,
+                &mut lit,
+                |corrected, _| {
+                    assert_eq!(corrected, rep_raw);
+                    Ok(make_view(
+                        corrected,
+                        rep_text,
+                        &[rep_py],
+                        DecodeResolutionKind::Exact,
+                    ))
+                },
+                score_of,
+            )
+            .expect("uv repair");
+            match outcome {
+                UvSoftRepairOutcome::Promoted(view) => {
+                    assert_eq!(view.response.candidates[0].text, rep_text, "raw={raw}");
+                    assert_eq!(
+                        usize::from(view.response.candidates[0].consumed_input_bytes),
+                        raw.len()
+                    );
+                    assert_eq!(view.response.candidates[1].text, lit_text, "raw={raw}");
+                }
+                _ => panic!("expected Promoted for {raw}"),
+            }
+        }
+
+        // High-weight `luyou` (`路由`): cold start keeps #1 `路由` and surfaces #2 `旅游`.
+        let p_luyou = make_payload("luyou");
+        let mut lit_luyou = make_view("luyou", "路由", &["lu you"], DecodeResolutionKind::Exact);
+        let cold = uv_soft_repair_view_with_scorer(
+            &p_luyou,
+            "",
+            &lex,
+            &mut decoder,
+            &mut lit_luyou,
+            |corrected, _| {
+                assert_eq!(corrected, "lvyou");
+                Ok(make_view(
+                    corrected,
+                    "旅游",
+                    &["lv you"],
+                    DecodeResolutionKind::Exact,
+                ))
+            },
+            score_of,
+        )
+        .expect("luyou cold");
+        assert!(matches!(cold, UvSoftRepairOutcome::InjectedSecondary));
+        assert_eq!(lit_luyou.response.candidates[0].text, "路由");
+        assert_eq!(lit_luyou.response.candidates[1].text, "旅游");
+        assert_eq!(lit_luyou.response.candidates[1].consumed_input_bytes, 5);
+
+        // `出去 + luyou` promotes `旅游` to #1 with `路由` preserved at #2.
+        let mut lit_luyou_ctx =
+            make_view("luyou", "路由", &["lu you"], DecodeResolutionKind::Exact);
+        let travel = uv_soft_repair_view_with_scorer(
+            &p_luyou,
+            "出去",
+            &lex,
+            &mut decoder,
+            &mut lit_luyou_ctx,
+            |corrected, _| {
+                Ok(make_view(
+                    corrected,
+                    "旅游",
+                    &["lv you"],
+                    DecodeResolutionKind::Exact,
+                ))
+            },
+            score_of,
+        )
+        .expect("luyou travel ctx");
+        match travel {
+            UvSoftRepairOutcome::Promoted(view) => {
+                assert_eq!(view.response.candidates[0].text, "旅游");
+                assert_eq!(view.response.candidates[1].text, "路由");
+            }
+            _ => panic!("expected Promoted for 出去 + luyou"),
+        }
+
+        // `路由器 + luyou` keeps `路由` #1 (never hijacks networking context).
+        let mut lit_luyou_net =
+            make_view("luyou", "路由", &["lu you"], DecodeResolutionKind::Exact);
+        let net = uv_soft_repair_view_with_scorer(
+            &p_luyou,
+            "路由器",
+            &lex,
+            &mut decoder,
+            &mut lit_luyou_net,
+            |corrected, _| {
+                Ok(make_view(
+                    corrected,
+                    "旅游",
+                    &["lv you"],
+                    DecodeResolutionKind::Exact,
+                ))
+            },
+            score_of,
+        )
+        .expect("luyou net ctx");
+        assert!(matches!(net, UvSoftRepairOutcome::InjectedSecondary));
+        assert_eq!(lit_luyou_net.response.candidates[0].text, "路由");
+
+        // Guard exact words must NEVER promote or inject over Top-1 (skipped in prefilter).
+        for (raw, text, py) in [
+            ("lukou", "路口", "lu kou"),
+            ("nuli", "努力", "nu li"),
+            ("luyin", "录音", "lu yin"),
+            ("luxian", "路线", "lu xian"),
+            ("nuhuo", "怒火", "nu huo"),
+            ("lvse", "绿色", "lv se"),
+            ("lvshi", "律师", "lv shi"),
+            ("nver", "女儿", "nv er"),
+            ("lvxing", "旅行", "lv xing"),
+        ] {
+            let p = make_payload(raw);
+            let mut lit = make_view(raw, text, &[py], DecodeResolutionKind::Exact);
+            let out = uv_soft_repair_view_with_scorer(
+                &p,
+                "",
+                &lex,
+                &mut decoder,
+                &mut lit,
+                |_, _| panic!("guard {raw} must be skipped in prefilter"),
+                score_of,
+            )
+            .expect("guard uv");
+            assert!(matches!(out, UvSoftRepairOutcome::None), "guard {raw} failed");
+            assert_eq!(lit.response.candidates[0].text, text);
+        }
+    }
+
+    #[test]
+    fn sensitive_base_only_short_circuits_all_soft_repair_lanes() {
+        assert!(!allows_soft_repair_lanes(true, true, false));
+        assert!(!allows_soft_repair_lanes(false, false, false));
+        assert!(!allows_soft_repair_lanes(false, true, true));
+        assert!(allows_soft_repair_lanes(false, true, false));
+    }
+
+    #[test]
+    fn soft_typo_repair_rejects_stacked_correction_and_completion_decode() {
+        let entries = [
+            ("杂", "za", 50.0),
+            ("再", "zai", 500.0),
+            ("排序", "pai xu", 400.0),
+            ("再排序", "zai pai xu", 500.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).expect("encode"))
+            .expect("open lexicon");
+        let mut decoder = IncrementalDecoder::default();
+        let score_of = |_ctx: &str, text: &str| -> Option<HostTextScore> {
+            let lp = match text {
+                "杂排序" => -24.79,
+                "再排序" => -16.57,
+                _ => -40.0,
+            };
+            Some(HostTextScore {
+                log_probability: lp,
+                unknown_characters: false,
+            })
+        };
+        let payload = make_payload("zapaixu");
+        let lit = make_view(
+            "zapaixu",
+            "杂排序",
+            &["za", "pai xu"],
+            DecodeResolutionKind::Decoded,
+        );
+
+        // 1. Stacked second correction (`correction != None`, even with `resolution = Exact`).
+        let stacked = soft_typo_repair_view_with_scorer(
+            &payload,
+            "",
+            &lex,
+            &mut decoder,
+            &lit,
+            |raw, _| {
+                let mut view = make_view(raw, "再排序", &["zai pai xu"], DecodeResolutionKind::Exact);
+                view.response.correction = DecodeCorrectionKind::KeyboardNeighbor;
+                view.response.correction_start = 0;
+                view.response.correction_end = 3;
+                Ok(view)
+            },
+            score_of,
+        )
+        .expect("stacked check");
+        assert!(
+            stacked.is_none(),
+            "soft_typo_repair_view must reject a stacked second correction"
+        );
+
+        // 2. Completion decode (`resolution = Completion`, even with `correction = None`).
+        let completion = soft_typo_repair_view_with_scorer(
+            &payload,
+            "",
+            &lex,
+            &mut decoder,
+            &lit,
+            |raw, _| {
+                Ok(make_view(
+                    raw,
+                    "再排序",
+                    &["zai pai xuan"],
+                    DecodeResolutionKind::Completion,
+                ))
+            },
+            score_of,
+        )
+        .expect("completion check");
+        assert!(
+            completion.is_none(),
+            "soft_typo_repair_view must reject Completion decodes on finished input"
+        );
+    }
+
+    #[test]
+    fn uv_soft_repair_rejects_stacked_correction_and_completion_decode() {
+        let entries = [
+            ("卢瑟", "lu se", 124.0),
+            ("绿色", "lv se", 500_424.0),
+            ("路由", "lu you", 148_632.0),
+            ("旅游", "lv you", 500_976.0),
+            ("路车", "lu che", 100.0),
+            ("绿", "lv", 500.0),
+            ("车", "che", 500.0),
+            ("旅程", "lv cheng", 500_000.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).expect("encode"))
+            .expect("open lexicon");
+        let mut decoder = IncrementalDecoder::default();
+        let score_of = |_ctx: &str, text: &str| -> Option<HostTextScore> {
+            let lp = match text {
+                "卢瑟" => -14.31,
+                "绿色" => -9.46,
+                "路由" => -8.97,
+                "旅游" => -9.81,
+                "路车" => -16.00,
+                "绿车" => -11.00,
+                "旅程" => -9.20,
+                _ => -24.0,
+            };
+            Some(HostTextScore {
+                log_probability: lp,
+                unknown_characters: false,
+            })
+        };
+
+        // 1. Weak literal promotion blocked when `decode(&repair.corrected)` carries a 2nd edit.
+        let p_luse = make_payload("luse");
+        let mut lit_luse = make_view("luse", "卢瑟", &["lu se"], DecodeResolutionKind::Exact);
+        let stacked_promote = uv_soft_repair_view_with_scorer(
+            &p_luse,
+            "",
+            &lex,
+            &mut decoder,
+            &mut lit_luse,
+            |corrected, _| {
+                let mut view = make_view(
+                    corrected,
+                    "绿色",
+                    &["lv se"],
+                    DecodeResolutionKind::Exact,
+                );
+                view.response.correction = DecodeCorrectionKind::MissingLetter;
+                Ok(view)
+            },
+            score_of,
+        )
+        .expect("uv stacked promote");
+        assert!(matches!(stacked_promote, UvSoftRepairOutcome::None));
+        assert_eq!(lit_luse.response.candidates[0].text, "卢瑟");
+
+        // 2. Strong literal secondary injection also blocked when 2nd edit is present.
+        let p_luyou = make_payload("luyou");
+        let mut lit_luyou = make_view("luyou", "路由", &["lu you"], DecodeResolutionKind::Exact);
+        let stacked_secondary = uv_soft_repair_view_with_scorer(
+            &p_luyou,
+            "",
+            &lex,
+            &mut decoder,
+            &mut lit_luyou,
+            |corrected, _| {
+                let mut view = make_view(
+                    corrected,
+                    "旅游",
+                    &["lv you"],
+                    DecodeResolutionKind::Exact,
+                );
+                view.response.correction = DecodeCorrectionKind::KeyboardNeighbor;
+                Ok(view)
+            },
+            score_of,
+        )
+        .expect("uv stacked secondary");
+        assert!(matches!(stacked_secondary, UvSoftRepairOutcome::None));
+        assert_eq!(lit_luyou.response.candidates.len(), 1);
+
+        // 3. Completion hijack (`luche -> lvche -> lvcheng("旅程")`) blocked even with `correction = None`.
+        let p_luche = make_payload("luche");
+        let mut lit_luche = make_view("luche", "路车", &["lu che"], DecodeResolutionKind::Exact);
+        let completion_hijack = uv_soft_repair_view_with_scorer(
+            &p_luche,
+            "",
+            &lex,
+            &mut decoder,
+            &mut lit_luche,
+            |corrected, _| {
+                Ok(make_view(
+                    corrected,
+                    "旅程",
+                    &["lv cheng"],
+                    DecodeResolutionKind::Completion,
+                ))
+            },
+            score_of,
+        )
+        .expect("uv completion hijack");
+        assert!(matches!(completion_hijack, UvSoftRepairOutcome::None));
+        assert_eq!(lit_luche.response.candidates[0].text, "路车");
+    }
 }

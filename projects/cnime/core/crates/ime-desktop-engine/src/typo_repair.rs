@@ -121,12 +121,15 @@ pub enum Edit {
     Swapped,
     /// The typed letter at `position` is a neighbouring key of this one.
     Neighbor(u8),
+    /// Mandarin orthographic `u`/`v` confusion (`v -> u` on isolated `v`, or `lu <-> lv`, `nu <-> nv`).
+    UvConfusion(u8),
 }
 
 impl Edit {
-    /// The lexicon's correction costs (`ime_pinyin::CorrectionKind::cost`).
+    /// The lexicon's correction costs (`ime_pinyin::CorrectionKind::cost` / `ORTHOGRAPHIC_UV_COST`).
     pub fn cost(self) -> u16 {
         match self {
+            Self::UvConfusion(_) => ime_pinyin::ORTHOGRAPHIC_UV_COST,
             Self::Neighbor(_) => 100,
             Self::Swapped => 105,
             Self::Missed(_) => 110,
@@ -140,6 +143,7 @@ impl Edit {
             Self::Missed(_) => "missed",
             Self::Swapped => "swapped",
             Self::Neighbor(_) => "neighbor",
+            Self::UvConfusion(_) => "uv",
         }
     }
 }
@@ -291,6 +295,20 @@ fn repairs_in_range_with_stop_and_options(
             edits.push((corrected, Edit::Swapped, position));
         }
         if options.allow_neighbor {
+            // Layer-2 isolated `v -> u` orthographic correction (never at byte 0 so leading `v`
+            // special mode is untouched), priced below generic QWERTY neighbors (`60 < 100`).
+            // Skip redundant `v -> u` inside `lve`/`nve` unless followed by `r`/`n` (`lver -> luer`,
+            // `lven -> luen`), because Layer 1 canonicalizes plain `lue`/`nue` back to `lve`/`nve`.
+            if position > 0 && bytes[position] == b'v' {
+                let redundant_ve = matches!(bytes[position - 1], b'l' | b'n')
+                    && bytes.get(position + 1) == Some(&b'e')
+                    && !matches!(bytes.get(position + 2), Some(b'r' | b'n'));
+                if !redundant_ve {
+                    let mut corrected = bytes.to_vec();
+                    corrected[position] = b'u';
+                    edits.push((corrected, Edit::UvConfusion(b'u'), position));
+                }
+            }
             for &neighbor in keyboard_neighbors(bytes[position]) {
                 let mut corrected = bytes.to_vec();
                 corrected[position] = neighbor;
@@ -315,6 +333,67 @@ fn repairs_in_range_with_stop_and_options(
             edit,
             position,
             stop,
+        });
+    }
+    found
+}
+
+/// Generates single-syllable `lu <-> lv` and `nu <-> nv` orthographic swaps along the exact
+/// syllable boundaries of `term_pinyin` for a complete lowercase `raw` input (Layer 3).
+///
+/// Never alters a leading `v` or non-`lu`/`lv`/`nu`/`nv` syllables, and returns empty when `raw`
+/// does not align byte-for-byte with `term_pinyin`.
+pub fn uv_ambiguous_repairs(
+    lexicon: &Lexicon,
+    raw: &str,
+    term_pinyin: &[String],
+) -> Vec<Repair> {
+    const MIN_UV_BYTES: usize = 4;
+    const MAX_UV_BYTES: usize = 24;
+    if !(MIN_UV_BYTES..=MAX_UV_BYTES).contains(&raw.len())
+        || !raw.bytes().all(|byte| byte.is_ascii_lowercase())
+    {
+        return Vec::new();
+    }
+    let raw_bytes = raw.as_bytes();
+    let mut byte_pos = 0_usize;
+    let mut swap_positions = Vec::<(usize, u8)>::new();
+    for tp in term_pinyin {
+        for syl in tp.split_ascii_whitespace() {
+            let end = byte_pos.saturating_add(syl.len());
+            if end > raw_bytes.len() {
+                return Vec::new();
+            }
+            if &raw_bytes[byte_pos..end] == syl.as_bytes() {
+                match syl {
+                    "lu" | "nu" => swap_positions.push((byte_pos + 1, b'v')),
+                    "lv" | "nv" => swap_positions.push((byte_pos + 1, b'u')),
+                    _ => {}
+                }
+            }
+            byte_pos = end;
+        }
+    }
+    if byte_pos != raw_bytes.len() || swap_positions.is_empty() {
+        return Vec::new();
+    }
+    let mut found = Vec::with_capacity(swap_positions.len());
+    for (position, replacement) in swap_positions {
+        let mut corrected = raw_bytes.to_vec();
+        corrected[position] = replacement;
+        let Ok(corrected) = String::from_utf8(corrected) else {
+            continue;
+        };
+        if found.iter().any(|repair: &Repair| repair.corrected == corrected)
+            || !splits(lexicon, &corrected)
+        {
+            continue;
+        }
+        found.push(Repair {
+            corrected,
+            edit: Edit::UvConfusion(replacement),
+            position,
+            stop: position,
         });
     }
     found
@@ -447,7 +526,7 @@ pub fn touches_only_fragments(repair: &Repair, fragments: &[(usize, usize)]) -> 
         Edit::Missed(_) => fragments
             .iter()
             .any(|&(start, end)| (start..=end).contains(&repair.position)),
-        Edit::Extra | Edit::Neighbor(_) => inside(repair.position),
+        Edit::Extra | Edit::Neighbor(_) | Edit::UvConfusion(_) => inside(repair.position),
         Edit::Swapped => inside(repair.position) && inside(repair.position + 1),
     }
 }
@@ -586,7 +665,7 @@ impl Repair {
             Edit::Extra => Some(if bytes >= p { bytes + 1 } else { bytes }),
             Edit::Missed(_) => Some(if bytes > p { bytes - 1 } else { bytes }),
             Edit::Swapped => (bytes != p + 1).then_some(bytes),
-            Edit::Neighbor(_) => Some(bytes),
+            Edit::Neighbor(_) | Edit::UvConfusion(_) => Some(bytes),
         }
     }
 
@@ -623,7 +702,7 @@ impl Repair {
         let (start, end) = match self.edit {
             Edit::Extra => (start, end + 1),
             Edit::Missed(_) => (start, end - 1),
-            Edit::Swapped | Edit::Neighbor(_) => (start, end),
+            Edit::Swapped | Edit::Neighbor(_) | Edit::UvConfusion(_) => (start, end),
         };
         let end = end.min(typed_len);
         let (start, end) = if start < end {
@@ -696,7 +775,7 @@ impl Repair {
             return true;
         };
         response.correction = match self.edit {
-            Edit::Neighbor(_) => DecodeCorrectionKind::KeyboardNeighbor,
+            Edit::Neighbor(_) | Edit::UvConfusion(_) => DecodeCorrectionKind::KeyboardNeighbor,
             // Protocol v1 has no kind for an extra, missed or swapped key; the resolver reports
             // the first two as `MissingLetter`, and the TIP labels it by the change in length.
             _ => DecodeCorrectionKind::MissingLetter,
@@ -1100,5 +1179,132 @@ mod tests {
             .expect("xiangguan missed g repair");
         assert!(is_syllable_nasal_omission("xianguan", xg.position, xg.edit));
         assert_eq!(effective_cost("xianguan", xg), 95);
+    }
+
+    #[test]
+    fn uv_confusion_repairs_prioritize_isolated_v_and_generate_layer3_swaps_without_leading_v() {
+        let entries = [
+            ("数据", "shu ju", 500.0),
+            ("不用", "bu yong", 500.0),
+            ("女用", "nv yong", 200.0),
+            ("组排", "zu pai", 400.0),
+            ("逻辑", "luo ji", 400.0),
+            ("绿色", "lv se", 500.0),
+            ("卢瑟", "lu se", 10.0),
+            ("女儿", "nv er", 500.0),
+            ("努尔", "nu er", 50.0),
+            ("再排序", "zai pai xu", 500.0),
+            ("排序", "pai xu", 400.0),
+            ("杂", "za", 50.0),
+            ("再", "zai", 400.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).expect("encode"))
+            .expect("open lexicon");
+
+        // Layer 2: `bvyong` yields `buyong` at cost 60 ahead of QWERTY neighbor `nvyong` (cost 100).
+        let bv = repairs(&lex, "bvyong");
+        assert_eq!(bv[0].corrected, "buyong");
+        assert_eq!(bv[0].edit, Edit::UvConfusion(b'u'));
+        assert_eq!(bv[0].edit.cost(), 60);
+
+        let shv = repairs(&lex, "shvju");
+        assert_eq!(shv[0].corrected, "shuju");
+        assert_eq!(shv[0].edit, Edit::UvConfusion(b'u'));
+
+        let lvo = repairs(&lex, "lvoji");
+        assert_eq!(lvo[0].corrected, "luoji");
+        assert_eq!(lvo[0].edit, Edit::UvConfusion(b'u'));
+
+        // Leading `v` must never trigger `Edit::UvConfusion`.
+        let leading_v = repairs(&lex, "vyong");
+        assert!(
+            leading_v
+                .iter()
+                .all(|r| !matches!(r.edit, Edit::UvConfusion(_))),
+            "leading v must not produce UvConfusion repair"
+        );
+
+        // Redundant `v -> u` inside plain `lve`/`nve` (which Layer 1 maps back to `lve`/`nve`) is
+        // skipped in `repairs_in_range`, while `lver -> luer` remains reachable.
+        let lex_ve = Lexicon::from_bytes(
+            ime_lexicon::encode(
+                &[
+                    ("策略", "ce lve", 500.0),
+                    ("虐待", "nve dai", 500.0),
+                    ("鹿儿", "lu er", 300.0),
+                ]
+                .map(|(t, p, w)| ime_lexicon::SourceEntry {
+                    term: t.into(),
+                    pinyin: p.into(),
+                    weight: w,
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let celve_reps = repairs_in_range(&lex_ve, "celve", 0, 5);
+        assert!(
+            celve_reps
+                .iter()
+                .all(|r| !(r.corrected == "celue" && matches!(r.edit, Edit::UvConfusion(_)))),
+            "redundant lve->lue UvConfusion edit should be skipped"
+        );
+        let nvedai_reps = repairs_in_range(&lex_ve, "nvedai", 0, 6);
+        assert!(
+            nvedai_reps
+                .iter()
+                .all(|r| !(r.corrected == "nuedai" && matches!(r.edit, Edit::UvConfusion(_)))),
+            "redundant nve->nue UvConfusion edit should be skipped"
+        );
+        let lver_reps = repairs(&lex_ve, "lver");
+        assert!(
+            lver_reps
+                .iter()
+                .any(|r| r.corrected == "luer" && r.edit == Edit::UvConfusion(b'u')),
+            "lver -> luer should remain reachable"
+        );
+
+        // Layer 3: `uv_ambiguous_repairs` swaps `lu <-> lv` and `nu <-> nv` on aligned syllables.
+        let luse = uv_ambiguous_repairs(&lex, "luse", &["lu se".into()]);
+        assert_eq!(luse.len(), 1);
+        assert_eq!(luse[0].corrected, "lvse");
+        assert_eq!(luse[0].edit, Edit::UvConfusion(b'v'));
+        assert_eq!(luse[0].position, 1);
+
+        let lvse = uv_ambiguous_repairs(&lex, "lvse", &["lv se".into()]);
+        assert_eq!(lvse.len(), 1);
+        assert_eq!(lvse[0].corrected, "luse");
+        assert_eq!(lvse[0].edit, Edit::UvConfusion(b'u'));
+
+        let nuer = uv_ambiguous_repairs(&lex, "nuer", &["nu er".into()]);
+        assert_eq!(nuer.len(), 1);
+        assert_eq!(nuer[0].corrected, "nver");
+
+        // Short 2-byte `lu` or non-aligned / leading `v` returns empty.
+        assert!(uv_ambiguous_repairs(&lex, "lu", &["lu".into()]).is_empty());
+        assert!(uv_ambiguous_repairs(&lex, "v123", &["v".into()]).is_empty());
+
+        // Single-fragment `1+2` (`杂|排序`): `soft_typo_fragments` isolates `"za"` (`0..2`), and
+        // `repairs_in_range` + `touches_only_fragments` generates `zaipaixu` (`Edit::Missed(b'i')`).
+        let (total_syls, frags) = soft_typo_fragments(
+            "zapaixu",
+            "杂排序",
+            &["za".into(), "pai xu".into()],
+            |_, _| false,
+        );
+        assert_eq!(total_syls, 3);
+        assert_eq!(frags, vec![(0, 2)]);
+        let mut za_reps = repairs_in_range(&lex, "zapaixu", 0, 4);
+        za_reps.retain(|r| touches_only_fragments(r, &frags));
+        assert!(
+            za_reps
+                .iter()
+                .any(|r| r.corrected == "zaipaixu" && r.edit == Edit::Missed(b'i'))
+        );
     }
 }

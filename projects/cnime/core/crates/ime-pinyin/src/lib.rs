@@ -28,6 +28,10 @@ pub const MIN_TOLERANT_INPUT_BYTES: usize = 3;
 pub const MIN_JOINT_TWO_CORRECTION_INPUT_BYTES: usize = 6;
 pub const MAX_ACTIVE_COMPLETION_PATHS: usize = 32;
 pub const MIN_ACTIVE_COMPLETION_INPUT_BYTES: usize = 3;
+/// Dedicated low cost for Mandarin orthographic `u`/`v` confusion (e.g. `shv -> shu`,
+/// `bv -> bu`, `nu <-> nv`, `lu <-> lv`), strictly cheaper than a generic QWERTY neighbor
+/// substitution (`100`) so unambiguous `v -> u` typos are never displaced by unrelated neighbors.
+pub const ORTHOGRAPHIC_UV_COST: u16 = 60;
 const MIN_TOLERANT_ALIAS_BYTES: usize = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -239,7 +243,7 @@ impl Default for TolerancePolicy {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct TolerantAlias {
     canonical: String,
-    kinds: Vec<CorrectionKind>,
+    steps: Vec<(CorrectionKind, u16)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -321,6 +325,15 @@ impl PinyinTable {
     }
 
     #[must_use]
+    fn resolve_canonical_syllable<'a>(&self, syllable: &'a str) -> Option<&'a str> {
+        if self.contains(syllable) {
+            return Some(syllable);
+        }
+        canonicalize_orthographic_uv_syllable(syllable)
+            .filter(|canonical| self.contains(canonical))
+    }
+
+    #[must_use]
     pub fn t9(&self) -> &T9Trie {
         &self.t9_trie
     }
@@ -334,24 +347,25 @@ impl PinyinTable {
         }
         if input.trim().chars().any(|ch| ch.is_ascii_whitespace()) {
             let normalized = normalize_input(input)?;
-            let syllables = normalized
-                .split_ascii_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            if syllables.len() > MAX_SYLLABLES {
+            let raw_syllables = normalized.split_ascii_whitespace().collect::<Vec<_>>();
+            if raw_syllables.len() > MAX_SYLLABLES {
                 return Err(PinyinError::new(
                     PinyinErrorKind::TooManySyllables,
                     format!(
                         "pinyin contains {} syllables; maximum is {MAX_SYLLABLES}",
-                        syllables.len()
+                        raw_syllables.len()
                     ),
                 ));
             }
-            if let Some(unknown) = syllables.iter().find(|value| !self.contains(value)) {
-                return Err(PinyinError::new(
-                    PinyinErrorKind::UnknownSyllable,
-                    format!("unknown pinyin syllable: {unknown}"),
-                ));
+            let mut syllables = Vec::with_capacity(raw_syllables.len());
+            for value in raw_syllables {
+                let Some(canonical) = self.resolve_canonical_syllable(value) else {
+                    return Err(PinyinError::new(
+                        PinyinErrorKind::UnknownSyllable,
+                        format!("unknown pinyin syllable: {value}"),
+                    ));
+                };
+                syllables.push(canonical.to_owned());
             }
             return Ok(vec![syllables]);
         }
@@ -504,7 +518,7 @@ impl PinyinTable {
             let maximum_end = normalized.len().min(offset + maximum_edge_bytes);
             for end in offset + 1..=maximum_end {
                 let typed = &normalized[offset..end];
-                if self.contains(typed) {
+                if let Some(canonical) = self.resolve_canonical_syllable(typed) {
                     for prefix in &prefixes {
                         if prefix.syllables.len() >= MAX_SYLLABLES {
                             continue;
@@ -514,32 +528,30 @@ impl PinyinTable {
                         }
                         expansions += 1;
                         let mut state = prefix.clone();
-                        state.syllables.push(typed.to_owned());
+                        state.syllables.push(canonical.to_owned());
                         states_at[end].push(state);
                     }
                 }
                 if let Some(aliases) = self.tolerant_aliases.get(typed) {
                     for alias in aliases {
-                        if alias.kinds.iter().any(|kind| !policy.allows(*kind)) {
+                        if alias.steps.iter().any(|(kind, _)| !policy.allows(*kind)) {
                             continue;
                         }
                         for prefix in prefixes.iter().filter(|prefix| {
-                            prefix.corrections.len() + alias.kinds.len() <= correction_limit
+                            prefix.corrections.len() + alias.steps.len() <= correction_limit
                                 && count_corrections(
                                     &prefix.corrections,
                                     CorrectionKind::ExtraLetter,
-                                ) + count_kinds(&alias.kinds, CorrectionKind::ExtraLetter)
+                                ) + count_kinds(&alias.steps, CorrectionKind::ExtraLetter)
                                     <= usize::from(policy.max_extra_letters)
                                         .min(MAX_JOINT_EXTRA_LETTERS)
                         }) {
                             if prefix.syllables.len() >= MAX_SYLLABLES {
                                 continue;
                             }
-                            let alias_cost = alias
-                                .kinds
-                                .iter()
-                                .fold(0_u16, |cost, kind| cost.saturating_add(kind.cost()));
-                            let next_cost = prefix.total_cost.saturating_add(alias_cost);
+                            let next_cost = prefix
+                                .total_cost
+                                .saturating_add(alias_cost(&alias.steps));
                             if next_cost > policy.max_total_cost {
                                 continue;
                             }
@@ -549,14 +561,14 @@ impl PinyinTable {
                             expansions += 1;
                             let mut state = prefix.clone();
                             state.syllables.push(alias.canonical.clone());
-                            state.corrections.extend(alias.kinds.iter().map(|kind| {
+                            state.corrections.extend(alias.steps.iter().map(|&(kind, cost)| {
                                 PinyinCorrection {
-                                    kind: *kind,
+                                    kind,
                                     input_start: offset,
                                     input_end: end,
                                     typed: typed.to_owned(),
                                     corrected_syllable: alias.canonical.clone(),
-                                    cost: kind.cost(),
+                                    cost,
                                 }
                             }));
                             state.total_cost = next_cost;
@@ -699,6 +711,8 @@ impl PinyinTable {
             .max(min_boundary);
         for boundary in earliest_boundary..parsed.letters.len() {
             let active_tail = &parsed.letters[boundary..];
+            let canonical_tail = canonicalize_orthographic_uv_active_prefix(active_tail);
+            let effective_tail = canonical_tail.as_deref().unwrap_or(active_tail);
             let prefixes = if boundary == 0 {
                 vec![Vec::<String>::new()]
             } else {
@@ -721,7 +735,7 @@ impl PinyinTable {
                 seg.paths
             };
             for syllable in self.syllables.iter().filter(|syllable| {
-                syllable.starts_with(active_tail) && syllable.len() > active_tail.len()
+                syllable.starts_with(effective_tail) && syllable.len() > effective_tail.len()
             }) {
                 for prefix in &prefixes {
                     if prefix.len() >= MAX_SYLLABLES {
@@ -922,15 +936,15 @@ impl PinyinTable {
                     continue;
                 }
                 let syllable = &letters[offset..end];
-                if !self.contains(syllable) {
+                let Some(canonical) = self.resolve_canonical_syllable(syllable) else {
                     continue;
-                }
+                };
                 for prefix in &prefixes {
                     if prefix.len() >= MAX_SYLLABLES {
                         continue;
                     }
                     let mut path = prefix.clone();
-                    path.push(syllable.to_owned());
+                    path.push(canonical.to_owned());
                     paths_at[end].push(path);
                 }
                 paths_at[end].sort_by(|left, right| {
@@ -1060,6 +1074,72 @@ pub fn pinyin_is_raw_prefix(pinyin: &str, raw_input: &str) -> bool {
     match_raw_input_prefix(pinyin, raw_input.trim()).is_some()
 }
 
+/// Layer-1 zero-ambiguity orthographic `u`/`v` normalization for one lowercase syllable.
+///
+/// Maps:
+/// - `j`/`q`/`x`/`y` + `v`/`ve`/`van`/`vn` -> canonical `u`/`ue`/`uan`/`un`
+/// - `lue` -> `lve` and `nue` -> `nve` (lexicon canonical spelling)
+///
+/// Every mapping preserves exact ASCII byte length and never alters a leading `v`.
+#[must_use]
+pub fn canonicalize_orthographic_uv_syllable(syllable: &str) -> Option<&'static str> {
+    match syllable {
+        "jv" => Some("ju"),
+        "jve" => Some("jue"),
+        "jvan" => Some("juan"),
+        "jvn" => Some("jun"),
+        "qv" => Some("qu"),
+        "qve" => Some("que"),
+        "qvan" => Some("quan"),
+        "qvn" => Some("qun"),
+        "xv" => Some("xu"),
+        "xve" => Some("xue"),
+        "xvan" => Some("xuan"),
+        "xvn" => Some("xun"),
+        "yv" => Some("yu"),
+        "yve" => Some("yue"),
+        "yvan" => Some("yuan"),
+        "yvn" => Some("yun"),
+        "lue" => Some("lve"),
+        "nue" => Some("nve"),
+        _ => None,
+    }
+}
+
+fn canonicalize_orthographic_uv_active_prefix(prefix: &str) -> Option<String> {
+    let bytes = prefix.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'j' | b'q' | b'x' | b'y')
+        && bytes[1] == b'v'
+    {
+        let mut normalized = bytes.to_vec();
+        normalized[1] = b'u';
+        return String::from_utf8(normalized).ok();
+    }
+    None
+}
+
+fn syllable_matches_raw_slice(canonical_syllable: &str, raw_slice: &[u8]) -> bool {
+    if raw_slice.len() != canonical_syllable.len() {
+        return false;
+    }
+    if raw_slice.eq_ignore_ascii_case(canonical_syllable.as_bytes()) {
+        return true;
+    }
+    if raw_slice.len() > 8 || !raw_slice.iter().all(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let mut lowered = [0_u8; 8];
+    for (dst, &src) in lowered.iter_mut().zip(raw_slice.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let Ok(raw_lower) = std::str::from_utf8(&lowered[..raw_slice.len()]) else {
+        return false;
+    };
+    canonicalize_orthographic_uv_syllable(raw_lower)
+        .is_some_and(|mapped| mapped.eq_ignore_ascii_case(canonical_syllable))
+}
+
 fn match_raw_input_prefix(pinyin: &str, raw_trimmed: &str) -> Option<usize> {
     let raw = raw_trimmed.as_bytes();
     if raw.first().is_some_and(|b| matches!(b, b'\'' | b'-' | b' ')) {
@@ -1074,13 +1154,11 @@ fn match_raw_input_prefix(pinyin: &str, raw_trimmed: &str) -> Option<usize> {
                 cursor += 1;
             }
         }
-        for expected in syllable.bytes() {
-            let actual = *raw.get(cursor)?;
-            if !actual.to_ascii_lowercase().eq(&expected.to_ascii_lowercase()) {
-                return None;
-            }
-            cursor += 1;
+        let raw_slice = raw.get(cursor..cursor + syllable.len())?;
+        if !syllable_matches_raw_slice(syllable, raw_slice) {
+            return None;
         }
+        cursor += syllable.len();
     }
     if !matched_any {
         return None;
@@ -1131,15 +1209,15 @@ fn count_corrections(corrections: &[PinyinCorrection], kind: CorrectionKind) -> 
         .count()
 }
 
-fn count_kinds(kinds: &[CorrectionKind], kind: CorrectionKind) -> usize {
-    kinds.iter().filter(|current| **current == kind).count()
+fn count_kinds(steps: &[(CorrectionKind, u16)], kind: CorrectionKind) -> usize {
+    steps.iter().filter(|(current, _)| *current == kind).count()
 }
 
 fn build_tolerant_aliases(syllables: &[String]) -> (BTreeMap<String, Vec<TolerantAlias>>, bool) {
     let mut aliases = BTreeMap::<String, Vec<TolerantAlias>>::new();
     let mut alias_count = 0_usize;
     for canonical in syllables {
-        for (typed, kinds) in aliases_for_syllable(canonical) {
+        for (typed, steps) in aliases_for_syllable(canonical) {
             if typed == *canonical || typed.len() < MIN_TOLERANT_ALIAS_BYTES {
                 continue;
             }
@@ -1149,43 +1227,49 @@ fn build_tolerant_aliases(syllables: &[String]) -> (BTreeMap<String, Vec<Toleran
             let targets = aliases.entry(typed).or_default();
             if targets
                 .iter()
-                .any(|target| target.canonical == *canonical && target.kinds == kinds)
+                .any(|target| target.canonical == *canonical && target.steps == steps)
             {
                 continue;
             }
             targets.push(TolerantAlias {
                 canonical: canonical.clone(),
-                kinds,
+                steps,
             });
             alias_count += 1;
         }
     }
     for targets in aliases.values_mut() {
         targets.sort_by(|left, right| {
-            alias_cost(&left.kinds)
-                .cmp(&alias_cost(&right.kinds))
-                .then_with(|| left.kinds.cmp(&right.kinds))
+            alias_cost(&left.steps)
+                .cmp(&alias_cost(&right.steps))
+                .then_with(|| left.steps.cmp(&right.steps))
                 .then_with(|| left.canonical.cmp(&right.canonical))
         });
     }
     (aliases, true)
 }
 
-fn alias_cost(kinds: &[CorrectionKind]) -> u16 {
-    kinds
+fn alias_cost(steps: &[(CorrectionKind, u16)]) -> u16 {
+    steps
         .iter()
-        .fold(0_u16, |cost, kind| cost.saturating_add(kind.cost()))
+        .fold(0_u16, |cost, (_, step_cost)| cost.saturating_add(*step_cost))
 }
 
-fn aliases_for_syllable(canonical: &str) -> Vec<(String, Vec<CorrectionKind>)> {
-    let mut aliases = Vec::<(String, Vec<CorrectionKind>)>::new();
+fn aliases_for_syllable(canonical: &str) -> Vec<(String, Vec<(CorrectionKind, u16)>)> {
+    let mut aliases = Vec::<(String, Vec<(CorrectionKind, u16)>)>::new();
     let bytes = canonical.as_bytes();
     for (index, character) in bytes.iter().copied().enumerate() {
         for neighbor in keyboard_neighbors(character) {
             let mut typed = bytes.to_vec();
             typed[index] = *neighbor;
             if let Ok(typed) = String::from_utf8(typed) {
-                aliases.push((typed, vec![CorrectionKind::KeyboardNeighbor]));
+                aliases.push((
+                    typed,
+                    vec![(
+                        CorrectionKind::KeyboardNeighbor,
+                        CorrectionKind::KeyboardNeighbor.cost(),
+                    )],
+                ));
             }
         }
     }
@@ -1201,11 +1285,12 @@ fn aliases_for_syllable(canonical: &str) -> Vec<(String, Vec<CorrectionKind>)> {
                     typed[first] = *first_neighbor;
                     typed[second] = *second_neighbor;
                     if let Ok(typed) = String::from_utf8(typed) {
+                        let neighbor_cost = CorrectionKind::KeyboardNeighbor.cost();
                         aliases.push((
                             typed,
                             vec![
-                                CorrectionKind::KeyboardNeighbor,
-                                CorrectionKind::KeyboardNeighbor,
+                                (CorrectionKind::KeyboardNeighbor, neighbor_cost),
+                                (CorrectionKind::KeyboardNeighbor, neighbor_cost),
                             ],
                         ));
                     }
@@ -1220,7 +1305,13 @@ fn aliases_for_syllable(canonical: &str) -> Vec<(String, Vec<CorrectionKind>)> {
         let mut typed = bytes.to_vec();
         typed.swap(index, index + 1);
         if let Ok(typed) = String::from_utf8(typed) {
-            aliases.push((typed, vec![CorrectionKind::TransposedLetters]));
+            aliases.push((
+                typed,
+                vec![(
+                    CorrectionKind::TransposedLetters,
+                    CorrectionKind::TransposedLetters.cost(),
+                )],
+            ));
         }
     }
     if bytes.len() > MIN_TOLERANT_ALIAS_BYTES {
@@ -1228,7 +1319,13 @@ fn aliases_for_syllable(canonical: &str) -> Vec<(String, Vec<CorrectionKind>)> {
             let mut typed = bytes.to_vec();
             typed.remove(index);
             if let Ok(typed) = String::from_utf8(typed) {
-                aliases.push((typed, vec![CorrectionKind::MissingLetter]));
+                aliases.push((
+                    typed,
+                    vec![(
+                        CorrectionKind::MissingLetter,
+                        CorrectionKind::MissingLetter.cost(),
+                    )],
+                ));
             }
         }
     }
@@ -1254,26 +1351,75 @@ fn aliases_for_syllable(canonical: &str) -> Vec<(String, Vec<CorrectionKind>)> {
             typed.push(extra);
             typed.extend_from_slice(&bytes[boundary..]);
             if let Ok(typed) = String::from_utf8(typed) {
-                aliases.push((typed, vec![CorrectionKind::ExtraLetter]));
+                aliases.push((
+                    typed,
+                    vec![(
+                        CorrectionKind::ExtraLetter,
+                        CorrectionKind::ExtraLetter.cost(),
+                    )],
+                ));
             }
         }
     }
+    orthographic_uv_aliases(canonical, &mut aliases);
     fuzzy_initial_aliases(canonical, &mut aliases);
     fuzzy_final_aliases(canonical, &mut aliases);
     aliases
 }
 
-fn fuzzy_initial_aliases(canonical: &str, aliases: &mut Vec<(String, Vec<CorrectionKind>)>) {
+fn orthographic_uv_aliases(
+    canonical: &str,
+    aliases: &mut Vec<(String, Vec<(CorrectionKind, u16)>)>,
+) {
+    let bytes = canonical.as_bytes();
+    // Isolated `v` typed instead of `u` inside a syllable (never at byte 0, and skipping
+    // Layer-1 zero-ambiguity pairs already canonicalized at cost 0).
+    for index in 1..bytes.len() {
+        if bytes[index] != b'u' {
+            continue;
+        }
+        let mut typed = bytes.to_vec();
+        typed[index] = b'v';
+        if let Ok(typed) = String::from_utf8(typed)
+            && canonicalize_orthographic_uv_syllable(&typed) != Some(canonical)
+        {
+            aliases.push((
+                typed,
+                vec![(CorrectionKind::KeyboardNeighbor, ORTHOGRAPHIC_UV_COST)],
+            ));
+        }
+    }
+    // Competing `u -> v` aliases for `lv`/`nv` (e.g. `nuren -> nv ren` beats unrelated QWERTY
+    // neighbor substitutions at cost 100). Exact dictionary words such as `lukou` / `nuli` never
+    // enter competing tolerance in `ime-lexicon`.
+    match canonical {
+        "lv" => aliases.push((
+            "lu".to_owned(),
+            vec![(CorrectionKind::KeyboardNeighbor, ORTHOGRAPHIC_UV_COST)],
+        )),
+        "nv" => aliases.push((
+            "nu".to_owned(),
+            vec![(CorrectionKind::KeyboardNeighbor, ORTHOGRAPHIC_UV_COST)],
+        )),
+        _ => {}
+    }
+}
+
+fn fuzzy_initial_aliases(
+    canonical: &str,
+    aliases: &mut Vec<(String, Vec<(CorrectionKind, u16)>)>,
+) {
+    let fuzzy_cost = CorrectionKind::FuzzyInitial.cost();
     for (left, right) in [("zh", "z"), ("ch", "c"), ("sh", "s")] {
         if let Some(suffix) = canonical.strip_prefix(left) {
             aliases.push((
                 format!("{right}{suffix}"),
-                vec![CorrectionKind::FuzzyInitial],
+                vec![(CorrectionKind::FuzzyInitial, fuzzy_cost)],
             ));
         } else if let Some(suffix) = canonical.strip_prefix(right) {
             aliases.push((
                 format!("{left}{suffix}"),
-                vec![CorrectionKind::FuzzyInitial],
+                vec![(CorrectionKind::FuzzyInitial, fuzzy_cost)],
             ));
         }
     }
@@ -1281,23 +1427,33 @@ fn fuzzy_initial_aliases(canonical: &str, aliases: &mut Vec<(String, Vec<Correct
         if let Some(suffix) = canonical.strip_prefix(left) {
             aliases.push((
                 format!("{right}{suffix}"),
-                vec![CorrectionKind::FuzzyInitial],
+                vec![(CorrectionKind::FuzzyInitial, fuzzy_cost)],
             ));
         } else if let Some(suffix) = canonical.strip_prefix(right) {
             aliases.push((
                 format!("{left}{suffix}"),
-                vec![CorrectionKind::FuzzyInitial],
+                vec![(CorrectionKind::FuzzyInitial, fuzzy_cost)],
             ));
         }
     }
 }
 
-fn fuzzy_final_aliases(canonical: &str, aliases: &mut Vec<(String, Vec<CorrectionKind>)>) {
+fn fuzzy_final_aliases(
+    canonical: &str,
+    aliases: &mut Vec<(String, Vec<(CorrectionKind, u16)>)>,
+) {
+    let fuzzy_cost = CorrectionKind::FuzzyFinal.cost();
     for (left, right) in [("ang", "an"), ("eng", "en"), ("ing", "in")] {
         if let Some(prefix) = canonical.strip_suffix(left) {
-            aliases.push((format!("{prefix}{right}"), vec![CorrectionKind::FuzzyFinal]));
+            aliases.push((
+                format!("{prefix}{right}"),
+                vec![(CorrectionKind::FuzzyFinal, fuzzy_cost)],
+            ));
         } else if let Some(prefix) = canonical.strip_suffix(right) {
-            aliases.push((format!("{prefix}{left}"), vec![CorrectionKind::FuzzyFinal]));
+            aliases.push((
+                format!("{prefix}{left}"),
+                vec![(CorrectionKind::FuzzyFinal, fuzzy_cost)],
+            ));
         }
     }
 }
@@ -1897,5 +2053,142 @@ mod tests {
         assert!(!pinyin_matches_raw_input("xiang ai zhe ge", "xian'gaizhege"));
         assert!(pinyin_is_raw_prefix("xian", "xian'gaizhege"));
         assert!(!pinyin_is_raw_prefix("xiang", "xian'gaizhege"));
+    }
+
+    #[test]
+    fn layer1_orthographic_uv_canonicalizes_zero_ambiguity_syllables_and_preserves_leading_v() {
+        let table = PinyinTable::new_full_pinyin([
+            "ju", "jue", "juan", "jun", "qu", "que", "quan", "qun", "xu", "xue", "xuan", "xun",
+            "yu", "yue", "yuan", "yun", "zi", "ding", "bu", "yin", "yi", "ce", "lu", "lv", "lve",
+            "nu", "nv", "nve", "dai", "e", "er",
+        ])
+        .unwrap();
+
+        for (raw, expected) in [
+            ("jvzi", vec!["ju", "zi"]),
+            ("qv", vec!["qu"]),
+            ("jveding", vec!["jue", "ding"]),
+            ("qvanbu", vec!["quan", "bu"]),
+            ("yvyin", vec!["yu", "yin"]),
+            ("xvyi", vec!["xu", "yi"]),
+            ("jvn", vec!["jun"]),
+            ("xvan", vec!["xuan"]),
+            ("yve", vec!["yue"]),
+            ("celue", vec!["ce", "lve"]),
+            ("nuedai", vec!["nve", "dai"]),
+            ("jv zi", vec!["ju", "zi"]),
+            ("ce lue", vec!["ce", "lve"]),
+        ] {
+            let paths = table.segment(raw, 8).unwrap();
+            assert_eq!(
+                paths[0],
+                expected.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                "raw={raw}"
+            );
+        }
+
+        // Consumed bytes align exactly with raw input length.
+        let prefix = table.segment_longest_prefix("jvzi", 8).unwrap().unwrap();
+        assert_eq!(prefix.consumed_input_bytes, 4);
+        assert_eq!(prefix.paths[0], vec!["ju".to_owned(), "zi".to_owned()]);
+        let prefix_lue = table.segment_longest_prefix("celue", 8).unwrap().unwrap();
+        assert_eq!(prefix_lue.consumed_input_bytes, 5);
+        assert_eq!(prefix_lue.paths[0], vec!["ce".to_owned(), "lve".to_owned()]);
+
+        // Explicit apostrophe keeps `lu'e` split as `["lu", "e"]`, and `luer` stays `["lu", "er"]`.
+        assert_eq!(
+            table.segment("lu'e", 8).unwrap(),
+            vec![vec!["lu".to_owned(), "e".to_owned()]]
+        );
+        assert_eq!(
+            table.segment("luer", 8).unwrap(),
+            vec![vec!["lu".to_owned(), "er".to_owned()]]
+        );
+
+        // Active completion handles `j/q/x/y + v...` prefixes (`qva -> quan`).
+        let qva_paths = table.complete_active_syllable("qva", 8).unwrap();
+        assert!(qva_paths.contains(&vec!["quan".to_owned()]));
+
+        // Raw-input matching accepts Layer-1 orthographic equivalents while respecting apostrophe
+        // and rejecting ambiguous Layer-3 pairs (`lu` vs `lv`).
+        assert!(pinyin_matches_raw_input("ju zi", "jvzi"));
+        assert!(pinyin_matches_raw_input("jue ding", "jveding"));
+        assert!(pinyin_matches_raw_input("quan bu", "qvanbu"));
+        assert!(pinyin_matches_raw_input("ce lve", "celue"));
+        assert!(pinyin_matches_raw_input("nve dai", "nuedai"));
+        assert!(pinyin_is_raw_prefix("ju", "jvzi"));
+        assert!(!pinyin_matches_raw_input("lve", "lu'e"));
+        assert!(pinyin_matches_raw_input("lu e", "lu'e"));
+        assert!(!pinyin_matches_raw_input("lv", "lu"));
+
+        // Leading `v` special input mode is never normalized or completed.
+        assert!(table.segment("v", 8).is_err());
+        assert!(table.segment_longest_prefix("v", 8).unwrap().is_none());
+        assert!(table.complete_active_syllable("v", 8).unwrap().is_empty());
+        assert!(table.complete_active_syllable("va", 8).unwrap().is_empty());
+        assert!(
+            table
+                .segment_tolerant("vabc", TolerancePolicy::joint_v1())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn layer2_orthographic_uv_aliases_prioritize_low_cost_uv_over_qwerty_neighbors() {
+        let table = PinyinTable::new_full_pinyin([
+            "shu", "ju", "bu", "yong", "nv", "nu", "ren", "zu", "pai", "luo", "ji", "lu", "lv",
+            "se",
+        ])
+        .unwrap();
+
+        let shvju = table
+            .segment_tolerant("shvju", TolerancePolicy::product_default())
+            .unwrap();
+        assert_eq!(shvju[0].syllables, vec!["shu".to_owned(), "ju".to_owned()]);
+        assert_eq!(shvju[0].total_cost, ORTHOGRAPHIC_UV_COST);
+
+        // `bvyong` must prefer `bu yong` (cost 60) over `nv yong` (QWERTY neighbor b->n cost 100).
+        let bvyong = table
+            .segment_tolerant("bvyong", TolerancePolicy::product_default())
+            .unwrap();
+        assert_eq!(
+            bvyong[0].syllables,
+            vec!["bu".to_owned(), "yong".to_owned()]
+        );
+        assert_eq!(bvyong[0].total_cost, ORTHOGRAPHIC_UV_COST);
+
+        let zvpai = table
+            .segment_tolerant("zvpai", TolerancePolicy::product_default())
+            .unwrap();
+        assert_eq!(zvpai[0].syllables, vec!["zu".to_owned(), "pai".to_owned()]);
+        assert_eq!(zvpai[0].total_cost, ORTHOGRAPHIC_UV_COST);
+
+        let lvoji = table
+            .segment_tolerant("lvoji", TolerancePolicy::product_default())
+            .unwrap();
+        assert_eq!(lvoji[0].syllables, vec!["luo".to_owned(), "ji".to_owned()]);
+        assert_eq!(lvoji[0].total_cost, ORTHOGRAPHIC_UV_COST);
+
+        // Competing tolerance ranks `nuren -> nv ren` (cost 60) ahead of QWERTY neighbor `ju ren` (100).
+        let nuren = table
+            .segment_tolerant_competing("nuren", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert_eq!(nuren[0].syllables, vec!["nv".to_owned(), "ren".to_owned()]);
+        assert_eq!(nuren[0].total_cost, ORTHOGRAPHIC_UV_COST);
+
+        // Non-competing `segment_tolerant` leaves exact valid `lvse` / `luse` untouched.
+        assert!(
+            table
+                .segment_tolerant("lvse", TolerancePolicy::product_default())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            table
+                .segment_tolerant("luse", TolerancePolicy::product_default())
+                .unwrap()
+                .is_empty()
+        );
     }
 }

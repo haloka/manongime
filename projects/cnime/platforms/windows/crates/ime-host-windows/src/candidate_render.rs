@@ -40,13 +40,10 @@ use crate::candidate_window::{
     preedit_preview, primary_column_right, scale_metric,
 };
 
-/// Logical x of the candidate text column. The preedit starts on the same edge, so the typed
-/// pinyin and its candidates share one alignment line while the indices hang to the left.
+/// Logical x of the vertical candidate text column (index and 3pt selection bar sit to its left).
 #[cfg(test)]
-pub(crate) const TEXT_LEFT: i32 = 40;
+pub(crate) const TEXT_LEFT: i32 = 38;
 const INDEX_RIGHT: f32 = 30.0;
-/// Where the index column starts; the selection highlight has its own inset in the skin.
-const INDEX_LEFT: f32 = 8.0;
 const PILL_VERTICAL_INSET: f32 = 2.0;
 const INDEX_FAMILY: &str = "Segoe UI";
 const FALLBACK_FAMILY: &str = ime_preferences_windows::LEGACY_DEFAULT_FONT_FAMILY;
@@ -185,6 +182,8 @@ struct Palette {
     selected_bottom: Rgb,
     selected_text: Rgb,
     selected_index: Rgb,
+    selection_indicator: Rgb,
+    prediction_selected: Rgb,
     stars: Rgb,
     planet: Rgb,
     planet_shadow: Rgb,
@@ -197,6 +196,8 @@ impl Palette {
         let surface = Rgb::from(skin.surface);
         let selected_top = Rgb::from(skin.selected_start);
         let selected_text = Rgb::from(skin.selected_text);
+        let night = surface.luminance() < 0.45;
+        let prediction_selected = surface.mix(if night { WHITE } else { BLACK }, 0.06);
         Self {
             surface,
             header_top: Rgb::from(skin.header_surface),
@@ -214,12 +215,14 @@ impl Palette {
                 selected_top
             },
             selected_text,
-            selected_index: selected_text.mix(selected_top, 0.38),
+            selected_index: Rgb::from(skin.selection_index),
+            selection_indicator: Rgb::from(skin.selection_indicator),
+            prediction_selected,
             stars: Rgb::from(skin.decoration_color),
             planet: Rgb::from(skin.planet),
             planet_shadow: Rgb::from(skin.planet_shadow),
             ring: Rgb::from(skin.planet_ring),
-            night: surface.luminance() < 0.45,
+            night,
         }
     }
 }
@@ -393,27 +396,6 @@ impl Canvas {
         self.shade(rect, |x, y| {
             let coverage = (0.5 - round_rect_distance(x, y, rect, radius)).clamp(0.0, 1.0);
             (coverage > 0.0).then(|| (top.mix(bottom, (y - rect[1]) / height), coverage))
-        });
-    }
-
-    /// A soft shadow under a shape drawn afterwards: coverage falls off smoothly over `blur` on
-    /// both sides of the edge, and pixels deep inside (repainted by the shape) are skipped.
-    fn shadow(&mut self, rect: [f32; 4], radius: f32, blur: f32, color: Rgb, alpha: f32) {
-        let blur = blur.max(0.5);
-        let bounds = [
-            rect[0] - blur * 2.0,
-            rect[1] - blur * 2.0,
-            rect[2] + blur * 2.0,
-            rect[3] + blur * 2.0,
-        ];
-        self.shade(bounds, |x, y| {
-            let distance = round_rect_distance(x, y, rect, radius);
-            if distance < -2.0 * blur {
-                return None;
-            }
-            let t = ((blur - distance) / (2.0 * blur)).clamp(0.0, 1.0);
-            let falloff = t * t * (3.0 - 2.0 * t);
-            (falloff > 0.0).then_some((color, falloff * alpha))
         });
     }
 
@@ -1407,9 +1389,13 @@ pub(crate) fn layout_horizontal(
         .saturating_add(if rows.is_empty() { 0 } else { row_height })
         .max(1);
     let side_inset = scale_metric(skin.selection_inset.max(4), eff_dpi);
-    let header_left = scale_metric(skin.text_left(), eff_dpi);
+    let header_left = scale_metric(skin.header_text_left(), eff_dpi);
     let slot_gap = scale_metric(6, eff_dpi);
-    let pad_left = (header_left - side_inset).max(1);
+    let pad_left = if prediction_mode {
+        (header_left - side_inset).max(scale_metric(8, eff_dpi))
+    } else {
+        (header_left - side_inset).max(scale_metric(11, eff_dpi))
+    };
     let idx_gap = scale_metric(6, eff_dpi);
     let pad_right = scale_metric(11, eff_dpi);
     let suffix_gap = scale_metric(1, eff_dpi).max(1);
@@ -1638,21 +1624,20 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
                 right - px(skin.planet_reserve() as f32 / 2.0),
                 header_height as f32 / 2.0,
             );
-            if palette.night {
-                for (dx, dy, radius, alpha) in [
-                    (-28.0, -10.0, 1.2, 0.9),
-                    (-47.0, 7.0, 1.0, 0.6),
-                    (-17.0, 12.0, 0.9, 0.55),
-                    (19.0, -11.0, 1.0, 0.7),
-                ] {
-                    canvas.disc(
-                        center.0 + dx * p_scale,
-                        center.1 + dy * p_scale,
-                        radius * p_scale,
-                        palette.stars,
-                        alpha,
-                    );
-                }
+            let star_scale = if palette.night { 1.0 } else { 0.42 };
+            for (dx, dy, radius, alpha) in [
+                (-28.0, -9.0, 1.15, 0.85),
+                (-46.0, 6.0, 0.95, 0.55),
+                (-17.0, 11.0, 0.85, 0.50),
+                (18.0, -10.0, 0.95, 0.65),
+            ] {
+                canvas.disc(
+                    center.0 + dx * p_scale,
+                    center.1 + dy * p_scale,
+                    radius * p_scale,
+                    palette.stars,
+                    alpha * star_scale,
+                );
             }
             canvas.planet(center, p_scale, &palette);
         }
@@ -1703,17 +1688,34 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
                 slot.pill.bottom as f32 - px(PILL_VERTICAL_INSET),
             ];
             let radius = px(skin.selection_radius as f32);
-            if cosmic && !palette.night {
-                let lifted = [pill[0], pill[1] + px(1.5), pill[2], pill[3] + px(1.5)];
-                canvas.shadow(
-                    lifted,
+            if view.prediction_mode {
+                canvas.round_rect(
+                    pill,
                     radius,
-                    px(3.0),
-                    palette.selected_bottom.mix(BLACK, 0.55),
-                    0.26,
+                    palette.prediction_selected,
+                    palette.prediction_selected,
+                );
+            } else {
+                canvas.round_rect(pill, radius, palette.selected_top, palette.selected_bottom);
+                let bar_w = ((skin.selection_bar_width as f32 * scale).round() as i32).max(2) as f32;
+                let pill_h = (pill[3] - pill[1]).max(1.0);
+                let bar_h = (skin.selection_bar_height as f32 * scale)
+                    .round()
+                    .min((pill_h - px(6.0)).max(4.0));
+                let bar_x = (pill[0] + px(3.0)).round();
+                let bar_y = ((pill[1] + pill[3] - bar_h) * 0.5).round();
+                let bar_r = if skin.window_corner == WindowCorner::Square {
+                    px(1.0).min(bar_w * 0.5)
+                } else {
+                    bar_w * 0.5
+                };
+                canvas.round_rect(
+                    [bar_x, bar_y, bar_x + bar_w, bar_y + bar_h],
+                    bar_r,
+                    palette.selection_indicator,
+                    palette.selection_indicator,
                 );
             }
-            canvas.round_rect(pill, radius, palette.selected_top, palette.selected_bottom);
         }
     } else {
         if skin.show_separators {
@@ -1745,18 +1747,34 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
                 top + row_height as f32 - px(PILL_VERTICAL_INSET),
             ];
             let radius = px(skin.selection_radius as f32);
-            // Only the branded light pill is lifted; the plain theme and the night pill stay flat.
-            if cosmic && !palette.night {
-                let lifted = [pill[0], pill[1] + px(1.5), pill[2], pill[3] + px(1.5)];
-                canvas.shadow(
-                    lifted,
+            if view.prediction_mode {
+                canvas.round_rect(
+                    pill,
                     radius,
-                    px(3.0),
-                    palette.selected_bottom.mix(BLACK, 0.55),
-                    0.26,
+                    palette.prediction_selected,
+                    palette.prediction_selected,
+                );
+            } else {
+                canvas.round_rect(pill, radius, palette.selected_top, palette.selected_bottom);
+                let bar_w = ((skin.selection_bar_width as f32 * scale).round() as i32).max(2) as f32;
+                let pill_h = (pill[3] - pill[1]).max(1.0);
+                let bar_h = (skin.selection_bar_height as f32 * scale)
+                    .round()
+                    .min((pill_h - px(6.0)).max(4.0));
+                let bar_x = (pill[0] + px(4.0)).round();
+                let bar_y = ((pill[1] + pill[3] - bar_h) * 0.5).round();
+                let bar_r = if skin.window_corner == WindowCorner::Square {
+                    px(1.0).min(bar_w * 0.5)
+                } else {
+                    bar_w * 0.5
+                };
+                canvas.round_rect(
+                    [bar_x, bar_y, bar_x + bar_w, bar_y + bar_h],
+                    bar_r,
+                    palette.selection_indicator,
+                    palette.selection_indicator,
                 );
             }
-            canvas.round_rect(pill, radius, palette.selected_top, palette.selected_bottom);
         }
     }
     if skin.show_diagnostics {
@@ -1789,6 +1807,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
 
     // Text.
     let logical_text_left = skin.text_left();
+    let header_left = scale_metric(skin.header_text_left(), eff_dpi);
     let text_left = if skin.horizontal {
         scale_metric(logical_text_left, eff_dpi)
     } else {
@@ -1801,7 +1820,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             primary_right - px(14.0) as i32
         };
         let header = RECT {
-            left: text_left,
+            left: header_left,
             top: 0,
             right: preedit_right,
             bottom: header_height,
@@ -1818,7 +1837,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             CENTERED_LINE,
         );
         let preedit_used = canvas.text_width(&fonts.preedit, view.preedit);
-        let mut header_content_end = text_left.saturating_add(preedit_used);
+        let mut header_content_end = header_left.saturating_add(preedit_used);
         let mut hint_drawn = false;
         if let Some(hint) = view.waiting_hint.filter(|hint| !hint.is_empty()) {
             // Only where it fits after the typed text, which always wins the space.
@@ -1898,7 +1917,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             }
             canvas.text(
                 face,
-                if selected {
+                if selected && !view.prediction_mode {
                     palette.selected_text
                 } else {
                     palette.text
@@ -1923,7 +1942,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
                 if suffix_left.saturating_add(suffix_width) <= slot.text_right {
                     canvas.text(
                         face,
-                        if selected {
+                        if selected && !view.prediction_mode {
                             palette.selected_index
                         } else {
                             palette.muted
@@ -1969,15 +1988,24 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
     } else {
         primary_right - px(14.0) as i32
     };
-    let index_right_logical = if logical_text_left >= 40 {
+    let index_left_logical =
+        (skin.selection_inset.max(5) + 4 + skin.selection_bar_width + 3) as f32;
+    let index_right_logical = if logical_text_left >= 38 {
         INDEX_RIGHT
     } else {
-        (logical_text_left - 10).max(12) as f32
+        (logical_text_left - 8)
+            .max(index_left_logical as i32 + 10) as f32
+    };
+    let row_text_left = if view.prediction_mode {
+        scale_metric(16, eff_dpi)
+    } else {
+        text_left
     };
     for (index, row) in view.rows.iter().enumerate() {
         let selected = view.selected_row == Some(index);
+        let active_selected = selected && !view.prediction_mode;
         let top = content_top + row_height * index as i32;
-        let face = if selected {
+        let face = if active_selected {
             &fonts.selected
         } else {
             &fonts.candidate
@@ -1986,14 +2014,14 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
         if !view.prediction_mode {
             canvas.text(
                 &fonts.index,
-                if selected {
+                if active_selected {
                     palette.selected_index
                 } else {
                     palette.muted
                 },
                 &row.number.to_string(),
                 RECT {
-                    left: px(INDEX_LEFT) as i32,
+                    left: px(index_left_logical) as i32,
                     top: baseline - fonts.index.ascent,
                     right: px(index_right_logical) as i32,
                     bottom: baseline - fonts.index.ascent + fonts.index.height,
@@ -2005,14 +2033,14 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
         let text_bottom = text_top + face.height;
         canvas.text(
             face,
-            if selected {
+            if active_selected {
                 palette.selected_text
             } else {
                 palette.text
             },
             &row.text,
             RECT {
-                left: text_left,
+                left: row_text_left,
                 top: text_top,
                 right: candidate_right,
                 bottom: text_bottom,
@@ -2020,7 +2048,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             ROW_TEXT,
         );
         let text_width = canvas.text_width(face, &row.text);
-        let mut content_end = text_left.saturating_add(text_width);
+        let mut content_end = row_text_left.saturating_add(text_width);
         if row.partial {
             let suffix_gap = (px(1.0) as i32).max(1);
             let suffix_left = content_end.saturating_add(suffix_gap);
@@ -2028,7 +2056,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             if suffix_left.saturating_add(suffix_width) <= candidate_right {
                 canvas.text(
                     face,
-                    if selected {
+                    if active_selected {
                         palette.selected_index
                     } else {
                         palette.muted
@@ -2052,7 +2080,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             .as_deref()
             .filter(|ann| skin.show_annotations && !ann.is_empty())
         {
-            let color = if selected {
+            let color = if active_selected {
                 palette.selected_index
             } else {
                 palette.muted
@@ -2090,7 +2118,7 @@ pub(crate) fn paint(target: HDC, client: RECT, dpi: u32, view: &PaintView<'_>, f
             let sub_w = canvas.text_width(&fonts.subtitle, subtitle);
             let min_needed = sub_w.min(px(INLINE_SUBTITLE_MIN_LOGICAL_WIDTH) as i32);
             if avail_w >= min_needed && avail_w > 0 {
-                let sub_color = if selected {
+                let sub_color = if active_selected {
                     palette.selected_index
                 } else {
                     palette.muted
@@ -3065,5 +3093,114 @@ mod tests {
             active_classics_subtitle(&diag_sub, Some(0), false, &disabled_skin),
             None
         );
+    }
+
+    #[test]
+    fn selected_row_paints_indicator_bar_and_prediction_mode_suppresses_it() {
+        let _counter_guard = crate::candidate_window::test_render_guard();
+        let dpi = 96;
+        let skin = CandidateSkin::default();
+        let fonts = FontSet::new(&skin, dpi).expect("fonts");
+        let metrics = CandidateMetrics::for_comparison(2, dpi, &skin, "nihao");
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: metrics.client_width,
+            bottom: metrics.client_height,
+        };
+        let rows = [
+            PaintRow {
+                number: 1,
+                text: "你好".into(),
+                partial: false,
+                annotation: None,
+                subtitle: None,
+            },
+            PaintRow {
+                number: 2,
+                text: "拟好".into(),
+                partial: false,
+                annotation: None,
+                subtitle: None,
+            },
+        ];
+        let indicator_px = Rgb::from(skin.selection_indicator).pixel();
+        unsafe {
+            let screen = GetDC(None);
+            let mut active_canvas = Canvas::create(screen, rect.right, rect.bottom).expect("active");
+            paint(
+                active_canvas.dc,
+                rect,
+                dpi,
+                &PaintView {
+                    rows: &rows,
+                    selected_row: Some(0),
+                    preedit: "nihao",
+                    skin: &skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: false,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &fonts,
+            );
+            let mut pred_canvas = Canvas::create(screen, rect.right, rect.bottom).expect("pred");
+            paint(
+                pred_canvas.dc,
+                rect,
+                dpi,
+                &PaintView {
+                    rows: &rows,
+                    selected_row: Some(0),
+                    preedit: "续句 · 空格",
+                    skin: &skin,
+                    rerank_preview: None,
+                    waiting_hint: None,
+                    prediction_mode: true,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                &fonts,
+            );
+            let w = rect.right as usize;
+            let row0_top = metrics.content_top as usize;
+            let row0_bot = (metrics.content_top + metrics.row_height) as usize;
+            let mut active_indicator_hits = 0_usize;
+            let mut pred_indicator_hits = 0_usize;
+            for y in row0_top..row0_bot {
+                for x in 8..16 {
+                    if active_canvas.pixels()[y * w + x] == indicator_px {
+                        active_indicator_hits += 1;
+                    }
+                    if pred_canvas.pixels()[y * w + x] == indicator_px {
+                        pred_indicator_hits += 1;
+                    }
+                }
+            }
+            // Verify preedit starts near header_text_left (14pt), not old 40pt indent.
+            let header_bg = Rgb::from(skin.header_surface).pixel();
+            let mut left_header_ink = 0_usize;
+            for y in 4..(metrics.header_height as usize).saturating_sub(4) {
+                for x in 14..36 {
+                    if active_canvas.pixels()[y * w + x] != header_bg {
+                        left_header_ink += 1;
+                    }
+                }
+            }
+            ReleaseDC(None, screen);
+            assert!(
+                active_indicator_hits >= 30,
+                "active selected row must draw 3x16 indicator bar, got {active_indicator_hits}"
+            );
+            assert_eq!(
+                pred_indicator_hits, 0,
+                "prediction mode must not draw strong accent indicator bar"
+            );
+            assert!(
+                left_header_ink > 0,
+                "header preedit must align at 14pt instead of legacy 40pt indent"
+            );
+        }
     }
 }

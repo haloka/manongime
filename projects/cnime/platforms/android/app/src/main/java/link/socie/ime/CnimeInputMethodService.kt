@@ -67,6 +67,7 @@ import uniffi.ime_ffi.InputFieldClass
 import uniffi.ime_ffi.MobileImeSession
 import uniffi.ime_ffi.PendingLuaProposalFfi
 import uniffi.ime_ffi.RunMode
+import uniffi.ime_ffi.convertScriptToSimplified
 import uniffi.ime_ffi.evaluateDevicePerformance
 import uniffi.ime_ffi.isHubAccountLinked
 import uniffi.ime_ffi.listTrustedPeers
@@ -87,9 +88,17 @@ class CnimeInputMethodService :
 
     /**
      * A candidate and how many bytes of the composing pinyin it converts (0 = all of it).
-     * [extra]: an emoji or symbol offered for the pinyin (xiaolian → 😊), never sent to the PC.
+     * [extra]: an emoji, symbol, or custom phrase offered locally, never sent to the PC.
+     * [custom]: a user-defined custom phrase (still eligible for single-backspace undo commit).
      */
-    private data class Cand(val text: String, val pinyin: String, val consumed: Int, val fromPc: Boolean, val extra: Boolean = false)
+    private data class Cand(
+        val text: String,
+        val pinyin: String,
+        val consumed: Int,
+        val fromPc: Boolean,
+        val extra: Boolean = false,
+        val custom: Boolean = false,
+    )
     private data class LocalMeta(val pinyin: String, val consumed: Int)
     private data class DecodeOutput(
         val epoch: ULong,
@@ -100,6 +109,7 @@ class CnimeInputMethodService :
         val t9PinyinDisplay: String,
         val t9Sidebar: List<String>,
         val t9SidebarConsumed: List<Int>,
+        val customMatches: List<CustomPhrase>,
         val extras: List<Cand>,
         val candidates: List<Cand>,
         val localMeta: Map<String, LocalMeta>,
@@ -126,6 +136,36 @@ class CnimeInputMethodService :
                     zhT9 = nextT9
                     render()
                 }
+            }
+            ImePrefs.KEY_HEIGHT_PRESET -> {
+                root?.setHeightScale(KeyHeightPreset.factorFor(ImePrefs.heightPreset(this)))
+            }
+            ImePrefs.KEY_HALF_PUNCT -> {
+                halfPunct = ImePrefs.halfPunct(this)
+                render()
+            }
+            ImePrefs.KEY_RUBY -> {
+                ruby = ImePrefs.ruby(this)
+                render()
+            }
+            ImePrefs.KEY_TRADITIONAL -> {
+                traditionalOutput = ImePrefs.traditionalOutput(this)
+                session?.setTraditionalOutput(traditionalOutput)
+                if (hasComposition() && !emojiSearch) updateComposition() else renderTopBar()
+            }
+            ImePrefs.KEY_FUZZY_INITIALS, ImePrefs.KEY_FUZZY_FINALS -> {
+                fuzzyInitials = ImePrefs.fuzzyInitials(this)
+                fuzzyFinals = ImePrefs.fuzzyFinals(this)
+                session?.setFuzzyPinyin(fuzzyInitials, fuzzyFinals)
+                if (hasComposition() && !emojiSearch) updateComposition()
+            }
+            ImePrefs.KEY_INLINE_COMPOSING -> {
+                inlineComposingEnabled = ImePrefs.inlineComposing(this)
+                syncInlineComposing()
+            }
+            ImePrefs.KEY_CUSTOM_PHRASES -> {
+                customPhrases = ImePrefs.customPhrases(this)
+                if (hasComposition() && !emojiSearch) updateComposition()
             }
             ImePrefs.KEY_PINYIN_SYMBOLS -> if (hasComposition() && !emojiSearch) updateComposition()
             ImePrefs.KEY_NEXT_WORD -> {
@@ -260,6 +300,14 @@ class CnimeInputMethodService :
     private var enterIsAction = false
     private var halfPunct = false
     private var ruby = false
+    private var traditionalOutput = false
+    private var fuzzyInitials = false
+    private var fuzzyFinals = false
+    private var inlineComposingEnabled = true
+    private val inlineComposing = InlineComposingTracker()
+    @Volatile private var customPhrases: List<CustomPhrase> = emptyList()
+    private val undoCommitBuffer = UndoCommitBuffer()
+    private var lastEnglishSpaceAtElapsed = 0L
 
     // Symbol panel
     private var family = SymbolFamily.SYMBOL
@@ -290,6 +338,7 @@ class CnimeInputMethodService :
     private val partialPinyins = ArrayList<String>()
     private var normalizedPinyin = ""
     private var candidates: List<Cand> = emptyList()
+    private var customMatches: List<CustomPhrase> = emptyList()
     private var extras: List<Cand> = emptyList()
     private var localMeta: Map<String, LocalMeta> = emptyMap()
     private var predictionCandidates: List<TopBar.Candidate> = emptyList()
@@ -371,6 +420,11 @@ class CnimeInputMethodService :
         halfPunct = ImePrefs.halfPunct(this)
         zhT9 = ImePrefs.zhLayout(this) == ImePrefs.ZH_LAYOUT_T9
         ruby = ImePrefs.ruby(this)
+        traditionalOutput = ImePrefs.traditionalOutput(this)
+        fuzzyInitials = ImePrefs.fuzzyInitials(this)
+        fuzzyFinals = ImePrefs.fuzzyFinals(this)
+        inlineComposingEnabled = ImePrefs.inlineComposing(this)
+        customPhrases = ImePrefs.customPhrases(this)
         family = ImePrefs.symbolFamily(this)
         for (f in SymbolFamily.entries) sections[f.ordinal] = ImePrefs.symbolSection(this, f)
         recommendedRunMode = runCatching { runStartupBenchmark().recommendedMode }.getOrDefault(RunMode.SMART_COLLABORATIVE)
@@ -380,6 +434,8 @@ class CnimeInputMethodService :
             .getOrNull()
         val s = session
         if (s != null) {
+            s.setTraditionalOutput(traditionalOutput)
+            s.setFuzzyPinyin(fuzzyInitials, fuzzyFinals)
             val learningOn = ImePrefs.learning(this)
             submitSafe(userDataExecutor) {
                 runCatching {
@@ -513,9 +569,7 @@ class CnimeInputMethodService :
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
-        ) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
             val s = session ?: return
             submitSafe(lexiconLoader) { runCatching { s.trimMemory() } }
         }
@@ -565,6 +619,7 @@ class CnimeInputMethodService :
         val r = KeyboardRoot(this, this, this, this, this)
         root = r
         r.setCompact(isLandscape())
+        r.setHeightScale(KeyHeightPreset.factorFor(ImePrefs.heightPreset(this)))
         symbolLayoutCache = null
         applyTheme()
         render()
@@ -596,8 +651,11 @@ class CnimeInputMethodService :
         epoch += 1uL
         fieldClass = InputPrivacyClassifier.classify(info)
         noPersonalizedLearning = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
-        clearComposition()
+        inlineComposing.reset()
+        clearComposition(clearInline = false)
         clearPrediction(clearChain = true)
+        undoCommitBuffer.clear()
+        lastEnglishSpaceAtElapsed = 0L
         if (isPassword) {
             dismissClipboardPill()
         }
@@ -633,8 +691,14 @@ class CnimeInputMethodService :
         noPersonalizedLearning = false
         mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
         dismissClipboardPill()
-        clearComposition()
+        if (inlineComposing.active) {
+            runCatching { currentInputConnection?.finishComposingText() }
+            inlineComposing.reset()
+        }
+        clearComposition(clearInline = false)
         clearPrediction(clearChain = true)
+        undoCommitBuffer.clear()
+        lastEnglishSpaceAtElapsed = 0L
         expanded = false
         root?.cancelAllTouches()
         mainHandler.removeCallbacks(flushUserDataRunnable)
@@ -665,13 +729,38 @@ class CnimeInputMethodService :
         candidatesEnd: Int,
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (inlineComposing.active) {
+            val now = SystemClock.elapsedRealtime()
+            if (inlineComposing.shouldAbortOnSelectionUpdate(
+                    oldSelStart,
+                    oldSelEnd,
+                    newSelStart,
+                    newSelEnd,
+                    candidatesStart,
+                    candidatesEnd,
+                    now,
+                )
+            ) {
+                runCatching { currentInputConnection?.finishComposingText() }
+                inlineComposing.reset()
+                clearComposition(clearInline = false)
+                expanded = false
+                render()
+            }
+            refreshAutoCaps()
+            return
+        }
         if (ownCommitPendingCount > 0 && newSelStart == newSelEnd &&
             (newSelStart - oldSelStart == lastCommitTextLen || SystemClock.elapsedRealtime() - lastCommitAtElapsed < 250L)
         ) {
             ownCommitPendingCount -= 1
-        } else if (predictionCandidates.isNotEmpty() || lastCommittedPrev1.isNotEmpty()) {
-            clearPrediction(clearChain = true)
-            renderTopBar()
+        } else {
+            undoCommitBuffer.clear()
+            lastEnglishSpaceAtElapsed = 0L
+            if (predictionCandidates.isNotEmpty() || lastCommittedPrev1.isNotEmpty()) {
+                clearPrediction(clearChain = true)
+                renderTopBar()
+            }
         }
         refreshAutoCaps()
     }
@@ -803,18 +892,43 @@ class CnimeInputMethodService :
                 bar.showClipboardPill(formatClipboardPill(clipboardPillEntry!!))
             predictionCandidates.isNotEmpty() && panel == Panel.LETTERS && lang == Lang.ZH ->
                 bar.showPredictions(predictionCandidates)
-            else -> bar.showToolbar(link, halfPunct, if (panel == Panel.LETTERS && lang == Lang.ZH) zhT9 else null)
+            else -> bar.showToolbar(
+                link,
+                halfPunct,
+                if (panel == Panel.LETTERS && lang == Lang.ZH) zhT9 else null,
+                traditionalOutput,
+                when (panel) {
+                    Panel.CLIPBOARD -> TopBar.ToolbarAction.CLIPBOARD
+                    Panel.EDIT -> TopBar.ToolbarAction.EDIT
+                    else -> null
+                },
+            )
         }
     }
 
     private fun candidateItems() = candidates.map {
-        TopBar.Candidate(it.text, it.fromPc, emoji = it.extra && EmojiData.itemOf(it.text) != null)
+        TopBar.Candidate(it.text, it.fromPc, emoji = it.extra && !it.custom && EmojiData.itemOf(it.text) != null)
     }
 
     /** Tone-marked pinyin under each expanded candidate while 注音 is on (中国 → zhōng guó). */
     private fun candidateRuby(): List<String?>? {
         if (!ruby) return null
-        return candidates.map { c -> if (c.extra) null else PinyinTones.pinyin(this, c.text, syllablesFor(c))?.joinToString(" ") }
+        return candidates.map { c ->
+            if (c.extra) {
+                null
+            } else {
+                val syl = syllablesFor(c)
+                val direct = PinyinTones.pinyin(this, c.text, syl)
+                val resolved = direct ?: if (traditionalOutput) {
+                    runCatching { convertScriptToSimplified(c.text) }
+                        .getOrNull()
+                        ?.let { simp -> PinyinTones.pinyin(this, simp, syl) }
+                } else {
+                    null
+                }
+                resolved?.joinToString(" ")
+            }
+        }
     }
 
     private fun syllablesFor(c: Cand): List<String> =
@@ -842,7 +956,47 @@ class CnimeInputMethodService :
 
     // ------------------------------------------------------------------ composing
 
-    private fun clearComposition() {
+    private fun inlineComposingAllowed(): Boolean =
+        inlineComposingEnabled && !isPassword && !emojiSearch && panel == Panel.LETTERS && lang == Lang.ZH
+
+    private fun syncInlineComposing() {
+        val ic = currentInputConnection
+        if (ic == null) {
+            if (!hasComposition()) inlineComposing.reset()
+            return
+        }
+        val display = if (hasComposition()) pinyinDisplay() else ""
+        val action = inlineComposing.sync(display, inlineComposingAllowed(), SystemClock.elapsedRealtime())
+        when (action) {
+            InlineComposingTracker.SyncAction.None -> Unit
+            is InlineComposingTracker.SyncAction.Set -> {
+                runCatching { ic.setComposingText(action.text, 1) }
+            }
+            InlineComposingTracker.SyncAction.Clear -> {
+                runCatching {
+                    ic.beginBatchEdit()
+                    ic.setComposingText("", 1)
+                    ic.finishComposingText()
+                    ic.endBatchEdit()
+                }
+            }
+        }
+    }
+
+    private fun clearComposition(clearInline: Boolean = true) {
+        if (clearInline && inlineComposing.active) {
+            val action = inlineComposing.sync("", allowed = false, nowMs = SystemClock.elapsedRealtime())
+            if (action == InlineComposingTracker.SyncAction.Clear) {
+                runCatching {
+                    currentInputConnection?.let { ic ->
+                        ic.beginBatchEdit()
+                        ic.setComposingText("", 1)
+                        ic.finishComposingText()
+                        ic.endBatchEdit()
+                    }
+                }
+            }
+        }
         composing.clear()
         t9LockedSyllables.clear()
         t9LockedDigits.clear()
@@ -853,6 +1007,7 @@ class CnimeInputMethodService :
         t9PinyinDisplay = ""
         clearPartialComposition()
         candidates = emptyList()
+        customMatches = emptyList()
         extras = emptyList()
         localMeta = emptyMap()
         normalizedPinyin = ""
@@ -892,6 +1047,7 @@ class CnimeInputMethodService :
             render()
             return
         }
+        syncInlineComposing()
         scheduleDecode()
         render()
     }
@@ -915,6 +1071,8 @@ class CnimeInputMethodService :
         val isEmoji = emojiSearch
         val isPwd = isPassword
         val pinyinSyms = ImePrefs.pinyinSymbols(this)
+        val tradOn = traditionalOutput
+        val phraseSnapshot = if (isPwd || isEmoji) emptyList() else customPhrases
         val nextGen = allocateNextGeneration(curEpoch, isEmoji)
         val raw26 = composing.toString()
         val lockedCopy = t9LockedSyllables.toList()
@@ -931,6 +1089,8 @@ class CnimeInputMethodService :
                 isEmoji,
                 isPwd,
                 pinyinSyms,
+                tradOn,
+                phraseSnapshot,
                 raw26,
                 lockedCopy,
                 digitsCopy,
@@ -954,6 +1114,8 @@ class CnimeInputMethodService :
             isEmoji,
             isPassword,
             ImePrefs.pinyinSymbols(this),
+            traditionalOutput,
+            if (isPassword || isEmoji) emptyList() else customPhrases,
             composing.toString(),
             t9LockedSyllables.toList(),
             t9Digits.toString(),
@@ -969,6 +1131,8 @@ class CnimeInputMethodService :
         isEmojiSearch: Boolean,
         isPwd: Boolean,
         pinyinSymbolsOn: Boolean,
+        traditionalOn: Boolean,
+        phraseList: List<CustomPhrase>,
         raw26: String,
         lockedCopy: List<String>,
         digitsCopy: String,
@@ -994,8 +1158,17 @@ class CnimeInputMethodService :
             val fallbackText = lockedCopy.joinToString("") + digitsCopy.replace("'", "")
             val words = decoded.ifEmpty { listOf(Cand(fallbackText, "", 0, fromPc = false)) }
             val pinyinForExtras = normPy.replace(" ", "")
-            val nextExtras = if (pinyinForExtras.isNotEmpty()) symbolExtras(pinyinForExtras, words, isPwd, pinyinSymbolsOn) else emptyList()
-            val finalCands = withExtras(words, nextExtras)
+            val matchedCustom = if (!isPwd && pinyinForExtras.isNotEmpty()) {
+                CustomPhraseStore.matchExact(phraseList, pinyinForExtras)
+            } else {
+                emptyList()
+            }
+            val nextExtras = if (pinyinForExtras.isNotEmpty()) {
+                symbolExtras(pinyinForExtras, words, isPwd, pinyinSymbolsOn, traditionalOn)
+            } else {
+                emptyList()
+            }
+            val finalCands = mergeCustomAndExtras(words, matchedCustom, nextExtras)
             val meta = words.associate { it.text to LocalMeta(it.pinyin, it.consumed) }
             val sidebar = result?.sidebar.orEmpty().map { it.syllable }
             val sidebarCons = result?.sidebar.orEmpty().map { it.consumedDigits.toInt() }
@@ -1008,6 +1181,7 @@ class CnimeInputMethodService :
                 t9PinyinDisplay = dispPy,
                 t9Sidebar = sidebar,
                 t9SidebarConsumed = sidebarCons,
+                customMatches = matchedCustom,
                 extras = nextExtras,
                 candidates = finalCands,
                 localMeta = meta,
@@ -1029,7 +1203,7 @@ class CnimeInputMethodService :
             .map { Cand(it.text, it.pinyin, it.consumedBytes.toInt(), fromPc = false) }
         val words = decoded.ifEmpty { listOf(Cand(raw26.replace("'", ""), "", 0, fromPc = false)) }
         if (isEmojiSearch) {
-            val searched = emojiSearchResults(raw26, words)
+            val searched = emojiSearchResults(raw26, words, traditionalOn)
             return DecodeOutput(
                 epoch = curEpoch,
                 generation = nextGen,
@@ -1039,13 +1213,15 @@ class CnimeInputMethodService :
                 t9PinyinDisplay = "",
                 t9Sidebar = emptyList(),
                 t9SidebarConsumed = emptyList(),
+                customMatches = emptyList(),
                 extras = emptyList(),
                 candidates = searched,
                 localMeta = emptyMap(),
             )
         }
-        val nextExtras = symbolExtras(raw26, words, isPwd, pinyinSymbolsOn)
-        val finalCands = withExtras(words, nextExtras)
+        val matchedCustom = if (!isPwd) CustomPhraseStore.matchExact(phraseList, raw26) else emptyList()
+        val nextExtras = symbolExtras(raw26, words, isPwd, pinyinSymbolsOn, traditionalOn)
+        val finalCands = mergeCustomAndExtras(words, matchedCustom, nextExtras)
         val meta = words.associate { it.text to LocalMeta(it.pinyin, it.consumed) }
         return DecodeOutput(
             epoch = curEpoch,
@@ -1056,6 +1232,7 @@ class CnimeInputMethodService :
             t9PinyinDisplay = "",
             t9Sidebar = emptyList(),
             t9SidebarConsumed = emptyList(),
+            customMatches = matchedCustom,
             extras = nextExtras,
             candidates = finalCands,
             localMeta = meta,
@@ -1071,9 +1248,11 @@ class CnimeInputMethodService :
             t9Sidebar = out.t9Sidebar
             t9SidebarConsumed = out.t9SidebarConsumed
         }
+        customMatches = out.customMatches
         extras = out.extras
         candidates = out.candidates
         localMeta = out.localMeta
+        syncInlineComposing()
         render()
         if (!emojiSearch) requestRemoteRerank(out.left)
     }
@@ -1083,9 +1262,11 @@ class CnimeInputMethodService :
      * (xiaolian), then keywords that begin with the words (笑 → 笑脸 笑哭) and table entries that begin
      * with the letters (xiao → xiaolian, xiaoku).
      */
-    private fun emojiSearchResults(raw: String, words: List<Cand>): List<Cand> {
+    private fun emojiSearchResults(raw: String, words: List<Cand>, traditionalOn: Boolean): List<Cand> {
         val letters = raw.replace("'", "")
-        val top = words.take(5).map { it.text }.filter { it.isNotEmpty() }
+        val top = words.take(5).map { c ->
+            if (traditionalOn) runCatching { convertScriptToSimplified(c.text) }.getOrDefault(c.text) else c.text
+        }.filter { it.isNotEmpty() }
         val found = LinkedHashSet<String>()
         top.forEach { found += EmojiData.emojiForWord(this, it) }
         SymbolData.PINYIN_SYMBOLS[letters]?.filterTo(found) { EmojiData.itemOf(it) != null }
@@ -1114,14 +1295,45 @@ class CnimeInputMethodService :
      * CLDR files under the first whole-input words (笑脸 → 😀 😃). CLDR's symbols stay out: its
      * keywords for them are loose (中国 → ¥). At most five, all of them extras.
      */
-    private fun symbolExtras(raw: String, words: List<Cand>, isPwd: Boolean, pinyinSymbolsOn: Boolean): List<Cand> {
+    private fun symbolExtras(
+        raw: String,
+        words: List<Cand>,
+        isPwd: Boolean,
+        pinyinSymbolsOn: Boolean,
+        traditionalOn: Boolean,
+    ): List<Cand> {
         if (isPwd || !pinyinSymbolsOn) return emptyList()
         val found = LinkedHashSet<String>()
         SymbolData.PINYIN_SYMBOLS[raw.replace("'", "")]?.let { found += it }
         for (w in words.take(2)) {
-            if (w.consumed == 0) EmojiData.emojiForWord(this, w.text).take(3).forEach { found += it }
+            if (w.consumed == 0) {
+                val lookup = if (traditionalOn) {
+                    runCatching { convertScriptToSimplified(w.text) }.getOrDefault(w.text)
+                } else {
+                    w.text
+                }
+                EmojiData.emojiForWord(this, lookup).take(3).forEach { found += it }
+            }
         }
         return found.filter { e -> words.none { it.text == e } }.take(5).map { Cand(it, "", 0, fromPc = false, extra = true) }
+    }
+
+    /** Extras go after the first two words; custom phrases slot cleanly into their configured ranks. */
+    private fun mergeCustomAndExtras(
+        words: List<Cand>,
+        custom: List<CustomPhrase>,
+        extra: List<Cand>,
+    ): List<Cand> {
+        val base = withExtras(words, extra)
+        if (custom.isEmpty()) return base
+        val out = ArrayList<Cand>(base.size + custom.size)
+        out.addAll(base)
+        for (phrase in custom) {
+            if (out.any { it.text == phrase.text }) continue
+            val slot = (phrase.rank - 1).coerceIn(0, out.size)
+            out.add(slot, Cand(phrase.text, "", 0, fromPc = false, extra = true, custom = true))
+        }
+        return out
     }
 
     /** Extras go after the first two words, never ahead of what the user most likely means. */
@@ -1131,8 +1343,13 @@ class CnimeInputMethodService :
         return words.take(at) + extra + words.drop(at)
     }
 
-    private fun textBeforeCursor(): String =
-        runCatching { currentInputConnection?.getTextBeforeCursor(LEFT_CONTEXT_CHARS, 0)?.toString() }.getOrNull().orEmpty()
+    private fun textBeforeCursor(): String {
+        val extra = if (inlineComposing.active) inlineComposing.text.length else 0
+        val raw = runCatching {
+            currentInputConnection?.getTextBeforeCursor(LEFT_CONTEXT_CHARS + extra, 0)?.toString()
+        }.getOrNull().orEmpty()
+        return inlineComposing.stripFromLeftContext(raw).takeLast(LEFT_CONTEXT_CHARS)
+    }
 
     /** Commits [c] and keeps whatever pinyin or T9 digits it did not convert composing. */
     private fun applyPick(c: Cand, learn: Boolean = true, triggerPrediction: Boolean = false) {
@@ -1140,6 +1357,9 @@ class CnimeInputMethodService :
         val leftBefore = if ((learn || triggerPrediction) && !c.extra && !isPassword) textBeforeCursor() else ""
         val assembledWord = if (partialText.isNotEmpty()) partialText.toString() + c.text else c.text
         if (usingT9) {
+            val prevLocked = t9LockedSyllables.toList()
+            val prevLockedDigits = t9LockedDigits.toList()
+            val prevDigits = t9Digits.toString()
             val lCount = t9LockedSyllables.size
             val engineDigits = t9Digits.toString().trimEnd('\'')
             val totalUnits = lCount + engineDigits.length
@@ -1152,12 +1372,26 @@ class CnimeInputMethodService :
                 null
             }
 
-            if (triggerPrediction && !c.extra && !isPassword) {
+            val willFinish = c.consumed <= 0 || c.consumed >= totalUnits
+            val canRecordUndo = willFinish && (!c.extra || c.custom) && !isPassword && ImePrefs.undoCommit(this)
+            if ((triggerPrediction || canRecordUndo) && (!c.extra || c.custom) && !isPassword) {
                 ownCommitPendingCount += 1
                 lastCommitTextLen = c.text.length
                 lastCommitAtElapsed = SystemClock.elapsedRealtime()
             }
             commitText(c.text)
+            if (canRecordUndo) {
+                undoCommitBuffer.record(
+                    UndoCommitSnapshot(
+                        committedText = c.text,
+                        restoreT9LockedSyllables = prevLocked,
+                        restoreT9LockedDigits = prevLockedDigits,
+                        restoreT9Digits = prevDigits,
+                    ),
+                )
+            } else {
+                undoCommitBuffer.clear()
+            }
             if (c.consumed <= 0 || c.consumed >= totalUnits) {
                 t9LockedSyllables.clear()
                 t9LockedDigits.clear()
@@ -1206,12 +1440,24 @@ class CnimeInputMethodService :
         }
         val effectivePinyin = c.pinyin.ifEmpty { if (!isPartialBefore) normalizedPinyin else "" }
 
-        if (triggerPrediction && !c.extra && !isPassword) {
+        val willFinish26 = c.consumed <= 0 || c.consumed >= composing.length
+        val canRecordUndo26 = willFinish26 && (!c.extra || c.custom) && !isPassword && ImePrefs.undoCommit(this)
+        if ((triggerPrediction || canRecordUndo26) && (!c.extra || c.custom) && !isPassword) {
             ownCommitPendingCount += 1
             lastCommitTextLen = c.text.length
             lastCommitAtElapsed = SystemClock.elapsedRealtime()
         }
         commitText(c.text)
+        if (canRecordUndo26) {
+            undoCommitBuffer.record(
+                UndoCommitSnapshot(
+                    committedText = c.text,
+                    restoreComposing26 = rawBefore,
+                ),
+            )
+        } else {
+            undoCommitBuffer.clear()
+        }
         val n = if (c.consumed <= 0 || c.consumed >= composing.length) composing.length else c.consumed
         composing.delete(0, n)
         while (composing.isNotEmpty() && composing[0] == '\'') composing.deleteCharAt(0)
@@ -1233,6 +1479,7 @@ class CnimeInputMethodService :
     }
 
     private fun ensureLatestDecodedForContinuation() {
+        syncInlineComposing()
         scheduleDecode()
     }
 
@@ -1420,6 +1667,8 @@ class CnimeInputMethodService :
                     false,
                     isPassword,
                     ImePrefs.pinyinSymbols(this),
+                    traditionalOutput,
+                    if (isPassword) emptyList() else customPhrases,
                     composing.toString(),
                     t9LockedSyllables.toList(),
                     t9Digits.toString(),
@@ -1443,6 +1692,7 @@ class CnimeInputMethodService :
     }
 
     private fun commitText(text: String) {
+        inlineComposing.onCommitText(SystemClock.elapsedRealtime())
         currentInputConnection?.commitText(text, 1)
     }
 
@@ -1605,7 +1855,7 @@ class CnimeInputMethodService :
                 root?.panel?.cancelTouch()
                 root?.overlay?.hideAll()
             }
-            candidates = withExtras(reranked + tailWords, extras)
+            candidates = mergeCustomAndExtras(reranked + tailWords, customMatches, extras)
         } else {
             link = TopBar.LinkStatus("PC 超时 · 本机候选", TopBar.Tone.OFF)
             val s = session
@@ -1700,6 +1950,8 @@ class CnimeInputMethodService :
 
     override fun onCursorStep(step: Int) {
         if (hasComposition()) return
+        undoCommitBuffer.clear()
+        lastEnglishSpaceAtElapsed = 0L
         clearPrediction(clearChain = true)
         renderTopBar()
         sendDownUpKeyEvents(if (step > 0) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT)
@@ -1707,12 +1959,45 @@ class CnimeInputMethodService :
 
     override fun onClearComposition() {
         if (!hasComposition()) return
+        undoCommitBuffer.clear()
         clearComposition()
         expanded = false
         render()
     }
 
     override fun hapticsEnabled(): Boolean = ImePrefs.haptics(this)
+
+    override fun soundEnabled(): Boolean = ImePrefs.sound(this)
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (inputViewVisible && keyCode == KeyEvent.KEYCODE_BACK && event?.repeatCount == 0) {
+            when {
+                expanded -> {
+                    expanded = false
+                    render()
+                    return true
+                }
+                emojiSearch -> {
+                    endEmojiSearch()
+                    showPanel(Panel.SYMBOLS)
+                    return true
+                }
+                panel == Panel.SYMBOLS && symbolView == SymbolView.PICKER -> {
+                    setSymbolView(pickerReturn)
+                    return true
+                }
+                panel == Panel.SYMBOLS && symbolView == SymbolView.HEX -> {
+                    setSymbolView(SymbolView.BLOCKS)
+                    return true
+                }
+                panel != Panel.LETTERS && !(numberField && panel == Panel.NUMPAD) -> {
+                    showPanel(if (numberField) Panel.NUMPAD else Panel.LETTERS)
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
 
     private fun showPanel(next: Panel) {
         endEmojiSearch()
@@ -1734,6 +2019,8 @@ class CnimeInputMethodService :
 
     private fun onLetter(ch: Char) {
         dismissClipboardPill()
+        undoCommitBuffer.clear()
+        lastEnglishSpaceAtElapsed = 0L
         clearPrediction(clearChain = isPassword || lang == Lang.EN || emojiSearch)
         if (!emojiSearch && (isPassword || lang == Lang.EN)) {
             commitText((if (shift != ShiftState.OFF) ch.uppercaseChar() else ch).toString())
@@ -1750,6 +2037,8 @@ class CnimeInputMethodService :
     private fun onT9Digit(digit: Char) {
         if (!isT9Active || digit !in '2'..'9') return
         dismissClipboardPill()
+        undoCommitBuffer.clear()
+        lastEnglishSpaceAtElapsed = 0L
         clearPrediction(clearChain = false)
         t9JustLocked = false
         t9Digits.append(digit)
@@ -1788,6 +2077,8 @@ class CnimeInputMethodService :
     private fun commitSymbol(text: String) {
         if (text.isEmpty()) return
         if (hasComposition()) commitAllComposition()
+        undoCommitBuffer.clear()
+        lastEnglishSpaceAtElapsed = 0L
         clearPrediction(clearChain = true)
         commitText(text)
         render()
@@ -1795,6 +2086,8 @@ class CnimeInputMethodService :
 
     private fun commitPair(open: String, close: String) {
         if (hasComposition()) commitAllComposition()
+        undoCommitBuffer.clear()
+        lastEnglishSpaceAtElapsed = 0L
         clearPrediction(clearChain = true)
         val ic = currentInputConnection ?: return
         ic.beginBatchEdit()
@@ -1836,6 +2129,51 @@ class CnimeInputMethodService :
             updateComposition()
             return
         }
+        lastEnglishSpaceAtElapsed = 0L
+        if (!isPassword && ImePrefs.undoCommit(this)) {
+            val undone = undoCommitBuffer.consumeIfMatching(textBeforeCursor())
+            if (undone != null) {
+                ownCommitPendingCount += 1
+                lastCommitTextLen = 0
+                lastCommitAtElapsed = SystemClock.elapsedRealtime()
+                val ic = currentInputConnection
+                clearPrediction(clearChain = true)
+                if (undone.restoresComposition) {
+                    clearComposition(clearInline = false)
+                    if (undone.restoreComposing26.isNotEmpty()) {
+                        composing.append(undone.restoreComposing26)
+                    } else {
+                        t9LockedSyllables.addAll(undone.restoreT9LockedSyllables)
+                        t9LockedDigits.addAll(undone.restoreT9LockedDigits)
+                        t9Digits.append(undone.restoreT9Digits)
+                        t9JustLocked = false
+                    }
+                    // Keep delete + restored setComposingText inside a single batch edit so the
+                    // host editor does not emit an intermediate non-composing selection event.
+                    if (ic != null) {
+                        ic.beginBatchEdit()
+                        ic.deleteSurroundingText(undone.committedText.length, 0)
+                        if (undone.restoreLiteralText.isNotEmpty()) {
+                            ic.commitText(undone.restoreLiteralText, 1)
+                        }
+                        syncInlineComposing()
+                        ic.endBatchEdit()
+                    }
+                    updateComposition()
+                } else {
+                    if (ic != null) {
+                        ic.beginBatchEdit()
+                        ic.deleteSurroundingText(undone.committedText.length, 0)
+                        if (undone.restoreLiteralText.isNotEmpty()) {
+                            ic.commitText(undone.restoreLiteralText, 1)
+                        }
+                        ic.endBatchEdit()
+                    }
+                    renderTopBar()
+                }
+                return
+            }
+        }
         clearPrediction(clearChain = true)
         renderTopBar()
         sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
@@ -1843,6 +2181,7 @@ class CnimeInputMethodService :
 
     private fun onSpace() {
         if (hasComposition()) {
+            lastEnglishSpaceAtElapsed = 0L
             ensureLatestDecodedSync()
             pickCandidate(0)
             return
@@ -1852,10 +2191,41 @@ class CnimeInputMethodService :
             clearPrediction(clearChain = true)
             renderTopBar()
         }
+        if (!isPassword && lang == Lang.EN && panel == Panel.LETTERS && ImePrefs.doubleSpacePeriod(this)) {
+            val now = SystemClock.elapsedRealtime()
+            if (DoubleSpacePeriodHelper.shouldTrigger(now, lastEnglishSpaceAtElapsed, textBeforeCursor())) {
+                val ic = currentInputConnection
+                if (ic != null) {
+                    ic.beginBatchEdit()
+                    ic.deleteSurroundingText(1, 0)
+                    ic.commitText(". ", 1)
+                    ic.endBatchEdit()
+                }
+                lastEnglishSpaceAtElapsed = 0L
+                if (ImePrefs.undoCommit(this)) {
+                    ownCommitPendingCount += 1
+                    lastCommitTextLen = 1
+                    lastCommitAtElapsed = now
+                    undoCommitBuffer.record(
+                        UndoCommitSnapshot(committedText = ". ", restoreLiteralText = " "),
+                    )
+                } else {
+                    undoCommitBuffer.clear()
+                }
+                refreshAutoCaps()
+                return
+            }
+            lastEnglishSpaceAtElapsed = now
+        } else {
+            lastEnglishSpaceAtElapsed = 0L
+        }
+        undoCommitBuffer.clear()
         commitText(" ")
     }
 
     private fun onEnter() {
+        lastEnglishSpaceAtElapsed = 0L
+        undoCommitBuffer.clear()
         if (emojiSearch) {
             // Enter takes the first emoji found, or with nothing typed goes back to the emoji panel.
             if (hasComposition()) {
@@ -2583,6 +2953,13 @@ class CnimeInputMethodService :
         when (action) {
             TopBar.ToolbarAction.CLIPBOARD -> openClipboardPanel()
             TopBar.ToolbarAction.EDIT -> showPanel(Panel.EDIT)
+            TopBar.ToolbarAction.SCRIPT -> {
+                traditionalOutput = !traditionalOutput
+                ImePrefs.setTraditionalOutput(this, traditionalOutput)
+                session?.setTraditionalOutput(traditionalOutput)
+                if (hasComposition() && !emojiSearch) updateComposition() else renderTopBar()
+                root?.topBar?.flashStatus(if (traditionalOutput) "输出 · 繁体中文" else "输出 · 简体中文")
+            }
             TopBar.ToolbarAction.LAYOUT -> {
                 if (hasComposition()) commitAllComposition()
                 val nextMode = if (zhT9) ImePrefs.ZH_LAYOUT_QWERTY else ImePrefs.ZH_LAYOUT_T9

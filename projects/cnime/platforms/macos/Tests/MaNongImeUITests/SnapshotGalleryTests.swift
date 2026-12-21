@@ -45,6 +45,10 @@ final class SnapshotGalleryTests: XCTestCase {
                         showHeaderDiagnostics: false,
                         systemDark: dark
                     )
+                    XCTAssertGreaterThan(tokens.selectionBarWidthPt, 1.5)
+                    XCTAssertGreaterThan(tokens.selectionBarHeightPt, 8.0)
+                    XCTAssertGreaterThan(tokens.textLeftPt, 6.0)
+
                     let view = CandidateCanvasView(frame: .zero)
                     view.tokens = tokens
                     view.viewModel = vm
@@ -78,6 +82,109 @@ final class SnapshotGalleryTests: XCTestCase {
                     XCTAssertEqual(rep.pixelsHigh, h)
                 }
             }
+        }
+    }
+
+    func testNextWordSubduedModeAndSlashAnnotationsRenderCleanly() throws {
+        let preview = try MacImeEngine.newPreviewOnly()
+        let nextWordVm = MacCandidateViewModel(
+            visible: true,
+            nextWordActive: true,
+            preeditDisplay: "联想 · Tab",
+            rawPinyin: "",
+            pageIndex: 0,
+            totalPages: 1,
+            selectedInPage: 0,
+            hasPrevPage: false,
+            hasNextPage: false,
+            rows: [
+                MacCandidateRow(stableId: 1, displayText: "架构", rawText: "架构", annotation: nil, subtitle: nil, indexInPage: 0),
+                MacCandidateRow(stableId: 2, displayText: "设计", rawText: "设计", annotation: nil, subtitle: nil, indexInPage: 1),
+                MacCandidateRow(stableId: 3, displayText: "规范", rawText: "规范", annotation: nil, subtitle: nil, indexInPage: 2),
+            ]
+        )
+        let slashVm = MacCandidateViewModel(
+            visible: true,
+            nextWordActive: false,
+            preeditDisplay: "/alpha",
+            rawPinyin: "/alpha",
+            pageIndex: 0,
+            totalPages: 1,
+            selectedInPage: 0,
+            hasPrevPage: false,
+            hasNextPage: false,
+            rows: [
+                MacCandidateRow(stableId: 10, displayText: "α", rawText: "α", annotation: "希腊字母 alpha", subtitle: nil, indexInPage: 0),
+                MacCandidateRow(stableId: 11, displayText: "∝", rawText: "∝", annotation: "正比于", subtitle: nil, indexInPage: 1),
+            ]
+        )
+
+        let slashPlainVm = MacCandidateViewModel(
+            visible: true,
+            nextWordActive: false,
+            preeditDisplay: "/alpha",
+            rawPinyin: "/alpha",
+            pageIndex: 0,
+            totalPages: 1,
+            selectedInPage: 0,
+            hasPrevPage: false,
+            hasNextPage: false,
+            rows: [
+                MacCandidateRow(stableId: 10, displayText: "α", rawText: "α", annotation: nil, subtitle: nil, indexInPage: 0),
+                MacCandidateRow(stableId: 11, displayText: "∝", rawText: "∝", annotation: nil, subtitle: nil, indexInPage: 1),
+            ]
+        )
+
+        for skinId: UInt8 in 0...3 {
+            for orient: UInt8 in [0, 1] {
+                let tok = preview.skinTokensFor(
+                    skinId: skinId,
+                    themeMode: 1,
+                    orientation: orient,
+                    uiScale: 100,
+                    showHeaderDiagnostics: false,
+                    systemDark: false
+                )
+                let view = CandidateCanvasView(frame: .zero)
+                view.tokens = tok
+                view.viewModel = nextWordVm
+                let size = view.preferredPanelSize()
+                XCTAssertGreaterThan(size.width, 140)
+                XCTAssertGreaterThan(size.height, 40)
+                view.frame = NSRect(origin: .zero, size: size)
+                let rep = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: rep)
+                XCTAssertNotNil(rep.tiffRepresentation)
+            }
+
+            // Diagnostics enabled (vertical) activates `showAnnotations == true` so right-aligned
+            // slash annotations are exercised and produce distinct rendered pixels.
+            let annTok = preview.skinTokensFor(
+                skinId: skinId,
+                themeMode: 1,
+                orientation: 0,
+                uiScale: 100,
+                showHeaderDiagnostics: true,
+                systemDark: false
+            )
+            XCTAssertTrue(annTok.showAnnotations)
+            let plainView = CandidateCanvasView(frame: .zero)
+            plainView.tokens = annTok
+            plainView.viewModel = slashPlainVm
+            let plainSize = plainView.preferredPanelSize()
+            plainView.frame = NSRect(origin: .zero, size: plainSize)
+            let repPlain = try XCTUnwrap(plainView.bitmapImageRepForCachingDisplay(in: plainView.bounds))
+            plainView.cacheDisplay(in: plainView.bounds, to: repPlain)
+
+            let annView = CandidateCanvasView(frame: .zero)
+            annView.tokens = annTok
+            annView.viewModel = slashVm
+            let annSize = annView.preferredPanelSize()
+            XCTAssertGreaterThan(annSize.width, 140)
+            annView.frame = NSRect(origin: .zero, size: annSize)
+            let repAnn = try XCTUnwrap(annView.bitmapImageRepForCachingDisplay(in: annView.bounds))
+            annView.cacheDisplay(in: annView.bounds, to: repAnn)
+            XCTAssertNotEqual(repPlain.tiffRepresentation, repAnn.tiffRepresentation)
         }
     }
 
@@ -169,7 +276,6 @@ final class SnapshotGalleryTests: XCTestCase {
             for (i, (image, size, radius)) in gallery.enumerated() {
                 let origin = NSPoint(x: CGFloat(i % 2) * cellW + 16, y: out.size.height - CGFloat(i / 2 + 1) * cellH + 16)
                 let rect = NSRect(origin: origin, size: size)
-                // Stand-in for the glass, which only the window server can draw.
                 NSColor(white: 0.84, alpha: 1).setFill()
                 NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
                 image.draw(in: rect)
@@ -213,21 +319,19 @@ final class SnapshotGalleryTests: XCTestCase {
         }
 
         let cellW: CGFloat = 320, cellH: CGFloat = 64
-        // Top row with 字/分, bottom row without.
         let out = NSImage(size: NSSize(width: cellW * 2, height: cellH * 2))
         out.lockFocus()
         for (col, dark) in [false, true].enumerated() {
-          for (row, unit) in [false, true].enumerated() {
-            let cell = NSRect(x: CGFloat(col) * cellW, y: CGFloat(row) * cellH, width: cellW, height: cellH)
-            NSColor(white: dark ? 0.13 : 0.95, alpha: 1).setFill()
-            cell.fill()
-            let image = try bar(dark: dark, unit: unit)
-            let capsule = NSRect(origin: NSPoint(x: cell.minX + 16, y: cell.midY - image.size.height / 2), size: image.size)
-            // Stand-in for the glass, which only the window server can draw.
-            NSColor(white: dark ? 0.42 : 0.84, alpha: 1).setFill()
-            NSBezierPath(roundedRect: capsule, xRadius: capsule.height / 2, yRadius: capsule.height / 2).fill()
-            image.draw(in: capsule)
-          }
+            for (row, unit) in [false, true].enumerated() {
+                let cell = NSRect(x: CGFloat(col) * cellW, y: CGFloat(row) * cellH, width: cellW, height: cellH)
+                NSColor(white: dark ? 0.13 : 0.95, alpha: 1).setFill()
+                cell.fill()
+                let image = try bar(dark: dark, unit: unit)
+                let capsule = NSRect(origin: NSPoint(x: cell.minX + 16, y: cell.midY - image.size.height / 2), size: image.size)
+                NSColor(white: dark ? 0.42 : 0.84, alpha: 1).setFill()
+                NSBezierPath(roundedRect: capsule, xRadius: capsule.height / 2, yRadius: capsule.height / 2).fill()
+                image.draw(in: capsule)
+            }
         }
         out.unlockFocus()
         let png = NSBitmapImageRep(data: try XCTUnwrap(out.tiffRepresentation))?
@@ -244,21 +348,30 @@ final class SnapshotGalleryTests: XCTestCase {
         let engine = try MacImeEngine.newInMemoryForTests(dataDir: tmp.path)
         let snap = engine.statusBarSnapshot(systemDark: false)
         let tokens = engine.skinTokens(systemDark: false)
+        XCTAssertEqual(snap.recentCpmSamples.count, 15)
+        XCTAssertFalse(snap.horizontalCandidates)
+
+        // Verify orientation toggle over UniFFI (`set_status_field("orientation", ...)`)
+        try engine.setStatusField(field: "orientation", value: true, intValue: 1)
+        XCTAssertTrue(engine.statusBarSnapshot(systemDark: false).horizontalCandidates)
+        try engine.setStatusField(field: "orientation", value: false, intValue: 0)
+        XCTAssertFalse(engine.statusBarSnapshot(systemDark: false).horizontalCandidates)
+
         let bar = StatusBarView(frame: .zero)
         bar.snapshot = snap
         bar.tokens = tokens
         let size = bar.preferredSize()
-        XCTAssertEqual(size.height, 34)
+        XCTAssertEqual(size.height, StatusBarView.expandedHeight)
         XCTAssertGreaterThan(size.width, 150)
 
         let panel = engine.renderSpeedPanelRgba(systemDark: false, compact: false, scaleFactor: 2.0, glass: false, narrow: false, previewCpm: nil, shownCpm: nil)
         XCTAssertNotNil(RgbaImageHelper.cgImage(width: panel.width, height: panel.height, rgba: panel.rgba))
 
-        // The width is exactly the drawn items plus the same 8 pt padding on both sides:
-        // 码 | 中 | meter | 。 ⚙, with a 1 pt line and 5 pt either side between groups.
+        // Expanded capsule width matches exact layout:
+        // [8 pad] [24 panda] [6 gap] [28 mode] [11 sep] [80 meter] [11 sep] [28 punct] [optional 26 menu] [8 pad]
         let hasMode = snap.showModeIcon || snap.showModeText
         let hasTools = snap.showPunctuation || snap.showSettingsButton
-        var expected: CGFloat = 8 + 26 // padding + brand badge
+        var expected: CGFloat = 8 + 24 // padding + panda brand emblem
         if hasMode {
             expected += 6 + (snap.showModeText ? 44 : 28)
             if snap.speedometer || hasTools { expected += 11 }
@@ -277,6 +390,28 @@ final class SnapshotGalleryTests: XCTestCase {
 
         bar.glassMode = true
         XCTAssertEqual(bar.preferredSize(), size, "glass chrome must not change the layout")
+
+        // Morph A · 极简微豆 (`56 × 34pt` with mode badge, `36 × 34pt` without)
+        var collapsedSnap = snap
+        collapsedSnap.collapsed = true
+        collapsedSnap.showModeIcon = true
+        bar.snapshot = collapsedSnap
+        XCTAssertEqual(bar.preferredSize(), NSSize(width: 56, height: 34))
+        bar.frame = NSRect(origin: .zero, size: bar.preferredSize())
+        let beanRep = try XCTUnwrap(bar.bitmapImageRepForCachingDisplay(in: bar.bounds))
+        bar.cacheDisplay(in: bar.bounds, to: beanRep)
+        XCTAssertGreaterThanOrEqual(beanRep.pixelsWide, 56)
+        XCTAssertEqual(beanRep.size.width, 56, accuracy: 0.5)
+        XCTAssertNotNil(beanRep.tiffRepresentation)
+
+        collapsedSnap.showModeIcon = false
+        collapsedSnap.showModeText = false
+        bar.snapshot = collapsedSnap
+        XCTAssertEqual(bar.preferredSize(), NSSize(width: 36, height: 34))
+
+        // Restore expanded snapshot for narrow-meter and dot-matrix assertions
+        bar.snapshot = snap
+        bar.glassMode = false
 
         // Without 字/分 the meter keeps only its digits: 30 pt narrower, and so is its image.
         bar.showsSpeedUnit = false
@@ -314,7 +449,7 @@ final class SnapshotGalleryTests: XCTestCase {
             XCTAssertEqual(bar.preferredSize(), matrixFull, "dot matrix keeps full width when 字/分 is off")
         }
 
-        // ui_scale scales candidate fonts & row heights proportionally up to 200%.
+        // ui_scale scales candidate fonts, row heights, and selection indicator bars proportionally up to 200%.
         let tokens100 = engine.skinTokensFor(
             skinId: 0, themeMode: 1, orientation: 0, uiScale: 100,
             showHeaderDiagnostics: false, systemDark: false
@@ -325,10 +460,12 @@ final class SnapshotGalleryTests: XCTestCase {
         )
         XCTAssertEqual(tokens150.candidateFontPt, tokens100.candidateFontPt * 1.5, accuracy: 0.01)
         XCTAssertEqual(tokens150.rowHeightPt, tokens100.rowHeightPt * 1.5, accuracy: 0.01)
+        XCTAssertEqual(tokens150.selectionBarWidthPt, tokens100.selectionBarWidthPt * 1.5, accuracy: 0.01)
+        XCTAssertEqual(tokens150.selectionBarHeightPt, tokens100.selectionBarHeightPt * 1.5, accuracy: 0.01)
     }
 
     func testDockedOriginPreservesNearEdgesAcrossResolutionChange() {
-        let size = NSSize(width: 220, height: 34)
+        let size = NSSize(width: 220, height: 36)
         let savedWork = NSRect(x: 0, y: 0, width: 2560, height: 1415)
         let targetWork = NSRect(x: 0, y: 0, width: 1440, height: 875)
 

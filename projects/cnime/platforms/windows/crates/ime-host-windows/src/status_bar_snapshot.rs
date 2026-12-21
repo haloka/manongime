@@ -226,6 +226,7 @@ pub(super) fn export_native_previews(
         }
         export_speed_presets(directory, screen, &mut state, &mut manifest)?;
         export_skins(directory, screen, &mut state, &mut manifest)?;
+        export_quick_menu_and_speed_card(directory, screen, &mut state, &mut manifest)?;
         native_interaction_check(instance)?;
         std::fs::write(
             directory.join("native-render-manifest.json"),
@@ -233,10 +234,9 @@ pub(super) fn export_native_previews(
                 "schema": "cnime-native-status-bar-visual-check-v1",
                 "captures": manifest,
                 "font_metrics": font_metrics,
-                "interaction_check": "passed: mode, punctuation, collapse from the menu, expand, NOACTIVATE, DPI, hover reset, toolbar-items menu (hide each of the five items, right edge kept, targets follow), appearance menu choices and system override",
-                "appearance_menu": ["跟随系统", "浅色模式", "深色模式"],
-                "toolbar_items_menu": ["中/英图标", "模式文字（拼音/英文）", "输入测速", "标点按钮", "齿轮按钮", "今日 1,284 字 · 最高 96 字/分", "清空测速记录…"],
-                "capture_boundary": "Actual GDI client rendering; excludes compositor shadow, desktop and live TIP session"
+                "interaction_check": "passed: mode, punctuation, collapse to 56x34 micro-bean, single-click CN/EN toggle, double-click expand, NOACTIVATE, DPI, hover reset, DIB quick menu actions, skin quick-switch, hover speed micro-card",
+                "quick_menu_controls": ["中文/英文", "简体/繁體", "，。/, .", "4皮肤快切", "横/竖排候选", "极简微豆/展开", "自定义短语库", "打开设置中心…"],
+                "capture_boundary": "Actual GDI/DIB client rendering; excludes compositor shadow, desktop and live TIP session"
             }))?,
         )?;
         println!(
@@ -426,6 +426,64 @@ fn export_skins(
     Ok(())
 }
 
+fn export_quick_menu_and_speed_card(
+    directory: &std::path::Path,
+    screen: HDC,
+    state: &mut WindowState,
+    manifest: &mut Vec<serde_json::Value>,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use ime_preferences_windows::SKINS;
+    const NAMES: [&str; SKINS as usize] = ["cosmic", "plain", "frost", "ink"];
+    let dpi = 144;
+    let saved = (state.skin, state.theme);
+    for skin_id in 0..SKINS {
+        state.skin = skin_id;
+        for (theme_name, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+            state.theme = theme;
+            let model = build_quick_menu_model(state);
+            let mw = scale(status_bar_menu::QUICK_MENU_WIDTH, dpi);
+            let mh = scale(status_bar_menu::quick_menu_height(model.preview_mode), dpi);
+            let mbuf = CompatibleBuffer::create(screen, mw, mh)
+                .ok_or("CreateCompatibleBitmap failed for quick menu")?;
+            status_bar_menu::paint_quick_menu_surface(
+                mbuf.memory,
+                rect(0, 0, mw, mh),
+                dpi,
+                &model,
+                Some(QuickMenuAction::OpenSettings),
+            );
+            let mfile = format!("quick-menu-{}-{theme_name}-{dpi}dpi.bmp", NAMES[usize::from(skin_id)]);
+            save_native_bitmap(&directory.join(&mfile), screen, &mbuf, mw, mh)?;
+            manifest.push(serde_json::json!({
+                "file": mfile, "dpi": dpi, "width": mw, "height": mh,
+                "theme": theme_name, "skin": NAMES[usize::from(skin_id)],
+                "state": "quick-menu", "renderer": "DIB anti-aliased quick menu"
+            }));
+
+            let card = build_speed_card_model(state);
+            let cw = scale(status_bar_menu::SPEED_CARD_WIDTH, dpi);
+            let ch = scale(status_bar_menu::SPEED_CARD_HEIGHT, dpi);
+            let cbuf = CompatibleBuffer::create(screen, cw, ch)
+                .ok_or("CreateCompatibleBitmap failed for speed card")?;
+            status_bar_menu::paint_speed_card_surface(
+                cbuf.memory,
+                rect(0, 0, cw, ch),
+                dpi,
+                &card,
+            );
+            let cfile = format!("speed-card-{}-{theme_name}-{dpi}dpi.bmp", NAMES[usize::from(skin_id)]);
+            save_native_bitmap(&directory.join(&cfile), screen, &cbuf, cw, ch)?;
+            manifest.push(serde_json::json!({
+                "file": cfile, "dpi": dpi, "width": cw, "height": ch,
+                "theme": theme_name, "skin": NAMES[usize::from(skin_id)],
+                "state": "speed-card", "renderer": "DIB anti-aliased hover speed card"
+            }));
+        }
+    }
+    (state.skin, state.theme) = saved;
+    Ok(())
+}
+
 fn check_native_font(
     dc: HDC,
     dpi: u32,
@@ -536,6 +594,7 @@ fn native_interaction_check(
     // A hidden window exercises actual window messages without taking focus or
     // sending keys/mouse input to any user application or installed IME session.
     let class = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(status_bar_wnd_proc),
         hInstance: instance,
         lpszClassName: CLASS_NAME,
@@ -592,16 +651,16 @@ fn native_interaction_check(
                 SendMessageW(hwnd, WM_LBUTTONUP, None, Some(point));
             }
         };
-        click(52, 20);
+        click(46, 18);
         if state().mode != PreviewMode::Direct {
             return Err("Mode click failed".into());
         }
-        click(94, 20);
+        click(84, 18);
         if state().mode != PreviewMode::Chinese {
             return Err("Mode label click failed".into());
         }
         let layout = state().layout();
-        let center = |area: RECT| ((area.left + area.right) / 2, 20);
+        let center = |area: RECT| ((area.left + area.right) / 2, 18);
         let (x, y) = center(layout.speed);
         click(x, y);
         let unchanged = {
@@ -616,26 +675,37 @@ fn native_interaction_check(
         if state().full_width_punctuation {
             return Err("Punctuation click failed".into());
         }
-        // docs/123: no collapse arrow; the menu collapses and nothing past the gear answers.
         if hover_target(
             &layout,
             true,
             POINT {
                 x: layout.width - 4,
-                y: 20,
+                y: 18,
             },
         )
         .is_some()
         {
             return Err("Something still answers past the settings button".into());
         }
-        apply_menu_selection(hwnd, &window, MENU_COLLAPSE, HWND::default());
+        apply_quick_menu_action(hwnd, &window, QuickMenuAction::ToggleCollapse, HWND::default());
         if state().expanded {
             return Err("Collapse failed".into());
         }
-        click(20, 20);
-        if !state().expanded {
-            return Err("Expand failed".into());
+        // Micro-bean single-click arms debounce timer -> timer toggles CN/EN; double-click expands.
+        click(35, 17);
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, Some(WPARAM(BEAN_CLICK_TIMER_ID)), None);
+        }
+        if state().expanded || state().mode != PreviewMode::Direct {
+            return Err("Micro-bean single-click CN/EN toggle failed".into());
+        }
+        click(35, 17);
+        let dbl_pt = LPARAM(((scale(17, dpi) as u32) << 16 | scale(35, dpi) as u32) as isize);
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDBLCLK, None, Some(dbl_pt));
+        }
+        if !state().expanded || state().mode != PreviewMode::Direct {
+            return Err("Micro-bean double-click expand failed".into());
         }
         check_toolbar_items(hwnd, &window, dpi)?;
         if unsafe { IsWindowVisible(hwnd) }.as_bool() {
@@ -644,18 +714,32 @@ fn native_interaction_check(
         // A click with no authenticated frontend target must not claim success.
         window.state.borrow_mut().source = UiSource::Live(FrontendRegistry::default());
         let original_mode = state().mode;
-        click(52, 20);
+        click(46, 18);
         if state().mode != original_mode {
             return Err("Rejected mouse command changed the displayed mode".into());
         }
         window.state.borrow_mut().source = UiSource::Preview;
         for expected in [true, false] {
-            apply_menu_selection(hwnd, &window, MENU_TRADITIONAL, HWND::default());
-            let state = state();
-            if state.traditional != expected {
-                return Err("Traditional output menu did not toggle".into());
+            apply_quick_menu_action(
+                hwnd,
+                &window,
+                QuickMenuAction::ToggleTraditional,
+                HWND::default(),
+            );
+            if state().traditional != expected {
+                return Err("Traditional output quick menu action did not toggle".into());
             }
-            check_native_appearance_menu(&state)?;
+        }
+        for skin_id in 0..ime_preferences_windows::SKINS {
+            apply_quick_menu_action(
+                hwnd,
+                &window,
+                QuickMenuAction::SelectSkin(skin_id),
+                HWND::default(),
+            );
+            if state().skin != skin_id {
+                return Err("Quick menu skin switch failed".into());
+            }
         }
         unsafe {
             SendMessageW(hwnd, WM_MOUSELEAVE, None, None);
@@ -668,27 +752,6 @@ fn native_interaction_check(
             if state().icons.dpi != target_dpi {
                 return Err("DPI refresh failed".into());
             }
-        }
-        let user_preference_before = ThemePreference::load_from(APPEARANCE_KEY);
-        for preference in [
-            ThemePreference::Dark,
-            ThemePreference::Light,
-            ThemePreference::System,
-        ] {
-            apply_menu_selection(hwnd, &window, preference.menu_id(), HWND::default());
-            unsafe {
-                SendMessageW(hwnd, WM_SETTINGCHANGE, None, None);
-            }
-            let state = state();
-            if state.theme_preference != preference
-                || state.theme != preference.resolve(Theme::system())
-            {
-                return Err("Appearance menu did not apply/preserve the selected theme".into());
-            }
-            check_native_appearance_menu(&state)?;
-        }
-        if ThemePreference::load_from(APPEARANCE_KEY) != user_preference_before {
-            return Err("Preview unexpectedly changed the user's appearance setting".into());
         }
         Ok(())
     })();
@@ -734,46 +797,91 @@ fn check_toolbar_items(
             SWP_NOACTIVATE | SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
         )
     };
-    // (menu entry, mode icon, mode text, speed, punctuation, gear, width)
-    for (selection, icon, text, speed, punctuation, gear, width) in [
-        (MENU_SHOW_PUNCTUATION, true, true, true, false, true, 264),
-        (MENU_SHOW_SPEED, true, true, false, false, true, 168),
-        (MENU_SHOW_PUNCTUATION, true, true, false, true, true, 216),
-        (MENU_SHOW_SPEED, true, true, true, true, true, 312),
-        (MENU_SHOW_MODE_ICON, false, true, true, true, true, 280),
-        (MENU_SHOW_MODE_TEXT, false, false, true, true, true, 224),
-        (MENU_SHOW_SETTINGS, false, false, true, true, false, 188),
-        (MENU_SHOW_MODE_ICON, true, false, true, true, false, 224),
-        (MENU_SHOW_MODE_TEXT, true, true, true, true, false, 276),
-        (MENU_SHOW_SETTINGS, true, true, true, true, true, 312),
+    for (items, width) in [
+        (
+            ToolbarItems {
+                punctuation: false,
+                ..ToolbarItems::ALL
+            },
+            246,
+        ),
+        (
+            ToolbarItems {
+                speed: false,
+                punctuation: false,
+                ..ToolbarItems::ALL
+            },
+            151,
+        ),
+        (
+            ToolbarItems {
+                speed: false,
+                ..ToolbarItems::ALL
+            },
+            193,
+        ),
+        (ToolbarItems::ALL, 288),
+        (
+            ToolbarItems {
+                mode_icon: false,
+                ..ToolbarItems::ALL
+            },
+            258,
+        ),
+        (
+            ToolbarItems {
+                mode_icon: false,
+                mode_text: false,
+                ..ToolbarItems::ALL
+            },
+            207,
+        ),
+        (
+            ToolbarItems {
+                mode_icon: false,
+                mode_text: false,
+                settings: false,
+                ..ToolbarItems::ALL
+            },
+            175,
+        ),
+        (
+            ToolbarItems {
+                mode_text: false,
+                settings: false,
+                ..ToolbarItems::ALL
+            },
+            210,
+        ),
+        (
+            ToolbarItems {
+                settings: false,
+                ..ToolbarItems::ALL
+            },
+            256,
+        ),
+        (ToolbarItems::ALL, 288),
     ] {
-        apply_menu_selection(hwnd, toolbar, selection, HWND::default());
+        set_toolbar_items(hwnd, toolbar, items);
         let state = toolbar.state.borrow();
         let now = window();
-        let expected = ToolbarItems {
-            mode_icon: icon,
-            mode_text: text,
-            speed,
-            punctuation,
-            settings: gear,
-        };
-        if state.chosen_items() != expected
+        if state.chosen_items() != items
             || state.full_width_punctuation != punctuation_mode
             || now.right - now.left != scale(width, dpi)
             || now.right != right
         {
             return Err(format!(
-                "Toolbar-items menu {selection} gave {:?} at width {}",
+                "Toolbar-items {:?} gave width {} (expected {})",
                 state.chosen_items(),
-                now.right - now.left
+                now.right - now.left,
+                scale(width, dpi)
             )
             .into());
         }
-        check_native_appearance_menu(&state)?;
         let layout = state.layout();
         let centre = |area: RECT| POINT {
             x: (area.left + area.right) / 2,
-            y: 20,
+            y: 18,
         };
         for (area, target) in [
             (layout.mode, HoverTarget::Mode),
@@ -787,106 +895,4 @@ fn check_toolbar_items(
         }
     }
     Ok(())
-}
-
-fn check_native_appearance_menu(
-    state: &WindowState,
-) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetMenuItemCount, GetMenuState, GetMenuStringW, GetSubMenu, MF_BYPOSITION, MF_GRAYED,
-    };
-    let menu = create_settings_menu(state)?;
-    let result = (|| {
-        let mut title = [0_u16; 32];
-        let count =
-            unsafe { GetMenuStringW(menu, MENU_TRADITIONAL, Some(&mut title), MF_BYCOMMAND) };
-        let flags = unsafe { GetMenuState(menu, MENU_TRADITIONAL, MF_BYCOMMAND) };
-        if String::from_utf16_lossy(&title[..count.max(0) as usize]) != "繁体输出"
-            || flags == u32::MAX
-            || (flags & MF_CHECKED.0 != 0) != state.traditional
-        {
-            return Err("Traditional output menu text/check state mismatch".into());
-        }
-        let count = unsafe { GetMenuStringW(menu, 6, Some(&mut title), MF_BYPOSITION) };
-        if String::from_utf16_lossy(&title[..count.max(0) as usize]) != "工具条显示" {
-            return Err("Settings menu has no toolbar-items submenu".into());
-        }
-        let items = unsafe { GetSubMenu(menu, 6) };
-        if items.is_invalid() || unsafe { GetMenuItemCount(Some(items)) } != 8 {
-            return Err("Toolbar-items submenu must have eight entries".into());
-        }
-        let summary = state.speed_summary().menu_line();
-        for (id, expected, checked, enabled) in [
-            (
-                MENU_SHOW_MODE_ICON,
-                "中/英图标",
-                Some(state.mode_icon),
-                true,
-            ),
-            (
-                MENU_SHOW_MODE_TEXT,
-                "模式文字（拼音/英文）",
-                Some(state.mode_text),
-                true,
-            ),
-            (MENU_SHOW_SPEED, "输入测速", Some(state.speedometer), true),
-            (
-                MENU_SHOW_PUNCTUATION,
-                "标点按钮",
-                Some(state.punctuation_button),
-                true,
-            ),
-            (
-                MENU_SHOW_SETTINGS,
-                "齿轮按钮",
-                Some(state.settings_button),
-                true,
-            ),
-            (MENU_SPEED_SUMMARY, summary.as_str(), None, false),
-            (MENU_CLEAR_SPEED, "清空测速记录…", None, true),
-        ] {
-            let mut text = [0_u16; 64];
-            let flags = unsafe { GetMenuState(items, id, MF_BYCOMMAND) };
-            let count = unsafe { GetMenuStringW(items, id, Some(&mut text), MF_BYCOMMAND) };
-            if flags == u32::MAX
-                || String::from_utf16_lossy(&text[..count.max(0) as usize]) != expected
-                || checked.is_some_and(|on| (flags & MF_CHECKED.0 != 0) != on)
-                || (flags & MF_GRAYED.0 == 0) != enabled
-            {
-                return Err(format!("Toolbar-items entry {id} text/check/enable mismatch").into());
-            }
-        }
-        let count = unsafe { GetMenuStringW(menu, 7, Some(&mut title), MF_BYPOSITION) };
-        if String::from_utf16_lossy(&title[..count.max(0) as usize]) != "外观" {
-            return Err("Settings menu has no appearance submenu".into());
-        }
-        let appearance = unsafe { GetSubMenu(menu, 7) };
-        if appearance.is_invalid() || unsafe { GetMenuItemCount(Some(appearance)) } != 3 {
-            return Err("Appearance submenu must have three choices".into());
-        }
-        for (preference, expected) in [
-            (ThemePreference::System, "跟随系统"),
-            (ThemePreference::Light, "浅色模式"),
-            (ThemePreference::Dark, "深色模式"),
-        ] {
-            let flags = unsafe { GetMenuState(appearance, preference.menu_id(), MF_BYCOMMAND) };
-            let count = unsafe {
-                GetMenuStringW(
-                    appearance,
-                    preference.menu_id(),
-                    Some(&mut title),
-                    MF_BYCOMMAND,
-                )
-            };
-            if flags == u32::MAX
-                || (flags & MF_CHECKED.0 != 0) != (preference == state.theme_preference)
-                || String::from_utf16_lossy(&title[..count.max(0) as usize]) != expected
-            {
-                return Err("Appearance menu text/radio selection mismatch".into());
-            }
-        }
-        Ok(())
-    })();
-    let _ = unsafe { DestroyMenu(menu) };
-    result
 }

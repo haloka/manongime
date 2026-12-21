@@ -12,6 +12,7 @@ param(
     [string]$OnnxRuntimeRoot,
     [string]$SkinPath = (Join-Path $PSScriptRoot '..\assets\skins\candidate-skin.json'),
     [string]$ClassicsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-classics.bin'),
+    [string]$SpokenCollocationsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-spoken-collocations.bin'),
     # Auto-discovered from Visual Studio 2022 Redist when omitted.
     [string]$VcRuntimeDirectory,
     [string]$OutputRoot = (Join-Path $PSScriptRoot '..\artifacts\m0-5\release-install-sets'),
@@ -170,6 +171,14 @@ try {
         }
         else {
             Write-Warning "model-runtime/cnime-classics.bin not found in DataDirectory ($DataDirectory) or ClassicsPath ($ClassicsPath); classics literature layer will be inactive in this install set."
+        }
+    }
+    if (@($entries | Where-Object path -eq 'model-runtime/cnime-spoken-collocations.bin').Count -eq 0) {
+        if (-not [string]::IsNullOrWhiteSpace($SpokenCollocationsPath) -and (Test-Path -LiteralPath $SpokenCollocationsPath -PathType Leaf)) {
+            Add-StagedFile 'model-runtime/cnime-spoken-collocations.bin' ([IO.Path]::GetFullPath($SpokenCollocationsPath))
+        }
+        else {
+            Write-Warning "model-runtime/cnime-spoken-collocations.bin not found in DataDirectory ($DataDirectory) or SpokenCollocationsPath ($SpokenCollocationsPath); spoken collocations layer will be inactive in this install set."
         }
     }
 

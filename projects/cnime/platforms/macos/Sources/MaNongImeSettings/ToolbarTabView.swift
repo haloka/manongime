@@ -14,53 +14,259 @@ public struct ToolbarTabView: View {
         self.store = store
     }
 
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("工具条")
-                .font(.title2.bold())
+    private enum MorphPreset: Int, CaseIterable, Identifiable {
+        case microBean = 0
+        case streamlined = 1
+        case speedometer = 2
 
-            GroupBox("悬浮状态栏预览") {
-                StatusBarPreviewRepresentable(
-                    store: store,
-                    systemDark: colorScheme == .dark,
-                    glass: GlassChrome.isSupported && glassEffect,
-                    showsSpeedUnit: speedUnit
-                )
-                    .frame(height: 44)
-                    .padding(8)
+        var id: Int { rawValue }
+
+        var title: String {
+            switch self {
+            case .microBean: return "极简微豆"
+            case .streamlined: return "日常精简胶囊"
+            case .speedometer: return "特色测速胶囊"
+            }
+        }
+
+        var badge: String {
+            switch self {
+            case .microBean: return "56 × 34pt"
+            case .streamlined: return "轻量"
+            case .speedometer: return "推荐默认"
+            }
+        }
+
+        var summary: String {
+            switch self {
+            case .microBean: return "仅保留熊猫与中/EN；单击切中英，双击展开"
+            case .streamlined: return "中/EN 徽章、标点与 ⋯ 快捷菜单，简洁无干扰"
+            case .speedometer: return "完整保留招牌 7 段数码管测速读数板与悬停曲线"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .microBean: return "capsule.portrait"
+            case .streamlined: return "capsule"
+            case .speedometer: return "speedometer"
+            }
+        }
+    }
+
+    private var activePreset: MorphPreset? {
+        let tb = store.config.preferences.toolbar
+        guard tb.visible else { return nil }
+        if tb.collapsed {
+            return .microBean
+        }
+        return tb.speedometer ? .speedometer : .streamlined
+    }
+
+    private func applyPreset(_ preset: MorphPreset) {
+        switch preset {
+        case .microBean:
+            store.config.preferences.toolbar.visible = true
+            store.config.preferences.toolbar.collapsed = true
+            store.config.preferences.toolbar.mode_icon = true
+        case .streamlined:
+            store.config.preferences.toolbar.visible = true
+            store.config.preferences.toolbar.collapsed = false
+            store.config.preferences.toolbar.speedometer = false
+            store.config.preferences.toolbar.mode_icon = true
+            store.config.preferences.toolbar.punctuation = true
+            store.config.preferences.toolbar.settings_button = true
+        case .speedometer:
+            store.config.preferences.toolbar.visible = true
+            store.config.preferences.toolbar.collapsed = false
+            store.config.preferences.toolbar.speedometer = true
+            store.config.preferences.toolbar.mode_icon = true
+            store.config.preferences.toolbar.punctuation = true
+            store.config.preferences.toolbar.settings_button = true
+        }
+        store.saveConfig()
+    }
+
+    private var formattedActiveDuration: String {
+        let secs = store.speedTodayActiveMs / 1000
+        let mins = secs / 60
+        if mins == 0 {
+            return secs > 0 ? "< 1 分钟" : "0 分钟"
+        }
+        if mins < 60 {
+            return "\(mins) 分钟"
+        }
+        let h = mins / 60
+        let m = mins % 60
+        return m == 0 ? "\(h) 小时" : "\(h)h \(m)m"
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("浮动托盘与测速")
+                    .font(.title2.bold())
+                    .foregroundColor(SettingsPalette.textPrimary(for: colorScheme))
+                Text("三档渐进胶囊形态、招牌 7 段数码管测速与今日统计")
+                    .font(.caption)
+                    .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
             }
 
-            GroupBox("显示与停靠") {
-                VStack(alignment: .leading, spacing: 12) {
+            // 1. Live Status Bar Preview
+            SettingsCard("悬浮托盘实时预览") {
+                HStack {
+                    Spacer()
+                    StatusBarPreviewRepresentable(
+                        store: store,
+                        systemDark: colorScheme == .dark,
+                        glass: GlassChrome.isSupported && glassEffect,
+                        showsSpeedUnit: speedUnit
+                    )
+                    .frame(width: 280, height: 42)
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(
+                            colorScheme == .dark
+                                ? Color(red: 0x0C / 255.0, green: 0x10 / 255.0, blue: 0x18 / 255.0)
+                                : Color(red: 0xEC / 255.0, green: 0xEA / 255.0, blue: 0xE2 / 255.0)
+                        )
+                )
+            }
+
+            // 2. Three-Tier Morph Preset Cards (§2.4 & §7.3)
+            SettingsCard("三档胶囊形态快选", subtitle: "一键切换常用布局，下方所有子开关仍可独立微调") {
+                HStack(spacing: 10) {
+                    ForEach(MorphPreset.allCases) { preset in
+                        let selected = activePreset == preset
+                        Button {
+                            applyPreset(preset)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Image(systemName: preset.symbol)
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(
+                                            selected
+                                                ? SettingsPalette.accent(for: colorScheme)
+                                                : SettingsPalette.textMuted(for: colorScheme)
+                                        )
+                                    Spacer()
+                                    Text(preset.badge)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            Capsule()
+                                                .fill(
+                                                    selected
+                                                        ? SettingsPalette.accent(for: colorScheme).opacity(0.16)
+                                                        : SettingsPalette.border(for: colorScheme).opacity(0.6)
+                                                )
+                                        )
+                                        .foregroundColor(
+                                            selected
+                                                ? SettingsPalette.accent(for: colorScheme)
+                                                : SettingsPalette.textMuted(for: colorScheme)
+                                        )
+                                }
+                                Text(preset.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(SettingsPalette.textPrimary(for: colorScheme))
+                                Text(preset.summary)
+                                    .font(.caption)
+                                    .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 0)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(
+                                        selected
+                                            ? SettingsPalette.accent(for: colorScheme).opacity(colorScheme == .dark ? 0.14 : 0.08)
+                                            : SettingsPalette.surfaceBg(for: colorScheme)
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8)
+                                    .stroke(
+                                        selected ? SettingsPalette.accent(for: colorScheme) : SettingsPalette.border(for: colorScheme),
+                                        lineWidth: selected ? 1.5 : 1
+                                    )
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // 3. Display, Docking & Slot Switches
+            SettingsCard("显示、停靠与子项开关") {
+                VStack(alignment: .leading, spacing: 11) {
                     Toggle("显示悬浮状态栏", isOn: $store.config.preferences.toolbar.visible)
                         .onChange(of: store.config.preferences.toolbar.visible) { store.saveConfig() }
-                    Toggle("折叠为徽章", isOn: $store.config.preferences.toolbar.collapsed)
-                        .onChange(of: store.config.preferences.toolbar.collapsed) { store.saveConfig() }
+                    Toggle("无焦点或全屏时自动隐藏", isOn: $store.config.preferences.toolbar.auto_hide)
+                        .onChange(of: store.config.preferences.toolbar.auto_hide) { store.saveConfig() }
                     Toggle("记住拖拽位置", isOn: $store.config.preferences.toolbar.remember_position)
                         .onChange(of: store.config.preferences.toolbar.remember_position) { store.saveConfig() }
-                }
-                .padding(8)
-            }
+                    Toggle("收起为极简微豆（单击切中英，双击展开）", isOn: $store.config.preferences.toolbar.collapsed)
+                        .onChange(of: store.config.preferences.toolbar.collapsed) { store.saveConfig() }
 
-            GroupBox("显示内容") {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle("中/英图标", isOn: $store.config.preferences.toolbar.mode_icon)
+                    Divider()
+
+                    Toggle("中/EN 徽章", isOn: $store.config.preferences.toolbar.mode_icon)
                         .onChange(of: store.config.preferences.toolbar.mode_icon) { store.saveConfig() }
-                    Toggle("中/英文字", isOn: $store.config.preferences.toolbar.mode_text)
+                    Toggle("展开态显示完整文字（拼音 / 英文）", isOn: $store.config.preferences.toolbar.mode_text)
                         .onChange(of: store.config.preferences.toolbar.mode_text) { store.saveConfig() }
-                    Toggle("标点切换", isOn: $store.config.preferences.toolbar.punctuation)
+                    Toggle("标点切换按钮", isOn: $store.config.preferences.toolbar.punctuation)
                         .onChange(of: store.config.preferences.toolbar.punctuation) { store.saveConfig() }
-                    Toggle("打字速度", isOn: $store.config.preferences.toolbar.speedometer)
+                    Toggle("7 段数码管打字测速", isOn: $store.config.preferences.toolbar.speedometer)
                         .onChange(of: store.config.preferences.toolbar.speedometer) { store.saveConfig() }
                     // Mac-only, like 玻璃效果: kept outside the config shared with Windows.
-                    Toggle("显示“字/分”", isOn: $speedUnit)
+                    Toggle("测速框内显示“字/分”单位", isOn: $speedUnit)
                         .disabled(!store.config.preferences.toolbar.speedometer)
                         .padding(.leading, 20)
-                        .onChange(of: speedUnit) { ControlClient().notifyConfigChanged() }
-                    Toggle("设置按钮", isOn: $store.config.preferences.toolbar.settings_button)
+                        .onChange(of: speedUnit) {
+                            GlassChrome.defaults.synchronize()
+                            GlassChrome.postDidChangeNotification()
+                            ControlClient().notifyConfigChanged()
+                        }
+                    Toggle("尾部 ⋯ 快捷菜单按钮", isOn: $store.config.preferences.toolbar.settings_button)
                         .onChange(of: store.config.preferences.toolbar.settings_button) { store.saveConfig() }
                 }
-                .padding(8)
+            }
+
+            // 4. Today's Typing Speed Stats & Reset Actions (§7.3)
+            SettingsCard("今日打字测速统计", subtitle: "统计仅在本机计算与保存，密码框自动暂停计数") {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        statTile(label: "今日字数", value: "\(store.speedTodayUnits)")
+                        statTile(label: "有效时长", value: formattedActiveDuration)
+                        statTile(label: "今日峰值", value: "\(store.speedTodayBestCpm) 字/分")
+                        statTile(label: "历史峰值", value: "\(store.speedAllTimeBestCpm) 字/分")
+                    }
+
+                    if !store.speedLine.isEmpty {
+                        Text(store.speedLine)
+                            .font(.caption)
+                            .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
+                    }
+
+                    HStack(spacing: 10) {
+                        Button("恢复默认位置") {
+                            store.resetToolbarPosition()
+                        }
+                        Button("清空测速记录", role: .destructive) {
+                            store.applyDataAction(["action": "clear_typing_speed"])
+                        }
+                        .disabled(!store.serverOnline)
+                    }
+                }
             }
         }
         .onReceive(DistributedNotificationCenter.default().publisher(for: GlassChrome.didChangeNotification)) { _ in
@@ -74,6 +280,30 @@ public struct ToolbarTabView: View {
                 speedUnit = updatedUnit
             }
         }
+    }
+
+    private func statTile(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.caption2)
+                .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
+            Text(value)
+                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                .foregroundColor(SettingsPalette.textPrimary(for: colorScheme))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(SettingsPalette.surfaceBg(for: colorScheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(SettingsPalette.border(for: colorScheme), lineWidth: 0.75)
+        )
     }
 }
 

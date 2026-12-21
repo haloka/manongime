@@ -3,3 +3,6 @@ build/
 app/build/
 app/src/main/jniLibs/
 local.properties
+keystore.properties
+*.jks
+*.keystore

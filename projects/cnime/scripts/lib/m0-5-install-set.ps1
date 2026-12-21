@@ -28,6 +28,7 @@ $script:CnimeM05OptionalInstallSetFiles = @(
     'model-runtime/primary-neural-vocab.json',
     'abbreviation.lexicon',
     'model-runtime/cnime-classics.bin',
+    'model-runtime/cnime-spoken-collocations.bin',
     'vcruntime140.dll',
     'model-runtime/vcruntime140.dll',
     'model-runtime/vcruntime140_1.dll',

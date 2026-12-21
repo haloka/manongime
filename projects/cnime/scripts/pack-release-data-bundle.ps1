@@ -16,6 +16,7 @@ param(
     [string]$AsciiAdjacencyPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-ascii-adjacency.tsv'),
     [string]$WorldNamesPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-world-names.bin'),
     [string]$ClassicsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-classics.bin'),
+    [string]$SpokenCollocationsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-spoken-collocations.bin'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\artifacts\release-data-bundles'),
     [string]$LockPath = (Join-Path $PSScriptRoot '..\config\build-assets.lock.json'),
     [string]$SevenZipPath = (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
@@ -74,6 +75,12 @@ foreach ($relative in $runtimeTables.Keys) {
         throw "Missing runtime table input ($relative): $full"
     }
     $dataEntries[$relative] = $full
+}
+if (-not [string]::IsNullOrWhiteSpace($SpokenCollocationsPath)) {
+    $spokenFull = [IO.Path]::GetFullPath($SpokenCollocationsPath)
+    if (Test-Path -LiteralPath $spokenFull -PathType Leaf) {
+        $dataEntries['model-runtime/cnime-spoken-collocations.bin'] = $spokenFull
+    }
 }
 
 $requiredDataFiles = @(

@@ -47,8 +47,11 @@ pub struct ToolbarColors {
     pub separator: Color,
     pub hover: Color,
     pub pressed: Color,
-    /// Fill and text of a drawn 中/英 badge; `None` keeps the orange and blue icons.
+    /// 中文态矢量圆角徽章 `(fill, text)`；4 款皮肤全部为 `Some((fill, text))`。
     pub badge: Option<(Color, Color)>,
+    /// 英文态 `EN` 矢量圆角徽章 `(fill, text)`：浅色 `Some(([0x3F, 0x3F, 0x46], [0xFF, 0xFF, 0xFF]))`，
+    /// 深色 `Some(([0xCB, 0xD5, 0xE1], [0x11, 0x18, 0x27]))`。
+    pub badge_en: Option<(Color, Color)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +70,10 @@ pub struct CandidateColors {
     pub preedit: Color,
     pub selected: Color,
     pub selected_text: Color,
+    /// 选中行左侧 3pt × 16pt 内嵌垂直指示微条颜色（与 `selected` 对比度 >= 3.0）。
+    pub selection_indicator: Color,
+    /// 选中行序号独立配色（与 `selected` 对比度 >= 4.5）。
+    pub selection_index: Color,
 }
 
 /// The speed panel's 跟随皮肤 style: one colour per speed tier, slowest first, and how strongly the
@@ -83,8 +90,7 @@ pub struct SpeedRamp {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tone {
     pub toolbar: ToolbarColors,
-    /// `None` for the cosmic skin, whose candidate colours come from the generation's skin file
-    /// and its night palette.
+    /// Candidate window palette for this skin and tone (`Some` for all built-in skins).
     pub candidate: Option<CandidateColors>,
     pub speed: SpeedRamp,
 }
@@ -111,29 +117,46 @@ const fn hex(value: u32) -> Color {
     [(value >> 16) as u8, (value >> 8) as u8, value as u8]
 }
 
-const ROUND: Shape = Shape {
-    window: WindowCorner::Round,
-    selection_radius: 8,
-    selection_inset: 6,
-    badge_radius: 6,
-    panel_radius: 5,
-};
+const BADGE_EN_LIGHT: (Color, Color) = (hex(0x3F3F46), hex(0xFFFFFF));
+const BADGE_EN_DARK: (Color, Color) = (hex(0xCBD5E1), hex(0x111827));
 
 const COSMIC: Skin = Skin {
-    shape: ROUND,
+    shape: Shape {
+        window: WindowCorner::Round,
+        selection_radius: 8,
+        selection_inset: 6,
+        badge_radius: 6,
+        panel_radius: 5,
+    },
     light: Tone {
         toolbar: ToolbarColors {
-            surface: hex(0xFFF9EF),
-            border: hex(0xE9D6AF),
+            surface: hex(0xFDFAF2),
+            border: hex(0xE2D8C5),
             gloss: None,
-            text: hex(0x2B211A),
-            tools: hex(0x5C4A3A),
-            separator: hex(0xEBDDBD),
-            hover: hex(0xFAF0DC),
-            pressed: hex(0xFBE3D0),
-            badge: None,
+            text: hex(0x231D16),
+            tools: hex(0x5F503F),
+            separator: hex(0xEDE4D3),
+            hover: hex(0xF5EFE0),
+            pressed: hex(0xEDE2CC),
+            badge: Some((hex(0xB94420), hex(0xFFFFFF))),
+            badge_en: Some(BADGE_EN_LIGHT),
         },
-        candidate: None,
+        candidate: Some(CandidateColors {
+            surface: hex(0xFDFAF2),
+            header_top: hex(0xFDF8EC),
+            header_bottom: hex(0xFDFAF2),
+            border: hex(0xE2D8C5),
+            separator: hex(0xEDE4D3),
+            row_separator: None,
+            gloss: None,
+            text: hex(0x231D16),
+            muted: hex(0x7A6D5D),
+            preedit: hex(0x5F503F),
+            selected: hex(0xE9EFF9),
+            selected_text: hex(0x16243D),
+            selection_indicator: hex(0x2B5B9E),
+            selection_index: hex(0x2B5B9E),
+        }),
         // The selection's night-sky blue, turning to the ring's gold at the top tier.
         speed: SpeedRamp {
             tiers: [
@@ -151,17 +174,33 @@ const COSMIC: Skin = Skin {
     },
     dark: Tone {
         toolbar: ToolbarColors {
-            surface: hex(0x1B1F2C),
-            border: hex(0x363D55),
+            surface: hex(0x181D2B),
+            border: hex(0x2D354B),
             gloss: None,
-            text: hex(0xF2E9DA),
+            text: hex(0xF3EFE6),
             tools: hex(0xCFC7B8),
-            separator: hex(0x2D3348),
-            hover: hex(0x262B3B),
-            pressed: hex(0x45302E),
-            badge: None,
+            separator: hex(0x262E42),
+            hover: hex(0x22293C),
+            pressed: hex(0x2E3750),
+            badge: Some((hex(0xC84E28), hex(0xFFFFFF))),
+            badge_en: Some(BADGE_EN_DARK),
         },
-        candidate: None,
+        candidate: Some(CandidateColors {
+            surface: hex(0x181D2B),
+            header_top: hex(0x1D2334),
+            header_bottom: hex(0x181D2B),
+            border: hex(0x2D354B),
+            separator: hex(0x262E42),
+            row_separator: None,
+            gloss: None,
+            text: hex(0xF3EFE6),
+            muted: hex(0x8D98B0),
+            preedit: hex(0xE6C682),
+            selected: hex(0x262F44),
+            selected_text: hex(0xF8F4EB),
+            selection_indicator: hex(0xF2CE86),
+            selection_index: hex(0xF2CE86),
+        }),
         speed: SpeedRamp {
             tiers: [
                 hex(0x8A92A8),
@@ -179,33 +218,42 @@ const COSMIC: Skin = Skin {
 };
 
 const PLAIN: Skin = Skin {
-    shape: ROUND,
+    shape: Shape {
+        window: WindowCorner::Round,
+        selection_radius: 7,
+        selection_inset: 6,
+        badge_radius: 6,
+        panel_radius: 5,
+    },
     light: Tone {
         toolbar: ToolbarColors {
             surface: hex(0xFFFFFF),
-            border: hex(0xDAD8D5),
+            border: hex(0xDFDDD7),
             gloss: None,
-            text: hex(0x282827),
-            tools: hex(0x424241),
-            separator: hex(0xE8E6E3),
-            hover: hex(0xF7F3F0),
-            pressed: hex(0xFCE8E0),
-            badge: None,
+            text: hex(0x18181B),
+            tools: hex(0x3F3F46),
+            separator: hex(0xECEAE5),
+            hover: hex(0xF4F3EF),
+            pressed: hex(0xEAE8E2),
+            badge: Some((hex(0x18181B), hex(0xFFFFFF))),
+            badge_en: Some(BADGE_EN_LIGHT),
         },
         // A quiet neutral tint as the selection: the plain skin takes no brand colour.
         candidate: Some(CandidateColors {
             surface: hex(0xFFFFFF),
             header_top: hex(0xFFFFFF),
             header_bottom: hex(0xFFFFFF),
-            border: hex(0xDAD8D5),
-            separator: hex(0xECEAE6),
+            border: hex(0xDFDDD7),
+            separator: hex(0xECEAE5),
             row_separator: None,
             gloss: None,
-            text: hex(0x282827),
-            muted: hex(0x7A7874),
-            preedit: hex(0x282827),
-            selected: hex(0xE7EDF7),
-            selected_text: hex(0x282827),
+            text: hex(0x18181B),
+            muted: hex(0x71717A),
+            preedit: hex(0x3F3F46),
+            selected: hex(0xF1F0EC),
+            selected_text: hex(0x18181B),
+            selection_indicator: hex(0x18181B),
+            selection_index: hex(0x18181B),
         }),
         speed: SpeedRamp {
             tiers: [
@@ -223,29 +271,32 @@ const PLAIN: Skin = Skin {
     },
     dark: Tone {
         toolbar: ToolbarColors {
-            surface: hex(0x262626),
-            border: hex(0x4D4D4C),
+            surface: hex(0x1A1C21),
+            border: hex(0x2E323B),
             gloss: None,
-            text: hex(0xF2EFEA),
-            tools: hex(0xD8D5D0),
-            separator: hex(0x424241),
-            hover: hex(0x353331),
-            pressed: hex(0x4D332B),
-            badge: None,
+            text: hex(0xF2F4F8),
+            tools: hex(0xD1D5DF),
+            separator: hex(0x282B33),
+            hover: hex(0x252830),
+            pressed: hex(0x303540),
+            badge: Some((hex(0xE5E7EB), hex(0x18181B))),
+            badge_en: Some(BADGE_EN_DARK),
         },
         candidate: Some(CandidateColors {
-            surface: hex(0x262626),
-            header_top: hex(0x262626),
-            header_bottom: hex(0x262626),
-            border: hex(0x4D4D4C),
-            separator: hex(0x383837),
+            surface: hex(0x1A1C21),
+            header_top: hex(0x1A1C21),
+            header_bottom: hex(0x1A1C21),
+            border: hex(0x2E323B),
+            separator: hex(0x282B33),
             row_separator: None,
             gloss: None,
-            text: hex(0xF2EFEA),
-            muted: hex(0xACAAA5),
-            preedit: hex(0xF2EFEA),
-            selected: hex(0x373F4F),
-            selected_text: hex(0xF2EFEA),
+            text: hex(0xF2F4F8),
+            muted: hex(0x8E96A4),
+            preedit: hex(0xD1D5DF),
+            selected: hex(0x282C36),
+            selected_text: hex(0xFFFFFF),
+            selection_indicator: hex(0xE5E7EB),
+            selection_index: hex(0xFFFFFF),
         }),
         speed: SpeedRamp {
             tiers: [
@@ -266,36 +317,39 @@ const PLAIN: Skin = Skin {
 const FROST: Skin = Skin {
     shape: Shape {
         window: WindowCorner::RoundSmall,
-        selection_radius: 3,
-        selection_inset: 4,
-        badge_radius: 3,
-        panel_radius: 3,
+        selection_radius: 6,
+        selection_inset: 5,
+        badge_radius: 5,
+        panel_radius: 4,
     },
     light: Tone {
         toolbar: ToolbarColors {
-            surface: hex(0xF6F9FD),
-            border: hex(0xBCCBE0),
+            surface: hex(0xF5F9FF),
+            border: hex(0xCFE0F7),
             gloss: Some(hex(0xFFFFFF)),
             text: hex(0x101C2E),
             tools: hex(0x3B4B62),
-            separator: hex(0xD2DDEC),
-            hover: hex(0xE9F0FA),
-            pressed: hex(0xD5E2F7),
-            badge: Some((hex(0x1D4FBF), hex(0xFFFFFF))),
+            separator: hex(0xDDE8F8),
+            hover: hex(0xE8F1FD),
+            pressed: hex(0xD6E5FB),
+            badge: Some((hex(0x1D5FD6), hex(0xFFFFFF))),
+            badge_en: Some(BADGE_EN_LIGHT),
         },
         candidate: Some(CandidateColors {
-            surface: hex(0xF6F9FD),
-            header_top: hex(0xEAF1FA),
-            header_bottom: hex(0xF6F9FD),
-            border: hex(0xBCCBE0),
-            separator: hex(0xD2DDEC),
-            row_separator: Some(hex(0xE3EAF4)),
+            surface: hex(0xF5F9FF),
+            header_top: hex(0xEFF5FE),
+            header_bottom: hex(0xF5F9FF),
+            border: hex(0xCFE0F7),
+            separator: hex(0xDDE8F8),
+            row_separator: Some(hex(0xE3ECF8)),
             gloss: Some(hex(0xFFFFFF)),
             text: hex(0x101C2E),
-            muted: hex(0x6A7B93),
-            preedit: hex(0x24467F),
-            selected: hex(0x1D4FBF),
-            selected_text: hex(0xFFFFFF),
+            muted: hex(0x5F728C),
+            preedit: hex(0x1D4FBF),
+            selected: hex(0xE5EFFD),
+            selected_text: hex(0x0F254A),
+            selection_indicator: hex(0x1D5FD6),
+            selection_index: hex(0x1D5FD6),
         }),
         // Blue only: deeper with speed, violet from 180 units a minute.
         speed: SpeedRamp {
@@ -314,29 +368,32 @@ const FROST: Skin = Skin {
     },
     dark: Tone {
         toolbar: ToolbarColors {
-            surface: hex(0x121A28),
-            border: hex(0x2D3E5A),
-            gloss: Some(hex(0x243352)),
-            text: hex(0xE6EEF9),
+            surface: hex(0x111827),
+            border: hex(0x233759),
+            gloss: Some(hex(0x203252)),
+            text: hex(0xE8F0FA),
             tools: hex(0xB7C5D9),
-            separator: hex(0x233250),
-            hover: hex(0x1B2638),
+            separator: hex(0x1D2F4D),
+            hover: hex(0x1A263D),
             pressed: hex(0x22355C),
-            badge: Some((hex(0x2A62D6), hex(0xFFFFFF))),
+            badge: Some((hex(0x1D5FD6), hex(0xFFFFFF))),
+            badge_en: Some(BADGE_EN_DARK),
         },
         candidate: Some(CandidateColors {
-            surface: hex(0x121A28),
-            header_top: hex(0x1A2740),
-            header_bottom: hex(0x121A28),
-            border: hex(0x2D3E5A),
-            separator: hex(0x233250),
-            row_separator: Some(hex(0x1B2638)),
-            gloss: Some(hex(0x243352)),
-            text: hex(0xE6EEF9),
-            muted: hex(0x7D8EA8),
-            preedit: hex(0xA9C4F2),
-            selected: hex(0x2A62D6),
+            surface: hex(0x111827),
+            header_top: hex(0x152036),
+            header_bottom: hex(0x111827),
+            border: hex(0x233759),
+            separator: hex(0x1D2F4D),
+            row_separator: Some(hex(0x1A263C)),
+            gloss: Some(hex(0x203252)),
+            text: hex(0xE8F0FA),
+            muted: hex(0x8395B0),
+            preedit: hex(0x7AB3FF),
+            selected: hex(0x1E355E),
             selected_text: hex(0xFFFFFF),
+            selection_indicator: hex(0x60A5FA),
+            selection_index: hex(0x93C5FD),
         }),
         speed: SpeedRamp {
             tiers: [
@@ -357,36 +414,39 @@ const FROST: Skin = Skin {
 const INK: Skin = Skin {
     shape: Shape {
         window: WindowCorner::Square,
-        selection_radius: 1,
+        selection_radius: 2,
         selection_inset: 5,
-        badge_radius: 1,
-        panel_radius: 1,
+        badge_radius: 2,
+        panel_radius: 2,
     },
     light: Tone {
         toolbar: ToolbarColors {
-            surface: hex(0xF5F4F0),
-            border: hex(0x1D1C1A),
+            surface: hex(0xFAF8F4),
+            border: hex(0x181817),
             gloss: None,
-            text: hex(0x1D1C1A),
+            text: hex(0x181817),
             tools: hex(0x3A3835),
-            separator: hex(0xD2CFC7),
-            hover: hex(0xE9E7E0),
-            pressed: hex(0xD9D6CD),
-            badge: Some((hex(0x1D1C1A), hex(0xF5F4F0))),
+            separator: hex(0xD4D0C8),
+            hover: hex(0xEEEBE3),
+            pressed: hex(0xDFDBD1),
+            badge: Some((hex(0x181817), hex(0xFAF8F4))),
+            badge_en: Some(BADGE_EN_LIGHT),
         },
         candidate: Some(CandidateColors {
-            surface: hex(0xF5F4F0),
-            header_top: hex(0xF5F4F0),
-            header_bottom: hex(0xF5F4F0),
-            border: hex(0x1D1C1A),
-            separator: hex(0xD2CFC7),
+            surface: hex(0xFAF8F4),
+            header_top: hex(0xFAF8F4),
+            header_bottom: hex(0xFAF8F4),
+            border: hex(0x181817),
+            separator: hex(0xD4D0C8),
             row_separator: None,
             gloss: None,
-            text: hex(0x1D1C1A),
-            muted: hex(0x86827A),
-            preedit: hex(0x4A4741),
-            selected: hex(0x1D1C1A),
-            selected_text: hex(0xF5F4F0),
+            text: hex(0x181817),
+            muted: hex(0x736F68),
+            preedit: hex(0x3A3835),
+            selected: hex(0x181817),
+            selected_text: hex(0xFAF8F4),
+            selection_indicator: hex(0xD4552B),
+            selection_index: hex(0xF2CE86),
         }),
         // Ink that thickens with speed, cinnabar from 180 units a minute.
         speed: SpeedRamp {
@@ -405,29 +465,32 @@ const INK: Skin = Skin {
     },
     dark: Tone {
         toolbar: ToolbarColors {
-            surface: hex(0x1A1917),
-            border: hex(0x5A574F),
+            surface: hex(0x151514),
+            border: hex(0x636058),
             gloss: None,
-            text: hex(0xECE9E1),
+            text: hex(0xEFECE4),
             tools: hex(0xC9C5BB),
-            separator: hex(0x34322E),
-            hover: hex(0x2A2825),
-            pressed: hex(0x3A3733),
-            badge: Some((hex(0xECE9E1), hex(0x1A1917))),
+            separator: hex(0x2E2D2A),
+            hover: hex(0x242321),
+            pressed: hex(0x34322E),
+            badge: Some((hex(0xFAF8F4), hex(0x151514))),
+            badge_en: Some(BADGE_EN_DARK),
         },
         candidate: Some(CandidateColors {
-            surface: hex(0x1A1917),
-            header_top: hex(0x1A1917),
-            header_bottom: hex(0x1A1917),
-            border: hex(0x5A574F),
-            separator: hex(0x34322E),
+            surface: hex(0x151514),
+            header_top: hex(0x151514),
+            header_bottom: hex(0x151514),
+            border: hex(0x636058),
+            separator: hex(0x2E2D2A),
             row_separator: None,
             gloss: None,
-            text: hex(0xECE9E1),
-            muted: hex(0x8F8B82),
-            preedit: hex(0xC4C0B6),
-            selected: hex(0xECE9E1),
-            selected_text: hex(0x1A1917),
+            text: hex(0xEFECE4),
+            muted: hex(0x918D84),
+            preedit: hex(0xDCD8CE),
+            selected: hex(0xFAF8F4),
+            selected_text: hex(0x151514),
+            selection_indicator: hex(0xB94420),
+            selection_index: hex(0xB94420),
         }),
         speed: SpeedRamp {
             tiers: [
@@ -471,16 +534,43 @@ mod tests {
     #[test]
     fn every_skin_has_a_name_and_an_unknown_id_falls_back_to_cosmic() {
         assert_eq!(SKIN_NAMES.len(), usize::from(SKINS));
-        assert_eq!(skin(SKIN_INK).shape.window, WindowCorner::Square);
-        assert_eq!(skin(SKIN_FROST).shape.window, WindowCorner::RoundSmall);
+        assert_eq!(skin(SKIN_COSMIC).shape, Shape {
+            window: WindowCorner::Round,
+            selection_radius: 8,
+            selection_inset: 6,
+            badge_radius: 6,
+            panel_radius: 5,
+        });
+        assert_eq!(skin(SKIN_PLAIN).shape, Shape {
+            window: WindowCorner::Round,
+            selection_radius: 7,
+            selection_inset: 6,
+            badge_radius: 6,
+            panel_radius: 5,
+        });
+        assert_eq!(skin(SKIN_FROST).shape, Shape {
+            window: WindowCorner::RoundSmall,
+            selection_radius: 6,
+            selection_inset: 5,
+            badge_radius: 5,
+            panel_radius: 4,
+        });
+        assert_eq!(skin(SKIN_INK).shape, Shape {
+            window: WindowCorner::Square,
+            selection_radius: 2,
+            selection_inset: 5,
+            badge_radius: 2,
+            panel_radius: 2,
+        });
         assert_eq!(skin(200), skin(SKIN_COSMIC));
-        // The existing two keep the large corners and the icon badges.
-        for id in [SKIN_COSMIC, SKIN_PLAIN] {
-            assert_eq!(skin(id).shape, ROUND);
-            assert!(skin(id).light.toolbar.badge.is_none());
-            assert!(skin(id).dark.toolbar.badge.is_none());
+        for id in 0..SKINS {
+            for dark in [false, true] {
+                let tone = skin(id).tone(dark);
+                assert!(tone.toolbar.badge.is_some(), "{id} {dark}");
+                assert!(tone.toolbar.badge_en.is_some(), "{id} {dark}");
+                assert!(tone.candidate.is_some(), "{id} {dark}");
+            }
         }
-        assert!(skin(SKIN_COSMIC).light.candidate.is_none());
     }
 
     #[test]
@@ -489,26 +579,42 @@ mod tests {
             for dark in [false, true] {
                 let tone = skin(id).tone(dark);
                 let bar = &tone.toolbar;
-                assert!(contrast(bar.text, bar.surface) >= 7.0, "{id} {dark}");
-                assert!(contrast(bar.tools, bar.surface) >= 4.5, "{id} {dark}");
-                if let Some((fill, text)) = bar.badge {
-                    assert!(contrast(text, fill) >= 4.5, "{id} {dark}");
-                    assert!(contrast(fill, bar.surface) >= 3.0, "{id} {dark}");
-                }
-                if let Some(candidate) = tone.candidate {
-                    assert!(
-                        contrast(candidate.text, candidate.surface) >= 7.0,
-                        "{id} {dark}"
-                    );
-                    assert!(
-                        contrast(candidate.selected_text, candidate.selected) >= 4.5,
-                        "{id} {dark}"
-                    );
-                    assert!(
-                        contrast(candidate.muted, candidate.surface) >= 3.0,
-                        "{id} {dark}"
-                    );
-                }
+                assert!(contrast(bar.text, bar.surface) >= 7.0, "{id} {dark} bar.text");
+                assert!(contrast(bar.tools, bar.surface) >= 4.5, "{id} {dark} bar.tools");
+                let (fill, text) = bar.badge.expect("all skins define toolbar.badge");
+                assert!(contrast(text, fill) >= 4.5, "{id} {dark} badge text/fill");
+                assert!(contrast(fill, bar.surface) >= 3.0, "{id} {dark} badge fill/surface");
+                let (en_fill, en_text) = bar.badge_en.expect("all skins define toolbar.badge_en");
+                assert!(contrast(en_text, en_fill) >= 4.5, "{id} {dark} badge_en text/fill");
+                assert!(
+                    contrast(en_fill, bar.surface) >= 3.0,
+                    "{id} {dark} badge_en fill/surface"
+                );
+                let candidate = tone.candidate.expect("all skins define candidate colors");
+                assert!(
+                    contrast(candidate.text, candidate.surface) >= 7.0,
+                    "{id} {dark} candidate.text"
+                );
+                assert!(
+                    contrast(candidate.muted, candidate.surface) >= 3.0,
+                    "{id} {dark} candidate.muted"
+                );
+                assert!(
+                    contrast(candidate.preedit, candidate.surface) >= 4.5,
+                    "{id} {dark} candidate.preedit"
+                );
+                assert!(
+                    contrast(candidate.selected_text, candidate.selected) >= 4.5,
+                    "{id} {dark} candidate.selected_text"
+                );
+                assert!(
+                    contrast(candidate.selection_indicator, candidate.selected) >= 3.0,
+                    "{id} {dark} candidate.selection_indicator"
+                );
+                assert!(
+                    contrast(candidate.selection_index, candidate.selected) >= 4.5,
+                    "{id} {dark} candidate.selection_index"
+                );
                 // Speed digits in every tier against the toolbar they sit on.
                 for tier in tone.speed.tiers {
                     assert!(contrast(tier, bar.surface) >= 3.5, "{id} {dark} {tier:?}");

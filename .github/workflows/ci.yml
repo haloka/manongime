@@ -106,3 +106,41 @@ jobs:
         run: |
           swift build
           swift test
+
+  test-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/cnime
+
+      - name: Generate UniFFI Kotlin bindings from ime-ffi
+        working-directory: projects/cnime
+        run: |
+          cargo build -p ime-ffi --lib
+          mkdir -p platforms/android/app/build/generated/source/uniffi/java
+          cargo run -p ime-ffi --features bindgen --bin uniffi-bindgen -- \
+            --library target/debug/libcnime_ffi.so \
+            --out-dir platforms/android/app/build/generated/source/uniffi/java
+
+      - name: Run Android Kotlin unit tests, compile check, and release lint
+        working-directory: projects/cnime/platforms/android
+        env:
+          CNIME_SKIP_RUST_BUILD: '1'
+          CNIME_SKIP_LEXICON_ASSETS: '1'
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:compileDebugKotlin :app:compileReleaseKotlin :app:lintVitalRelease --no-daemon

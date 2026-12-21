@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -12,6 +13,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.SoundEffectConstants
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
@@ -46,6 +48,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         fun onCursorStep(step: Int)
         fun onClearComposition()
         fun hapticsEnabled(): Boolean
+        fun soundEnabled(): Boolean = false
         /** The grid was scrolled by hand so that section [index] is now the one at the top. */
         fun onSectionScrolled(index: Int) {}
         /** The menu a long press on a [KeySpec.menu] key opens, or null for none. */
@@ -146,10 +149,15 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val icons = HashMap<KeyIcon, Drawable>()
+    private var pastelBackspaceIcon: Drawable? = null
+    private var pastelSymbolIcon: Drawable? = null
     private val hintTypeface: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val keyPath = Path()
+    private val keyRadii = FloatArray(8)
     private val bounds = Rect()
     private val tmp = RectF()
     private val tmp2 = RectF()
+    private val railRect = RectF()
 
     private val longPressRunnable = Runnable { onLongPress() }
     private val repeatRunnable = object : Runnable {
@@ -191,7 +199,22 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             invalidate()
         }
 
-    private val rowScale get() = if (compact) 0.75f else 1f
+    /** User-selected keyboard height multiplier (0.88 compact / 1.0 normal / 1.12 comfortable). */
+    var heightScale: Float = 1f
+        set(value) {
+            val clamped = value.coerceIn(0.80f, 1.25f)
+            if (clamped == field) return
+            field = clamped
+            scroller.forceFinished(true)
+            scroll.fill(0f)
+            pendingSection = currentSection
+            cancelTouch()
+            rebuildKeys()
+            requestLayout()
+            invalidate()
+        }
+
+    private val rowScale get() = (if (compact) 0.75f else 1f) * heightScale
     private val padV get() = dp(if (compact) 6f else 8f)
     private val rowGap get() = dp(if (compact) 6f else 8f)
 
@@ -417,14 +440,44 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(theme.board)
         val w = width.toFloat()
+        val railCard = layout.scrollRows > 0 && layout.side.isNotEmpty() && theme.t9RailCardBg != null
+        if (railCard) {
+            railRect.set(paneLeft[SIDE], viewportTop, paneRight[SIDE], viewportBottom)
+            val railR = dp(theme.radiusDp)
+            val railBoost = theme.cornerBoostRadiusDp?.let { min(dp(it), railRect.width() * 0.42f) }
+            val railCorner = if (!layout.mainScrollable) KeyCorner.TOP_LEFT else KeyCorner.NORMAL
+            fillPaint.color = theme.t9RailCardBg!!
+            drawKeyShape(canvas, railRect, railCorner, railR, railBoost, fillPaint)
+            theme.keyBorder?.let { border ->
+                val sw = dp(theme.keyBorderWidthDp)
+                strokePaint.color = border
+                strokePaint.strokeWidth = sw
+                tmp.set(railRect)
+                tmp.inset(sw / 2f, sw / 2f)
+                drawKeyShape(canvas, tmp, railCorner, railR, railBoost, strokePaint)
+            }
+        }
         for (k in keys) {
             if (k.spec.isPlaceholder) continue
             val r = visibleRect(k, tmp2)
             if (k.pane >= 0) {
                 if (r.bottom < viewportTop || r.top > viewportBottom) continue
                 canvas.save()
-                canvas.clipRect(paneLeft[k.pane] - dp(2f), viewportTop, paneRight[k.pane] + dp(2f), viewportBottom + dp(2f))
-                drawKey(canvas, k, RectF(r))
+                if (k.pane == SIDE && railCard) {
+                    val pad = dp(3f)
+                    canvas.clipRect(
+                        paneLeft[SIDE] + pad,
+                        viewportTop + pad,
+                        paneRight[SIDE] - pad,
+                        viewportBottom - pad,
+                    )
+                    tmp.set(r)
+                    tmp.inset(dp(3.5f), dp(1f))
+                    drawKey(canvas, k, RectF(tmp))
+                } else {
+                    canvas.clipRect(paneLeft[k.pane] - dp(2f), viewportTop, paneRight[k.pane] + dp(2f), viewportBottom + dp(2f))
+                    drawKey(canvas, k, RectF(r))
+                }
                 canvas.restore()
             } else {
                 drawKey(canvas, k, RectF(r))
@@ -432,9 +485,11 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         }
         if (layout.scrollRows > 0) {
             if (layout.side.isNotEmpty()) {
-                fillPaint.color = theme.sep
-                val x = (paneRight[SIDE] + paneLeft[MAIN]) / 2f
-                canvas.drawRect(x - dp(0.5f), viewportTop, x + dp(0.5f), viewportBottom, fillPaint)
+                if (!railCard) {
+                    fillPaint.color = theme.sep
+                    val x = (paneRight[SIDE] + paneLeft[MAIN]) / 2f
+                    canvas.drawRect(x - dp(0.5f), viewportTop, x + dp(0.5f), viewportBottom, fillPaint)
+                }
                 drawThumb(canvas, SIDE, paneRight[SIDE] + dp(1.5f))
             }
             drawThumb(canvas, MAIN, w - dp(3f))
@@ -452,10 +507,30 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         canvas.drawRoundRect(x, top, x + dp(2f), top + thumb, dp(1f), dp(1f), fillPaint)
     }
 
+    private fun drawKeyShape(canvas: Canvas, r: RectF, corner: KeyCorner, baseRadius: Float, boostRadius: Float?, paint: Paint) {
+        if (boostRadius == null || corner == KeyCorner.NORMAL) {
+            canvas.drawRoundRect(r, baseRadius, baseRadius, paint)
+            return
+        }
+        keyRadii.fill(baseRadius)
+        when (corner) {
+            KeyCorner.TOP_LEFT -> { keyRadii[0] = boostRadius; keyRadii[1] = boostRadius }
+            KeyCorner.TOP_RIGHT -> { keyRadii[2] = boostRadius; keyRadii[3] = boostRadius }
+            KeyCorner.BOTTOM_RIGHT -> { keyRadii[4] = boostRadius; keyRadii[5] = boostRadius }
+            KeyCorner.BOTTOM_LEFT -> { keyRadii[6] = boostRadius; keyRadii[7] = boostRadius }
+            KeyCorner.NORMAL -> Unit
+        }
+        keyPath.reset()
+        keyPath.addRoundRect(r, keyRadii, Path.Direction.CW)
+        canvas.drawPath(keyPath, paint)
+    }
+
     private fun drawKey(canvas: Canvas, k: Key, r: RectF) {
         val t = theme
         val spec = k.spec
-        val radius = dp(t.radiusDp)
+        val minDim = min(r.width(), r.height())
+        val radius = min(dp(t.radiusDp), minDim * 0.42f)
+        val boostRadius = t.cornerBoostRadiusDp?.let { min(dp(it), minDim * 0.56f) }
         val pressed = k === pressedKey
         when (spec.kind) {
             KeyKind.HEADER -> return drawHeader(canvas, spec, r)
@@ -472,84 +547,228 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             else -> Unit
         }
         val accent = spec.kind == KeyKind.ACCENT
-        val base = when {
-            accent -> t.accent
-            pressed -> t.pressed
-            spec.kind == KeyKind.FN -> t.fn
-            else -> t.key
+        val pastel = t.pastel
+        val base: Int
+        val fg: Int
+        if (pastel != null) {
+            when (spec.tone) {
+                KeyTone.SKY -> {
+                    base = if (pressed) pastel.skyPressed else pastel.skyBg
+                    fg = pastel.skyFg
+                }
+                KeyTone.APRICOT -> {
+                    base = if (pressed) pastel.apricotPressed else pastel.apricotBg
+                    fg = pastel.apricotFg
+                }
+                KeyTone.SAGE -> {
+                    base = if (pressed) pastel.sagePressed else pastel.sageBg
+                    fg = pastel.sageFg
+                }
+                KeyTone.CORAL -> {
+                    base = if (pressed) pastel.coralPressed else pastel.coralBg
+                    fg = pastel.coralFg
+                }
+                KeyTone.DEFAULT -> when {
+                    accent -> {
+                        base = if (pressed) pastel.coralPressed else pastel.coralBg
+                        fg = pastel.coralFg
+                    }
+                    pressed -> {
+                        base = t.pressed
+                        fg = t.text
+                    }
+                    spec.kind == KeyKind.FN && spec.action !is KeyAction.Text -> {
+                        base = t.fn
+                        fg = t.text
+                    }
+                    else -> {
+                        base = t.key
+                        fg = t.text
+                    }
+                }
+            }
+        } else {
+            base = when {
+                accent -> t.accent
+                pressed -> t.pressed
+                spec.kind == KeyKind.FN -> t.fn
+                else -> t.key
+            }
+            fg = if (accent) t.accentText else t.text
         }
-        if (!accent && t.keyShadow != null) {
+        if (t.cornerKeyShadow != null && spec.corner != KeyCorner.NORMAL) {
+            fillPaint.color = t.cornerKeyShadow
+            tmp.set(r)
+            tmp.offset(0f, dp(2f))
+            drawKeyShape(canvas, tmp, spec.corner, radius, boostRadius, fillPaint)
+        } else if (!accent && t.keyShadow != null) {
             fillPaint.color = t.keyShadow
             tmp.set(r)
             tmp.offset(0f, dp(1f))
-            canvas.drawRoundRect(tmp, radius, radius, fillPaint)
+            drawKeyShape(canvas, tmp, spec.corner, radius, boostRadius, fillPaint)
         }
         if (!accent && t.keyHighlight != null) {
             fillPaint.color = t.keyHighlight
-            canvas.drawRoundRect(r, radius, radius, fillPaint)
+            drawKeyShape(canvas, r, spec.corner, radius, boostRadius, fillPaint)
             fillPaint.color = base
             tmp.set(r.left, r.top + dp(1f), r.right, r.bottom)
-            canvas.drawRoundRect(tmp, radius, radius, fillPaint)
+            drawKeyShape(canvas, tmp, spec.corner, radius, boostRadius, fillPaint)
         } else {
             fillPaint.color = base
-            canvas.drawRoundRect(r, radius, radius, fillPaint)
+            drawKeyShape(canvas, r, spec.corner, radius, boostRadius, fillPaint)
         }
-        if (accent && pressed) {
+        if (accent && pressed && pastel == null) {
             fillPaint.color = (t.accentText and 0x00FFFFFF) or 0x33000000
-            canvas.drawRoundRect(r, radius, radius, fillPaint)
+            drawKeyShape(canvas, r, spec.corner, radius, boostRadius, fillPaint)
         }
-        if (!accent && t.keyBorder != null) {
+        if ((t.borderAllKeys || !accent) && t.keyBorder != null) {
+            val sw = dp(t.keyBorderWidthDp)
             strokePaint.color = t.keyBorder
-            strokePaint.strokeWidth = dp(1f)
+            strokePaint.strokeWidth = sw
             tmp.set(r)
-            tmp.inset(dp(0.5f), dp(0.5f))
-            canvas.drawRoundRect(tmp, radius, radius, strokePaint)
+            tmp.inset(sw / 2f, sw / 2f)
+            drawKeyShape(canvas, tmp, spec.corner, radius, boostRadius, strokePaint)
         }
-        val fg = if (accent) t.accentText else t.text
+        if (spec.kind == KeyKind.SPACE && t.spacePillColor != null && spec.icon == null) {
+            val pw = min(dp(46f), r.width() * 0.44f)
+            val ph = dp(6.5f)
+            fillPaint.color = t.spacePillColor
+            tmp.set(r.centerX() - pw / 2f, r.centerY() - ph / 2f, r.centerX() + pw / 2f, r.centerY() + ph / 2f)
+            canvas.drawRoundRect(tmp, ph / 2f, ph / 2f, fillPaint)
+            return
+        }
+        if (pastel != null && spec.action == KeyAction.ShowSymbols && spec.corner == KeyCorner.BOTTOM_LEFT) {
+            drawPastelSymbolIcon(canvas, r, fg)
+            return
+        }
+        if (pastel != null && spec.icon == KeyIcon.BACKSPACE) {
+            drawPastelBackspaceIcon(canvas, r, fg)
+            return
+        }
         spec.icon?.let { drawIcon(canvas, it, r, fg) }
-        if (spec.label != null) drawLabel(canvas, spec, r, fg)
-        spec.hint?.let { hint ->
-            textPaint.typeface = hintTypeface
-            // Full-width marks (、“” ？) draw small inside their em box: give them a size more.
-            textPaint.textSize = dp(if (isFullWidthPunctuation(hint)) 14f else 12f)
-            textPaint.color = t.muted
-            // Align the ink, not the advance box, to the corner: full-width hints then sit where
-            // ASCII ones do, and thin marks like ' : ; are not lost below the corner.
-            textPaint.getTextBounds(hint, 0, hint.length, bounds)
-            canvas.drawText(hint, r.right - dp(5f) - bounds.right, r.top + dp(4f) - bounds.top, textPaint)
+        val centeredHint = t.centeredTopHints && spec.hint != null && spec.label != null && spec.caption == null
+        if (centeredHint) {
+            drawTopHintAndLabel(canvas, spec, spec.label!!, spec.hint!!, r, fg)
+        } else {
+            if (spec.label != null) drawLabel(canvas, spec, r, fg)
+            spec.hint?.let { hint ->
+                textPaint.typeface = hintTypeface
+                // Full-width marks (、“” ？) draw small inside their em box: give them a size more.
+                textPaint.textSize = dp(if (isFullWidthPunctuation(hint)) 14f else 12f)
+                textPaint.color = t.muted
+                // Align the ink, not the advance box, to the corner: full-width hints then sit where
+                // ASCII ones do, and thin marks like ' : ; are not lost below the corner.
+                textPaint.getTextBounds(hint, 0, hint.length, bounds)
+                canvas.drawText(hint, r.right - dp(5f) - bounds.right, r.top + dp(4f) - bounds.top, textPaint)
+            }
         }
+    }
+
+    private fun drawTopHintAndLabel(canvas: Canvas, spec: KeySpec, label: String, hint: String, r: RectF, fg: Int) {
+        val t = theme
+        val hintSize = min(dp(if (isFullWidthPunctuation(hint)) 11f else 9.5f), r.height() * 0.24f)
+        var bigSize = min(dp(if (spec.labelDp > 19f) 18.5f else spec.labelDp), r.height() * 0.44f)
+        textPaint.typeface = if (spec.mono) Typeface.MONOSPACE else Typeface.DEFAULT
+        textPaint.textSize = bigSize
+        var labelW = textPaint.measureText(label)
+        val room = r.width() - dp(6f)
+        if (labelW > room && labelW > 0f) {
+            bigSize *= room / labelW
+            textPaint.textSize = bigSize
+            labelW = textPaint.measureText(label)
+        }
+        val bigFm = textPaint.fontMetrics
+        val bigH = bigFm.descent - bigFm.ascent
+
+        textPaint.typeface = hintTypeface
+        textPaint.textSize = hintSize
+        val hintW = textPaint.measureText(hint)
+        val hintFm = textPaint.fontMetrics
+        val hintH = hintFm.descent - hintFm.ascent
+
+        val gap = dp(1.5f)
+        val topY = r.centerY() - (hintH + gap + bigH) / 2f
+
+        textPaint.color = t.muted
+        val hx = if (isFullWidthPunctuation(hint)) {
+            textPaint.getTextBounds(hint, 0, hint.length, bounds)
+            r.centerX() - bounds.exactCenterX()
+        } else {
+            r.centerX() - hintW / 2f
+        }
+        canvas.drawText(hint, hx, topY - hintFm.ascent, textPaint)
+
+        textPaint.typeface = if (spec.mono) Typeface.MONOSPACE else Typeface.DEFAULT
+        textPaint.textSize = bigSize
+        textPaint.color = if (spec.mutedLabel) t.muted else fg
+        val lx = if (isFullWidthPunctuation(label)) {
+            textPaint.getTextBounds(label, 0, label.length, bounds)
+            r.centerX() - bounds.exactCenterX()
+        } else {
+            r.centerX() - labelW / 2f
+        }
+        canvas.drawText(label, lx, topY + hintH + gap - bigFm.ascent, textPaint)
+    }
+
+    private fun drawPastelBackspaceIcon(canvas: Canvas, r: RectF, color: Int) {
+        val d = pastelBackspaceIcon ?: context.getDrawable(R.drawable.ic_pastel_backspace)!!.mutate().also {
+            pastelBackspaceIcon = it
+        }
+        d.setTint(color)
+        val s = dp(20f).toInt()
+        val cx = r.centerX().toInt()
+        val cy = r.centerY().toInt()
+        d.setBounds(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2)
+        d.draw(canvas)
+    }
+
+    private fun drawPastelSymbolIcon(canvas: Canvas, r: RectF, color: Int) {
+        val d = pastelSymbolIcon ?: context.getDrawable(R.drawable.ic_pastel_symbol)!!.mutate().also {
+            pastelSymbolIcon = it
+        }
+        d.setTint(color)
+        val s = dp(21f).toInt()
+        val cx = r.centerX().toInt()
+        val cy = r.centerY().toInt()
+        d.setBounds(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2)
+        d.draw(canvas)
     }
 
     private fun drawHeader(canvas: Canvas, spec: KeySpec, r: RectF) {
         val label = spec.label ?: return
-        textPaint.typeface = Typeface.DEFAULT
+        val t = theme
+        val barW = dp(3f)
+        val barH = dp(10f)
+        fillPaint.color = t.pastel?.coralBg ?: t.accent
+        tmp.set(r.left + dp(4f), r.centerY() - barH / 2f, r.left + dp(4f) + barW, r.centerY() + barH / 2f)
+        canvas.drawRoundRect(tmp, barW / 2f, barW / 2f, fillPaint)
+        textPaint.typeface = hintTypeface
         textPaint.textSize = dp(spec.labelDp)
-        textPaint.color = theme.muted
+        textPaint.color = t.muted
         val fm = textPaint.fontMetrics
-        canvas.drawText(label, r.left + dp(4f), r.centerY() - (fm.ascent + fm.descent) / 2f, textPaint)
+        canvas.drawText(label, r.left + dp(11f), r.centerY() - (fm.ascent + fm.descent) / 2f, textPaint)
     }
 
     /** 表情｜颜文字｜符号: one key face holding a pill per choice, the selected one filled. */
     private fun drawSegmented(canvas: Canvas, spec: KeySpec, r: RectF) {
         val t = theme
         val radius = dp(t.radiusDp)
-        fillPaint.color = t.fn
+        fillPaint.color = if (t.pastel != null) t.key else t.fn
         canvas.drawRoundRect(r, radius, radius, fillPaint)
         if (t.keyBorder != null) {
+            val sw = dp(t.keyBorderWidthDp)
             strokePaint.color = t.keyBorder
-            strokePaint.strokeWidth = dp(1f)
+            strokePaint.strokeWidth = sw
             tmp.set(r)
-            tmp.inset(dp(0.5f), dp(0.5f))
+            tmp.inset(sw / 2f, sw / 2f)
             canvas.drawRoundRect(tmp, radius, radius, strokePaint)
         }
         val n = spec.segments.size
         if (n == 0) return
-        val pad = dp(3f)
+        val pad = dp(if (t.borderAllKeys) 3.5f else 3f)
         val segW = (r.width() - 2 * pad - pad * (n - 1)) / n
-        val pill = dp(t.pillRadiusDp)
-        textPaint.typeface = Typeface.DEFAULT
+        val pill = min(dp(t.pillRadiusDp), max(dp(4f), radius - pad))
         textPaint.textSize = dp(spec.labelDp)
-        val fm = textPaint.fontMetrics
         for ((i, seg) in spec.segments.withIndex()) {
             val left = r.left + pad + i * (segW + pad)
             tmp.set(left, r.top + pad, left + segW, r.bottom - pad)
@@ -557,8 +776,18 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             if (on) {
                 fillPaint.color = t.pillBg
                 canvas.drawRoundRect(tmp, pill, pill, fillPaint)
+                if (t.borderAllKeys && t.keyBorder != null) {
+                    val sw = dp(1.2f)
+                    strokePaint.color = t.keyBorder
+                    strokePaint.strokeWidth = sw
+                    tmp2.set(tmp)
+                    tmp2.inset(sw / 2f, sw / 2f)
+                    canvas.drawRoundRect(tmp2, pill, pill, strokePaint)
+                }
             }
+            textPaint.typeface = if (on) hintTypeface else Typeface.DEFAULT
             textPaint.color = if (on) t.pillText else t.text
+            val fm = textPaint.fontMetrics
             val tw = textPaint.measureText(seg.label)
             canvas.drawText(seg.label, tmp.centerX() - tw / 2f, tmp.centerY() - (fm.ascent + fm.descent) / 2f, textPaint)
         }
@@ -575,20 +804,53 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private fun drawListItem(canvas: Canvas, spec: KeySpec, r: RectF, pressed: Boolean) {
         val t = theme
         val on = spec.kind == KeyKind.LIST_ON
+        val isT9Rail = spec.action !is KeyAction.Block
+        val inPastelRail = t.t9RailCardBg != null && isT9Rail
         if (on || pressed) {
-            val pill = dp(t.pillRadiusDp)
-            fillPaint.color = if (on) t.pillBg else t.pressed
+            val pill = dp(if (inPastelRail) 8f else t.pillRadiusDp)
+            fillPaint.color = when {
+                on && inPastelRail && t.pastel != null -> t.pastel.skyBg
+                on -> t.pillBg
+                else -> t.pressed
+            }
             canvas.drawRoundRect(r, pill, pill, fillPaint)
+            if (on && inPastelRail && t.borderAllKeys && t.keyBorder != null) {
+                val sw = dp(1.1f)
+                strokePaint.color = t.keyBorder
+                strokePaint.strokeWidth = sw
+                tmp.set(r)
+                tmp.inset(sw / 2f, sw / 2f)
+                canvas.drawRoundRect(tmp, pill, pill, strokePaint)
+            }
         }
         val label = spec.label ?: return
-        textPaint.typeface = Typeface.DEFAULT
+        textPaint.typeface = if (on && isT9Rail) hintTypeface else Typeface.DEFAULT
         textPaint.textSize = dp(spec.labelDp)
-        val room = r.width() - dp(12f)
+        val room = r.width() - dp(if (isT9Rail) 8f else 12f)
         val w = textPaint.measureText(label)
         if (w > room && w > 0f) textPaint.textSize *= room / w
-        textPaint.color = if (on) t.pillText else t.text
+        textPaint.color = when {
+            on && inPastelRail && t.pastel != null -> t.pastel.skyFg
+            on -> t.pillText
+            else -> t.text
+        }
         val fm = textPaint.fontMetrics
-        canvas.drawText(label, r.left + dp(8f), r.centerY() - (fm.ascent + fm.descent) / 2f, textPaint)
+        val baseline = r.centerY() - (fm.ascent + fm.descent) / 2f
+        if (isT9Rail) {
+            val x = if (isFullWidthPunctuation(label)) {
+                textPaint.getTextBounds(label, 0, label.length, bounds)
+                r.centerX() - bounds.exactCenterX()
+            } else {
+                r.centerX() - textPaint.measureText(label) / 2f
+            }
+            canvas.drawText(label, x, baseline, textPaint)
+            if (inPastelRail && !on && spec.action !is KeyAction.T9LockSyllable) {
+                fillPaint.color = t.sep
+                canvas.drawRect(r.left + dp(6f), r.bottom - dp(0.75f), r.right - dp(6f), r.bottom, fillPaint)
+            }
+        } else {
+            canvas.drawText(label, r.left + dp(8f), baseline, textPaint)
+        }
     }
 
     private fun drawLabel(canvas: Canvas, spec: KeySpec, r: RectF, fg: Int) {
@@ -638,19 +900,24 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             textPaint.getTextBounds(label, 0, label.length, bounds)
             x = r.centerX() - bounds.exactCenterX()
         }
+        val mutedOnKey = if (theme.pastel != null && spec.tone != KeyTone.DEFAULT) {
+            (fg and 0x00FFFFFF) or 0xA8000000.toInt()
+        } else {
+            theme.muted
+        }
         spec.pre?.let {
             textPaint.textSize = small
-            textPaint.color = theme.muted
+            textPaint.color = mutedOnKey
             canvas.drawText(it, x, baseline, textPaint)
             x += preW
         }
         textPaint.textSize = big
-        textPaint.color = if (spec.mutedLabel) theme.muted else fg
+        textPaint.color = if (spec.mutedLabel) mutedOnKey else fg
         canvas.drawText(label, x, baseline, textPaint)
         x += labelW
         spec.sub?.let {
             textPaint.textSize = small
-            textPaint.color = theme.muted
+            textPaint.color = mutedOnKey
             canvas.drawText(it, x, baseline, textPaint)
         }
     }
@@ -663,6 +930,62 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         r: RectF,
         fg: Int,
     ) {
+        val t = theme
+        val pastel = t.pastel
+        if (t.centeredTopHints && (spec.action is KeyAction.T9Digit || spec.action is KeyAction.T9One)) {
+            val topText: String
+            val mainText: String
+            val topColor: Int
+            val mainColor: Int
+            if (spec.action is KeyAction.T9Digit) {
+                topText = label
+                mainText = caption
+                topColor = t.muted
+                mainColor = fg
+            } else {
+                topText = caption
+                mainText = label
+                val composing = caption == "'"
+                topColor = if (composing) t.preedit else t.muted
+                mainColor = if (composing && pastel != null) pastel.skyFg else fg
+            }
+            val topSize = min(dp(10f), r.height() * 0.24f)
+            var mainSize = min(dp(if (mainText.length >= 4) 14f else 15.5f), r.height() * 0.36f)
+            textPaint.typeface = hintTypeface
+            textPaint.textSize = mainSize
+            var mainW = textPaint.measureText(mainText)
+            val room = r.width() - dp(8f)
+            if (mainW > room && mainW > 0f) {
+                mainSize *= room / mainW
+                textPaint.textSize = mainSize
+                mainW = textPaint.measureText(mainText)
+            }
+            val mainFm = textPaint.fontMetrics
+            val mainH = mainFm.descent - mainFm.ascent
+
+            textPaint.typeface = Typeface.DEFAULT
+            textPaint.textSize = topSize
+            val topW = textPaint.measureText(topText)
+            val topFm = textPaint.fontMetrics
+            val topH = topFm.descent - topFm.ascent
+
+            val gap = dp(2f)
+            val topY = r.centerY() - (topH + gap + mainH) / 2f
+            textPaint.color = topColor
+            canvas.drawText(topText, r.centerX() - topW / 2f, topY - topFm.ascent, textPaint)
+
+            textPaint.typeface = hintTypeface
+            textPaint.textSize = mainSize
+            textPaint.color = mainColor
+            val mainX = if (isFullWidthPunctuation(mainText)) {
+                textPaint.getTextBounds(mainText, 0, mainText.length, bounds)
+                r.centerX() - bounds.exactCenterX()
+            } else {
+                r.centerX() - mainW / 2f
+            }
+            canvas.drawText(mainText, mainX, topY + topH + gap - mainFm.ascent, textPaint)
+            return
+        }
         var big = min(dp(spec.labelDp), r.height() * 0.46f)
         var cap = min(dp(spec.captionDp), r.height() * 0.25f)
         textPaint.typeface = Typeface.DEFAULT
@@ -804,6 +1127,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private fun press(key: Key) {
         pressedKey = key
         if (listener.hapticsEnabled()) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (listener.soundEnabled()) playSoundEffect(SoundEffectConstants.CLICK)
         val label = key.spec.label
         if ((key.spec.kind == KeyKind.CHAR || key.spec.kind == KeyKind.BARE) && label != null) {
             overlay?.showPreview(toOverlay(key), label, key.spec.mono, emoji = key.spec.kind == KeyKind.BARE)

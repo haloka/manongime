@@ -21,6 +21,46 @@ public struct SpeedPanelModel: Codable, Equatable {
         self.base = try c.decodeIfPresent(UInt8.self, forKey: .base) ?? 0
         self.colors = try c.decodeIfPresent([String].self, forKey: .colors) ?? []
     }
+
+    /// Preset hex palettes matching `ime-ui-shared/src/speed_readout.rs` (`LIGHT_PRESETS` / `DARK_PRESETS`):
+    /// 5 speed tiers (slowest first) + panel fill + panel border.
+    public static func presetHexColors(base: UInt8, dark: Bool) -> [String] {
+        let clamped = min(base, 3)
+        let lightTiers = ["#0070C8", "#008858", "#B46600", "#C22480", "#D42232"]
+        let neonTiers = ["#3AB8FF", "#22F5B0", "#FFC234", "#FF4FB2", "#FF3B4E"]
+        if dark {
+            switch clamped {
+            case 0: return neonTiers + ["#1E1F21", "#1E1F21"]
+            case 1: return neonTiers + ["#363636", "#484848"]
+            case 2: return neonTiers + ["#262626", "#262626"]
+            default: return neonTiers + ["#090C11", "#1B2129"]
+            }
+        } else {
+            switch clamped {
+            case 0: return lightTiers + ["#FFFFFF", "#FFFFFF"]
+            case 1: return lightTiers + ["#F4F2EE", "#E2DED8"]
+            case 2: return lightTiers + ["#FFFFFF", "#FFFFFF"]
+            default: return neonTiers + ["#090C11", "#1B2129"]
+            }
+        }
+    }
+
+    public mutating func selectStyle(_ nextStyle: UInt8, dark: Bool) {
+        style = min(nextStyle, 6)
+        if style < 4 {
+            base = style
+        } else if style == 4 {
+            base = min(base, 3)
+            if colors.count != 7 {
+                colors = Self.presetHexColors(base: base, dark: dark)
+            }
+        }
+    }
+
+    public mutating func resetCustomColors(dark: Bool) {
+        base = min(base, 3)
+        colors = Self.presetHexColors(base: base, dark: dark)
+    }
 }
 
 public struct GeneralModel: Codable, Equatable {
@@ -58,6 +98,8 @@ public struct GeneralModel: Codable, Equatable {
 }
 
 public struct AppearanceModel: Codable, Equatable {
+    public static let currentLayoutGeneration: UInt8 = 1
+
     public var theme: UInt8 = 0
     public var skin: UInt8 = 0
     public var orientation: UInt8 = 0
@@ -65,10 +107,11 @@ public struct AppearanceModel: Codable, Equatable {
     public var high_dpi_ui_scale: UInt8 = 0
     public var font: String = FontCatalog.defaultFamily
     public var font_generation: UInt8 = 1
-    public var candidate_size: UInt8 = 18
-    public var preedit_size: UInt8 = 20
-    public var header_height: UInt8 = 48
-    public var row_height: UInt8 = 38
+    public var layout_generation: UInt8 = 1
+    public var candidate_size: UInt8 = 16
+    public var preedit_size: UInt8 = 15
+    public var header_height: UInt8 = 34
+    public var row_height: UInt8 = 34
     public var page_size: UInt8 = 5
     public var diagnostics: Bool = false
     public var annotations: Bool = true
@@ -86,10 +129,23 @@ public struct AppearanceModel: Codable, Equatable {
         self.high_dpi_ui_scale = try c.decodeIfPresent(UInt8.self, forKey: .high_dpi_ui_scale) ?? 0
         self.font = try c.decodeIfPresent(String.self, forKey: .font) ?? FontCatalog.defaultFamily
         self.font_generation = try c.decodeIfPresent(UInt8.self, forKey: .font_generation) ?? 1
-        self.candidate_size = try c.decodeIfPresent(UInt8.self, forKey: .candidate_size) ?? 18
-        self.preedit_size = try c.decodeIfPresent(UInt8.self, forKey: .preedit_size) ?? 20
-        self.header_height = try c.decodeIfPresent(UInt8.self, forKey: .header_height) ?? 48
-        self.row_height = try c.decodeIfPresent(UInt8.self, forKey: .row_height) ?? 38
+
+        let decodedLayoutGen = try c.decodeIfPresent(UInt8.self, forKey: .layout_generation) ?? 0
+        let rawCandidateSize = try c.decodeIfPresent(UInt8.self, forKey: .candidate_size) ?? 16
+        let rawPreeditSize = try c.decodeIfPresent(UInt8.self, forKey: .preedit_size) ?? 15
+        let rawHeaderHeight = try c.decodeIfPresent(UInt8.self, forKey: .header_height) ?? 34
+        let rawRowHeight = try c.decodeIfPresent(UInt8.self, forKey: .row_height) ?? 34
+        let migrateLayout = decodedLayoutGen == 0
+            && rawCandidateSize == 18
+            && rawPreeditSize == 20
+            && rawHeaderHeight == 48
+            && rawRowHeight == 38
+        self.layout_generation = Self.currentLayoutGeneration
+        self.candidate_size = migrateLayout ? 16 : rawCandidateSize
+        self.preedit_size = migrateLayout ? 15 : rawPreeditSize
+        self.header_height = migrateLayout ? 34 : rawHeaderHeight
+        self.row_height = migrateLayout ? 34 : rawRowHeight
+
         self.page_size = try c.decodeIfPresent(UInt8.self, forKey: .page_size) ?? 5
         self.diagnostics = try c.decodeIfPresent(Bool.self, forKey: .diagnostics) ?? false
         self.annotations = try c.decodeIfPresent(Bool.self, forKey: .annotations) ?? true
@@ -233,7 +289,7 @@ public struct ConfigurationModel: Codable, Equatable {
     }
 }
 
-public struct PairedDeviceItem: Identifiable, Hashable {
+public struct PairedDeviceItem: Identifiable, Hashable, Sendable {
     public let id: String
     public let deviceName: String
     public let platform: String
@@ -245,6 +301,11 @@ public final class SettingsStore: ObservableObject {
     @Published public var config = ConfigurationModel()
     @Published public var statusMessage: String = ""
     @Published public var speedLine: String = ""
+    @Published public var speedCpm: UInt32 = 0
+    @Published public var speedTodayUnits: UInt64 = 0
+    @Published public var speedTodayActiveMs: UInt64 = 0
+    @Published public var speedTodayBestCpm: UInt32 = 0
+    @Published public var speedAllTimeBestCpm: UInt32 = 0
     @Published public var serverOnline: Bool = false
     @Published public var p2pStatusLine: String = "未启用"
     @Published public var pairedDevices: [PairedDeviceItem] = []
@@ -299,6 +360,11 @@ public final class SettingsStore: ObservableObject {
             }
             if let speed = obj["speed"] as? [String: Any] {
                 self.speedLine = (speed["settings_line"] as? String) ?? ""
+                self.speedCpm = (speed["cpm"] as? NSNumber)?.uint32Value ?? 0
+                self.speedTodayUnits = (speed["today_units"] as? NSNumber)?.uint64Value ?? 0
+                self.speedTodayActiveMs = (speed["today_active_ms"] as? NSNumber)?.uint64Value ?? 0
+                self.speedTodayBestCpm = (speed["today_best_cpm"] as? NSNumber)?.uint32Value ?? 0
+                self.speedAllTimeBestCpm = (speed["best_cpm"] as? NSNumber)?.uint32Value ?? 0
             }
             if let status = obj["status"] as? [String: Any] {
                 self.serverOnline = (status["offline"] as? Bool) != true
@@ -315,6 +381,7 @@ public final class SettingsStore: ObservableObject {
     public func saveConfig() {
         guard !isHydrating, config != lastSyncedConfig else { return }
         do {
+            config.preferences.appearance.layout_generation = AppearanceModel.currentLayoutGeneration
             config.revision = max(config.revision, lastSyncedConfig.revision) &+ 1
             let data = try JSONEncoder().encode(config)
             guard let json = String(data: data, encoding: .utf8) else { return }
@@ -327,6 +394,36 @@ public final class SettingsStore: ObservableObject {
         } catch {
             statusMessage = "保存失败：\(error.localizedDescription)"
         }
+    }
+
+    public func resetAppearanceToDefaults() {
+        config.preferences.appearance = AppearanceModel()
+        saveConfig()
+    }
+
+    public func resetGeneralToDefaults() {
+        config.chinese_mode = true
+        config.full_width_punctuation = true
+        config.shift_toggle = true
+        config.traditional = false
+        config.preferences.general = GeneralModel()
+        config.preferences.appearance.classics_subtitle = true
+        saveConfig()
+    }
+
+    public func resetToolbarPosition() {
+        config.preferences.toolbar.position = nil
+        config.preferences.toolbar.position_work_area = nil
+        config.preferences.toolbar.position_dpi = nil
+        saveConfig()
+    }
+
+    public func resetAllToDefaults() {
+        var fresh = ConfigurationModel()
+        fresh.revision = config.revision
+        fresh.preferences.phrases = config.preferences.phrases
+        config = fresh
+        saveConfig()
     }
 
     public func applyDataAction(_ action: [String: Any]) {
@@ -391,8 +488,8 @@ public struct MaNongImeSettingsMain: App {
     public var body: some Scene {
         Window("码农输入法设置", id: "main") {
             SettingsShellView(store: store)
-                .frame(minWidth: 760, minHeight: 560)
+                .frame(minWidth: 820, minHeight: 600)
         }
-        .defaultSize(width: 820, height: 620)
+        .defaultSize(width: 900, height: 680)
     }
 }

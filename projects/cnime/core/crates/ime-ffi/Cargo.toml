@@ -20,6 +20,7 @@ ime-lexicon = { path = "../ime-lexicon" }
 ime-lua = { path = "../ime-lua" }
 ime-p2p-quic = { path = "../ime-p2p-quic" }
 ime-pinyin = { path = "../ime-pinyin" }
+ime-script-convert = { path = "../ime-script-convert" }
 ime-user-data = { path = "../ime-user-data" }
 rqrr.workspace = true
 serde.workspace = true

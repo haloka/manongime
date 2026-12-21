@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import Darwin
 import CnimeMacosFfi
 import InputMethodKit
@@ -124,9 +125,13 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         guard let engine else { return }
         let bar = StatusBarPanelController(engine: engine)
+        bar.isSecureInputActive = { IsSecureEventInputEnabled() }
         bar.onToggleField = { [weak self] field, value, intValue in
             guard let self, let engine = self.engine else { return }
             try? engine.setStatusField(field: field, value: value, intValue: intValue)
+            if field == "orientation" || field == "skin" {
+                self.activeController?.reloadEnginePreferences()
+            }
             self.activeController?.syncStatusFieldFromHost(field: field, value: value)
             self.refreshStatusBar()
             if field != "full_width" {
@@ -135,6 +140,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         bar.onOpenSettings = { [weak self] in
             self?.openSettingsApp()
+        }
+        bar.onOpenSettingsTab = { [weak self] tabId in
+            self?.openSettingsApp(tabId: tabId)
         }
         statusBarPanel = bar
     }
@@ -175,6 +183,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         ) { [weak self] _ in
             self?.activeController?.cancelPendingInteractionsOnClick()
+            self?.statusBarPanel?.dismissSpeedHoverCard()
         }
         themeObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
@@ -326,7 +335,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         openSettingsApp()
     }
 
-    public func openSettingsApp() {
+    public func openSettingsApp(tabId: String? = nil) {
+        if let tabId {
+            SettingsNavigation.requestOpenTab(tabId)
+        }
         let helperURL = Bundle.main.bundleURL
             .appendingPathComponent("Contents/Helpers/MaNongImeSettings.app")
         if FileManager.default.fileExists(atPath: helperURL.path) {

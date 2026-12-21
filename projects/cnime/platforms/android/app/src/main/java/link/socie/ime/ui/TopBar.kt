@@ -2,8 +2,12 @@ package link.socie.ime.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.RippleDrawable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextUtils
@@ -50,7 +54,7 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         fun onClipboardPillDismiss()
     }
 
-    enum class ToolbarAction { CLIPBOARD, EDIT, LAYOUT, PUNCT, SKIN, SETTINGS, HIDE }
+    enum class ToolbarAction { CLIPBOARD, EDIT, SCRIPT, LAYOUT, PUNCT, SKIN, SETTINGS, HIDE }
     enum class Tone { OK, WARN, OFF }
 
     /** [emoji]: drawn with [EmojiFont]. */
@@ -75,7 +79,9 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
     private var showAll = false
     private var allActive = false
     private var halfPunct = false
+    private var traditional = false
     private var zhT9: Boolean? = null
+    private var activeTool: ToolbarAction? = null
     private var rubyOn = false
     private var flash: String? = null
     private val clearFlash = Runnable {
@@ -88,7 +94,9 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
 
     private val toolbar = LinearLayout(context)
     private val chip = TextView(context)
-    private val tools = ArrayList<Pair<ImageView, Int>>()
+    private val tools = ArrayList<Triple<ImageView, Int, ToolbarAction>>()
+    private val scriptBox = FrameLayout(context)
+    private val scriptPill = TextView(context)
     private val layoutBox = FrameLayout(context)
     private val layoutPill = TextView(context)
     private val punctBox = FrameLayout(context)
@@ -151,39 +159,51 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         // Toolbar
         toolbar.orientation = HORIZONTAL
         toolbar.gravity = Gravity.CENTER_VERTICAL
-        toolbar.setPadding(dpi(10f), 0, dpi(4f), 0)
+        toolbar.setPadding(dpi(8f), 0, dpi(2f), 0)
         chip.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
         chip.gravity = Gravity.CENTER_VERTICAL
-        chip.setPadding(dpi(10f), 0, dpi(10f), 0)
-        chip.compoundDrawablePadding = dpi(6f)
+        chip.setPadding(dpi(8f), 0, dpi(8f), 0)
+        chip.compoundDrawablePadding = dpi(5f)
         chip.isSingleLine = true
+        chip.ellipsize = TextUtils.TruncateAt.END
         toolbar.addView(chip, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(26f)))
         toolbar.addView(View(context), LayoutParams(0, 1, 1f))
         addTool(R.drawable.ic_clipboard, "剪贴板历史", ToolbarAction.CLIPBOARD)
         addTool(R.drawable.ic_cursor, "光标与编辑", ToolbarAction.EDIT)
+        scriptPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+        scriptPill.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        scriptPill.gravity = Gravity.CENTER
+        scriptPill.includeFontPadding = false
+        scriptPill.minWidth = dpi(26f)
+        scriptPill.setPadding(dpi(5f), 0, dpi(5f), 0)
+        scriptBox.addView(scriptPill, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, dpi(24f), Gravity.CENTER))
+        scriptBox.contentDescription = "切换简体与繁体输出"
+        scriptBox.isClickable = true
+        scriptBox.setOnClickListener { listener.onToolbarAction(ToolbarAction.SCRIPT) }
+        toolbar.addView(scriptBox, LayoutParams(dpi(34f), LayoutParams.MATCH_PARENT))
         layoutPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
         layoutPill.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         layoutPill.gravity = Gravity.CENTER
         layoutPill.includeFontPadding = false
-        layoutPill.minWidth = dpi(32f)
-        layoutPill.setPadding(dpi(6f), 0, dpi(6f), 0)
+        layoutPill.minWidth = dpi(30f)
+        layoutPill.setPadding(dpi(5f), 0, dpi(5f), 0)
         layoutBox.addView(layoutPill, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, dpi(24f), Gravity.CENTER))
         layoutBox.contentDescription = "切换 26 键与九宫格"
         layoutBox.isClickable = true
         layoutBox.setOnClickListener { listener.onToolbarAction(ToolbarAction.LAYOUT) }
-        toolbar.addView(layoutBox, LayoutParams(dpi(42f), LayoutParams.MATCH_PARENT))
+        toolbar.addView(layoutBox, LayoutParams(dpi(36f), LayoutParams.MATCH_PARENT))
         // 「，。」/「,.」: Chinese types full-width punctuation, or half-width with this on.
-        punctPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+        punctPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
         punctPill.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         punctPill.gravity = Gravity.CENTER
         punctPill.includeFontPadding = false
-        punctPill.minWidth = dpi(30f)
+        punctPill.minWidth = dpi(28f)
         punctPill.setPadding(dpi(4f), 0, dpi(4f), 0)
         punctBox.addView(punctPill, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, dpi(24f), Gravity.CENTER))
         punctBox.contentDescription = "中英文标点"
         punctBox.isClickable = true
         punctBox.setOnClickListener { listener.onToolbarAction(ToolbarAction.PUNCT) }
-        toolbar.addView(punctBox, LayoutParams(dpi(42f), LayoutParams.MATCH_PARENT))
+        toolbar.addView(punctBox, LayoutParams(dpi(36f), LayoutParams.MATCH_PARENT))
         addTool(R.drawable.ic_palette, "换皮肤", ToolbarAction.SKIN)
         addTool(R.drawable.ic_sliders, "设置", ToolbarAction.SETTINGS)
         addTool(R.drawable.ic_chevron_down, "收起键盘", ToolbarAction.HIDE)
@@ -400,39 +420,54 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         predDismiss.setTextColor(t.icon)
         clipPillDismiss.setTextColor(t.icon)
         clipPillChip.setTextColor(t.pillText)
-        clipPillChip.background = rounded(t.pillBg, 16f)
-        for ((view, res) in tools) view.setImageDrawable(tinted(res, t.icon))
+        clipPillChip.background = pillDrawable(t.pillBg, 16f)
+        for ((view, res, _) in tools) {
+            view.setImageDrawable(tinted(res, t.icon))
+            view.background = subtleRipple(12f)
+        }
         expandButton.setImageDrawable(tinted(R.drawable.ic_chevron_down, t.icon))
+        expandButton.background = subtleRipple(0f)
         collapseButton.setImageDrawable(tinted(R.drawable.ic_chevron_up, t.icon))
+        collapseButton.background = subtleRipple(0f)
         allButton.setImageDrawable(tinted(R.drawable.ic_grid, t.icon))
         searchButton.setImageDrawable(tinted(R.drawable.ic_search, t.icon))
+        searchButton.background = subtleRipple(0f)
         codeAll.setImageDrawable(tinted(R.drawable.ic_grid, t.icon))
+        codeAll.background = subtleRipple(0f)
         pinyinView.setTextColor(t.preedit)
         headPinyin.setTextColor(t.preedit)
         privacyPill.setTextColor(t.icon)
-        privacyPill.background = rounded(t.fn, 15f)
+        privacyPill.background = pillDrawable(if (t.borderAllKeys) t.key else t.fn, 15f)
         val shield = tinted(R.drawable.ic_shield_lock, t.icon).apply { setBounds(0, 0, dpi(16f), dpi(16f)) }
         privacyPill.setCompoundDrawablesRelative(shield, null, null, null)
         codeChip.background = GradientDrawable().apply {
             setColor(t.key)
             cornerRadius = dp(16f)
-            setStroke(dpi(1f), t.sep)
+            setStroke(dpi(if (t.borderAllKeys) t.keyBorderWidthDp else 1f), if (t.borderAllKeys) (t.keyBorder ?: t.sep) else t.sep)
         }
         codeLabel.setTextColor(t.muted)
         codeValue.setTextColor(t.text)
         codeGlyph.setTextColor(t.text)
         codeName.setTextColor(t.muted)
         codeInsert.setTextColor(t.accentText)
-        codeInsert.background = rounded(t.accent, t.pillRadiusDp)
+        codeInsert.background = pillDrawable(t.accent, t.pillRadiusDp)
         tabViews.clear()
         render()
     }
 
-    fun showToolbar(status: LinkStatus, halfPunctuation: Boolean, zhT9Layout: Boolean? = null) {
+    fun showToolbar(
+        status: LinkStatus,
+        halfPunctuation: Boolean,
+        zhT9Layout: Boolean? = null,
+        traditionalOutput: Boolean = false,
+        activeToolAction: ToolbarAction? = null,
+    ) {
         mode = Mode.TOOLBAR
         link = status
         halfPunct = halfPunctuation
         zhT9 = zhT9Layout
+        traditional = traditionalOutput
+        activeTool = activeToolAction
         render()
     }
 
@@ -547,18 +582,58 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
             Mode.TOOLBAR -> {
                 setStatus(chip, 13f)
                 flash?.let { chip.text = it }
+                val pastel = theme.pastel
+                val vInset = dpi(if (compact) 6f else 11f)
+                for ((view, res, action) in tools) {
+                    val active = action == activeTool
+                    if (active) {
+                        val activeFill = pastel?.skyBg ?: theme.pillBg
+                        val activeFg = pastel?.skyFg ?: theme.pillText
+                        view.setImageDrawable(tinted(res, activeFg))
+                        view.background = InsetDrawable(
+                            pillDrawable(activeFill, theme.pillRadiusDp),
+                            dpi(2f),
+                            vInset,
+                            dpi(2f),
+                            vInset,
+                        )
+                    } else {
+                        view.setImageDrawable(tinted(res, theme.icon))
+                        view.background = subtleRipple(10f)
+                    }
+                }
                 if (zhT9 == null) {
+                    scriptBox.visibility = GONE
                     layoutBox.visibility = GONE
                 } else {
+                    scriptBox.visibility = VISIBLE
+                    scriptPill.text = if (traditional) "繁" else "简"
+                    if (pastel != null) {
+                        scriptPill.setTextColor(if (traditional) pastel.apricotFg else theme.text)
+                        scriptPill.background = pillDrawable(if (traditional) pastel.apricotBg else theme.key, theme.pillRadiusDp)
+                    } else {
+                        scriptPill.setTextColor(if (traditional) theme.pillText else theme.icon)
+                        scriptPill.background = if (traditional) rounded(theme.pillBg, theme.pillRadiusDp) else null
+                    }
                     val isT9 = zhT9 == true
                     layoutBox.visibility = VISIBLE
                     layoutPill.text = if (isT9) "9键" else "26"
-                    layoutPill.setTextColor(if (isT9) theme.pillText else theme.icon)
-                    layoutPill.background = if (isT9) rounded(theme.pillBg, theme.pillRadiusDp) else null
+                    if (pastel != null) {
+                        layoutPill.setTextColor(pastel.sageFg)
+                        layoutPill.background = pillDrawable(pastel.sageBg, theme.pillRadiusDp)
+                    } else {
+                        layoutPill.setTextColor(if (isT9) theme.pillText else theme.icon)
+                        layoutPill.background = if (isT9) rounded(theme.pillBg, theme.pillRadiusDp) else null
+                    }
                 }
                 punctPill.text = if (halfPunct) ",." else "，。"
-                punctPill.setTextColor(if (halfPunct) theme.pillText else theme.icon)
-                punctPill.background = if (halfPunct) rounded(theme.pillBg, theme.pillRadiusDp) else null
+                if (pastel != null) {
+                    punctPill.setTextColor(if (halfPunct) pastel.skyFg else theme.text)
+                    punctPill.background = pillDrawable(if (halfPunct) pastel.skyBg else theme.key, theme.pillRadiusDp)
+                } else {
+                    punctPill.setTextColor(if (halfPunct) theme.pillText else theme.icon)
+                    punctPill.background = if (halfPunct) rounded(theme.pillBg, theme.pillRadiusDp) else null
+                }
             }
             Mode.COMPOSING -> {
                 pinyinView.text = pinyin
@@ -570,8 +645,14 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
                 setStatus(headPill, 10f)
                 headPill.visibility = if (rubyOn) GONE else VISIBLE
                 rubyPill.text = if (rubyOn) "注音 · 开" else "注音"
-                rubyPill.setTextColor(if (rubyOn) theme.pillText else theme.icon)
-                rubyPill.background = rounded(if (rubyOn) theme.pillBg else theme.fn, 12f)
+                val pastel = theme.pastel
+                if (pastel != null) {
+                    rubyPill.setTextColor(if (rubyOn) pastel.skyFg else theme.text)
+                    rubyPill.background = pillDrawable(if (rubyOn) pastel.skyBg else theme.key, 12f)
+                } else {
+                    rubyPill.setTextColor(if (rubyOn) theme.pillText else theme.icon)
+                    rubyPill.background = rounded(if (rubyOn) theme.pillBg else theme.fn, 12f)
+                }
             }
             Mode.PREDICTION -> renderPredictions()
             Mode.CLIPBOARD_PILL -> {
@@ -585,8 +666,8 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
 
     private fun setStatus(view: TextView, radiusDp: Float) {
         view.text = link.text
-        view.setTextColor(theme.icon)
-        view.background = rounded(theme.fn, radiusDp)
+        view.setTextColor(if (theme.borderAllKeys) theme.text else theme.icon)
+        view.background = pillDrawable(if (theme.borderAllKeys) theme.key else theme.fn, radiusDp)
         val dotColor = when (link.tone) {
             Tone.OK -> theme.ok
             Tone.WARN -> theme.warn
@@ -602,19 +683,29 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
 
     private fun renderCandidates() {
         candRow.removeAllViews()
+        val outlined = theme.borderAllKeys
         for ((i, c) in candidates.withIndex()) {
             val first = i == 0
             val tv = TextView(context)
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f)
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (outlined) 16f else 18f)
             tv.gravity = Gravity.CENTER
             tv.isSingleLine = true
             tv.setPadding(dpi(10f), 0, dpi(10f), 0)
             tv.setTextColor(if (first) theme.pillText else theme.text)
             if (c.emoji) tv.typeface = EmojiFont.typeface
             tv.text = withPcTag(c, if (first) theme.pillText else theme.preedit)
-            if (first) tv.background = rounded(theme.pillBg, theme.pillRadiusDp)
+            if (first) {
+                tv.background = pillDrawable(theme.pillBg, theme.pillRadiusDp)
+            } else if (outlined) {
+                tv.background = pillDrawable(theme.key, theme.pillRadiusDp)
+            }
             tv.setOnClickListener { listener.onCandidatePicked(i) }
-            candRow.addView(tv, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(28f)).apply { marginEnd = dpi(2f) })
+            candRow.addView(
+                tv,
+                LayoutParams(LayoutParams.WRAP_CONTENT, dpi(if (outlined) 26f else 28f)).apply {
+                    marginEnd = dpi(if (outlined) 5f else 2f)
+                },
+            )
         }
     }
 
@@ -639,7 +730,21 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         tabsDivider.visibility = if (showAll || emoji) VISIBLE else GONE
         allButton.visibility = if (showAll) VISIBLE else GONE
         searchButton.visibility = if (emoji) VISIBLE else GONE
-        allButton.background = if (allActive) rounded(theme.fn, 0f) else null
+        val pastel = theme.pastel
+        if (allActive) {
+            val vInset = dpi(if (compact) 5f else 10f)
+            allButton.setImageDrawable(tinted(R.drawable.ic_grid, pastel?.skyFg ?: theme.pillText))
+            allButton.background = InsetDrawable(
+                pillDrawable(pastel?.skyBg ?: theme.pillBg, theme.pillRadiusDp),
+                dpi(5f),
+                vInset,
+                dpi(5f),
+                vInset,
+            )
+        } else {
+            allButton.setImageDrawable(tinted(R.drawable.ic_grid, theme.icon))
+            allButton.background = subtleRipple(0f)
+        }
         if (tabViews.isEmpty()) {
             tabsRow.removeAllViews()
             tabsRow.setPadding(dpi(if (emoji) 6f else 8f), 0, dpi(8f), 0)
@@ -685,13 +790,33 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
 
     private fun styleTabs() {
         val emoji = mode == Mode.EMOJI_TABS
+        val pastel = theme.pastel
+        val medium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         for ((i, view) in tabViews.withIndex()) {
             val on = i == selectedTab && !allActive
             if (emoji) {
-                view.background = if (on) rounded(theme.fn, theme.pillRadiusDp) else null
+                view.background = if (on) {
+                    if (pastel != null) {
+                        pillDrawable(pastel.skyBg, theme.pillRadiusDp)
+                    } else {
+                        GradientDrawable().apply {
+                            setColor(theme.key)
+                            cornerRadius = dp(theme.pillRadiusDp)
+                            setStroke(dpi(1.5f), theme.accent)
+                        }
+                    }
+                } else {
+                    subtleRipple(theme.pillRadiusDp)
+                }
+                if (i == 0 && view is ImageView) {
+                    view.setImageDrawable(tinted(R.drawable.ic_clock, if (on && pastel != null) pastel.skyFg else if (on) theme.accent else theme.icon))
+                }
             } else {
-                view.background = if (on) rounded(theme.pillBg, theme.pillRadiusDp) else null
-                (view as? TextView)?.setTextColor(if (on) theme.pillText else theme.text)
+                view.background = if (on) pillDrawable(theme.pillBg, theme.pillRadiusDp) else subtleRipple(theme.pillRadiusDp)
+                (view as? TextView)?.apply {
+                    setTextColor(if (on) theme.pillText else theme.text)
+                    typeface = if (on) medium else Typeface.DEFAULT
+                }
             }
         }
     }
@@ -726,8 +851,8 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         val view = ImageView(context)
         styleIconButton(view, description)
         view.setOnClickListener { listener.onToolbarAction(action) }
-        tools += view to res
-        toolbar.addView(view, LayoutParams(dpi(42f), LayoutParams.MATCH_PARENT))
+        tools += Triple(view, res, action)
+        toolbar.addView(view, LayoutParams(dpi(36f), LayoutParams.MATCH_PARENT))
     }
 
     private fun styleIconButton(view: ImageView, description: String) {
@@ -751,5 +876,22 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
     private fun rounded(color: Int, radiusDp: Float) = GradientDrawable().apply {
         setColor(color)
         cornerRadius = dp(radiusDp)
+    }
+
+    private fun pillDrawable(color: Int, radiusDp: Float) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radiusDp)
+        if (theme.borderAllKeys && theme.keyBorder != null) {
+            setStroke(dpi(1.2f), theme.keyBorder!!)
+        }
+    }
+
+    private fun subtleRipple(radiusDp: Float): RippleDrawable {
+        val rippleColor = if (theme.dark) 0x26FFFFFF else 0x1818181B
+        val mask = GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = dp(radiusDp)
+        }
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), null, mask)
     }
 }

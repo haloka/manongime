@@ -6,7 +6,7 @@
 
 | 组件 / 数据源 | 开源协议 | 来源与用途说明 |
 | --- | --- | --- |
-| **rime-ice（雾凇拼音）** | GPL-3.0 | <https://github.com/iDvel/rime-ice> — 上游中英文基础词库素材 |
+| **rime-ice（雾凇拼音）** | GPL-3.0 | <https://github.com/iDvel/rime-ice> — 上游中英文基础词库素材（含日常口语搭配补充层 `cnime-spoken-collocations.bin` 的 `trusted` 层提取来源） |
 | **ECDICT** | MIT | <https://github.com/skywind3000/ECDICT> — 英汉词汇关联数据 |
 | **Wikidata 标签与维基媒体中文浏览量** | CC0-1.0 | <https://www.wikidata.org/> · <https://dumps.wikimedia.org/> — 专有名词补充词层（`cnime-world-names.bin`） |
 | **chinese-poetry（中华古诗词数据库）** | MIT | <https://github.com/chinese-poetry/chinese-poetry> — 古诗词与蒙学补充层加工来源（`cnime-classics.bin`） |

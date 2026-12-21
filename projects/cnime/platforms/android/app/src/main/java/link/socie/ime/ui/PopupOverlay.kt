@@ -315,7 +315,7 @@ class PopupOverlay(context: Context) : View(context) {
         canvas.drawRoundRect(rect, radius, radius, paint)
         paint.clearShadowLayer()
         paint.style = Paint.Style.STROKE
-        paint.strokeWidth = dp(1f)
+        paint.strokeWidth = dp(theme.keyBorderWidthDp)
         paint.color = theme.popupBorder
         canvas.drawRoundRect(rect, radius, radius, paint)
         paint.style = Paint.Style.FILL

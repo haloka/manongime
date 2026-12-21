@@ -51,15 +51,15 @@ pub(crate) fn export_pages(
         {
             let mut state = owner.borrow_mut();
             state.config = service.snapshot();
-            state.page = 0;
+            state.page = SettingsTab::General.index();
             state.advanced = true;
             state.layout();
         }
         {
             let state = owner.borrow();
-            let path = directory.join("light-1-advanced.bmp");
+            let path = directory.join("light-2-advanced.bmp");
             capture_client(&state, &path)?;
-            captures.push(json!({"theme":"light","page":format!("{}（高级输入选项）", TABS[0]),"file":path.file_name().unwrap().to_string_lossy(),"logical_width":state.width,"logical_height":state.height,"dpi":state.dpi}));
+            captures.push(json!({"theme":"light","page":format!("{}（高级输入选项）", SettingsTab::General.title()),"file":path.file_name().unwrap().to_string_lossy(),"logical_width":state.width,"logical_height":state.height,"dpi":state.dpi}));
         }
         {
             let mut state = owner.borrow_mut();
@@ -82,14 +82,14 @@ pub(crate) fn export_pages(
             service.save(custom)?;
             let mut state = owner.borrow_mut();
             state.config = service.snapshot();
-            state.page = 1;
+            state.page = SettingsTab::Appearance.index();
             state.layout();
         }
         {
             let state = owner.borrow();
-            let path = directory.join("light-2-speed-custom.bmp");
+            let path = directory.join("light-1-speed-custom.bmp");
             capture_client(&state, &path)?;
-            captures.push(json!({"theme":"light","page":format!("{}（测速读数板自定义）", TABS[1]),"file":path.file_name().unwrap().to_string_lossy(),"logical_width":state.width,"logical_height":state.height,"dpi":state.dpi}));
+            captures.push(json!({"theme":"light","page":format!("{}（测速读数板自定义）", SettingsTab::Appearance.title()),"file":path.file_name().unwrap().to_string_lossy(),"logical_width":state.width,"logical_height":state.height,"dpi":state.dpi}));
         }
         {
             let mut restored = service.snapshot();
@@ -134,7 +134,7 @@ pub(crate) fn export_pages(
             service.save(baseline)?;
             let mut state = owner.borrow_mut();
             state.config = service.snapshot();
-            state.page = 0;
+            state.page = SettingsTab::General.index();
             state.layout();
             let traditional = state
                 .controls
@@ -161,7 +161,7 @@ pub(crate) fn export_pages(
             if !service.snapshot().preferences.general.remember_app_mode {
                 return Err("remember mode switch did not persist".into());
             }
-            state.page = 1;
+            state.page = SettingsTab::Appearance.index();
             state.layout();
             let page_size = state
                 .controls
@@ -240,7 +240,10 @@ pub(crate) fn export_pages(
                 &json!({"captures":captures,"bindings":"passed","tab_switches":210,"stable_tab_handles":true,"stable_font":true,"toggles_without_layout":true,"vector_antialiasing":rendering::vector_available(),"capture":"native parent renderer plus real child controls; no desktop capture"}),
             )?,
         )?;
-        println!("Captured 14 native settings pages; controls and persistence passed.");
+        println!(
+            "Captured {} native settings pages; controls and persistence passed.",
+            TABS.len() * 2
+        );
         Ok(())
     })();
     let _ = unsafe { DestroyWindow(hwnd) };
@@ -456,7 +459,12 @@ fn verify_paint_lifecycle(
     }
     println!("Tab stress: 210 switches, GDI handles {handles_before} -> {handles_after}");
     unsafe {
-        SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(100)), None);
+        SendMessageW(
+            hwnd,
+            WM_COMMAND,
+            Some(WPARAM(100 + SettingsTab::General.index())),
+            None,
+        );
     }
     pump_preview_messages();
     let (revision, id) = {
@@ -503,6 +511,8 @@ fn capture_switch_states(
     let mut state = owner.borrow_mut();
     let original = state.config.clone();
     let original_dpi = state.dpi;
+    state.page = SettingsTab::General.index();
+    state.layout();
     let binding = state
         .controls
         .iter()

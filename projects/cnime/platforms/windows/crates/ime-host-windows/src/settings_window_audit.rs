@@ -200,7 +200,7 @@ pub(crate) fn audit_window(
                     .filter(|b| matches!(b.kind, BindingKind::Color(_, _)))
                     .map(|b| b.id)
                     .collect::<Vec<_>>();
-                if page == 1 && colors.len() != SPEED_COLORS {
+                if page == SettingsTab::Appearance.index() && colors.len() != SPEED_COLORS {
                     return Err("custom speed-panel swatches missing".into());
                 }
                 let palette = service.snapshot().preferences.appearance.speed_light;
@@ -216,14 +216,12 @@ pub(crate) fn audit_window(
                 if service.snapshot().preferences.appearance.speed_light != palette {
                     return Err("cancelled colour dialog changed the speed panel".into());
                 }
-                let actions = match page {
-                    0 | 2 => vec![(15, 7)],
-                    1 => vec![(18, 7), (15, 7)],
-                    3 => vec![(5, 2), (6, 2), (3, 1)],
-                    4 => vec![(7, 7), (8, 7), (9, 2), (15, 7)],
-                    5 => vec![(10, 2), (11, 2), (12, 7)],
-                    6 => vec![(14, 2)],
-                    _ => vec![],
+                let actions = match SettingsTab::from_index(page) {
+                    SettingsTab::Appearance => vec![(18, 7), (15, 7)],
+                    SettingsTab::General | SettingsTab::Toolbar => vec![(15, 7)],
+                    SettingsTab::Phrases => vec![(5, 2), (6, 2), (3, 1)],
+                    SettingsTab::Privacy => vec![(7, 7), (8, 7), (9, 2), (15, 7)],
+                    SettingsTab::SyncAndBackup => vec![(10, 2), (11, 2), (12, 7), (14, 2)],
                 };
                 for (action, close) in actions {
                     let id = owner
@@ -322,7 +320,12 @@ pub(crate) fn audit_window(
         }
         // Real popup keyboard selection must update the durable form, not only close it.
         unsafe {
-            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(101)), None);
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                Some(WPARAM(100 + SettingsTab::Appearance.index())),
+                None,
+            );
         }
         pump_preview_messages();
         let id = owner

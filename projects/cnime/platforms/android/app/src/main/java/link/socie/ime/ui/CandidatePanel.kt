@@ -2,11 +2,14 @@ package link.socie.ime.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Handler
 import android.os.Looper
 import android.util.TypedValue
@@ -66,7 +69,7 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
         addView(scroll, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
 
         side.orientation = VERTICAL
-        side.setPadding(dpi(6f), dpi(8f), dpi(4f), dpi(8f))
+        side.setPadding(dpi(6f), dpi(6f), dpi(6f), dpi(6f))
         collapse.scaleType = ImageView.ScaleType.CENTER
         collapse.contentDescription = "收起候选"
         collapse.setOnClickListener { listener.onCollapseCandidates() }
@@ -86,12 +89,14 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
     fun applyTheme(t: KeyboardTheme) {
         theme = t
         setBackgroundColor(t.board)
-        collapse.background = keyBackground(t)
-        reset.background = keyBackground(t)
-        backspace.background = keyBackground(t)
+        val pastel = t.pastel
+        collapse.background = rippleKeyBackground(t, if (pastel != null) t.key else t.fn, KeyCorner.TOP_RIGHT)
+        reset.background = rippleKeyBackground(t, pastel?.skyBg ?: t.fn, KeyCorner.NORMAL)
+        backspace.background = rippleKeyBackground(t, pastel?.apricotBg ?: t.fn, KeyCorner.BOTTOM_RIGHT)
         collapse.setImageDrawable(context.getDrawable(R.drawable.ic_chevron_up)!!.mutate().apply { setTint(t.text) })
-        backspace.setImageDrawable(context.getDrawable(R.drawable.ic_backspace)!!.mutate().apply { setTint(t.text) })
-        reset.setTextColor(t.text)
+        val bkRes = if (pastel != null) R.drawable.ic_pastel_backspace else R.drawable.ic_backspace
+        backspace.setImageDrawable(context.getDrawable(bkRes)!!.mutate().apply { setTint(pastel?.apricotFg ?: t.text) })
+        reset.setTextColor(pastel?.skyFg ?: t.text)
         grid.invalidate()
     }
 
@@ -120,10 +125,31 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
             grid.invalidate()
         }
 
-    private fun keyBackground(t: KeyboardTheme) = GradientDrawable().apply {
-        setColor(t.fn)
-        cornerRadius = dp(t.radiusDp)
-        t.keyBorder?.let { setStroke(dpi(1f), it) }
+    private fun keyBackground(t: KeyboardTheme, fill: Int = t.fn, corner: KeyCorner = KeyCorner.NORMAL) = GradientDrawable().apply {
+        setColor(fill)
+        val baseR = dp(t.radiusDp)
+        val boost = t.cornerBoostRadiusDp?.let { dp(it) }
+        if (boost != null && corner != KeyCorner.NORMAL) {
+            val radii = FloatArray(8) { baseR }
+            when (corner) {
+                KeyCorner.TOP_LEFT -> { radii[0] = boost; radii[1] = boost }
+                KeyCorner.TOP_RIGHT -> { radii[2] = boost; radii[3] = boost }
+                KeyCorner.BOTTOM_RIGHT -> { radii[4] = boost; radii[5] = boost }
+                KeyCorner.BOTTOM_LEFT -> { radii[6] = boost; radii[7] = boost }
+                KeyCorner.NORMAL -> Unit
+            }
+            cornerRadii = radii
+        } else {
+            cornerRadius = baseR
+        }
+        t.keyBorder?.let { setStroke(dpi(t.keyBorderWidthDp), it) }
+    }
+
+    private fun rippleKeyBackground(t: KeyboardTheme, fill: Int, corner: KeyCorner): RippleDrawable {
+        val content = keyBackground(t, fill, corner)
+        val mask = keyBackground(t, Color.WHITE, corner)
+        val rippleColor = if (t.dark) 0x26FFFFFF else 0x1A18181B
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
     }
 
     private inner class Grid(context: Context) : View(context) {
@@ -215,14 +241,23 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
                 val baseline = textCy - (fm.ascent + fm.descent) / 2f
                 if (i == 0) {
                     val tw = textPaint.measureText(text)
-                    paint.color = theme.pillBg
                     val half = if (rubyText != null) dp(14f) else dp(15f)
-                    canvas.drawRoundRect(
-                        RectF(r.centerX() - tw / 2f - dp(10f), textCy - half, r.centerX() + tw / 2f + dp(10f), textCy + half),
-                        pillR,
-                        pillR,
-                        paint,
+                    val pillRect = RectF(
+                        r.centerX() - tw / 2f - dp(10f),
+                        textCy - half,
+                        r.centerX() + tw / 2f + dp(10f),
+                        textCy + half,
                     )
+                    paint.style = Paint.Style.FILL
+                    paint.color = theme.pillBg
+                    canvas.drawRoundRect(pillRect, pillR, pillR, paint)
+                    if (theme.borderAllKeys && theme.keyBorder != null) {
+                        paint.style = Paint.Style.STROKE
+                        paint.strokeWidth = dp(1.2f)
+                        paint.color = theme.keyBorder!!
+                        canvas.drawRoundRect(pillRect, pillR, pillR, paint)
+                        paint.style = Paint.Style.FILL
+                    }
                     textPaint.color = theme.pillText
                 } else {
                     textPaint.color = theme.text

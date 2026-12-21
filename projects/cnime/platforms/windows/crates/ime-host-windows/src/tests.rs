@@ -7734,3 +7734,156 @@ fn phase3_ipc_instant_retype_demotion_timeout_and_rmb_slash_work_cleanly() {
     let ds2 = decode("hao", "", 13, seq, true);
     assert_eq!(ds2.candidates[0].text, "好");
 }
+
+#[test]
+fn phase2_spoken_collocations_cli_scope_and_sensitive_server_short_circuit() {
+    // 1. CLI option `--spoken-collocations-experiment` requires `--test-endpoint-scope` and is
+    // mutually exclusive with shutdown/preview/daily-use utility modes (`SA-P2-04`).
+    assert!(
+        Options::parse(
+            ["--spoken-collocations-experiment", "spoken.bin"]
+                .into_iter()
+                .map(str::to_owned)
+        )
+        .is_err()
+    );
+    let ok = Options::parse(
+        [
+            "--test-endpoint-scope",
+            "phase2-eval",
+            "--spoken-collocations-experiment",
+            "spoken.bin",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    )
+    .expect("scoped spoken-collocations experiment parses");
+    assert_eq!(
+        ok.spoken_collocations_experiment.as_deref(),
+        Some(std::path::Path::new("spoken.bin"))
+    );
+    for forbidden in [
+        vec![
+            "--test-endpoint-scope",
+            "phase2-eval",
+            "--spoken-collocations-experiment",
+            "spoken.bin",
+            "--shutdown-existing",
+            "true",
+        ],
+        vec![
+            "--test-endpoint-scope",
+            "phase2-eval",
+            "--spoken-collocations-experiment",
+            "spoken.bin",
+            "--status-bar-preview",
+            "true",
+        ],
+        vec![
+            "--test-endpoint-scope",
+            "phase2-eval",
+            "--spoken-collocations-experiment",
+            "spoken.bin",
+            "--persistent",
+            "true",
+            "--user-data-store",
+            "u.dpapi",
+            "--daily-use-log",
+            "d.jsonl",
+        ],
+        vec![
+            "--test-endpoint-scope",
+            "phase2-eval",
+            "--spoken-collocations-experiment",
+            "spoken.bin",
+            "--daily-use-report",
+            "d.jsonl",
+        ],
+    ] {
+        assert!(
+            Options::parse(forbidden.into_iter().map(str::to_owned)).is_err(),
+            "forbidden flag combo must fail"
+        );
+    }
+
+    // 2. Server-side `SAFE-001` defense-in-depth (`SA-P2-05`): `SensitiveBaseOnly` context
+    // short-circuits both `CandidateFeedbackRequest` (-> `SuppressedDisabled`, no dialogue_memory
+    // write) and `NextWordRequest` (-> empty `NextWordResponsePayload`, no pair recording).
+    let mut context_sessions = ContextSessionStore::default();
+    context_sessions
+        .update(
+            77,
+            &ime_ipc_protocol::ContextSnapshotPayload {
+                context_epoch: 1,
+                revision: 1,
+                source: ContextSnapshotSource::SensitiveBaseOnly,
+                text: String::new(),
+            },
+        )
+        .expect("register SensitiveBaseOnly session");
+    let dialogue_memory = Mutex::new(context_session::RecentDialogueMemory::default());
+    dialogue_memory
+        .lock()
+        .unwrap()
+        .observe_served_candidates(&[(12345, "敏感词".to_string())]);
+
+    let feedback_req = CandidateFeedbackRequestPayload { stable_id: 12345 };
+    let feedback_frame = Frame::new_with_minor(
+        PROTOCOL_MINOR,
+        MessageKind::CandidateFeedbackRequest,
+        feedback_req.encode().expect("encode feedback").to_vec(),
+        42,
+        1,
+        77,
+        2,
+    )
+    .unwrap();
+    let feedback_reply = handle_candidate_feedback_frame(
+        &feedback_frame,
+        42,
+        PROTOCOL_MINOR,
+        &context_sessions,
+        Some(&dialogue_memory),
+        None,
+    )
+    .expect("sensitive feedback short-circuits cleanly");
+    let decoded_fb = CandidateFeedbackResponsePayload::decode(&feedback_reply.payload).unwrap();
+    assert_eq!(decoded_fb.outcome, CandidateFeedbackOutcome::SuppressedDisabled);
+    assert!(
+        dialogue_memory
+            .lock()
+            .unwrap()
+            .active_carry(Instant::now())
+            .is_none(),
+        "sensitive feedback must not commit to dialogue_memory"
+    );
+
+    let nw_req = NextWordRequestPayload {
+        context_epoch: 1,
+        pool_revision: 3,
+        deadline_ms: 40,
+        flags: ime_ipc_protocol::NEXT_WORD_FLAG_RECORD_PAIR,
+        max_candidates: 3,
+        prev2: "密码".into(),
+        prev1: "银行".into(),
+        left_context: "密码银行".into(),
+        candidates: Vec::new(),
+    };
+    let nw_frame = Frame::new_with_minor(
+        PROTOCOL_MINOR,
+        MessageKind::NextWordRequest,
+        nw_req.encode().unwrap(),
+        42,
+        2,
+        77,
+        2,
+    )
+    .unwrap();
+    let nw_reply = handle_next_word_frame(&nw_frame, 42, PROTOCOL_MINOR, &context_sessions, None)
+        .expect("sensitive next-word short-circuits cleanly");
+    let decoded_nw =
+        NextWordResponsePayload::decode_for_minor(&nw_reply.payload, PROTOCOL_MINOR).unwrap();
+    assert!(decoded_nw.entries.is_empty());
+    assert_eq!(decoded_nw.context_epoch, 1);
+    assert_eq!(decoded_nw.pool_revision, 3);
+}

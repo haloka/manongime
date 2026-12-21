@@ -1,0 +1,80 @@
+{
+  "schema": "cnime-spoken-collocations-v1",
+  "format_magic": "CNIMESC1",
+  "format_version": 1,
+  "license": "GPL-3.0-only AND CC0-1.0",
+  "bytes": 296023,
+  "sha256": "7C4DF633B9A24CEB7B54586FB68AD4429F0351EBA177E94A1B29EBEA4C830014",
+  "payload_crc32_ieee": "656bfcd5",
+  "syllable_count": 410,
+  "phrase_record_count": 6131,
+  "vo_skip_record_count": 816,
+  "phrase_tier_counts": {
+    "0": 0,
+    "1": 6055,
+    "2": 76
+  },
+  "vo_tier_counts": {
+    "0": 647,
+    "1": 169,
+    "2": 0
+  },
+  "allow_stage1_recall_count": 6055,
+  "substr_slang_guard_count": 60,
+  "formal_homophone_capped_count": 0,
+  "forbidden_inputs_verified_absent": true,
+  "forbidden_path_substrings": [
+    "idiomatic-spoken-zh-v1",
+    "lm-chat.txt",
+    "lm-corpus.txt",
+    "neural-big-20261111",
+    "buildplay-feeds",
+    "sogou",
+    "cell-lexicon",
+    "recall_only"
+  ],
+  "sources": [
+    {
+      "id": "cnime-project-spoken-collocations",
+      "license": "GPL-3.0-only",
+      "url_or_origin": "cnime-research/experiments/idiomatic-spoken-zh-20261218/sources/spoken_phrases_project.tsv",
+      "sha256": "9A0FAC3E2932999C656C318C6EB527410BCC2FAA11A7DB14487616F66237DED3",
+      "record_count": 2147
+    },
+    {
+      "id": "rime-ice-trusted-spoken-subset",
+      "license": "GPL-3.0-only",
+      "url_or_origin": "https://github.com/iDvel/rime-ice (trusted tier only; recall_only excluded)",
+      "sha256": "55854342B6A418C66293E1C49AA8DF319FFBE8C470C40C7835EDEB5B80FE7360",
+      "record_count": 4237
+    },
+    {
+      "id": "rime-ice-trusted-formal-homophone-ceilings",
+      "license": "GPL-3.0-only",
+      "url_or_origin": "https://github.com/iDvel/rime-ice (trusted weight >= 20000 ceiling guard)",
+      "sha256": "3CC004512E9B17675B7EF209E9A6B42939D04AAA6DCF70C4C8367BD928A29975",
+      "record_count": 20620
+    },
+    {
+      "id": "cnime-project-separable-vo-frames",
+      "license": "GPL-3.0-only",
+      "url_or_origin": "cnime-research/experiments/idiomatic-spoken-zh-20261218/sources/separable_vo_pairs.tsv",
+      "sha256": "406DEFC644F729C16EA3EC74BA47DE9F95CCB07AF0DFF0A4C104A50C593EF4F0",
+      "record_count": 816
+    },
+    {
+      "id": "cnime-project-register-tier2-slang-guard",
+      "license": "CC0-1.0",
+      "url_or_origin": "cnime-research/experiments/idiomatic-spoken-zh-20261218/sources/slang_tier2.tsv",
+      "sha256": "537D6162318AE7C97211A9B120A60AE07C12E383C48CD877C59D3408F3A36C57",
+      "record_count": 76
+    },
+    {
+      "id": "cnime-canonical-pinyin-syllables",
+      "license": "GPL-3.0-only",
+      "url_or_origin": "cnime-research/experiments/idiomatic-spoken-zh-20261218/sources/syllables.txt",
+      "sha256": "7BED8F6C0E617E32ADC247A9E93CA15F01589EB681662AD88C5867131C08EC79",
+      "record_count": 410
+    }
+  ]
+}

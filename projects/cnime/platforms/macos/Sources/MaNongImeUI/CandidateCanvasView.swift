@@ -79,10 +79,12 @@ public final class CandidateCanvasView: NSView {
         }
         let uiScale = max(0.75, CGFloat(tok.uiScalePct) / 100.0)
         let pad = CGFloat(tok.paddingPt)
+        let inset = CGFloat(tok.selectionInsetPt)
+        let barW = max(2.0, CGFloat(tok.selectionBarWidthPt))
         let headerH = tok.showHeader ? CGFloat(tok.headerHeightPt) : 0
         let candFont = FontCatalog.resolveFont(family: tok.fontFamily, size: CGFloat(tok.candidateFontPt))
         let numFont = NSFont.monospacedDigitSystemFont(
-            ofSize: max(11 * uiScale, CGFloat(tok.candidateFontPt) * 0.78),
+            ofSize: max(10.5 * uiScale, CGFloat(tok.candidateFontPt) * 0.78),
             weight: .semibold
         )
         let annFont = FontCatalog.resolveFont(
@@ -90,15 +92,15 @@ public final class CandidateCanvasView: NSView {
             size: max(9 * uiScale, CGFloat(tok.annotationFontPt))
         )
         let preFont = FontCatalog.resolveFont(family: tok.fontFamily, size: CGFloat(tok.preeditFontPt), weight: .medium)
+        let headerRightReserve = headerRightReservePt(tokens: tok, uiScale: uiScale)
         let preW = measureTextWidth(vm.preeditDisplay, font: preFont)
-            + CGFloat(tok.planetReservePt)
+            + headerRightReserve
             + CGFloat(tok.textLeftPt)
-            + pad
             + 8 * uiScale
 
         if tok.orientation == 1 {
             // Horizontal single-row strip using the exact pill metrics as `draw()`
-            let edge = pad + 4 * uiScale
+            let edge = max(pad, inset) + 2 * uiScale
             var rowW: CGFloat = edge * 2
             for (idx, row) in vm.rows.enumerated() {
                 let textW = measureTextWidth(row.displayText, font: candFont)
@@ -106,7 +108,9 @@ public final class CandidateCanvasView: NSView {
                     rowW += textW + 20 * uiScale
                 } else {
                     let numText = "\(row.indexInPage + 1)."
-                    rowW += measureTextWidth(numText, font: numFont) + textW + 20 * uiScale
+                    let isSelected = row.indexInPage == vm.selectedInPage
+                    let barExtra: CGFloat = isSelected ? (barW + 4 * uiScale) : 0
+                    rowW += barExtra + measureTextWidth(numText, font: numFont) + textW + 20 * uiScale
                 }
                 if idx + 1 < vm.rows.count {
                     rowW += 4 * uiScale
@@ -122,26 +126,22 @@ public final class CandidateCanvasView: NSView {
             let h = headerH + CGFloat(tok.rowHeightPt) + verticalPad
             return NSSize(width: ceil(w), height: ceil(h))
         } else {
-            // Vertical list (default)
+            // Vertical list (default): align width calculation with inlaid bar + index + word geometry.
+            // Note: classics inline subtitle is deliberately excluded so it causes 0pt size delta.
+            let numColW = vm.nextWordActive ? 0 : measureTextWidth("9.", font: numFont)
+            let rowContentLeft: CGFloat = vm.nextWordActive
+                ? (inset + 10 * uiScale)
+                : (inset + 4 * uiScale + barW + 5 * uiScale + numColW + 6 * uiScale)
             var maxRowW: CGFloat = 0
             for row in vm.rows {
-                let numW = vm.nextWordActive
-                    ? 0
-                    : measureTextWidth("\(row.indexInPage + 1).", font: numFont)
-                let itemW = numW
+                let itemW = rowContentLeft
                     + measureTextWidth(row.displayText, font: candFont)
-                    + CGFloat(tok.textLeftPt)
-                    + 20 * uiScale
-                let showBadge = !vm.nextWordActive
-                    && row.indexInPage == vm.selectedInPage
-                    && (tok.skinId == 0 || tok.skinId == 3)
-                    && vm.pageIndex == 0
-                    && row.indexInPage == 0
-                let badgeExtra = showBadge ? 44 * uiScale : 0
+                    + inset
+                    + 16 * uiScale
                 let annExtra: CGFloat = (tok.showAnnotations && !(row.annotation ?? "").isEmpty)
                     ? min(measureTextWidth(row.annotation ?? "", font: annFont) + 14 * uiScale, 150 * uiScale)
                     : 0
-                maxRowW = max(maxRowW, itemW + max(badgeExtra, 20 * uiScale) + annExtra)
+                maxRowW = max(maxRowW, itemW + annExtra)
             }
             let minW = CGFloat(tok.widthPt)
             let maxW = CGFloat(tok.maxWidthPt)
@@ -192,7 +192,7 @@ public final class CandidateCanvasView: NSView {
         let activeSub = activeSubtitleTarget(vm: vm, tok: tok)
         var cursorY = rect.minY
 
-        // 2. Preedit Header + Skin Decorations
+        // 2. Lightweight Preedit Header + Skin Micro-Decorations
         if tok.showHeader {
             let headerRect = NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: CGFloat(tok.headerHeightPt))
             if let grad = CGGradient(
@@ -221,7 +221,7 @@ public final class CandidateCanvasView: NSView {
 
             drawSkinDecoration(in: ctx, headerRect: headerRect, tokens: tok, uiScale: uiScale)
 
-            // Preedit text (clipped cleanly before decoration / right edge)
+            // Preedit text flush-left at `tok.textLeftPt` (14pt logical, eliminating legacy 40px void)
             let preFont = FontCatalog.resolveFont(family: tok.fontFamily, size: CGFloat(tok.preeditFontPt), weight: .medium)
             let preAttrs: [NSAttributedString.Key: Any] = [
                 .font: preFont,
@@ -231,9 +231,7 @@ public final class CandidateCanvasView: NSView {
             let preSize = preStr.size()
             let preX = rect.minX + CGFloat(tok.textLeftPt)
             let preY = headerRect.minY + (headerRect.height - preSize.height) / 2.0
-            let headerRightReserve: CGFloat = (tok.decoration == "cosmic" || tok.skinId == 0)
-                ? CGFloat(tok.planetReservePt)
-                : (tok.skinId == 3 ? 24 * uiScale : 12 * uiScale)
+            let headerRightReserve = headerRightReservePt(tokens: tok, uiScale: uiScale)
             let maxPreW = max(16, rect.maxX - preX - headerRightReserve - 6 * uiScale)
             preStr.draw(
                 with: NSRect(x: preX, y: preY, width: maxPreW, height: preSize.height),
@@ -253,9 +251,10 @@ public final class CandidateCanvasView: NSView {
                 )
             }
 
-            // Divider line under header
+            // Crisp hairline divider under header
             ctx.setFillColor(tok.separator.nsColor.cgColor)
-            ctx.fill(NSRect(x: rect.minX + 6 * uiScale, y: headerRect.maxY - CGFloat(tok.separatorWidthPt), width: rect.width - 12 * uiScale, height: max(0.5, CGFloat(tok.separatorWidthPt))))
+            let sepH = max(0.5, CGFloat(tok.separatorWidthPt))
+            ctx.fill(NSRect(x: rect.minX + 6 * uiScale, y: headerRect.maxY - sepH, width: rect.width - 12 * uiScale, height: sepH))
             cursorY = headerRect.maxY + 2 * uiScale
         } else {
             cursorY += pad
@@ -263,16 +262,19 @@ public final class CandidateCanvasView: NSView {
 
         // 3. Candidates (Horizontal vs Vertical)
         let candFont = FontCatalog.resolveFont(family: tok.fontFamily, size: CGFloat(tok.candidateFontPt))
-        let numFont = NSFont.monospacedDigitSystemFont(ofSize: max(11 * uiScale, CGFloat(tok.candidateFontPt) * 0.78), weight: .semibold)
+        let numFont = NSFont.monospacedDigitSystemFont(ofSize: max(10.5 * uiScale, CGFloat(tok.candidateFontPt) * 0.78), weight: .semibold)
         let annFont = FontCatalog.resolveFont(family: tok.fontFamily, size: max(9 * uiScale, CGFloat(tok.annotationFontPt)))
         let inset = CGFloat(tok.selectionInsetPt)
         let selRadius = CGFloat(tok.selectionRadiusPt)
+        let barW = max(2.0, CGFloat(tok.selectionBarWidthPt))
+        let barHMax = CGFloat(tok.selectionBarHeightPt)
 
         if tok.orientation == 1 {
             // Horizontal single-row strip
             let rowH = CGFloat(tok.rowHeightPt)
-            var x = rect.minX + pad + 4 * uiScale
-            let availableRight = vm.totalPages > 1 ? rect.maxX - pad - 50 * uiScale : rect.maxX - pad - 4 * uiScale
+            let edge = max(pad, inset) + 2 * uiScale
+            var x = rect.minX + edge
+            let availableRight = vm.totalPages > 1 ? rect.maxX - edge - 50 * uiScale : rect.maxX - edge
 
             for row in vm.rows {
                 let isSelected = !vm.nextWordActive && row.indexInPage == vm.selectedInPage
@@ -283,15 +285,34 @@ public final class CandidateCanvasView: NSView {
                 let numSize = vm.nextWordActive
                     ? .zero
                     : (numText as NSString).size(withAttributes: [.font: numFont])
-                let pillW = numSize.width + wordSize.width + 20 * uiScale
-                if x + pillW > availableRight + 2 && x > rect.minX + pad + 12 * uiScale {
+                let barExtra: CGFloat = isSelected ? (barW + 4 * uiScale) : 0
+                let pillW = barExtra + numSize.width + wordSize.width + 20 * uiScale
+                if x + pillW > availableRight + 2 && x > rect.minX + edge + 12 * uiScale {
                     break
                 }
                 let pillRect = NSRect(x: x, y: cursorY + 2 * uiScale, width: pillW, height: rowH - 4 * uiScale)
                 rowHitRects.append((index: row.indexInPage, rect: pillRect))
 
-                if isSelected {
+                if vm.nextWordActive {
+                    if row.indexInPage == 0 || isHovered {
+                        drawNextWordSubduedFill(
+                            ctx: ctx,
+                            rect: pillRect,
+                            radius: selRadius,
+                            tokens: tok,
+                            emphasized: isHovered
+                        )
+                    }
+                } else if isSelected {
                     drawSelectionFill(ctx: ctx, rect: pillRect, radius: selRadius, tokens: tok)
+                    drawSelectionIndicatorBar(
+                        ctx: ctx,
+                        in: pillRect,
+                        barWidth: barW,
+                        barHeight: min(barHMax * 0.85, max(6.0, pillRect.height - 6.0 * uiScale)),
+                        tokens: tok,
+                        uiScale: uiScale
+                    )
                 } else if isHovered {
                     drawHoverFill(ctx: ctx, rect: pillRect, radius: selRadius, tokens: tok)
                 }
@@ -301,12 +322,13 @@ public final class CandidateCanvasView: NSView {
                 if vm.nextWordActive {
                     wordX = pillRect.minX + 10 * uiScale
                 } else {
-                    let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.88) : tok.mutedText.nsColor
+                    let numColor = isSelected ? tok.selectionIndex.nsColor : tok.mutedText.nsColor
+                    let numX = pillRect.minX + 7 * uiScale + barExtra
                     (numText as NSString).draw(
-                        at: NSPoint(x: pillRect.minX + 7 * uiScale, y: pillRect.midY - numSize.height / 2.0),
+                        at: NSPoint(x: numX, y: pillRect.midY - numSize.height / 2.0),
                         withAttributes: [.font: numFont, .foregroundColor: numColor]
                     )
-                    wordX = pillRect.minX + 11 * uiScale + numSize.width
+                    wordX = numX + numSize.width + 4 * uiScale
                 }
                 (wordText as NSString).draw(
                     at: NSPoint(x: wordX, y: pillRect.midY - wordSize.height / 2.0),
@@ -321,6 +343,7 @@ public final class CandidateCanvasView: NSView {
         } else {
             // Vertical list
             let rowH = CGFloat(tok.rowHeightPt)
+            let numColW = vm.nextWordActive ? 0 : measureTextWidth("9.", font: numFont)
             for (idx, row) in vm.rows.enumerated() {
                 let rowRect = NSRect(x: rect.minX + inset, y: cursorY, width: rect.width - inset * 2, height: rowH - 2 * uiScale)
                 rowHitRects.append((index: row.indexInPage, rect: rowRect))
@@ -328,8 +351,30 @@ public final class CandidateCanvasView: NSView {
                 let isSelected = !vm.nextWordActive && row.indexInPage == vm.selectedInPage
                 let isHovered = hoveredRowIndex == row.indexInPage
 
-                if isSelected {
+                if vm.nextWordActive {
+                    // Low-disturbance subdued surface for passive next-word predictions (no strong 3px bar)
+                    if row.indexInPage == 0 || isHovered {
+                        drawNextWordSubduedFill(
+                            ctx: ctx,
+                            rect: rowRect,
+                            radius: selRadius,
+                            tokens: tok,
+                            emphasized: isHovered
+                        )
+                    } else if tok.showSeparators && idx > 0 {
+                        ctx.setFillColor(tok.rowSeparator.nsColor.cgColor)
+                        ctx.fill(NSRect(x: rowRect.minX + 6 * uiScale, y: rowRect.minY, width: rowRect.width - 12 * uiScale, height: 0.5))
+                    }
+                } else if isSelected {
                     drawSelectionFill(ctx: ctx, rect: rowRect, radius: selRadius, tokens: tok)
+                    drawSelectionIndicatorBar(
+                        ctx: ctx,
+                        in: rowRect,
+                        barWidth: barW,
+                        barHeight: min(barHMax, max(6.0, rowRect.height - 6.0 * uiScale)),
+                        tokens: tok,
+                        uiScale: uiScale
+                    )
                 } else if isHovered {
                     drawHoverFill(ctx: ctx, rect: rowRect, radius: selRadius, tokens: tok)
                 } else if tok.showSeparators && idx > 0 {
@@ -339,36 +384,37 @@ public final class CandidateCanvasView: NSView {
 
                 let textColor = isSelected ? tok.selectedText.nsColor : tok.text.nsColor
                 let wordSize = (row.displayText as NSString).size(withAttributes: [.font: candFont])
-                let numOffset: CGFloat
+                let wordX: CGFloat
                 if vm.nextWordActive {
-                    numOffset = 0
+                    wordX = rowRect.minX + 10 * uiScale
                 } else {
-                    let numColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.90) : tok.mutedText.nsColor
+                    // Ordered columns: [rowRect.minX + 4*uiScale] [3pt bar] [5pt gap] [index] [6pt gap] [word]
+                    let numX = rowRect.minX + 4 * uiScale + barW + 5 * uiScale
+                    let numColor = isSelected ? tok.selectionIndex.nsColor : tok.mutedText.nsColor
                     let numText = "\(row.indexInPage + 1)."
                     let numSize = (numText as NSString).size(withAttributes: [.font: numFont])
                     (numText as NSString).draw(
-                        at: NSPoint(x: rect.minX + CGFloat(tok.textLeftPt), y: rowRect.midY - numSize.height / 2.0),
+                        at: NSPoint(x: numX, y: rowRect.midY - numSize.height / 2.0),
                         withAttributes: [.font: numFont, .foregroundColor: numColor]
                     )
-                    numOffset = numSize.width + 8 * uiScale
+                    wordX = numX + max(numColW, numSize.width) + 6 * uiScale
                 }
+
                 let hasVisibleAnnotation = tok.showAnnotations && !(row.annotation ?? "").isEmpty
                 let inlineSubtitle: String? = (!hasVisibleAnnotation && activeSub?.indexInPage == row.indexInPage)
                     ? activeSub?.text
                     : nil
-                let showBadge = !vm.nextWordActive && isSelected && inlineSubtitle == nil && (tok.skinId == 0 || tok.skinId == 3) && vm.pageIndex == 0 && row.indexInPage == 0
-                let bFont = NSFont.systemFont(ofSize: 9.5 * uiScale, weight: .semibold)
-                let badgeStr = "首选"
-                let bSize = showBadge ? (badgeStr as NSString).size(withAttributes: [.font: bFont]) : .zero
-                let badgeReserve: CGFloat = showBadge ? (bSize.width + 18 * uiScale) : (10 * uiScale)
 
-                var rightEdge = rowRect.maxX - badgeReserve
+                var rightEdge = rowRect.maxX - 10 * uiScale
                 if tok.showAnnotations, let ann = row.annotation, !ann.isEmpty {
-                    let annColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.84) : tok.mutedText.nsColor
+                    let annColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.76) : tok.mutedText.nsColor
                     let annSize = (ann as NSString).size(withAttributes: [.font: annFont])
                     let maxAnnW = min(annSize.width, max(48 * uiScale, rowRect.width * 0.42))
+                    let annParagraph = NSMutableParagraphStyle()
+                    annParagraph.alignment = .right
+                    annParagraph.lineBreakMode = .byTruncatingTail
                     let annRect = NSRect(
-                        x: rightEdge - maxAnnW - 4 * uiScale,
+                        x: rightEdge - maxAnnW,
                         y: rowRect.midY - annSize.height / 2.0,
                         width: maxAnnW,
                         height: annSize.height
@@ -376,12 +422,15 @@ public final class CandidateCanvasView: NSView {
                     (ann as NSString).draw(
                         with: annRect,
                         options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine],
-                        attributes: [.font: annFont, .foregroundColor: annColor]
+                        attributes: [
+                            .font: annFont,
+                            .foregroundColor: annColor,
+                            .paragraphStyle: annParagraph,
+                        ]
                     )
                     rightEdge = annRect.minX - 6 * uiScale
                 }
 
-                let wordX = rect.minX + CGFloat(tok.textLeftPt) + numOffset
                 let maxWordW = max(12, rightEdge - wordX)
                 let wordRect = NSRect(x: wordX, y: rowRect.midY - wordSize.height / 2.0, width: maxWordW, height: wordSize.height)
                 (row.displayText as NSString).draw(
@@ -390,7 +439,7 @@ public final class CandidateCanvasView: NSView {
                     attributes: [.font: candFont, .foregroundColor: textColor]
                 )
                 if let sub = inlineSubtitle {
-                    let subColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.62) : tok.mutedText.nsColor
+                    let subColor = isSelected ? tok.selectedText.nsColor.withAlphaComponent(0.68) : tok.mutedText.nsColor
                     drawInlineSubtitle(
                         subtitle: sub,
                         availableLeft: wordX + wordSize.width + 12 * uiScale,
@@ -399,27 +448,6 @@ public final class CandidateCanvasView: NSView {
                         color: subColor,
                         tokens: tok,
                         uiScale: uiScale
-                    )
-                }
-
-                // Top-1 badge when Cosmic or Ink skin and selected
-                if showBadge {
-                    let bRect = NSRect(
-                        x: rowRect.maxX - bSize.width - 14 * uiScale,
-                        y: rowRect.midY - (bSize.height + 4 * uiScale) / 2.0,
-                        width: bSize.width + 10 * uiScale,
-                        height: bSize.height + 4 * uiScale
-                    )
-                    let bRadius = clampedRadius(4 * uiScale, for: bRect)
-                    let bPath = CGPath(roundedRect: bRect, cornerWidth: bRadius, cornerHeight: bRadius, transform: nil)
-                    ctx.saveGState()
-                    ctx.addPath(bPath)
-                    ctx.setFillColor(tok.selectedText.nsColor.withAlphaComponent(0.22).cgColor)
-                    ctx.fillPath()
-                    ctx.restoreGState()
-                    (badgeStr as NSString).draw(
-                        at: NSPoint(x: bRect.minX + 5 * uiScale, y: bRect.minY + 2 * uiScale),
-                        withAttributes: [.font: bFont, .foregroundColor: tok.selectedText.nsColor]
                     )
                 }
 
@@ -474,16 +502,27 @@ public final class CandidateCanvasView: NSView {
         }
     }
 
+    private func headerRightReservePt(tokens: MacSkinTokens, uiScale: CGFloat) -> CGFloat {
+        if tokens.decoration == "cosmic" || tokens.skinId == 0 {
+            return max(CGFloat(tokens.planetReservePt), 36 * uiScale)
+        }
+        return tokens.skinId == 3 ? 20 * uiScale : 12 * uiScale
+    }
+
     private func drawSelectionFill(ctx: CGContext, rect: NSRect, radius: CGFloat, tokens: MacSkinTokens) {
         let safeR = clampedRadius(radius, for: rect)
         let path = CGPath(roundedRect: rect, cornerWidth: safeR, cornerHeight: safeR, transform: nil)
         ctx.saveGState()
         ctx.addPath(path)
         ctx.clip()
+        let fillAlpha: CGFloat = glassMode ? 0.84 : 1.0
         if tokens.selectionGradient,
            let grad = CGGradient(
                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-               colors: [tokens.selectedStart.nsColor.cgColor, tokens.selectedEnd.nsColor.cgColor] as CFArray,
+               colors: [
+                   tokens.selectedStart.nsColor.withAlphaComponent(fillAlpha).cgColor,
+                   tokens.selectedEnd.nsColor.withAlphaComponent(fillAlpha).cgColor,
+               ] as CFArray,
                locations: [0.0, 1.0]
            ) {
             ctx.drawLinearGradient(
@@ -493,9 +532,53 @@ public final class CandidateCanvasView: NSView {
                 options: []
             )
         } else {
-            ctx.setFillColor(tokens.selectedStart.nsColor.cgColor)
+            ctx.setFillColor(tokens.selectedStart.nsColor.withAlphaComponent(fillAlpha).cgColor)
             ctx.fill(rect)
         }
+        ctx.restoreGState()
+    }
+
+    /// Inlaid 3pt × 16pt rounded vertical accent bar inside the selected candidate capsule (§2.2).
+    private func drawSelectionIndicatorBar(
+        ctx: CGContext,
+        in container: NSRect,
+        barWidth: CGFloat,
+        barHeight: CGFloat,
+        tokens: MacSkinTokens,
+        uiScale: CGFloat
+    ) {
+        let barRect = NSRect(
+            x: container.minX + 4.0 * uiScale,
+            y: container.midY - barHeight / 2.0,
+            width: barWidth,
+            height: barHeight
+        )
+        // Square Ink skin (`windowCorner == 2`) uses crisp 1pt radius; rounded skins use full pill ends.
+        let barRadius = tokens.windowCorner == 2
+            ? clampedRadius(1.0, for: barRect)
+            : clampedRadius(barWidth / 2.0, for: barRect)
+        let barPath = CGPath(roundedRect: barRect, cornerWidth: barRadius, cornerHeight: barRadius, transform: nil)
+        ctx.saveGState()
+        ctx.addPath(barPath)
+        ctx.setFillColor(tokens.selectionIndicator.nsColor.cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+    }
+
+    private func drawNextWordSubduedFill(
+        ctx: CGContext,
+        rect: NSRect,
+        radius: CGFloat,
+        tokens: MacSkinTokens,
+        emphasized: Bool
+    ) {
+        let safeR = clampedRadius(radius, for: rect)
+        let path = CGPath(roundedRect: rect, cornerWidth: safeR, cornerHeight: safeR, transform: nil)
+        ctx.saveGState()
+        ctx.addPath(path)
+        let alpha: CGFloat = emphasized ? 0.11 : 0.06
+        ctx.setFillColor(tokens.text.nsColor.withAlphaComponent(alpha).cgColor)
+        ctx.fillPath()
         ctx.restoreGState()
     }
 
@@ -504,7 +587,7 @@ public final class CandidateCanvasView: NSView {
         let path = CGPath(roundedRect: rect, cornerWidth: safeR, cornerHeight: safeR, transform: nil)
         ctx.saveGState()
         ctx.addPath(path)
-        ctx.setFillColor(tokens.selectedStart.nsColor.withAlphaComponent(0.14).cgColor)
+        ctx.setFillColor(tokens.text.nsColor.withAlphaComponent(0.07).cgColor)
         ctx.fillPath()
         ctx.restoreGState()
     }
@@ -531,31 +614,32 @@ public final class CandidateCanvasView: NSView {
 
     private func drawSkinDecoration(in ctx: CGContext, headerRect: NSRect, tokens: MacSkinTokens, uiScale: CGFloat) {
         if tokens.decoration == "cosmic" || tokens.skinId == 0 {
-            // Subtle ringed planet + geometric stars matching Windows Cosmic banner
-            let cx = headerRect.maxX - 24 * uiScale
+            // Subtle ringed micro-planet + geometric stars scaled cleanly for the 34pt light header
+            let cx = headerRect.maxX - 20 * uiScale
             let cy = headerRect.midY
-            let r = CGFloat(7.5 * tokens.planetScale)
+            let r = min(CGFloat(5.6 * tokens.planetScale), max(3.4, headerRect.height * 0.21))
             ctx.saveGState()
             ctx.setFillColor(tokens.planet.nsColor.cgColor)
             ctx.fillEllipse(in: NSRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
             ctx.setStrokeColor(tokens.planetRing.nsColor.cgColor)
-            ctx.setLineWidth(1.4 * uiScale)
+            ctx.setLineWidth(1.2 * uiScale)
             ctx.translateBy(x: cx, y: cy)
             ctx.rotate(by: -0.35)
-            ctx.strokeEllipse(in: NSRect(x: -r * 1.65, y: -r * 0.48, width: r * 3.3, height: r * 0.96))
+            ctx.strokeEllipse(in: NSRect(x: -r * 1.65, y: -r * 0.46, width: r * 3.3, height: r * 0.92))
             ctx.restoreGState()
 
-            // Crisp dot stars
+            // Crisp micro-star dots
             ctx.saveGState()
             ctx.setFillColor(tokens.decorationColor.nsColor.withAlphaComponent(0.75).cgColor)
-            ctx.fillEllipse(in: NSRect(x: cx - 24 * uiScale, y: headerRect.minY + 7 * uiScale, width: 2.5 * uiScale, height: 2.5 * uiScale))
-            ctx.fillEllipse(in: NSRect(x: cx - 16 * uiScale, y: headerRect.maxY - 9 * uiScale, width: 2.0 * uiScale, height: 2.0 * uiScale))
+            ctx.fillEllipse(in: NSRect(x: cx - 19 * uiScale, y: headerRect.minY + 6 * uiScale, width: 2.2 * uiScale, height: 2.2 * uiScale))
+            ctx.fillEllipse(in: NSRect(x: cx - 12 * uiScale, y: headerRect.maxY - 8 * uiScale, width: 1.8 * uiScale, height: 1.8 * uiScale))
             ctx.restoreGState()
         } else if tokens.skinId == 3 {
-            // Ink subtle red/vermilion seal accent on right edge of header
-            let sealRect = NSRect(x: headerRect.maxX - 18 * uiScale, y: headerRect.midY - 6 * uiScale, width: 10 * uiScale, height: 12 * uiScale)
+            // Ink subtle vermilion seal accent on right edge of header
+            let h = min(10 * uiScale, max(6, headerRect.height * 0.36))
+            let sealRect = NSRect(x: headerRect.maxX - 15 * uiScale, y: headerRect.midY - h / 2, width: 6 * uiScale, height: h)
             ctx.saveGState()
-            ctx.setFillColor(tokens.decorationColor.nsColor.withAlphaComponent(0.32).cgColor)
+            ctx.setFillColor(tokens.selectionIndicator.nsColor.withAlphaComponent(0.55).cgColor)
             ctx.fill(sealRect)
             ctx.restoreGState()
         }

@@ -15,9 +15,9 @@ object ImePrefs {
     const val KEY_SKIN = "skin"
     const val KEY_THEME = "theme"
     private const val KEY_HAPTICS = "haptics"
-    private const val KEY_HALF_PUNCT = "half_punct"
+    const val KEY_HALF_PUNCT = "half_punct"
     const val KEY_PINYIN_SYMBOLS = "pinyin_symbols"
-    private const val KEY_RUBY = "ruby"
+    const val KEY_RUBY = "ruby"
     private const val KEY_FAVORITES = "favorite_symbols"
     private const val KEY_EMOJI_TONES = "emoji_tones"
     private const val KEY_FAMILY = "symbol_family"
@@ -29,6 +29,15 @@ object ImePrefs {
     const val KEY_P2P_RELOAD_SEQ = "p2p_reload_seq"
     const val KEY_USER_DATA_RELOAD_SEQ = "user_data_reload_seq"
     const val KEY_ZH_LAYOUT = "zh_layout"
+    const val KEY_HEIGHT_PRESET = "key_height_preset"
+    private const val KEY_SOUND = "key_sound"
+    private const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
+    private const val KEY_UNDO_COMMIT = "undo_commit"
+    const val KEY_INLINE_COMPOSING = "inline_composing"
+    const val KEY_TRADITIONAL = "traditional_output"
+    const val KEY_FUZZY_INITIALS = "fuzzy_initials"
+    const val KEY_FUZZY_FINALS = "fuzzy_finals"
+    const val KEY_CUSTOM_PHRASES = "custom_phrases_json"
 
     const val ZH_LAYOUT_QWERTY = 0
     const val ZH_LAYOUT_T9 = 1
@@ -52,6 +61,133 @@ object ImePrefs {
     fun haptics(context: Context): Boolean = prefs(context).getBoolean(KEY_HAPTICS, true)
 
     fun setHaptics(context: Context, on: Boolean) = prefs(context).edit().putBoolean(KEY_HAPTICS, on).apply()
+
+    fun sound(context: Context): Boolean = prefs(context).getBoolean(KEY_SOUND, false)
+
+    fun setSound(context: Context, on: Boolean) = prefs(context).edit().putBoolean(KEY_SOUND, on).apply()
+
+    fun heightPreset(context: Context): Int =
+        prefs(context).getInt(KEY_HEIGHT_PRESET, KeyHeightPreset.NORMAL).coerceIn(0, KeyHeightPreset.NAMES.size - 1)
+
+    fun setHeightPreset(context: Context, preset: Int) =
+        prefs(context).edit().putInt(KEY_HEIGHT_PRESET, preset.coerceIn(0, KeyHeightPreset.NAMES.size - 1)).apply()
+
+    fun doubleSpacePeriod(context: Context): Boolean = prefs(context).getBoolean(KEY_DOUBLE_SPACE_PERIOD, true)
+
+    fun setDoubleSpacePeriod(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean(KEY_DOUBLE_SPACE_PERIOD, on).apply()
+
+    fun undoCommit(context: Context): Boolean = prefs(context).getBoolean(KEY_UNDO_COMMIT, true)
+
+    fun setUndoCommit(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean(KEY_UNDO_COMMIT, on).apply()
+
+    /** Inline pinyin preview (`InputConnection.setComposingText`) directly inside the editor. */
+    fun inlineComposing(context: Context): Boolean = prefs(context).getBoolean(KEY_INLINE_COMPOSING, true)
+
+    fun setInlineComposing(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean(KEY_INLINE_COMPOSING, on).apply()
+
+    /** Presentation-only OpenCC S2T Traditional Chinese output (learning stays Simplified). */
+    fun traditionalOutput(context: Context): Boolean = prefs(context).getBoolean(KEY_TRADITIONAL, false)
+
+    fun setTraditionalOutput(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean(KEY_TRADITIONAL, on).apply()
+
+    /** Fuzzy pinyin initials (z/zh, c/ch, s/sh, n/l, f/h, r/l). */
+    fun fuzzyInitials(context: Context): Boolean = prefs(context).getBoolean(KEY_FUZZY_INITIALS, false)
+
+    fun setFuzzyInitials(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean(KEY_FUZZY_INITIALS, on).apply()
+
+    /** Fuzzy pinyin finals (an/ang, en/eng, in/ing, ian/iang, uan/uang). */
+    fun fuzzyFinals(context: Context): Boolean = prefs(context).getBoolean(KEY_FUZZY_FINALS, false)
+
+    fun setFuzzyFinals(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean(KEY_FUZZY_FINALS, on).apply()
+
+    /** Local custom abbreviation -> phrase table (disabled in password fields, never synced to PC rerank). */
+    fun customPhrases(context: Context): List<CustomPhrase> =
+        CustomPhraseStore.decodeJson(prefs(context).getString(KEY_CUSTOM_PHRASES, null))
+
+    fun setCustomPhrases(context: Context, phrases: List<CustomPhrase>) =
+        prefs(context).edit().putString(KEY_CUSTOM_PHRASES, CustomPhraseStore.encodeJson(phrases)).apply()
+
+    fun exportBackupJson(context: Context, appVersion: String): String =
+        AndroidSettingsBackup.encode(
+            AndroidBackupData(
+                appVersion = appVersion,
+                skin = skin(context),
+                themeMode = themeMode(context),
+                zhLayout = zhLayout(context),
+                heightPreset = heightPreset(context),
+                runMode = runModePref(context),
+                haptics = haptics(context),
+                sound = sound(context),
+                halfPunct = halfPunct(context),
+                pinyinSymbols = pinyinSymbols(context),
+                ruby = ruby(context),
+                learning = learning(context),
+                nextWord = nextWord(context),
+                doubleSpacePeriod = doubleSpacePeriod(context),
+                undoCommit = undoCommit(context),
+                inlineComposing = inlineComposing(context),
+                traditionalOutput = traditionalOutput(context),
+                fuzzyInitials = fuzzyInitials(context),
+                fuzzyFinals = fuzzyFinals(context),
+                favorites = favorites(context),
+                customPhrases = customPhrases(context),
+            ),
+        )
+
+    fun importBackupJson(context: Context, json: String): Result<AndroidBackupData> {
+        val current = AndroidBackupData(
+            skin = skin(context),
+            themeMode = themeMode(context),
+            zhLayout = zhLayout(context),
+            heightPreset = heightPreset(context),
+            runMode = runModePref(context),
+            haptics = haptics(context),
+            sound = sound(context),
+            halfPunct = halfPunct(context),
+            pinyinSymbols = pinyinSymbols(context),
+            ruby = ruby(context),
+            learning = learning(context),
+            nextWord = nextWord(context),
+            doubleSpacePeriod = doubleSpacePeriod(context),
+            undoCommit = undoCommit(context),
+            inlineComposing = inlineComposing(context),
+            traditionalOutput = traditionalOutput(context),
+            fuzzyInitials = fuzzyInitials(context),
+            fuzzyFinals = fuzzyFinals(context),
+            favorites = favorites(context),
+            customPhrases = customPhrases(context),
+        )
+        return AndroidSettingsBackup.decode(json, current).onSuccess { data ->
+            prefs(context).edit()
+                .putInt(KEY_SKIN, data.skin.coerceIn(0, Skins.NAMES.size - 1))
+                .putInt(KEY_THEME, data.themeMode)
+                .putInt(KEY_ZH_LAYOUT, data.zhLayout)
+                .putInt(KEY_HEIGHT_PRESET, data.heightPreset)
+                .putInt(KEY_RUN_MODE, data.runMode)
+                .putBoolean(KEY_HAPTICS, data.haptics)
+                .putBoolean(KEY_SOUND, data.sound)
+                .putBoolean(KEY_HALF_PUNCT, data.halfPunct)
+                .putBoolean(KEY_PINYIN_SYMBOLS, data.pinyinSymbols)
+                .putBoolean(KEY_RUBY, data.ruby)
+                .putBoolean(KEY_LEARNING, data.learning)
+                .putBoolean(KEY_NEXT_WORD, data.nextWord)
+                .putBoolean(KEY_DOUBLE_SPACE_PERIOD, data.doubleSpacePeriod)
+                .putBoolean(KEY_UNDO_COMMIT, data.undoCommit)
+                .putBoolean(KEY_INLINE_COMPOSING, data.inlineComposing)
+                .putBoolean(KEY_TRADITIONAL, data.traditionalOutput)
+                .putBoolean(KEY_FUZZY_INITIALS, data.fuzzyInitials)
+                .putBoolean(KEY_FUZZY_FINALS, data.fuzzyFinals)
+                .putString(KEY_FAVORITES, data.favorites.joinToString("\n"))
+                .putString(KEY_CUSTOM_PHRASES, CustomPhraseStore.encodeJson(data.customPhrases))
+                .apply()
+        }
+    }
 
     /** The toolbar's 「,.」 switch: Chinese types half-width punctuation. */
     fun halfPunct(context: Context): Boolean = prefs(context).getBoolean(KEY_HALF_PUNCT, false)

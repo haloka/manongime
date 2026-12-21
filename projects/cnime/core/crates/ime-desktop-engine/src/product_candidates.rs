@@ -1030,6 +1030,7 @@ pub fn replace_served_prefix_words(
                     false,
                 )
                 && !served(&prefix.candidate.term)
+                && !crate::spoken_collocations::is_blunt_slang_blocked(&prefix.candidate.term)
                 && !choices
                     .iter()
                     .any(|choice| choice.candidate.term == prefix.candidate.term)

@@ -83,6 +83,11 @@ class KeyboardRoot(
         clipboardPanel.compact = compact
     }
 
+    /** User height scale (紧凑 / 标准 / 舒适). */
+    fun setHeightScale(scale: Float) {
+        keyboard.heightScale = scale
+    }
+
     fun showPanel(items: List<TopBar.Candidate>, ruby: List<String?>?) {
         keyboard.cancelTouch()
         clipboardPanel.cancelTouch()

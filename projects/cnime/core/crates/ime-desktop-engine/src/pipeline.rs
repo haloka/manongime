@@ -33,6 +33,7 @@ use crate::mixed_english;
 use crate::primary_personalization;
 use crate::product_candidates::{self, *};
 use crate::repeated_key;
+use crate::spoken_collocations;
 use crate::standalone_characters;
 #[cfg(feature = "neural-ort")]
 use crate::telemetry::HOST_COMPUTE_TELEMETRY;
@@ -1321,7 +1322,12 @@ impl PersonalizationState {
     }
 
     pub fn record_next_word_pair(&self, prev_word: &str, next_word: &str) {
-        if !self.learning_enabled() || prev_word.is_empty() || next_word.is_empty() {
+        if !self.learning_enabled()
+            || prev_word.is_empty()
+            || next_word.is_empty()
+            || spoken_collocations::is_blunt_slang_blocked(prev_word)
+            || spoken_collocations::is_blunt_slang_blocked(next_word)
+        {
             return;
         }
         if let Some(writer) = &self.writer {
@@ -2578,10 +2584,12 @@ pub fn process_context_snapshot_update(
         let now = Instant::now();
         match disposition {
             context_session::ContextUpdateDisposition::Appended { .. } => {
-                memory
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record_document_snapshot(snapshot.source, &snapshot.text, now);
+                if !spoken_collocations::is_blunt_slang_blocked(&snapshot.text) {
+                    memory
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record_document_snapshot(snapshot.source, &snapshot.text, now);
+                }
             }
             context_session::ContextUpdateDisposition::Reset => {
                 let text_to_record = if snapshot.text.trim().is_empty() {
@@ -2589,7 +2597,9 @@ pub fn process_context_snapshot_update(
                 } else {
                     snapshot.text.as_str()
                 };
-                if !text_to_record.is_empty() {
+                if !text_to_record.is_empty()
+                    && !spoken_collocations::is_blunt_slang_blocked(text_to_record)
+                {
                     memory
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2694,6 +2704,8 @@ pub fn compute_next_word_response(
             && req.prev1.chars().count() <= 4
             && req.prev2.chars().count() <= 4
             && !classics_clause
+            && !spoken_collocations::is_blunt_slang_blocked(&req.prev1)
+            && !spoken_collocations::is_blunt_slang_blocked(&req.prev2)
             && !ime_lexicon::hybrid_lm::is_sentence_final_modal_tail(&req.prev2)
             && let Some(p) = personalization
         {
@@ -2779,7 +2791,9 @@ pub fn compute_next_word_response(
             std::collections::HashMap::with_capacity(24);
         if let Some(ud) = user_data_arc.as_deref() {
             for (word, boost) in ud.predict_next_word_pairs(prev1, bucket, 16) {
-                if boost >= DESKTOP_PERSONAL_HABIT_MIN_BOOST {
+                if boost >= DESKTOP_PERSONAL_HABIT_MIN_BOOST
+                    && !spoken_collocations::is_blunt_slang_blocked(&word)
+                {
                     // Repeated personal habit sits above generic bigram baseline (-4.0).
                     merged.insert(word, (-2.2 + boost, true));
                 }
@@ -2787,7 +2801,8 @@ pub fn compute_next_word_response(
         }
         let suppress_public_lm = prev1.chars().count() < 2
             || ime_lexicon::hybrid_lm::is_sentence_final_modal_tail(prev1)
-            || is_open_desktop_next_word_prefix(prev1);
+            || is_open_desktop_next_word_prefix(prev1)
+            || spoken_collocations::is_blunt_slang_blocked(prev1);
         if suppress_public_lm && merged.is_empty() {
             return NextWordResponsePayload {
                 context_epoch: req.context_epoch,
@@ -2799,6 +2814,9 @@ pub fn compute_next_word_response(
 
         if !suppress_public_lm && let Some(m) = lm {
             for cand in m.predict_next_words(prev2, prev1, 16) {
+                if spoken_collocations::is_blunt_slang_blocked(&cand.text) {
+                    continue;
+                }
                 let personal_boost = user_data_arc
                     .as_deref()
                     .map_or(0.0, |ud| ud.next_word_pair_boost(prev1, &cand.text, bucket));
@@ -2936,10 +2954,16 @@ pub fn compute_next_word_response(
         .candidates
         .iter()
         .map(|c| {
-            let p_boost = user_data_arc
-                .as_deref()
-                .filter(|_| !req.prev1.is_empty())
-                .map_or(0.0, |ud| ud.next_word_pair_boost(&req.prev1, &c.text, bucket));
+            let p_boost = if spoken_collocations::is_blunt_slang_blocked(&req.prev1)
+                || spoken_collocations::is_blunt_slang_blocked(&c.text)
+            {
+                0.0
+            } else {
+                user_data_arc
+                    .as_deref()
+                    .filter(|_| !req.prev1.is_empty())
+                    .map_or(0.0, |ud| ud.next_word_pair_boost(&req.prev1, &c.text, bucket))
+            };
             let flags = if p_boost > 0.01 {
                 NEXT_WORD_RESULT_FLAG_PERSONAL
             } else {
@@ -3057,8 +3081,9 @@ pub fn resolve_abbreviation(
         .map(|byte| char::from(byte).to_string())
         .collect::<Vec<_>>();
     let whole_key = initials.join(" ");
-    let whole_entries = abbreviation_lexicon
+    let mut whole_entries = abbreviation_lexicon
         .query_abbreviation_key(&whole_key, MAX_ABBREVIATION_FINAL_CANDIDATES)?;
+    whole_entries.retain(|c| !spoken_collocations::is_blunt_slang_blocked(&c.term));
     if !whole_entries.is_empty() {
         return Ok(Some(abbreviation_resolution(
             whole_entries,
@@ -3068,8 +3093,9 @@ pub fn resolve_abbreviation(
     }
     for prefix_len in (2..=initials.len().min(MAX_ABBREVIATION_PREFIX_INITIALS)).rev() {
         let prefix_key = initials[..prefix_len].join(" ");
-        let prefix_entries = abbreviation_lexicon
+        let mut prefix_entries = abbreviation_lexicon
             .query_abbreviation_key(&prefix_key, MAX_ABBREVIATION_FINAL_CANDIDATES)?;
+        prefix_entries.retain(|c| !spoken_collocations::is_blunt_slang_blocked(&c.term));
         if !prefix_entries.is_empty() {
             return Ok(Some(abbreviation_resolution(
                 prefix_entries,
@@ -3210,6 +3236,9 @@ pub(crate) fn resolve_single_consonant_initial(
     for (ch, (pinyin, lex_ln)) in pool {
         let mut buf = [0_u8; 4];
         let term = ch.encode_utf8(&mut buf);
+        if spoken_collocations::is_blunt_slang_blocked(term) {
+            continue;
+        }
         let standalone_ln = standalone
             .get(&ch)
             .filter(|st| (lex_ln - st.weight_ln).abs() <= 0.75)
@@ -3252,6 +3281,9 @@ pub(crate) fn resolve_single_consonant_initial(
             .then_with(|| a.2.cmp(&b.2))
     });
     scored.truncate(max_candidates);
+    if scored.is_empty() {
+        return Ok(None);
+    }
 
     let candidates = scored
         .into_iter()
@@ -3688,8 +3720,20 @@ pub(crate) fn process_decode_request_with_classics(
                 .then(|| decode(None, decoder))
                 .transpose()?;
             let mut view = decode(Some(&rewrite.corrected), decoder)?;
-            if repeated_key::has_complete_candidate(&view.response, rewrite.corrected.len()) {
+            let rewrite_top_slang = view
+                .response
+                .candidates
+                .first()
+                .is_some_and(|c| spoken_collocations::is_blunt_slang_blocked(&c.text));
+            let rewrite_accepted = if !rewrite_top_slang
+                && repeated_key::has_complete_candidate(&view.response, rewrite.corrected.len())
+            {
                 rewrite.map_back(lexicon, &mut view.response);
+                retain_non_slang_response_candidates(&mut view.response)
+            } else {
+                false
+            };
+            if rewrite_accepted {
                 if let Some(literal) = literal.as_ref().filter(|literal| {
                     repeated_key::has_complete_candidate(
                         &literal.response,
@@ -3814,11 +3858,22 @@ pub(crate) fn process_decode_request_with_classics(
                         &view.response,
                         rewrite.corrected.len(),
                     ) && view.response.correction == DecodeCorrectionKind::None
+                        && !view
+                            .response
+                            .candidates
+                            .first()
+                            .is_some_and(|c| spoken_collocations::is_blunt_slang_blocked(&c.text))
                         && view
                             .first_reading
                             .as_ref()
                             .is_some_and(|first| rewrite.joins_a_word(first));
-                    if kept {
+                    let vowel_accepted = if kept {
+                        rewrite.map_back(lexicon, &mut view.response);
+                        retain_non_slang_response_candidates(&mut view.response)
+                    } else {
+                        false
+                    };
+                    if vowel_accepted {
                         if let (Some(before), Some(after)) = (
                             literal.first_reading.as_ref(),
                             view.first_reading.as_ref(),
@@ -3846,7 +3901,6 @@ pub(crate) fn process_decode_request_with_classics(
                                 );
                             }
                         }
-                        rewrite.map_back(lexicon, &mut view.response);
                         view.response.rerank_preview = literal
                             .response
                             .rerank_preview
@@ -3990,6 +4044,36 @@ pub(crate) fn process_decode_request_with_classics(
     .map_err(Into::into)
 }
 
+/// Filters Tier-2 blunt slang out of a rewritten/corrected `DecodeResponsePayload` while keeping
+/// `base_rank`, `candidate_subtitles`, and `NoCandidates` invariants strictly valid for
+/// `DecodeResponsePayload::validate_for_minor`. Returns `true` iff at least one candidate survives.
+fn retain_non_slang_response_candidates(response: &mut DecodeResponsePayload) -> bool {
+    response
+        .candidates
+        .retain(|c| !spoken_collocations::is_blunt_slang_blocked(&c.text));
+    if response.candidates.is_empty() {
+        response.status = DecodeStatus::NoCandidates;
+        response.resolution = DecodeResolutionKind::None;
+        response.correction = DecodeCorrectionKind::None;
+        response.correction_start = 0;
+        response.correction_end = 0;
+        response.corrected_syllable.clear();
+        response.consumed_input_bytes = 0;
+        response.candidate_subtitles.clear();
+        response.rerank_preview = None;
+        return false;
+    }
+    for (idx, cand) in response.candidates.iter_mut().enumerate() {
+        cand.base_rank = u8::try_from(idx).unwrap_or(u8::MAX);
+    }
+    if !response.candidate_subtitles.is_empty() {
+        response
+            .candidate_subtitles
+            .retain(|(id, _)| response.candidates.iter().any(|c| c.stable_id == *id));
+    }
+    true
+}
+
 /// Rule T (docs/132): the decode of the chosen repair of one mistyped key, mapped back to the
 /// typed input, or `None` to keep the typed input's own decode. It applies when the typed input
 /// is broken (`typo_repair::broken`) and its own decode has no complete row or only the lexicon's
@@ -4039,6 +4123,9 @@ pub fn typo_repair_view(
                 .ok()?
                 .into_iter()
                 .next()?;
+            if spoken_collocations::is_blunt_slang_blocked(&best.text) {
+                return None;
+            }
             Some((typo_repair::score(language(&best.text), repair.edit), repair))
         })
         .collect::<Vec<_>>();
@@ -4065,6 +4152,9 @@ pub fn typo_repair_view(
         else {
             continue;
         };
+        if spoken_collocations::is_blunt_slang_blocked(&text) {
+            continue;
+        }
         let full = typo_repair::score(language(&text), repair.edit);
         if best.as_ref().is_none_or(|(kept, _, _)| full > *kept) {
             best = Some((full, repair, view));
@@ -4107,6 +4197,9 @@ pub fn typo_repair_view(
         }
     }
     if !repair.map_back(lexicon, raw.len(), &mut view.response) {
+        return Ok(None);
+    }
+    if !retain_non_slang_response_candidates(&mut view.response) {
         return Ok(None);
     }
     if literal_complete {
@@ -4302,6 +4395,9 @@ fn soft_typo_repair_view_with_scorer(
             continue;
         };
         for best in results {
+            if spoken_collocations::is_blunt_slang_blocked(&best.text) {
+                continue;
+            }
             let (rep_syls, rep_single_terms, _, _) = typo_repair::soft_typo_window(
                 &repair.corrected,
                 &best.text,
@@ -4343,6 +4439,7 @@ fn soft_typo_repair_view_with_scorer(
         return Ok(None);
     };
     if rep_first.text == first_reading.text
+        || spoken_collocations::is_blunt_slang_blocked(&rep_first.text)
         || rep_view.response.correction != DecodeCorrectionKind::None
         || !matches!(
             rep_view.response.resolution,
@@ -4403,6 +4500,9 @@ fn soft_typo_repair_view_with_scorer(
         return Ok(None);
     }
     if !repair.map_back(lexicon, raw.len(), &mut rep_view.response) {
+        return Ok(None);
+    }
+    if !retain_non_slang_response_candidates(&mut rep_view.response) {
         return Ok(None);
     }
     if let Some(lit_top) = literal
@@ -4550,7 +4650,9 @@ fn uv_soft_repair_view_with_scorer(
                 (best.text, 0.0)
             }
         };
-        if probe_text == first_reading.text {
+        if probe_text == first_reading.text
+            || spoken_collocations::is_blunt_slang_blocked(&probe_text)
+        {
             continue;
         }
         let Some(probe_score) = score_text(context, &probe_text) else {
@@ -4597,6 +4699,7 @@ fn uv_soft_repair_view_with_scorer(
         return Ok(UvSoftRepairOutcome::None);
     };
     if rep_first.text == first_reading.text
+        || spoken_collocations::is_blunt_slang_blocked(&rep_first.text)
         || rep_view.response.correction != DecodeCorrectionKind::None
         || !matches!(
             rep_view.response.resolution,
@@ -4643,6 +4746,9 @@ fn uv_soft_repair_view_with_scorer(
         if !repair.map_back(lexicon, raw.len(), &mut rep_view.response) {
             return Ok(UvSoftRepairOutcome::None);
         }
+        if !retain_non_slang_response_candidates(&mut rep_view.response) {
+            return Ok(UvSoftRepairOutcome::None);
+        }
         if let Some(lit_top) = literal
             .response
             .candidates
@@ -4678,7 +4784,10 @@ fn uv_soft_repair_view_with_scorer(
             .response
             .candidates
             .first()
-            .filter(|c| usize::from(c.consumed_input_bytes) == raw.len())
+            .filter(|c| {
+                usize::from(c.consumed_input_bytes) == raw.len()
+                    && !spoken_collocations::is_blunt_slang_blocked(&c.text)
+            })
             .cloned()
         {
             typo_repair::preserve_literal_second_row(
@@ -4785,10 +4894,19 @@ fn finalize_context_typo_rescue(
     decode: &mut impl FnMut(&str, &mut IncrementalDecoder) -> Result<DecodeView, Box<dyn Error>>,
 ) -> Result<Option<DecodeView>, Box<dyn Error>> {
     let mut rep_view = decode(&repair.corrected, decoder)?;
-    if !repeated_key::has_complete_candidate(&rep_view.response, repair.corrected.len()) {
+    if rep_view
+        .response
+        .candidates
+        .first()
+        .is_some_and(|c| spoken_collocations::is_blunt_slang_blocked(&c.text))
+        || !repeated_key::has_complete_candidate(&rep_view.response, repair.corrected.len())
+    {
         return Ok(None);
     }
     if !repair.map_back(lexicon, payload.raw_pinyin.len(), &mut rep_view.response) {
+        return Ok(None);
+    }
+    if !retain_non_slang_response_candidates(&mut rep_view.response) {
         return Ok(None);
     }
     if let Some(lit_top) = literal
@@ -4904,6 +5022,7 @@ fn try_rescue_completion_tail_typo(
         };
         for best in results {
             if best.text == lit_top.text
+                || spoken_collocations::is_blunt_slang_blocked(&best.text)
                 || !best.terms.last().is_some_and(|t| t.chars().count() >= 2)
             {
                 continue;
@@ -5063,6 +5182,7 @@ fn try_rescue_exact_context_collapse(
             continue;
         };
         if best.text == lit_first.text
+            || spoken_collocations::is_blunt_slang_blocked(&best.text)
             || best.terms.len() != 1
             || best.text.chars().count() < 2
             || best.score - lit_lex_score < required_lex_gain
@@ -5224,7 +5344,10 @@ fn try_rescue_structured_short_typo(
         let edit_penalty =
             TYPO_EDIT_COST_WEIGHT * f64::from(typo_repair::effective_cost(raw, repair)) / 100.0;
         for cand in results {
-            if cand.text == lit_top.text || cand.terms.len() != 1 {
+            if cand.text == lit_top.text
+                || spoken_collocations::is_blunt_slang_blocked(&cand.text)
+                || cand.terms.len() != 1
+            {
                 continue;
             }
             let rep_struct_pos = ime_engine::structured_adjacency::positive_only_score(
@@ -5728,29 +5851,39 @@ fn decode_view_with_classics(
                     product_limit,
                 )?
             {
-                if let Some(prev) = resolution.as_ref()
-                    && prev.consumed_input_bytes < payload.raw_pinyin.len()
-                {
-                    saved_partial_candidates.extend(
-                        prev.candidates
-                            .iter()
-                            .take(4)
-                            .cloned()
-                            .map(|c| (c, prev.consumed_input_bytes)),
-                    );
+                mixed
+                    .resolution
+                    .candidates
+                    .retain(|c| !spoken_collocations::is_blunt_slang_blocked(&c.term));
+                mixed
+                    .prefix_candidates
+                    .retain(|(c, _)| !spoken_collocations::is_blunt_slang_blocked(&c.term));
+                if !mixed.resolution.candidates.is_empty() {
+                    if let Some(prev) = resolution.as_ref()
+                        && prev.consumed_input_bytes < payload.raw_pinyin.len()
+                    {
+                        saved_partial_candidates.extend(
+                            prev.candidates
+                                .iter()
+                                .filter(|c| !spoken_collocations::is_blunt_slang_blocked(&c.term))
+                                .take(4)
+                                .cloned()
+                                .map(|c| (c, prev.consumed_input_bytes)),
+                        );
+                    }
+                    let has_partials =
+                        !mixed.prefix_candidates.is_empty() || !saved_partial_candidates.is_empty();
+                    // Leave the first page room for the words the user can take one at a time.
+                    mixed.resolution.candidates.truncate(if has_partials {
+                        3
+                    } else {
+                        MAX_PRODUCT_WHOLE_CANDIDATES
+                    });
+                    is_mixed_abbreviation = true;
+                    mixed_abbr_tokens = mixed.abbr_tokens;
+                    mixed_prefix_candidates = mixed.prefix_candidates;
+                    resolution = Some(mixed.resolution);
                 }
-                let has_partials =
-                    !mixed.prefix_candidates.is_empty() || !saved_partial_candidates.is_empty();
-                // Leave the first page room for the words the user can take one at a time.
-                mixed.resolution.candidates.truncate(if has_partials {
-                    3
-                } else {
-                    MAX_PRODUCT_WHOLE_CANDIDATES
-                });
-                is_mixed_abbreviation = true;
-                mixed_abbr_tokens = mixed.abbr_tokens;
-                mixed_prefix_candidates = mixed.prefix_candidates;
-                resolution = Some(mixed.resolution);
             } else if multi_correction
                 && !has_complete_mixed_english
                 && let Some(mut mixed) = mixed_abbreviation::resolve(
@@ -5761,69 +5894,79 @@ fn decode_view_with_classics(
                     has_host_language_model().then_some(&mut mixed_scorer),
                     product_limit,
                 )?
-                && let Some(prev) = resolution.as_ref()
-                && let Some(tol_top) = prev.candidates.first()
-                && let Some(mixed_top) = mixed.resolution.candidates.first()
             {
-                const MIXED_VS_MULTICORR_INIT_COST: f64 = 0.8;
-                const MULTICORR_EDIT_COST: f64 = 2.5;
-                // Only a character model that can score both readings may overturn the
-                // corrected one; a reading it cannot score is no evidence either way.
-                let accept = has_host_language_model() && {
-                    let mut cache = std::collections::HashMap::new();
-                    let s_mixed = score_host_text(&mixed_context, &mixed_top.term, &mut cache);
-                    let s_tol = score_host_text(&mixed_context, &tol_top.term, &mut cache);
-                    matches!((s_mixed, s_tol), (Some(sm), Some(st))
-                        if !sm.unknown_characters
-                            && !st.unknown_characters
-                            && sm.log_probability
-                                - MIXED_VS_MULTICORR_INIT_COST * (mixed.abbr_tokens as f64)
-                                > st.log_probability
-                                    - MULTICORR_EDIT_COST * (prev.correction_count as f64))
-                };
-                if accept {
-                    let has_partials = !mixed.prefix_candidates.is_empty();
-                    mixed.resolution.candidates.truncate(if has_partials {
-                        3
-                    } else {
-                        MAX_PRODUCT_WHOLE_CANDIDATES - 1
-                    });
-                    if !mixed
-                        .resolution
-                        .candidates
-                        .iter()
-                        .any(|c| c.term == tol_top.term)
-                    {
-                        // The corrected reading stays last: on the mixed rows' scale, so a later
-                        // sort by weight cannot lift it, and learned as the correction it is.
-                        let floor = mixed
-                            .resolution
-                            .candidates
-                            .iter()
-                            .map(|c| c.weight)
-                            .fold(f32::INFINITY, f32::min);
-                        let mut corrected = tol_top.clone();
-                        corrected.weight = if floor.is_finite() { floor - 1.0 } else { -1.0 };
-                        corrected.score_kind = ime_lexicon::CandidateScoreKind::DecoderLogScore;
-                        mixed_corrected_row = Some((
-                            corrected.stable_id,
-                            CandidateCorrectionPath {
-                                kind: prev.correction.as_ref().map_or_else(
-                                    || "none".to_owned(),
-                                    |correction| {
-                                        format!("{:?}", correction.kind).to_ascii_lowercase()
-                                    },
-                                ),
-                                cost: prev.correction_cost,
-                                count: prev.correction_count,
-                            },
-                        ));
-                        mixed.resolution.candidates.push(corrected);
+                mixed
+                    .resolution
+                    .candidates
+                    .retain(|c| !spoken_collocations::is_blunt_slang_blocked(&c.term));
+                mixed
+                    .prefix_candidates
+                    .retain(|(c, _)| !spoken_collocations::is_blunt_slang_blocked(&c.term));
+                if let Some(prev) = resolution.as_ref()
+                    && let Some(tol_top) = prev.candidates.first()
+                    && let Some(mixed_top) = mixed.resolution.candidates.first()
+                {
+                    const MIXED_VS_MULTICORR_INIT_COST: f64 = 0.8;
+                    const MULTICORR_EDIT_COST: f64 = 2.5;
+                    // Only a character model that can score both readings may overturn the
+                    // corrected one; a reading it cannot score is no evidence either way.
+                    let accept = has_host_language_model() && {
+                        let mut cache = std::collections::HashMap::new();
+                        let s_mixed = score_host_text(&mixed_context, &mixed_top.term, &mut cache);
+                        let s_tol = score_host_text(&mixed_context, &tol_top.term, &mut cache);
+                        matches!((s_mixed, s_tol), (Some(sm), Some(st))
+                            if !sm.unknown_characters
+                                && !st.unknown_characters
+                                && sm.log_probability
+                                    - MIXED_VS_MULTICORR_INIT_COST * (mixed.abbr_tokens as f64)
+                                    > st.log_probability
+                                        - MULTICORR_EDIT_COST * (prev.correction_count as f64))
+                    };
+                    if accept {
+                        let has_partials = !mixed.prefix_candidates.is_empty();
+                        mixed.resolution.candidates.truncate(if has_partials {
+                            3
+                        } else {
+                            MAX_PRODUCT_WHOLE_CANDIDATES - 1
+                        });
+                        if !spoken_collocations::is_blunt_slang_blocked(&tol_top.term)
+                            && !mixed
+                                .resolution
+                                .candidates
+                                .iter()
+                                .any(|c| c.term == tol_top.term)
+                        {
+                            // The corrected reading stays last: on the mixed rows' scale, so a later
+                            // sort by weight cannot lift it, and learned as the correction it is.
+                            let floor = mixed
+                                .resolution
+                                .candidates
+                                .iter()
+                                .map(|c| c.weight)
+                                .fold(f32::INFINITY, f32::min);
+                            let mut corrected = tol_top.clone();
+                            corrected.weight = if floor.is_finite() { floor - 1.0 } else { -1.0 };
+                            corrected.score_kind = ime_lexicon::CandidateScoreKind::DecoderLogScore;
+                            mixed_corrected_row = Some((
+                                corrected.stable_id,
+                                CandidateCorrectionPath {
+                                    kind: prev.correction.as_ref().map_or_else(
+                                        || "none".to_owned(),
+                                        |correction| {
+                                            format!("{:?}", correction.kind).to_ascii_lowercase()
+                                        },
+                                    ),
+                                    cost: prev.correction_cost,
+                                    count: prev.correction_count,
+                                },
+                            ));
+                            mixed.resolution.candidates.push(corrected);
+                        }
+                        is_mixed_abbreviation = true;
+                        mixed_abbr_tokens = mixed.abbr_tokens;
+                        mixed_prefix_candidates = mixed.prefix_candidates;
+                        resolution = Some(mixed.resolution);
                     }
-                    is_mixed_abbreviation = true;
-                    mixed_abbr_tokens = mixed.abbr_tokens;
-                    mixed_prefix_candidates = mixed.prefix_candidates;
-                    resolution = Some(mixed.resolution);
                 }
             }
         }
@@ -5843,7 +5986,8 @@ fn decode_view_with_classics(
             && can_use_classics_abbr
             && let Some(classics_index) = classics::try_global_index()
         {
-            let abbr_entries = classics_index.lookup_abbr(&payload.raw_pinyin);
+            let mut abbr_entries = classics_index.lookup_abbr(&payload.raw_pinyin);
+            abbr_entries.retain(|e| !spoken_collocations::is_blunt_slang_blocked(e.term));
             if !abbr_entries.is_empty() {
                 let bucket = current_learning_time_bucket();
                 let mut sorted_hits = abbr_entries;
@@ -5898,6 +6042,17 @@ fn decode_view_with_classics(
             }
         }
         let resolution_elapsed_us = elapsed_us(resolution_started);
+        // L4 Ch.3 & Ch.4: strip blunt slang from Completion and tolerant (`correction_count > 0`)
+        // resolutions before product selection; if empty, cleanly emit `NoCandidates` (`SA-P2-01`).
+        if let Some(ref mut r) = resolution
+            && (r.correction_count > 0 || r.kind == CandidateResolutionKind::Completion)
+        {
+            r.candidates
+                .retain(|c| !spoken_collocations::is_blunt_slang_blocked(&c.term));
+            if r.candidates.is_empty() {
+                resolution = None;
+            }
+        }
         match resolution {
             Some(mut resolution) => {
                 let mut tail_predictions = if sensitive_base_only {
@@ -5905,6 +6060,8 @@ fn decode_view_with_classics(
                 } else {
                     decoder.compatible_tail_predictions().to_vec()
                 };
+                tail_predictions
+                    .retain(|c| !spoken_collocations::is_blunt_slang_blocked(&c.term));
                 // Rule C (docs/132): a prediction may lengthen the last typed syllable or add new
                 // ones, but it does not split a syllable the user typed in full (yue -> yu er).
                 if !RESPLIT_PREDICTIONS.load(std::sync::atomic::Ordering::Relaxed) {
@@ -6165,6 +6322,16 @@ fn decode_view_with_classics(
                     primary_candidates.truncate(product_limit);
                 }
                 selection_phase!("primary-build");
+                // L4 unified rescan (`SA-P2-01`): guarantee zero blunt slang on any non-Ch.1 lane
+                // (abbreviation, completion, or corrected decode) before contextual promotion.
+                let non_ch1_l4_lane = is_abbreviation_resolution
+                    || resolution_kind == DecodeResolutionKind::Completion
+                    || baseline_resolution.correction_count > 0;
+                if non_ch1_l4_lane {
+                    primary_candidates.retain(|choice| {
+                        !spoken_collocations::is_blunt_slang_blocked(&choice.candidate.term)
+                    });
+                }
                 let baseline_preview_candidates =
                     compute_rerank_preview.then(|| primary_candidates.clone());
                 let baseline_first = primary_identity(&primary_candidates);
@@ -6260,6 +6427,9 @@ fn decode_view_with_classics(
                     } else {
                         (String::new(), 0.0)
                     };
+                    let spoken_scorer = (!sensitive_base_only)
+                        .then(spoken_collocations::try_global_scorer)
+                        .flatten();
                     let ranked_rows = ime_engine::rank_and_format_with_soft_carry(
                         ime_engine::EngineRequest {
                             lexicon,
@@ -6292,6 +6462,9 @@ fn decode_view_with_classics(
                             explicit_literal_in_context,
                             ephemeral_penalties: (!ephemeral_penalties.is_empty())
                                 .then_some(&ephemeral_penalties),
+                            spoken_collocations: spoken_scorer.as_ref().map(|s| {
+                                s as &dyn ime_engine::spoken_collocations::SpokenCollocationScorer
+                            }),
                         },
                         &soft_carry_context,
                         soft_carry_weight,
@@ -6637,6 +6810,8 @@ fn decode_view_with_classics(
                     });
                     if product_candidates.is_empty()
                         && let Some(candidate) = baseline_resolution.candidates.first()
+                        && !(non_ch1_l4_lane
+                            && spoken_collocations::is_blunt_slang_blocked(&candidate.term))
                     {
                         product_candidates.push(ProductDecodeCandidate {
                             candidate: candidate.clone(),
@@ -6796,7 +6971,10 @@ fn decode_view_with_classics(
                 if !sensitive_base_only && let Some(memory) = dialogue_memory {
                     let observed_pairs: Vec<(u64, String)> = candidates
                         .iter()
-                        .filter(|c| !classics_injected_ids.contains(&c.stable_id))
+                        .filter(|c| {
+                            !classics_injected_ids.contains(&c.stable_id)
+                                && !spoken_collocations::is_blunt_slang_blocked(&c.text)
+                        })
                         .take(16)
                         .map(|c| (c.stable_id, c.text.clone()))
                         .collect();
@@ -6828,23 +7006,46 @@ fn decode_view_with_classics(
                         reranked_top1,
                     );
                 }
-                DecodeResponsePayload {
-                    rerank_preview,
-                    context_rank_ticket: 0,
-                    status: DecodeStatus::Ready,
-                    resolution: resolution_kind,
-                    correction,
-                    correction_start,
-                    correction_end,
-                    corrected_syllable,
-                    context_epoch: payload.context_epoch,
-                    elapsed_us: elapsed_us(started),
-                    engine_generation_id,
-                    lexicon_schema: LEXICON_SCHEMA_VERSION,
-                    decoder_schema: DECODER_SCHEMA_VERSION,
-                    consumed_input_bytes,
-                    candidates,
-                    candidate_subtitles,
+                if candidates.is_empty() {
+                    observed = None;
+                    first_reading = None;
+                    DecodeResponsePayload {
+                        rerank_preview: None,
+                        context_rank_ticket: 0,
+                        status: DecodeStatus::NoCandidates,
+                        resolution: DecodeResolutionKind::None,
+                        correction: DecodeCorrectionKind::None,
+                        correction_start: 0,
+                        correction_end: 0,
+                        corrected_syllable: String::new(),
+                        context_epoch: payload.context_epoch,
+                        elapsed_us: elapsed_us(started),
+                        engine_generation_id,
+                        lexicon_schema: LEXICON_SCHEMA_VERSION,
+                        decoder_schema: DECODER_SCHEMA_VERSION,
+                        consumed_input_bytes: 0,
+                        candidates: Vec::new(),
+                        candidate_subtitles: Vec::new(),
+                    }
+                } else {
+                    DecodeResponsePayload {
+                        rerank_preview,
+                        context_rank_ticket: 0,
+                        status: DecodeStatus::Ready,
+                        resolution: resolution_kind,
+                        correction,
+                        correction_start,
+                        correction_end,
+                        corrected_syllable,
+                        context_epoch: payload.context_epoch,
+                        elapsed_us: elapsed_us(started),
+                        engine_generation_id,
+                        lexicon_schema: LEXICON_SCHEMA_VERSION,
+                        decoder_schema: DECODER_SCHEMA_VERSION,
+                        consumed_input_bytes,
+                        candidates,
+                        candidate_subtitles,
+                    }
                 }
             }
             None => DecodeResponsePayload {
@@ -8058,5 +8259,363 @@ mod tests {
         .expect("uv completion hijack");
         assert!(matches!(completion_hijack, UvSoftRepairOutcome::None));
         assert_eq!(lit_luche.response.candidates[0].text, "路车");
+    }
+
+    #[test]
+    fn phase2_l4_six_channel_dual_track_and_empty_nocandidates_guard() {
+        use crate::spoken_collocations::{
+            PHRASE_FLAG_SUBSTR_SLANG_GUARD, RegisterTier, SpokenCollocationsIndex,
+            SpokenPhraseSourceRecord, with_test_index,
+        };
+        use std::sync::Arc;
+
+        let idx = Arc::new(
+            SpokenCollocationsIndex::from_synthetic_records(
+                &[
+                    SpokenPhraseSourceRecord {
+                        reading: "cao dan".into(),
+                        surface: "操蛋".into(),
+                        register_tier: RegisterTier::BluntEmotionalSlang,
+                        flags: PHRASE_FLAG_SUBSTR_SLANG_GUARD,
+                        llr_q20: 0,
+                    },
+                    SpokenPhraseSourceRecord {
+                        reading: "gun".into(),
+                        surface: "滚".into(),
+                        register_tier: RegisterTier::BluntEmotionalSlang,
+                        flags: 0,
+                        llr_q20: 0,
+                    },
+                ],
+                &[],
+            )
+            .unwrap(),
+        );
+
+        let abbr_lex = Lexicon::from_bytes(
+            ime_lexicon::encode(
+                &[
+                    ("操蛋\u{e000}cao dan", "c d", 5000.0),
+                    ("菜单\u{e000}cai dan", "c d", 3000.0),
+                    ("操蛋事\u{e000}cao dan shi", "c d s", 5000.0),
+                    ("你", "ni", 100.0),
+                ]
+                .map(|(t, p, w)| ime_lexicon::SourceEntry {
+                    term: t.into(),
+                    pinyin: p.into(),
+                    weight: w,
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        with_test_index(idx, || {
+            // Ch.2: `resolve_abbreviation` filters `操蛋` from `c d`, leaving `菜单`; and on `c d s`
+            // where whole entries are all slang (`操蛋事`), falls back cleanly to prefix `c d -> 菜单`!
+            let cd = resolve_abbreviation(&abbr_lex, "cd")
+                .unwrap()
+                .expect("cd resolves");
+            assert_eq!(cd.candidates.len(), 1);
+            assert_eq!(cd.candidates[0].term, "菜单");
+
+            let cds = resolve_abbreviation(&abbr_lex, "cds")
+                .unwrap()
+                .expect("cds falls back to prefix cd");
+            assert_eq!(cds.consumed_input_bytes, 2);
+            assert_eq!(cds.candidates[0].term, "菜单");
+
+            // Ch.2: single-consonant initial preview blocks 1-char Tier 2 (`滚`) while keeping `个`.
+            let single_lex = Lexicon::from_bytes(
+                ime_lexicon::encode(
+                    &[("滚", "gun", 9000.0), ("个", "ge", 5000.0)].map(|(t, p, w)| {
+                        ime_lexicon::SourceEntry {
+                            term: t.into(),
+                            pinyin: p.into(),
+                            weight: w,
+                        }
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let g_init = resolve_single_consonant_initial(&single_lex, b'g', "g", "", false, 5)
+                .unwrap()
+                .expect("g initial resolves");
+            assert!(g_init.candidates.iter().all(|c| c.term != "滚"));
+            assert!(g_init.candidates.iter().any(|c| c.term == "个"));
+
+            // Ch.2/Ch.3/Ch.4 empty-after-filter protocol guard (`SA-P2-01`): an abbreviation-only
+            // slang lexicon returns `None` from `resolve_abbreviation`, and `decode_view_with_classics`
+            // emits `DecodeStatus::NoCandidates`, NEVER `Ready` with empty candidates!
+            let slang_only_full = Lexicon::from_bytes(
+                ime_lexicon::encode(
+                    &[("操蛋", "cao dan", 5000.0)].map(|(t, p, w)| ime_lexicon::SourceEntry {
+                        term: t.into(),
+                        pinyin: p.into(),
+                        weight: w,
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let slang_only_abbr = Lexicon::from_bytes(
+                ime_lexicon::encode(
+                    &[("操蛋\u{e000}cao dan", "c d", 5000.0), ("你", "ni", 100.0)].map(
+                        |(t, p, w)| ime_lexicon::SourceEntry {
+                            term: t.into(),
+                            pinyin: p.into(),
+                            weight: w,
+                        },
+                    ),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(resolve_abbreviation(&slang_only_abbr, "cd").unwrap().is_none());
+
+            // End-to-end `decode_view_with_classics` on Ch.1 (passive full pinyin `caodan`) allows
+            // `操蛋`, while Ch.2 (`cd`), Ch.3 (`caoda` completion) & Ch.4 (`caodsn` typo) emit `NoCandidates`!
+            let mut e2e_dec = IncrementalDecoder::default();
+            let models = DecodeModels {
+                engine_generation_id: [1; 32],
+                context_session: None,
+                personalization: None,
+                dialogue_memory: None,
+            };
+            let run_decode = |raw: &str, dec: &mut IncrementalDecoder| {
+                let mut p = make_payload(raw);
+                p.deadline_ms = 40;
+                let f = Frame::new(MessageKind::DecodeRequest, p.encode().unwrap(), 1, 1, 1, 1)
+                    .unwrap();
+                decode_view_with_classics(
+                    &f,
+                    1,
+                    PROTOCOL_MINOR,
+                    &p,
+                    &slang_only_full,
+                    Some(&slang_only_abbr),
+                    dec,
+                    models,
+                    Some(false),
+                )
+                .unwrap()
+            };
+            // Ch.1: passive full pinyin `caodan` is allowed without censorship.
+            let ch1 = run_decode("caodan", &mut e2e_dec);
+            assert_eq!(ch1.response.status, DecodeStatus::Ready);
+            assert_eq!(ch1.response.candidates[0].text, "操蛋");
+            // Ch.2: abbreviation `cd` filtered to empty -> `NoCandidates` (never empty `Ready`).
+            let ch2 = run_decode("cd", &mut e2e_dec);
+            assert_eq!(ch2.response.status, DecodeStatus::NoCandidates);
+            assert!(ch2.response.candidates.is_empty());
+            // Ch.3: unfinished completion `caoda` filtered to empty -> `NoCandidates`.
+            let ch3 = run_decode("caoda", &mut e2e_dec);
+            assert_eq!(ch3.response.status, DecodeStatus::NoCandidates);
+            assert!(ch3.response.candidates.is_empty());
+            // Ch.4: typo `caodsn` filtered to empty -> `NoCandidates`.
+            let ch4 = run_decode("caodsn", &mut e2e_dec);
+            assert_eq!(ch4.response.status, DecodeStatus::NoCandidates);
+            assert!(ch4.response.candidates.is_empty());
+
+            // Ch.4: soft_typo_repair_view & uv_soft_repair_view reject repairs producing blunt slang.
+            let repair_lex = Lexicon::from_bytes(
+                ime_lexicon::encode(
+                    &[
+                        ("草", "cao", 100.0),
+                        ("蛋", "dan", 100.0),
+                        ("操", "cao", 500.0),
+                        ("操蛋", "cao dan", 500_000.0),
+                        ("这", "zhe", 500.0),
+                        ("事", "shi", 500.0),
+                        ("单", "dan", 500.0),
+                    ]
+                    .map(|(t, p, w)| ime_lexicon::SourceEntry {
+                        term: t.into(),
+                        pinyin: p.into(),
+                        weight: w,
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mut dec = IncrementalDecoder::default();
+            let p_soft = make_payload("zheshicaoda");
+            let lit_soft = make_view(
+                "zheshicaoda",
+                "这事草大",
+                &["zhe", "shi", "cao", "da"],
+                DecodeResolutionKind::Decoded,
+            );
+            let soft_out = soft_typo_repair_view_with_scorer(
+                &p_soft,
+                "",
+                &repair_lex,
+                &mut dec,
+                &lit_soft,
+                |corrected, _| {
+                    Ok(make_view(
+                        corrected,
+                        "这事操蛋",
+                        &["zhe", "shi", "cao dan"],
+                        DecodeResolutionKind::Decoded,
+                    ))
+                },
+                |_ctx, text| {
+                    let lp = if text == "这事操蛋" { -14.0 } else { -36.0 };
+                    Some(HostTextScore {
+                        log_probability: lp,
+                        unknown_characters: false,
+                    })
+                },
+            )
+            .expect("soft slang guard");
+            assert!(soft_out.is_none());
+
+            // Ch.5: `dialogue_memory` refuses to record snapshots containing `SUBSTR_SLANG_GUARD`.
+            let mut sessions = ContextSessionStore::default();
+            let memory = Mutex::new(context_session::RecentDialogueMemory::default());
+            let snap = ime_ipc_protocol::ContextSnapshotPayload {
+                context_epoch: 1,
+                revision: 1,
+                source: ime_ipc_protocol::ContextSnapshotSource::DocumentSnapshot,
+                text: "今天真是操蛋".into(),
+            };
+            let frame = Frame::new(
+                ime_ipc_protocol::MessageKind::ContextSnapshotUpdate,
+                snap.encode().unwrap(),
+                1,
+                1,
+                1,
+                0,
+            )
+            .unwrap();
+            process_context_snapshot_update(&frame, &mut sessions, Some(&memory)).unwrap();
+            assert!(
+                memory
+                    .lock()
+                    .unwrap()
+                    .active_carry(Instant::now())
+                    .is_none(),
+                "slang document snapshot must not pollute dialogue_memory"
+            );
+
+            // Ch.6 (`SA-P2-05`): new SensitiveBaseOnly session defensively clears recent_text & topic_sketch.
+            let mut sens_sessions = ContextSessionStore::default();
+            let sens_snap = ime_ipc_protocol::ContextSnapshotPayload {
+                context_epoch: 1,
+                revision: 1,
+                source: ime_ipc_protocol::ContextSnapshotSource::SensitiveBaseOnly,
+                text: "机密密码".into(),
+            };
+            sens_sessions.update(99, &sens_snap).unwrap();
+            let sens_view = sens_sessions.view(99).expect("sensitive session created");
+            assert!(sens_view.recent_text.is_empty());
+            assert!(sens_view.immediate_suffix.is_empty());
+            assert!(sens_view.topic_sketch.is_empty());
+        });
+    }
+
+    #[test]
+    fn phase2_l4_retain_non_slang_response_renumbers_base_rank_and_handles_empty() {
+        use crate::spoken_collocations::with_test_index;
+        use ime_engine::spoken_collocations::{
+            PHRASE_FLAG_SUBSTR_SLANG_GUARD, RegisterTier, SpokenCollocationsIndex,
+            SpokenPhraseSourceRecord,
+        };
+        use ime_ipc_protocol::{
+            DECODER_SCHEMA_VERSION, DecodeCandidatePayload, DecodeResponsePayload,
+            LEXICON_SCHEMA_VERSION,
+        };
+        use std::sync::Arc;
+
+        let idx = Arc::new(
+            SpokenCollocationsIndex::from_synthetic_records(
+                &[SpokenPhraseSourceRecord {
+                    reading: "cao dan".into(),
+                    surface: "操蛋".into(),
+                    register_tier: RegisterTier::BluntEmotionalSlang,
+                    flags: PHRASE_FLAG_SUBSTR_SLANG_GUARD,
+                    llr_q20: 0,
+                }],
+                &[],
+            )
+            .unwrap(),
+        );
+        let mk_cand = |id: u64, text: &str, rank: u8| DecodeCandidatePayload {
+            stable_id: id,
+            text: text.to_owned(),
+            score: 100.0 - f32::from(rank),
+            base_rank: rank,
+            consumed_input_bytes: 6,
+        };
+        let mk_resp = |candidates: Vec<DecodeCandidatePayload>,
+                       subtitles: Vec<(u64, String)>| DecodeResponsePayload {
+            status: DecodeStatus::Ready,
+            resolution: DecodeResolutionKind::Decoded,
+            correction: DecodeCorrectionKind::None,
+            correction_start: 0,
+            correction_end: 0,
+            corrected_syllable: String::new(),
+            consumed_input_bytes: 6,
+            context_epoch: 1,
+            context_rank_ticket: 0,
+            elapsed_us: 0,
+            engine_generation_id: [1; 32],
+            lexicon_schema: LEXICON_SCHEMA_VERSION,
+            decoder_schema: DECODER_SCHEMA_VERSION,
+            candidates,
+            rerank_preview: None,
+            candidate_subtitles: subtitles,
+        };
+
+        with_test_index(idx, || {
+            // Middle Tier-2 candidate removed -> base_rank renumbered [0, 1, 2], dropped subtitle
+            // purged, and wire validation succeeds.
+            let mut resp = mk_resp(
+                vec![
+                    mk_cand(10, "菜单", 0),
+                    mk_cand(11, "彩蛋", 1),
+                    mk_cand(12, "操蛋啊", 2),
+                    mk_cand(13, "草单", 3),
+                ],
+                vec![(12, "slang-sub".into()), (13, "ok-sub".into())],
+            );
+            assert!(retain_non_slang_response_candidates(&mut resp));
+            assert_eq!(resp.status, DecodeStatus::Ready);
+            assert_eq!(
+                resp.candidates
+                    .iter()
+                    .map(|c| (c.text.as_str(), c.base_rank))
+                    .collect::<Vec<_>>(),
+                vec![("菜单", 0), ("彩蛋", 1), ("草单", 2)]
+            );
+            assert_eq!(resp.candidate_subtitles, vec![(13, "ok-sub".into())]);
+            let wire = resp
+                .encode_for_minor(PROTOCOL_MINOR)
+                .expect("renumbered response must pass protocol validation and wire encode");
+            assert_eq!(
+                DecodeResponsePayload::decode_for_minor(&wire, PROTOCOL_MINOR).unwrap(),
+                resp
+            );
+
+            // All candidates removed -> safely transitions to valid `NoCandidates` wire frame.
+            let mut empty_resp = mk_resp(
+                vec![mk_cand(20, "操蛋", 0), mk_cand(21, "操蛋啊", 1)],
+                vec![(20, "sub".into())],
+            );
+            assert!(!retain_non_slang_response_candidates(&mut empty_resp));
+            assert_eq!(empty_resp.status, DecodeStatus::NoCandidates);
+            assert_eq!(empty_resp.resolution, DecodeResolutionKind::None);
+            assert!(empty_resp.candidates.is_empty());
+            assert!(empty_resp.candidate_subtitles.is_empty());
+            let empty_wire = empty_resp
+                .encode_for_minor(PROTOCOL_MINOR)
+                .expect("NoCandidates fallback must pass protocol validation and wire encode");
+            assert_eq!(
+                DecodeResponsePayload::decode_for_minor(&empty_wire, PROTOCOL_MINOR).unwrap(),
+                empty_resp
+            );
+        });
     }
 }

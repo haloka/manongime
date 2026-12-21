@@ -884,7 +884,7 @@ pub(crate) fn annotation_detail_font_size(skin: &CandidateSkin) -> i32 {
 }
 
 fn adaptive_logical_width(skin: &CandidateSkin, preedit: &str) -> i32 {
-    let mut desired = skin.text_left().saturating_add(estimated_logical_text_width(
+    let mut desired = skin.header_text_left().saturating_add(estimated_logical_text_width(
         preedit,
         skin.preedit_font_size,
     ));
@@ -915,7 +915,7 @@ fn waiting_hint_logical_width(skin: &CandidateSkin, preedit: &str, hint: &str) -
     } else {
         14
     };
-    skin.text_left()
+    skin.header_text_left()
         .saturating_add(estimated_logical_text_width(
             preedit,
             skin.preedit_font_size,

@@ -76,6 +76,9 @@ function Get-CnimeM071EngineFiles([object]$Version) {
     if ('model-runtime/cnime-classics.bin' -in $versionPaths) {
         $engineFiles.Add('model-runtime/cnime-classics.bin')
     }
+    if ('model-runtime/cnime-spoken-collocations.bin' -in $versionPaths) {
+        $engineFiles.Add('model-runtime/cnime-spoken-collocations.bin')
+    }
     return $engineFiles
 }
 

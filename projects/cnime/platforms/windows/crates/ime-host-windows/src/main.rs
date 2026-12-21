@@ -20,7 +20,7 @@ mod typing_speed;
 pub use ime_desktop_engine::{
     abbreviation_order, ascii_adjacency, candidate_path, completion_policy, context_session,
     mixed_abbreviation, mixed_english, primary_personalization, product_candidates, repeated_key,
-    standalone_characters, typo_repair, world_names, classics,
+    spoken_collocations, standalone_characters, typo_repair, world_names, classics,
 };
 pub use ime_desktop_engine::*;
 
@@ -43,15 +43,17 @@ use std::time::{Duration, Instant};
 use context_session::ContextSessionStore;
 use daily_use_log::DailyUseRecorder;
 use ime_ipc_protocol::{
-    CAPABILITY_CANDIDATE_FEEDBACK, CAPABILITY_CANDIDATE_SUBTITLE, CAPABILITY_CONTEXT_SESSION,
-    CAPABILITY_DECODE, CAPABILITY_FRONTEND_STATUS, CAPABILITY_HEALTH,
-    CAPABILITY_HOSTED_CANDIDATE_UI, CAPABILITY_INPUT_CONFIG, CAPABILITY_NEXT_WORD,
-    CAPABILITY_PARTIAL_DECODE_CANDIDATES,
-    CAPABILITY_SHUTDOWN, CAPABILITY_TYPING_STATS, CandidateFeedbackRequestPayload,
-    CandidateUiAckPayload, CandidateUiActionWaitPayload, CandidateUiUpdatePayload,
+    CANDIDATE_FEEDBACK_PROTOCOL_MINOR, CAPABILITY_CANDIDATE_FEEDBACK,
+    CAPABILITY_CANDIDATE_SUBTITLE, CAPABILITY_CONTEXT_SESSION, CAPABILITY_DECODE,
+    CAPABILITY_FRONTEND_STATUS, CAPABILITY_HEALTH, CAPABILITY_HOSTED_CANDIDATE_UI,
+    CAPABILITY_INPUT_CONFIG, CAPABILITY_NEXT_WORD, CAPABILITY_PARTIAL_DECODE_CANDIDATES,
+    CAPABILITY_SHUTDOWN, CAPABILITY_TYPING_STATS, CandidateFeedbackOutcome,
+    CandidateFeedbackRequestPayload, CandidateFeedbackResponsePayload, CandidateUiAckPayload,
+    CandidateUiActionWaitPayload, CandidateUiUpdatePayload, ContextSnapshotSource,
     FRONTEND_STATUS_PROTOCOL_MINOR, Frame, FrontendCommandPayload, FrontendStatusPayload, Health,
     Hello, HelloAck, INPUT_CONFIG_PROTOCOL_MINOR, InputConfigCommand, InputConfigSnapshot,
-    MAX_FRAME_BYTES, MIN_COMPATIBLE_PROTOCOL_MINOR, MessageKind, PROTOCOL_MINOR, RequestSequence,
+    MAX_FRAME_BYTES, MIN_COMPATIBLE_PROTOCOL_MINOR, MessageKind, NEXT_WORD_PROTOCOL_MINOR,
+    NextWordRequestPayload, NextWordResponsePayload, PROTOCOL_MINOR, RequestSequence,
 };
 use ime_ipc_windows::{
     ClientIdentity, MAX_PIPE_INSTANCES, PipeClient, PipeServer, TransportError,
@@ -68,9 +70,8 @@ use {
     context_session::ContextSessionView,
     ime_context::ContextFeaturesV2,
     ime_ipc_protocol::{
-        CandidateFeedbackOutcome, CandidateFeedbackResponsePayload, ContextSnapshotSource,
         DECODER_SCHEMA_VERSION, DecodeCorrectionKind, DecodeRequestPayload, DecodeResolutionKind,
-        DecodeResponsePayload, DecodeStatus, LEXICON_SCHEMA_VERSION, NextWordRequestPayload,
+        DecodeResponsePayload, DecodeStatus, LEXICON_SCHEMA_VERSION,
     },
     ime_lexicon::{
         Candidate, CandidateResolution, CandidateResolutionKind, DEFAULT_BEAM_WIDTH,
@@ -476,6 +477,22 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             classics::initialize_from_path(classics_path)?;
         }
     }
+    let spoken_collocations_override = options.spoken_collocations_experiment.clone().or_else(|| {
+        options
+            .endpoint_scope
+            .as_ref()
+            .and_then(|_| std::env::var_os("CNIME_TEST_SPOKEN_COLLOCATIONS_PATH"))
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    let spoken_collocations_path = spoken_collocations_override.as_deref().or_else(|| {
+        resolved_engine
+            .as_ref()
+            .and_then(|engine| engine.spoken_collocations.as_deref())
+    });
+    if let Some(spoken_path) = spoken_collocations_path {
+        spoken_collocations::initialize_from_path(spoken_path)?;
+    }
     trace_startup("validated-assets");
     if let Some(path) = resolved_engine
         .as_ref()
@@ -766,6 +783,18 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             && std::env::var_os("CNIME_TEST_CLASSICS_OFF").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
+    spoken_collocations::SPOKEN_COLLOCATIONS_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_SPOKEN_COLLOCATIONS_OFF")
+                .is_some_and(|v| !v.is_empty() && v != "0"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    spoken_collocations::SPOKEN_RECALL_OFF.store(
+        options.endpoint_scope.is_some()
+            && std::env::var_os("CNIME_TEST_SPOKEN_RECALL_OFF")
+                .is_some_and(|v| !v.is_empty() && v != "0"),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     SERVED_PREFIX_WORDS_OFF.store(
         options.endpoint_scope.is_some()
             && std::env::var_os("CNIME_TEST_SERVED_PREFIX_WORDS_OFF").is_some(),
@@ -947,30 +976,24 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
                 MessageKind::CandidateFeedbackRequest
                     if negotiated_capabilities & CAPABILITY_CANDIDATE_FEEDBACK != 0 =>
                 {
-                    if let Ok(req) = CandidateFeedbackRequestPayload::decode(&frame.payload) {
-                        dialogue_memory
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .record_committed_candidate(req.stable_id, Instant::now());
-                    }
-                    let personalization = personalization
-                        .as_deref()
-                        .ok_or("candidate feedback negotiated without a user data store")?;
-                    let response = process_candidate_feedback_request(
+                    let response = handle_candidate_feedback_frame(
                         &frame,
                         nonce,
                         selected_minor,
-                        personalization,
+                        &context_sessions,
+                        Some(&dialogue_memory),
+                        personalization.as_deref(),
                     )?;
                     server.write_frame(&response, options.io_timeout)?;
                 }
                 MessageKind::NextWordRequest
                     if negotiated_capabilities & CAPABILITY_NEXT_WORD != 0 =>
                 {
-                    let response = process_next_word_request(
+                    let response = handle_next_word_frame(
                         &frame,
                         nonce,
                         selected_minor,
+                        &context_sessions,
                         personalization.as_deref(),
                     )?;
                     server.write_frame(&response, options.io_timeout)?;
@@ -2374,27 +2397,24 @@ fn serve_persistent_connection(
             MessageKind::CandidateFeedbackRequest
                 if ack.capabilities & CAPABILITY_CANDIDATE_FEEDBACK != 0 =>
             {
-                if let Some(memory) = dialogue_memory
-                    && let Ok(req) = CandidateFeedbackRequestPayload::decode(&frame.payload)
-                {
-                    memory
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .record_committed_candidate(req.stable_id, Instant::now());
-                }
-                let personalization = personalization
-                    .ok_or("candidate feedback negotiated without a user data store")?;
-                let response = process_candidate_feedback_request(
+                let response = handle_candidate_feedback_frame(
                     &frame,
                     nonce,
                     selected_minor,
+                    &context_sessions,
+                    dialogue_memory,
                     personalization,
                 )?;
                 server.write_frame(&response, io_timeout)?;
             }
             MessageKind::NextWordRequest if ack.capabilities & CAPABILITY_NEXT_WORD != 0 => {
-                let response =
-                    process_next_word_request(&frame, nonce, selected_minor, personalization)?;
+                let response = handle_next_word_frame(
+                    &frame,
+                    nonce,
+                    selected_minor,
+                    &context_sessions,
+                    personalization,
+                )?;
                 server.write_frame(&response, io_timeout)?;
             }
             MessageKind::CandidateUiUpdate
@@ -2549,6 +2569,85 @@ fn shutdown_existing_at_minor(
 }
 
 
+fn is_sensitive_context(context_sessions: &ContextSessionStore, context_id: u64) -> bool {
+    context_sessions
+        .view(context_id)
+        .is_some_and(|view| view.source == ContextSnapshotSource::SensitiveBaseOnly)
+}
+
+fn handle_candidate_feedback_frame(
+    frame: &Frame,
+    nonce: u64,
+    protocol_minor: u16,
+    context_sessions: &ContextSessionStore,
+    dialogue_memory: Option<&Mutex<context_session::RecentDialogueMemory>>,
+    personalization: Option<&PersonalizationState>,
+) -> Result<Frame, Box<dyn Error>> {
+    if is_sensitive_context(context_sessions, frame.header.context_id) {
+        if protocol_minor < CANDIDATE_FEEDBACK_PROTOCOL_MINOR {
+            return Err("candidate feedback requires protocol minor 3".into());
+        }
+        let _ = CandidateFeedbackRequestPayload::decode(&frame.payload)?;
+        return Frame::new_with_minor(
+            protocol_minor,
+            MessageKind::CandidateFeedbackResponse,
+            CandidateFeedbackResponsePayload {
+                outcome: CandidateFeedbackOutcome::SuppressedDisabled,
+            }
+            .encode()
+            .to_vec(),
+            nonce,
+            frame.header.request_id,
+            frame.header.context_id,
+            frame.header.generation,
+        )
+        .map_err(Into::into);
+    }
+    if let Some(memory) = dialogue_memory
+        && let Ok(req) = CandidateFeedbackRequestPayload::decode(&frame.payload)
+    {
+        memory
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_committed_candidate(req.stable_id, Instant::now());
+    }
+    let personalization =
+        personalization.ok_or("candidate feedback negotiated without a user data store")?;
+    process_candidate_feedback_request(frame, nonce, protocol_minor, personalization)
+}
+
+fn handle_next_word_frame(
+    frame: &Frame,
+    nonce: u64,
+    protocol_minor: u16,
+    context_sessions: &ContextSessionStore,
+    personalization: Option<&PersonalizationState>,
+) -> Result<Frame, Box<dyn Error>> {
+    if is_sensitive_context(context_sessions, frame.header.context_id) {
+        if protocol_minor < NEXT_WORD_PROTOCOL_MINOR {
+            return Err("next-word request requires protocol minor 11".into());
+        }
+        let req = NextWordRequestPayload::decode(&frame.payload)?;
+        let empty = NextWordResponsePayload {
+            context_epoch: req.context_epoch,
+            pool_revision: req.pool_revision,
+            inference_us: 0,
+            entries: Vec::new(),
+        };
+        return Frame::new_with_minor(
+            protocol_minor,
+            MessageKind::NextWordResponse,
+            empty.encode_for_minor(protocol_minor)?,
+            nonce,
+            frame.header.request_id,
+            frame.header.context_id,
+            frame.header.generation,
+        )
+        .map_err(Into::into);
+    }
+    process_next_word_request(frame, nonce, protocol_minor, personalization)
+}
+
 struct Options {
     connections: u32,
     persistent: bool,
@@ -2557,6 +2656,7 @@ struct Options {
     endpoint_scope: Option<String>,
     primary_neural_experiment: Option<PathBuf>,
     primary_neural_threads: Option<usize>,
+    spoken_collocations_experiment: Option<PathBuf>,
     expected_client_pid: Option<u32>,
     accept_timeout: Duration,
     io_timeout: Duration,
@@ -2581,6 +2681,7 @@ impl Options {
             endpoint_scope: None,
             primary_neural_experiment: None,
             primary_neural_threads: None,
+            spoken_collocations_experiment: None,
             expected_client_pid: None,
             accept_timeout: Duration::from_secs(10),
             io_timeout: Duration::from_millis(500),
@@ -2608,6 +2709,9 @@ impl Options {
                     options.primary_neural_experiment = Some(PathBuf::from(value))
                 }
                 "--primary-neural-threads" => options.primary_neural_threads = Some(value.parse()?),
+                "--spoken-collocations-experiment" => {
+                    options.spoken_collocations_experiment = Some(PathBuf::from(value))
+                }
                 "--engine-current" => options.engine_current = Some(PathBuf::from(value)),
                 "--user-data-store" => options.user_data_store = Some(PathBuf::from(value)),
                 "--input-config" => options.input_config = Some(PathBuf::from(value)),
@@ -2630,7 +2734,9 @@ impl Options {
         if options.connections == 0 {
             return Err("--connections must be positive".into());
         }
-        if (options.primary_neural_experiment.is_some() || options.primary_neural_threads.is_some())
+        if (options.primary_neural_experiment.is_some()
+            || options.primary_neural_threads.is_some()
+            || options.spoken_collocations_experiment.is_some())
             && options.endpoint_scope.is_none()
         {
             return Err("language experiments require a private test endpoint".into());
@@ -2659,6 +2765,7 @@ impl Options {
                 || options.shutdown_existing
                 || options.validate_engine_current
                 || options.endpoint_scope.is_some()
+                || options.spoken_collocations_experiment.is_some()
                 || options.expected_client_pid.is_some()
                 || options.accept_timeout != Duration::from_secs(10)
                 || options.io_timeout != Duration::from_millis(500)
@@ -2676,6 +2783,7 @@ impl Options {
         if options.shutdown_existing
             && (options.persistent
                 || options.validate_engine_current
+                || options.spoken_collocations_experiment.is_some()
                 || options.expected_client_pid.is_some()
                 || options.user_data_store.is_some()
                 || options.input_config.is_some()
@@ -2711,6 +2819,7 @@ impl Options {
                 || options.shutdown_existing
                 || options.validate_engine_current
                 || options.endpoint_scope.is_some()
+                || options.spoken_collocations_experiment.is_some()
                 || options.expected_client_pid.is_some()
                 || options.engine_current.is_some()
                 || options.user_data_store.is_some()
@@ -2722,7 +2831,9 @@ impl Options {
             return Err("--status-bar-preview must be used alone".into());
         }
         if options.daily_use_log.is_some()
-            && (!options.persistent || options.user_data_store.is_none())
+            && (!options.persistent
+                || options.user_data_store.is_none()
+                || options.spoken_collocations_experiment.is_some())
         {
             return Err("--daily-use-log requires --persistent true and --user-data-store".into());
         }
@@ -2741,6 +2852,7 @@ impl Options {
                 || options.daily_use_export_output.is_some()
                 || !options.personalization_learning
                 || options.endpoint_scope.is_some()
+                || options.spoken_collocations_experiment.is_some()
                 || options.accept_timeout != Duration::from_secs(10)
                 || options.io_timeout != Duration::from_millis(500))
         {

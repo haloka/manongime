@@ -2591,6 +2591,54 @@ fn fuzzy_resolution_requires_an_explicit_rule_group() {
 }
 
 #[test]
+fn fuzzy_resolution_competes_with_rare_exact_dictionary_entries_when_opted_in() {
+    let source = [
+        ("宗文", "zong wen", 20.0),
+        ("中文", "zhong wen", 50_000.0),
+    ]
+    .into_iter()
+    .map(|(term, pinyin, weight)| SourceEntry {
+        term: term.to_owned(),
+        pinyin: pinyin.to_owned(),
+        weight,
+    })
+    .collect::<Vec<_>>();
+    let lexicon = Lexicon::from_bytes(encode(&source).unwrap()).unwrap();
+    let mut decoder = IncrementalDecoder::default();
+
+    // Without fuzzy pinyin enabled, exact dictionary reading wins untouched.
+    let strict = decoder
+        .resolve_with_policy(&lexicon, "zongwen", 8, 16, TolerancePolicy::joint_v1())
+        .unwrap()
+        .unwrap();
+    assert_eq!(strict.candidates[0].term, "宗文");
+    assert!(strict.candidates.iter().all(|c| c.term != "中文"));
+
+    // With fuzzy initials opted in, high-frequency `中文` is recalled alongside exact `宗文`.
+    decoder.reset();
+    let fuzzy = decoder
+        .resolve_with_policy(
+            &lexicon,
+            "zongwen",
+            8,
+            16,
+            TolerancePolicy::joint_v1().with_fuzzy(true, false),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        fuzzy.candidates.iter().any(|c| c.term == "中文"),
+        "expected 中文 alongside 宗文: {:?}",
+        fuzzy.candidates
+    );
+    assert!(
+        fuzzy.candidates.iter().any(|c| c.term == "宗文"),
+        "exact candidate 宗文 should remain reachable: {:?}",
+        fuzzy.candidates
+    );
+}
+
+#[test]
 fn long_phrase_completes_one_bounded_multi_byte_tail_without_typo_lattice() {
     let source = [
         ("中国科学院", "zhong guo ke xue yuan", 100_000.0),

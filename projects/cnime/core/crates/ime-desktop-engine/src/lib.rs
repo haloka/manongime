@@ -37,6 +37,8 @@ pub mod repeated_key;
 #[cfg(feature = "full-engine")]
 pub mod session;
 #[cfg(feature = "full-engine")]
+pub mod spoken_collocations;
+#[cfg(feature = "full-engine")]
 pub mod standalone_characters;
 #[cfg(feature = "full-engine")]
 pub mod symbols;

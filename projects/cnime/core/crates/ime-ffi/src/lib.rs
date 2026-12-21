@@ -1961,6 +1961,9 @@ pub struct MobileImeSession {
     user_data: RwLock<MobileUserDataState>,
     p2p: Mutex<Option<MobileP2pState>>,
     has_p2p_peer: AtomicBool,
+    traditional_output: AtomicBool,
+    fuzzy_initials: AtomicBool,
+    fuzzy_finals: AtomicBool,
     pending_lua: Arc<Mutex<Option<PendingLuaProposalFfi>>>,
     accepted_lua_script: Arc<Mutex<Option<String>>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
@@ -1969,6 +1972,18 @@ pub struct MobileImeSession {
     mode: Mutex<RunMode>,
     context_epoch: Mutex<u64>,
     generation: Mutex<u64>,
+}
+
+/// Converts text to Traditional Chinese via compiled-in OpenCC `S2t` when `traditional` is true.
+#[uniffi::export]
+pub fn convert_script_display(text: String, traditional: bool) -> String {
+    ime_script_convert::display(&text, traditional)
+}
+
+/// Normalizes Traditional Chinese text to Simplified Chinese via compiled-in OpenCC `T2s`.
+#[uniffi::export]
+pub fn convert_script_to_simplified(text: String) -> String {
+    ime_script_convert::model_context(&text)
 }
 
 #[uniffi::export]
@@ -1983,6 +1998,9 @@ impl MobileImeSession {
             user_data: RwLock::new(MobileUserDataState::default()),
             p2p: Mutex::new(None),
             has_p2p_peer: AtomicBool::new(false),
+            traditional_output: AtomicBool::new(false),
+            fuzzy_initials: AtomicBool::new(false),
+            fuzzy_finals: AtomicBool::new(false),
             pending_lua: Arc::new(Mutex::new(None)),
             accepted_lua_script: Arc::new(Mutex::new(None)),
             clipboard_sync_enabled: Arc::new(AtomicBool::new(false)),
@@ -1992,6 +2010,32 @@ impl MobileImeSession {
             context_epoch: Mutex::new(1),
             generation: Mutex::new(1),
         }))
+    }
+
+    pub fn set_traditional_output(&self, traditional: bool) {
+        self.traditional_output.store(traditional, Ordering::Release);
+    }
+
+    pub fn is_traditional_output(&self) -> bool {
+        self.traditional_output.load(Ordering::Acquire)
+    }
+
+    pub fn set_fuzzy_pinyin(&self, fuzzy_initials: bool, fuzzy_finals: bool) {
+        let prev_i = self.fuzzy_initials.swap(fuzzy_initials, Ordering::AcqRel);
+        let prev_f = self.fuzzy_finals.swap(fuzzy_finals, Ordering::AcqRel);
+        if prev_i != fuzzy_initials || prev_f != fuzzy_finals {
+            if let Ok(mut guard) = self.assets.lock() {
+                guard.decoder.reset();
+            }
+        }
+    }
+
+    pub fn is_fuzzy_initials(&self) -> bool {
+        self.fuzzy_initials.load(Ordering::Acquire)
+    }
+
+    pub fn is_fuzzy_finals(&self) -> bool {
+        self.fuzzy_finals.load(Ordering::Acquire)
     }
 
     pub fn load_lexicon_files(
@@ -2808,6 +2852,15 @@ impl MobileImeSession {
         limit: u32,
     ) -> Result<LocalDecodeResult, FfiError> {
         let lim = usize::try_from(limit).unwrap_or(16).clamp(1, 32);
+        let model_left = ime_script_convert::model_context(&left_context);
+        let fuzzy_initials = self.fuzzy_initials.load(Ordering::Acquire);
+        let fuzzy_finals = self.fuzzy_finals.load(Ordering::Acquire);
+        let tolerance_policy = if fuzzy_initials || fuzzy_finals {
+            TolerancePolicy::joint_v1().with_fuzzy(fuzzy_initials, fuzzy_finals)
+        } else {
+            TolerancePolicy::default()
+        };
+        let traditional = self.traditional_output.load(Ordering::Acquire);
         // Keep the `'` syllable separator: the decoder splits on it (`xian'gai` vs `xiangai`).
         let clean_input: String = raw_pinyin
             .bytes()
@@ -2844,7 +2897,7 @@ impl MobileImeSession {
                 engine_input,
                 lim,
                 16,
-                TolerancePolicy::default(),
+                tolerance_policy,
             ) {
                 if !resolution.candidates.is_empty() {
                     let bucket = current_learning_time_bucket();
@@ -2857,35 +2910,47 @@ impl MobileImeSession {
                         });
                     normalized_pinyin = resolution.candidates[0].pinyin.clone();
                     let whole_consumed = resolution.consumed_input_bytes;
-                    let baseline_rows: Vec<(Candidate, usize)> = resolution
-                        .candidates
-                        .iter()
-                        .map(|c| (c.clone(), resolution.consumed_input_bytes))
-                        .collect();
-                    let req = EngineRequest {
-                        lexicon,
-                        hybrid_lm: hybrid_lm.as_ref(),
-                        neural: None,
-                        user_data: Some(active_user.as_ref()),
-                        time_bucket: bucket,
-                        personal_term_ids: &personal,
-                        raw_pinyin: engine_input,
-                        context: &left_context,
-                        converted_prefix: "",
-                        document_right_context: "",
-                        baseline: &resolution,
-                        recall_candidates: &resolution.candidates,
-                        baseline_rows: &baseline_rows,
-                        limit: lim,
-                        weights: EngineWeights::default(),
-                        locks_first: personal_first,
-                        locks_homepage: false,
-                        association_scorer: None,
-                        explicit_literal_in_context: false,
-                        ephemeral_penalties: None,
-                    };
-                    if let Ok(mut formatted) = rank_and_format(req) {
-                        if resolution.correction_count == 0 {
+                    if resolution.correction_count > 0 {
+                        // `ime-engine::rank_and_format` filters its candidate pool strictly by
+                        // `pinyin_matches_raw_input(&cand.pinyin, engine_input)`, which would drop
+                        // corrected/fuzzy winners (`zhong wen` for `zongwen`) whenever a rare exact
+                        // word (`纵纹`) also exists in the 55 MB lexicon. Preserve `ime-lexicon`'s
+                        // corrected + merged exact ordering directly.
+                        for cand in &resolution.candidates {
+                            if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
+                                base_rows.push((cand.term.clone(), cand.pinyin.clone(), whole_consumed));
+                            }
+                        }
+                    } else {
+                        let baseline_rows: Vec<(Candidate, usize)> = resolution
+                            .candidates
+                            .iter()
+                            .map(|c| (c.clone(), resolution.consumed_input_bytes))
+                            .collect();
+                        let req = EngineRequest {
+                            lexicon,
+                            hybrid_lm: hybrid_lm.as_ref(),
+                            neural: None,
+                            user_data: Some(active_user.as_ref()),
+                            time_bucket: bucket,
+                            personal_term_ids: &personal,
+                            raw_pinyin: engine_input,
+                            context: &model_left,
+                            converted_prefix: "",
+                            document_right_context: "",
+                            baseline: &resolution,
+                            recall_candidates: &resolution.candidates,
+                            baseline_rows: &baseline_rows,
+                            limit: lim,
+                            weights: EngineWeights::default(),
+                            locks_first: personal_first,
+                            locks_homepage: false,
+                            association_scorer: None,
+                            explicit_literal_in_context: false,
+                            ephemeral_penalties: None,
+                            spoken_collocations: None,
+                        };
+                        if let Ok(mut formatted) = rank_and_format(req) {
                             if let Some(own_idx) = formatted.iter().position(|(cand, consumed)| {
                                 *consumed == engine_input.len()
                                     && personal.contains(&cand.stable_id)
@@ -2896,33 +2961,59 @@ impl MobileImeSession {
                                     formatted.insert(0, own);
                                 }
                             } else {
-                                let tokens = ContextFeaturesV2::extract(&left_context).units().to_vec();
+                                let tokens = ContextFeaturesV2::extract(&model_left).units().to_vec();
                                 apply_mobile_personalization(
                                     &mut formatted,
                                     engine_input.len(),
                                     engine_input,
-                                    &left_context,
+                                    &model_left,
                                     &tokens,
                                     &active_user,
                                     bucket,
                                 );
                             }
-                        }
-                        if let Some((first, consumed)) = formatted.first() {
-                            if *consumed == engine_input.len() && !first.pinyin.is_empty() {
-                                normalized_pinyin = first.pinyin.clone();
+                            if let Some((first, consumed)) = formatted.first() {
+                                if *consumed == engine_input.len() && !first.pinyin.is_empty() {
+                                    normalized_pinyin = first.pinyin.clone();
+                                }
+                            }
+                            for (cand, consumed) in formatted {
+                                if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
+                                    base_rows.push((cand.term, cand.pinyin, consumed));
+                                }
+                            }
+                            // When fuzzy pinyin is opted in and exact won Top-1, re-attach any
+                            // fuzzy alternatives merged into `resolution.candidates` that
+                            // `rank_and_format` filtered out for not strictly matching `engine_input`.
+                            if fuzzy_initials || fuzzy_finals {
+                                let fuzzy_alts: Vec<(String, String, usize)> = resolution
+                                    .candidates
+                                    .iter()
+                                    .filter(|cand| {
+                                        !pinyin_matches_raw_input(&cand.pinyin, engine_input)
+                                            && !base_rows.iter().any(|(text, _, _)| *text == cand.term)
+                                    })
+                                    .take(4)
+                                    .map(|cand| (cand.term.clone(), cand.pinyin.clone(), whole_consumed))
+                                    .collect();
+                                if !fuzzy_alts.is_empty() {
+                                    let insert_at = base_rows
+                                        .iter()
+                                        .take_while(|(_, _, cons)| *cons == whole_consumed)
+                                        .count()
+                                        .min(3);
+                                    for (offset, row) in fuzzy_alts.into_iter().enumerate() {
+                                        base_rows.insert(insert_at + offset, row);
+                                    }
+                                    base_rows.truncate(lim);
+                                }
                             }
                         }
-                        for (cand, consumed) in formatted {
-                            if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
-                                base_rows.push((cand.term, cand.pinyin, consumed));
-                            }
-                        }
-                    }
-                    if base_rows.is_empty() {
-                        for cand in resolution.candidates {
-                            if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
-                                base_rows.push((cand.term, cand.pinyin, whole_consumed));
+                        if base_rows.is_empty() {
+                            for cand in resolution.candidates {
+                                if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
+                                    base_rows.push((cand.term, cand.pinyin, whole_consumed));
+                                }
                             }
                         }
                     }
@@ -2932,12 +3023,15 @@ impl MobileImeSession {
         if base_rows.is_empty() && !raw_pinyin.is_empty() {
             base_rows.push((raw_pinyin.clone(), String::new(), engine_input.len()));
         }
-        let candidates = self.apply_rules_keeping_consumed(
-            &raw_pinyin,
-            &left_context,
-            &base_rows,
-            engine_input.len(),
-        )?;
+        let candidates = apply_script_display_to_candidates(
+            self.apply_rules_keeping_consumed(
+                &raw_pinyin,
+                &model_left,
+                &base_rows,
+                engine_input.len(),
+            )?,
+            traditional,
+        );
         Ok(LocalDecodeResult {
             normalized_pinyin,
             candidates,
@@ -2959,6 +3053,8 @@ impl MobileImeSession {
         limit: u32,
     ) -> Result<T9DecodeResult, FfiError> {
         let lim = usize::try_from(limit).unwrap_or(16).clamp(1, 32);
+        let model_left = ime_script_convert::model_context(&left_context);
+        let traditional = self.traditional_output.load(Ordering::Acquire);
         let clean_locked: Vec<String> = locked_syllables
             .into_iter()
             .map(|s| {
@@ -3049,7 +3145,7 @@ impl MobileImeSession {
                             user_data: Some(active_user.as_ref()),
                             time_bucket: bucket,
                             personal_term_ids: &personal,
-                            context: &left_context,
+                            context: &model_left,
                             converted_prefix: "",
                             baseline: &resolution,
                             recall_candidates: &t9.recall_candidates,
@@ -3070,12 +3166,12 @@ impl MobileImeSession {
                                 }
                             } else {
                                 let tokens =
-                                    ContextFeaturesV2::extract(&left_context).units().to_vec();
+                                    ContextFeaturesV2::extract(&model_left).units().to_vec();
                                 apply_mobile_personalization(
                                     &mut formatted,
                                     full_units,
                                     &normalized_pinyin.replace(' ', ""),
-                                    &left_context,
+                                    &model_left,
                                     &tokens,
                                     &active_user,
                                     bucket,
@@ -3138,12 +3234,15 @@ impl MobileImeSession {
         } else {
             clean_digits.replace('\'', "")
         };
-        let candidates = self.apply_rules_keeping_consumed(
-            &lua_raw,
-            &left_context,
-            &base_rows,
-            total_units,
-        )?;
+        let candidates = apply_script_display_to_candidates(
+            self.apply_rules_keeping_consumed(
+                &lua_raw,
+                &model_left,
+                &base_rows,
+                total_units,
+            )?,
+            traditional,
+        );
         Ok(T9DecodeResult {
             pinyin_display,
             normalized_pinyin,
@@ -3233,6 +3332,9 @@ impl MobileImeSession {
         if input_class == InputFieldClass::Password {
             return false;
         }
+        let candidate_text = ime_script_convert::model_context(&candidate_text);
+        let left_context = ime_script_convert::model_context(&left_context);
+        let rejected_top_text = rejected_top_text.map(|r| ime_script_convert::model_context(&r));
         let clean_raw: String = raw_pinyin
             .bytes()
             .filter(|b| b.is_ascii_lowercase() || *b == b'\'')
@@ -3345,6 +3447,7 @@ impl MobileImeSession {
         if input_class == InputFieldClass::Password {
             return false;
         }
+        let composed_text = ime_script_convert::model_context(&composed_text);
         let Ok(mut guard) = self.user_data.write() else {
             return false;
         };
@@ -3377,14 +3480,16 @@ impl MobileImeSession {
             return Vec::new();
         }
         let lim = usize::try_from(limit).unwrap_or(8).clamp(1, 16);
+        let traditional = self.traditional_output.load(Ordering::Acquire);
+        let model_left = ime_script_convert::model_context(&left_context);
         let lm = match self.assets.lock() {
             Ok(guard) => Arc::clone(&guard.hybrid_lm),
             Err(_) => return Vec::new(),
         };
-        let mut eff_prev1 = prev1.trim().to_owned();
-        let mut eff_prev2 = prev2.trim().to_owned();
-        if eff_prev1.is_empty() && !left_context.is_empty() {
-            let (e2, e1) = lm.extract_trailing_words(&left_context);
+        let mut eff_prev1 = ime_script_convert::model_context(prev1.trim());
+        let mut eff_prev2 = ime_script_convert::model_context(prev2.trim());
+        if eff_prev1.is_empty() && !model_left.is_empty() {
+            let (e2, e1) = lm.extract_trailing_words(&model_left);
             if let Some(w1) = e1 {
                 eff_prev1 = w1;
             }
@@ -3393,8 +3498,8 @@ impl MobileImeSession {
                     eff_prev2 = w2;
                 }
             }
-        } else if !eff_prev1.is_empty() && eff_prev2.is_empty() && !left_context.is_empty() {
-            let (e2, e1) = lm.extract_trailing_words(&left_context);
+        } else if !eff_prev1.is_empty() && eff_prev2.is_empty() && !model_left.is_empty() {
+            let (e2, e1) = lm.extract_trailing_words(&model_left);
             if e1.as_deref() == Some(eff_prev1.as_str()) {
                 if let Some(w2) = e2 {
                     eff_prev2 = w2;
@@ -3452,12 +3557,16 @@ impl MobileImeSession {
             .collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         ranked.truncate(lim);
+        let mut seen_display = HashSet::with_capacity(ranked.len());
         ranked
             .into_iter()
-            .map(|(text, _, from_personal)| NextWordCandidateFfi {
-                text,
-                from_personal,
-                from_pc: false,
+            .filter_map(|(text, _, from_personal)| {
+                let display_text = ime_script_convert::display(&text, traditional);
+                seen_display.insert(display_text.clone()).then_some(NextWordCandidateFfi {
+                    text: display_text,
+                    from_personal,
+                    from_pc: false,
+                })
             })
             .collect()
     }
@@ -3473,12 +3582,14 @@ impl MobileImeSession {
         if input_class == InputFieldClass::Password {
             return false;
         }
+        let prev_word = ime_script_convert::model_context(prev_word.trim());
+        let next_word = ime_script_convert::model_context(next_word.trim());
         let Ok(mut guard) = self.user_data.write() else {
             return false;
         };
         let outcome = guard.data.record_next_word_pair(
-            prev_word.trim(),
-            next_word.trim(),
+            &prev_word,
+            &next_word,
             current_learning_time_bucket(),
             false,
         );
@@ -3840,8 +3951,9 @@ impl MobileImeSession {
         if consumed_letters == 0 {
             return Ok(None);
         }
+        let model_left = ime_script_convert::model_context(&left_context);
         let truncated_context = truncate_left_context_tail(
-            &left_context,
+            &model_left,
             MAX_RANK_CONTEXT_CHARS,
             MAX_RANK_CONTEXT_UTF8_BYTES,
         );
@@ -3851,17 +3963,18 @@ impl MobileImeSession {
             if rank_cands.len() >= MAX_RANK_CANDIDATES {
                 break;
             }
-            let chars = text.chars().count();
-            if chars == 0 || chars > MAX_RANK_CANDIDATE_CHARS || !seen_texts.insert(text.clone()) {
+            let model_text = ime_script_convert::model_context(&text);
+            let chars = model_text.chars().count();
+            if chars == 0 || chars > MAX_RANK_CANDIDATE_CHARS || !seen_texts.insert(model_text.clone()) {
                 continue;
             }
             let rank = rank_cands.len();
             rank_cands.push(RankCandidatePayload {
                 // Bind `stable_id` to the ORIGINAL `candidates` index + 1 so
                 // `decode_remote_rank_response` maps every score back to the exact candidate
-                // even when long/duplicate items were skipped.
+                // even when long/duplicate items were skipped or converted for Simplified scoring.
                 stable_id: (orig_idx as u64) + 1,
-                text,
+                text: model_text,
                 base_score: -(rank as f32),
                 base_rank: rank as u8,
                 consumed_input_bytes: consumed_letters,
@@ -3983,14 +4096,16 @@ impl MobileImeSession {
         if context_epoch == 0 || generation == 0 || local_candidates.len() < 2 {
             return Ok(None);
         }
+        let model_left = ime_script_convert::model_context(left_context);
         let truncated_context = truncate_left_context_tail(
-            left_context,
+            &model_left,
             MAX_NEXT_WORD_CONTEXT_CHARS,
             MAX_NEXT_WORD_CONTEXT_UTF8_BYTES,
         );
-        let eff_prev1 = if !prev1.trim().is_empty() {
+        let model_prev1 = ime_script_convert::model_context(prev1.trim());
+        let eff_prev1 = if !model_prev1.is_empty() {
             truncate_left_context_tail(
-                prev1.trim(),
+                &model_prev1,
                 MAX_NEXT_WORD_PREV_CHARS,
                 MAX_NEXT_WORD_PREV_CHARS * 4,
             )
@@ -4012,14 +4127,15 @@ impl MobileImeSession {
             if req_cands.len() >= MAX_NEXT_WORD_CANDIDATES {
                 break;
             }
-            let chars = text.chars().count();
-            if chars == 0 || chars > MAX_NEXT_WORD_CANDIDATE_CHARS || !seen.insert(text.as_str()) {
+            let model_text = ime_script_convert::model_context(text);
+            let chars = model_text.chars().count();
+            if chars == 0 || chars > MAX_NEXT_WORD_CANDIDATE_CHARS || !seen.insert(model_text.clone()) {
                 continue;
             }
             let rank = req_cands.len();
             req_cands.push(NextWordCandidatePayload {
                 stable_id: (orig_idx as u64) + 1,
-                text: text.clone(),
+                text: model_text,
                 base_score: -(rank as f32),
                 base_rank: rank as u8,
             });
@@ -4111,6 +4227,26 @@ impl MobileImeSession {
             })
             .collect())
     }
+}
+
+fn apply_script_display_to_candidates(
+    candidates: Vec<FfiCandidate>,
+    traditional: bool,
+) -> Vec<FfiCandidate> {
+    if !traditional {
+        return candidates;
+    }
+    let mut seen = HashSet::with_capacity(candidates.len());
+    candidates
+        .into_iter()
+        .filter_map(|mut c| {
+            c.text = ime_script_convert::display(&c.text, true);
+            if !c.annotation.is_empty() {
+                c.annotation = ime_script_convert::display(&c.annotation, true);
+            }
+            seen.insert((c.text.clone(), c.consumed_bytes)).then_some(c)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -5866,5 +6002,198 @@ mod tests {
 
         assert_eq!(*received_from_mobile.lock().unwrap(), vec!["手机复制内容"]);
         assert_eq!(*push_ack_kinds.lock().unwrap(), vec![CLIPBOARD_ACK_KIND]);
+    }
+
+    #[test]
+    fn traditional_output_converts_local_t9_and_next_word_while_learning_stays_simplified() {
+        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
+        assert!(!session.is_traditional_output());
+        assert_eq!(convert_script_display("头发".to_owned(), true), "頭髮");
+        assert_eq!(convert_script_display("头发".to_owned(), false), "头发");
+        assert_eq!(convert_script_to_simplified("頭髮".to_owned()), "头发");
+
+        // Simplified baseline
+        let simp = session
+            .decode_local("manong".to_owned(), String::new(), 8)
+            .expect("decode simplified");
+        assert_eq!(simp.candidates[0].text, "码农");
+
+        // Enable Traditional output
+        session.set_traditional_output(true);
+        assert!(session.is_traditional_output());
+
+        let trad = session
+            .decode_local("manong".to_owned(), "當".to_owned(), 8)
+            .expect("decode traditional");
+        assert_eq!(trad.candidates[0].text, "碼農");
+
+        // T9 decode also converts to Traditional
+        let t9 = session
+            .decode_t9(Vec::new(), "626664".to_owned(), String::new(), 8)
+            .expect("t9 traditional");
+        assert!(
+            t9.candidates.iter().any(|c| c.text == "碼農"),
+            "expected 碼農 in T9 candidates: {:?}",
+            t9.candidates
+        );
+
+        // Recording a Traditional bigram normalizes to Simplified internally and recalls in both modes
+        assert!(session.record_next_word_pair(
+            InputFieldClass::Normal,
+            "碼農".to_owned(),
+            "輸入法".to_owned(),
+        ));
+        let next_trad = session.predict_next_words_local(
+            InputFieldClass::Normal,
+            "當碼農".to_owned(),
+            String::new(),
+            "碼農".to_owned(),
+            8,
+        );
+        assert!(
+            next_trad.iter().any(|c| c.text == "輸入法"),
+            "expected 輸入法 in traditional next-word predictions: {next_trad:?}"
+        );
+
+        // Switch back to Simplified: previously learned Traditional pair still recalls as Simplified!
+        session.set_traditional_output(false);
+        let next_simp = session.predict_next_words_local(
+            InputFieldClass::Normal,
+            "当码农".to_owned(),
+            String::new(),
+            "码农".to_owned(),
+            8,
+        );
+        assert!(
+            next_simp.iter().any(|c| c.text == "输入法"),
+            "expected 输入法 in simplified next-word predictions: {next_simp:?}"
+        );
+
+        // Remote rank request normalizes Traditional candidates & context to Simplified on wire
+        let collab = MobileImeSession::new(RunMode::SmartCollaborative).expect("collab");
+        let gen = collab.next_generation(1);
+        let frame_bytes = collab
+            .prepare_remote_rank_request(
+                InputFieldClass::Normal,
+                1,
+                gen,
+                "ma nong".to_owned(),
+                "當".to_owned(),
+                vec!["碼農".to_owned(), "馬農".to_owned()],
+            )
+            .expect("rank request")
+            .expect("frame bytes");
+        let payload = RankRequestPayload::decode(&frame_bytes[HEADER_BYTES..]).expect("decode payload");
+        assert_eq!(payload.left_context, "当");
+        assert_eq!(payload.candidates[0].text, "码农");
+        assert_eq!(payload.candidates[1].text, "马农");
+    }
+
+    #[test]
+    fn fuzzy_pinyin_toggles_initials_and_finals_and_resets_decoder() {
+        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
+        assert!(!session.is_fuzzy_initials());
+        assert!(!session.is_fuzzy_finals());
+
+        // With fuzzy off, `lihao` (l vs n, non-neighbor) should not recall `你好`
+        // and `bengdi` (eng vs en) should not recall `本地`.
+        let strict_i = session
+            .decode_local("lihao".to_owned(), String::new(), 8)
+            .expect("strict initial");
+        assert!(
+            strict_i.candidates.iter().all(|c| c.text != "你好"),
+            "strict mode should not fuzzy-match lihao -> 你好: {:?}",
+            strict_i.candidates
+        );
+        let strict_f = session
+            .decode_local("bengdi".to_owned(), String::new(), 8)
+            .expect("strict final");
+        assert!(
+            strict_f.candidates.iter().all(|c| c.text != "本地"),
+            "strict mode should not fuzzy-match bengdi -> 本地: {:?}",
+            strict_f.candidates
+        );
+
+        // Enable fuzzy initials only
+        session.set_fuzzy_pinyin(true, false);
+        assert!(session.is_fuzzy_initials());
+        assert!(!session.is_fuzzy_finals());
+        let fuzzy_i = session
+            .decode_local("lihao".to_owned(), String::new(), 8)
+            .expect("fuzzy initial");
+        assert!(
+            fuzzy_i.candidates.iter().any(|c| c.text == "你好"),
+            "fuzzy initials should match lihao -> 你好: {:?}",
+            fuzzy_i.candidates
+        );
+
+        // Enable fuzzy finals
+        session.set_fuzzy_pinyin(false, true);
+        assert!(!session.is_fuzzy_initials());
+        assert!(session.is_fuzzy_finals());
+        let fuzzy_f = session
+            .decode_local("bengdi".to_owned(), String::new(), 8)
+            .expect("fuzzy final");
+        assert!(
+            fuzzy_f.candidates.iter().any(|c| c.text == "本地"),
+            "fuzzy finals should match bengdi -> 本地: {:?}",
+            fuzzy_f.candidates
+        );
+
+        // Disable both: decoder resets cleanly and strict mode returns
+        session.set_fuzzy_pinyin(false, false);
+        let strict_again = session
+            .decode_local("lihao".to_owned(), String::new(), 8)
+            .expect("strict again");
+        assert!(
+            strict_again.candidates.iter().all(|c| c.text != "你好"),
+            "disabling fuzzy must restore strict matching: {:?}",
+            strict_again.candidates
+        );
+
+        // Regression test: when a rare exact word (`宗文`) coexists with a high-frequency fuzzy
+        // word (`中文`) in a full lexicon, `decode_local` must NOT drop `中文` inside `rank_and_format`.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cnime-ffi-fuzzy-exact-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let lex_path = tmp_dir.join("fuzzy.lexicon");
+        let entries = vec![
+            SourceEntry { term: "宗".into(), pinyin: "zong".into(), weight: 500.0 },
+            SourceEntry { term: "文".into(), pinyin: "wen".into(), weight: 5000.0 },
+            SourceEntry { term: "宗文".into(), pinyin: "zong wen".into(), weight: 20.0 },
+            SourceEntry { term: "中".into(), pinyin: "zhong".into(), weight: 20_000.0 },
+            SourceEntry { term: "中文".into(), pinyin: "zhong wen".into(), weight: 80_000.0 },
+        ];
+        std::fs::write(&lex_path, encode(&entries).expect("encode")).expect("write lex");
+        session
+            .load_lexicon_files(lex_path.to_string_lossy().into_owned(), None)
+            .expect("load lex");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Strict mode stays on `宗文`
+        session.set_fuzzy_pinyin(false, false);
+        let strict_zw = session
+            .decode_local("zongwen".to_owned(), String::new(), 8)
+            .expect("strict zongwen");
+        assert_eq!(strict_zw.candidates[0].text, "宗文");
+        assert!(strict_zw.candidates.iter().all(|c| c.text != "中文"));
+
+        // Fuzzy initials opted in recalls `中文` at Top-1 even though `宗文` exists!
+        session.set_fuzzy_pinyin(true, false);
+        let fuzzy_zw = session
+            .decode_local("zongwen".to_owned(), String::new(), 8)
+            .expect("fuzzy zongwen");
+        assert_eq!(
+            fuzzy_zw.candidates[0].text, "中文",
+            "expected 中文 at Top-1 over rare exact 宗文: {:?}",
+            fuzzy_zw.candidates
+        );
+        assert!(
+            fuzzy_zw.candidates.iter().any(|c| c.text == "宗文"),
+            "exact 宗文 should remain reachable: {:?}",
+            fuzzy_zw.candidates
+        );
     }
 }

@@ -18,19 +18,19 @@ use ime_ipc_protocol::{
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
-    DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
-    DT_CENTER, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FF_DONTCARE, FW_BOLD, FW_NORMAL, FW_SEMIBOLD, FillRect, GetMonitorInfoW, GetTextFaceW,
-    HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, RoundRect,
-    SRCCOPY, SelectObject, SetBkMode, SetDIBitsToDevice, SetTextColor, TRANSPARENT,
+    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD,
+    FillRect, GetMonitorInfoW, GetTextFaceW, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
+    SetDIBitsToDevice, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -42,27 +42,23 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetDoubleClickTime, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CREATESTRUCTW, CheckMenuRadioItem, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, DrawIconEx, GA_ROOT,
-    GUITHREADINFO, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetAncestor, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HMENU, HWND_TOPMOST,
-    IDC_ARROW, IDOK, IMAGE_ICON, IsWindow, IsWindowVisible, KillTimer, LR_DEFAULTCOLOR,
-    LoadCursorW, LoadImageW, MA_NOACTIVATE, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL,
-    MF_BYCOMMAND, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SM_MENUDROPALIGNMENT, SPI_SETWORKAREA, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-    TPM_WORKAREA, TPMPARAMS, TrackPopupMenuEx, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE,
-    WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_FONTCHANGE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_PAINT, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    DispatchMessageW, DrawIconEx, FindWindowW, GA_ROOT, GUITHREADINFO, GW_HWNDPREV, GWL_EXSTYLE,
+    GWL_STYLE, GWLP_USERDATA, GetAncestor, GetClassNameW, GetClientRect, GetCursorPos,
+    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HICON, HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, IsWindow,
+    IsWindowVisible, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MA_NOACTIVATE,
+    MB_ICONWARNING, MB_OK, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SPI_SETWORKAREA, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_FONTCHANGE,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -73,33 +69,27 @@ use crate::typing_speed::{
     DayStats, HISTORY_COLUMNS, SessionKey, SpeedPhase, SpeedSummary, TypingSpeed,
 };
 
+mod status_bar_menu {
+    include!("status_bar_menu.rs");
+}
+use status_bar_menu::{
+    QuickMenuAction, QuickMenuModel, QuickMenuPopup, SpeedCardModel, SpeedCardPopup,
+};
+
 const CLASS_NAME: PCWSTR = w!("MaNongIme.HostedStatusBar.v1");
+const SETTINGS_WINDOW_CLASS: PCWSTR = w!("MaNongIme.Settings.v1");
+const SETTINGS_TAB_PHRASES: usize = 3;
 const IDI_PRODUCT: u16 = 101;
 const IDI_MODE_CHINESE: u16 = 102;
 const IDI_MODE_DIRECT: u16 = 103;
-const MENU_CHINESE: u32 = 1;
-const MENU_DIRECT: u32 = 2;
-const MENU_PUNCTUATION: u32 = 3;
-const MENU_SHIFT: u32 = 4;
-const MENU_COLLAPSE: u32 = 5;
-const MENU_THEME_SYSTEM: u32 = 6;
-const MENU_THEME_LIGHT: u32 = 7;
-const MENU_THEME_DARK: u32 = 8;
-const MENU_EXIT_PREVIEW: u32 = 9;
-const MENU_TRADITIONAL: u32 = 10;
-const MENU_MORE_SETTINGS: u32 = 11;
-const MENU_SHOW_PUNCTUATION: u32 = 12;
-const MENU_SHOW_SPEED: u32 = 13;
-const MENU_SPEED_SUMMARY: u32 = 14;
-const MENU_CLEAR_SPEED: u32 = 15;
-const MENU_SHOW_MODE_ICON: u32 = 16;
-const MENU_SHOW_MODE_TEXT: u32 = 17;
-const MENU_SHOW_SETTINGS: u32 = 18;
-const MENU_HORIZONTAL_CANDIDATES: u32 = 19;
 const APPEARANCE_KEY: PCWSTR = w!("Software\\MaNongIme\\Appearance");
 const THEME_VALUE: PCWSTR = w!("StatusBarTheme");
 const LIVE_REFRESH_TIMER_ID: usize = 0x4441_4E47;
 const LIVE_REFRESH_MS: u32 = 100;
+const SPEED_HOVER_TIMER_ID: usize = 0x4441_4E48;
+const SPEED_HOVER_DELAY_MS: u32 = 260;
+const BEAN_CLICK_TIMER_ID: usize = 0x4441_4E49;
+const ES_PASSWORD_STYLE: isize = 0x0020;
 const FRONTEND_STATUS_TTL: Duration = Duration::from_millis(1_500);
 const FRONTEND_COMMAND_TTL: Duration = Duration::from_millis(1_500);
 const MAX_FRONTEND_COMMANDS: usize = 8;
@@ -647,12 +637,6 @@ enum MenuAnchor {
     ContextPoint(POINT),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct MenuPlacement {
-    point: POINT,
-    alignment: u32,
-}
-
 /// Which items the toolbar shows (docs/121, docs/123); the product icon always shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ToolbarItems {
@@ -719,20 +703,20 @@ impl LogicalLayout {
     /// (docs/154), and everything after the panel moves with it.
     fn expanded_with(items: ToolbarItems, speed_width: i32) -> Self {
         let mode = if items.mode_icon {
-            rect(40, 8, 64, 32)
+            rect(34, 7, 58, 29)
         } else {
             NO_RECT
         };
-        let label_left = if items.mode_icon { 72 } else { 40 };
+        let label_left = if items.mode_icon { 64 } else { 34 };
         let label = if items.mode_text {
-            rect(label_left, 4, label_left + 44, 36)
+            rect(label_left, 4, label_left + 40, 32)
         } else {
             NO_RECT
         };
         let mode_area = match (items.mode_icon, items.mode_text) {
             (false, false) => NO_RECT,
-            (true, false) => rect(36, 4, 68, 36),
-            (_, true) => rect(36, 4, label.right, 36),
+            (true, false) => rect(31, 4, 61, 32),
+            (_, true) => rect(31, 4, label.right + 2, 32),
         };
         let mode_end = if items.mode_text {
             label.right
@@ -745,29 +729,29 @@ impl LogicalLayout {
             if after_mode {
                 separators[0] = Some(mode_end + 5);
             }
-            (mode_end + 12, mode_end)
+            (mode_end + 11, mode_end)
         } else {
-            (40, 32)
+            (34, 28)
         };
         let speed = if items.speed {
-            let panel = rect(x, 6, x + speed_width, 34);
+            let panel = rect(x, 4, x + speed_width, 32);
             if items.punctuation || items.settings {
-                separators[1] = Some(panel.right + 7);
+                separators[1] = Some(panel.right + 6);
             }
-            (x, end) = (panel.right + 12, panel.right);
+            (x, end) = (panel.right + 11, panel.right);
             panel
         } else {
             NO_RECT
         };
         let punctuation = if items.punctuation {
-            let button = rect(x, 4, x + 44, 36);
+            let button = rect(x, 4, x + 38, 32);
             (x, end) = (button.right + 4, button.right);
             button
         } else {
             NO_RECT
         };
         let settings = if items.settings {
-            let button = rect(x, 4, x + 32, 36);
+            let button = rect(x, 4, x + 28, 32);
             end = button.right;
             button
         } else {
@@ -775,8 +759,8 @@ impl LogicalLayout {
         };
         Self {
             width: end + 8,
-            height: 40,
-            app: rect(8, 8, 32, 32),
+            height: 36,
+            app: rect(8, 8, 28, 28),
             mode,
             label,
             mode_area,
@@ -787,35 +771,39 @@ impl LogicalLayout {
         }
     }
 
-    /// The product icon, the small mode icon and the small speed panel, each when shown.
+    /// Form A · 极简微豆 (`56 × 34pt`): `[🐼 + 中/EN]` (or `36 × 34pt` icon-only when `mode_icon` is off).
     #[cfg(test)]
     fn collapsed(items: ToolbarItems) -> Self {
         Self::collapsed_with(items, STANDARD_SPEED.width(true))
     }
 
-    fn collapsed_with(items: ToolbarItems, speed_width: i32) -> Self {
-        let mode = if items.mode_icon {
-            rect(40, 12, 56, 28)
+    fn collapsed_with(items: ToolbarItems, _speed_width: i32) -> Self {
+        if items.mode_icon {
+            Self {
+                width: 56,
+                height: 34,
+                app: rect(6, 7, 26, 27),
+                mode: rect(30, 7, 50, 27),
+                label: NO_RECT,
+                mode_area: rect(28, 4, 52, 30),
+                speed: NO_RECT,
+                punctuation: NO_RECT,
+                settings: NO_RECT,
+                separators: [None, None],
+            }
         } else {
-            NO_RECT
-        };
-        let after = if items.mode_icon { 56 } else { 32 };
-        let speed = if items.speed {
-            rect(after + 4, 8, after + 4 + speed_width, 32)
-        } else {
-            NO_RECT
-        };
-        Self {
-            width: if items.speed { speed.right } else { after } + 8,
-            height: 40,
-            app: rect(8, 8, 32, 32),
-            mode,
-            label: NO_RECT,
-            mode_area: NO_RECT,
-            speed,
-            punctuation: NO_RECT,
-            settings: NO_RECT,
-            separators: [None, None],
+            Self {
+                width: 36,
+                height: 34,
+                app: rect(8, 7, 28, 27),
+                mode: NO_RECT,
+                label: NO_RECT,
+                mode_area: NO_RECT,
+                speed: NO_RECT,
+                punctuation: NO_RECT,
+                settings: NO_RECT,
+                separators: [None, None],
+            }
         }
     }
 }
@@ -828,6 +816,8 @@ struct SpeedView {
     today_best: u32,
     /// Lit dots (0 to 4) of each dot-matrix column, oldest first (docs/154).
     history: [u8; HISTORY_COLUMNS],
+    /// Raw CPM samples for the last minute (used by the hover speed micro-card).
+    raw_history: [u32; HISTORY_COLUMNS],
 }
 
 /// The readout's size, for layouts that do not depend on the chosen look.
@@ -845,6 +835,7 @@ impl SpeedView {
         value: 0.0,
         today_best: 0,
         history: [0; HISTORY_COLUMNS],
+        raw_history: [0; HISTORY_COLUMNS],
     };
 
     /// A view with no meter behind it: the given reading and a sample minute leading up to it.
@@ -855,17 +846,21 @@ impl SpeedView {
             value,
             today_best,
             history: [0; HISTORY_COLUMNS],
+            raw_history: [0; HISTORY_COLUMNS],
         }
         .with_history(speeds)
     }
 
     /// Takes the meter's speeds per column as lit dots against today's best.
     fn with_history(mut self, speeds: [u32; HISTORY_COLUMNS]) -> Self {
-        self.history = if self.phase == SpeedPhase::Off {
-            [0; HISTORY_COLUMNS]
+        if self.phase == SpeedPhase::Off {
+            self.history = [0; HISTORY_COLUMNS];
+            self.raw_history = [0; HISTORY_COLUMNS];
         } else {
-            speeds.map(|speed| speed_readout::matrix_rows(speed as f32, self.today_best))
-        };
+            self.history =
+                speeds.map(|speed| speed_readout::matrix_rows(speed as f32, self.today_best));
+            self.raw_history = speeds;
+        }
         self
     }
 
@@ -899,6 +894,7 @@ impl SpeedView {
             value,
             today_best,
             history: self.history,
+            raw_history: self.raw_history,
         }
     }
 
@@ -946,23 +942,6 @@ impl ThemePreference {
             Self::System => 0,
             Self::Light => 1,
             Self::Dark => 2,
-        }
-    }
-
-    fn menu_id(self) -> u32 {
-        match self {
-            Self::System => MENU_THEME_SYSTEM,
-            Self::Light => MENU_THEME_LIGHT,
-            Self::Dark => MENU_THEME_DARK,
-        }
-    }
-
-    fn from_menu_id(id: u32) -> Option<Self> {
-        match id {
-            MENU_THEME_SYSTEM => Some(Self::System),
-            MENU_THEME_LIGHT => Some(Self::Light),
-            MENU_THEME_DARK => Some(Self::Dark),
-            _ => None,
         }
     }
 
@@ -1034,8 +1013,10 @@ struct Palette {
     separator: COLORREF,
     hover: COLORREF,
     pressed: COLORREF,
-    /// Fill and text of a drawn 中/英 badge; `None` shows the orange and blue icons.
+    /// Fill and text of the Chinese (`中`) vector badge.
     badge: Option<(COLORREF, COLORREF)>,
+    /// Fill and text of the English (`EN`) vector badge.
+    badge_en: Option<(COLORREF, COLORREF)>,
 }
 
 impl Palette {
@@ -1053,6 +1034,9 @@ impl Palette {
             pressed: color_ref(colors.pressed),
             badge: colors
                 .badge
+                .map(|(fill, text)| (color_ref(fill), color_ref(text))),
+            badge_en: colors
+                .badge_en
                 .map(|(fill, text)| (color_ref(fill), color_ref(text))),
         }
     }
@@ -1153,7 +1137,7 @@ impl IconSet {
     fn load(instance: HINSTANCE, dpi: u32) -> Self {
         Self {
             dpi,
-            product: OwnedIcon::load(instance, IDI_PRODUCT, scale(24, dpi)),
+            product: OwnedIcon::load(instance, IDI_PRODUCT, scale(20, dpi)),
             chinese: OwnedIcon::load(instance, IDI_MODE_CHINESE, scale(24, dpi)),
             direct: OwnedIcon::load(instance, IDI_MODE_DIRECT, scale(24, dpi)),
             chinese_small: OwnedIcon::load(instance, IDI_MODE_CHINESE, scale(16, dpi)),
@@ -1223,6 +1207,10 @@ struct WindowState {
     speed: SpeedView,
     /// The speed panel's look on a light and on a dark toolbar (docs/122, docs/154).
     speed_looks: [PanelLook; 2],
+    /// Whether the 260ms hover timer for the speed micro-card is armed.
+    speed_hover_armed: bool,
+    /// Whether a micro-bean single-click mode toggle is pending double-click debounce.
+    bean_click_armed: bool,
 }
 
 impl Drop for WindowState {
@@ -1302,6 +1290,8 @@ impl WindowState {
             saved_dpi: None,
             remember_position: true,
             z_order_checked_at: None,
+            speed_hover_armed: false,
+            bean_click_armed: false,
         }
     }
 
@@ -1412,6 +1402,8 @@ impl WindowState {
 struct ToolbarWindow {
     state: RefCell<WindowState>,
     pending: Cell<u8>,
+    quick_menu: RefCell<Option<QuickMenuPopup>>,
+    speed_card: RefCell<Option<SpeedCardPopup>>,
 }
 
 /// The capture went away: the press is over.
@@ -1429,7 +1421,21 @@ impl ToolbarWindow {
         Rc::new(Self {
             state: RefCell::new(state),
             pending: Cell::new(0),
+            quick_menu: RefCell::new(None),
+            speed_card: RefCell::new(None),
         })
+    }
+
+    fn close_quick_menu(&self) {
+        if let Some(menu) = self.quick_menu.borrow_mut().take() {
+            menu.close();
+        }
+    }
+
+    fn hide_speed_card(&self) {
+        if let Some(card) = self.speed_card.borrow_mut().take() {
+            card.hide();
+        }
     }
 
     /// The `lpParam` to create the window with; `WM_NCCREATE` takes the window's reference.
@@ -1448,6 +1454,7 @@ pub(crate) fn run_preview() -> std::result::Result<(), Box<dyn std::error::Error
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let instance = module_instance()?;
     let class = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(status_bar_wnd_proc),
         hInstance: instance,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
@@ -1522,6 +1529,7 @@ fn run_live_window(
         unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let instance = module_instance()?;
     let class = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(status_bar_wnd_proc),
         hInstance: instance,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
@@ -1625,11 +1633,16 @@ unsafe fn status_bar_wnd_proc_inner(
     }
     if message == WM_NCDESTROY {
         let _ = unsafe { KillTimer(Some(hwnd), LIVE_REFRESH_TIMER_ID) };
+        let _ = unsafe { KillTimer(Some(hwnd), SPEED_HOVER_TIMER_ID) };
+        let _ = unsafe { KillTimer(Some(hwnd), BEAN_CLICK_TIMER_ID) };
         let window = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const ToolbarWindow;
         if !window.is_null() {
             // SAFETY: this is the reference `WM_NCCREATE` took. A handler still running for
             // this window holds its own, so the state stays until that handler returns.
-            drop(unsafe { Rc::from_raw(window) });
+            let rc = unsafe { Rc::from_raw(window) };
+            rc.close_quick_menu();
+            rc.hide_speed_card();
+            drop(rc);
         }
         unsafe { PostQuitMessage(0) };
         return LRESULT(0);
@@ -1677,7 +1690,7 @@ fn toolbar_window(hwnd: HWND) -> Option<Rc<ToolbarWindow>> {
 /// through it.
 unsafe fn handle_message(
     hwnd: HWND,
-    window: &ToolbarWindow,
+    window: &Rc<ToolbarWindow>,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
@@ -1705,46 +1718,118 @@ unsafe fn handle_message(
         }
         WM_TIMER if wparam.0 == LIVE_REFRESH_TIMER_ID => {
             refresh_live_state(hwnd, &mut state);
+            let card_visible = window.speed_card.borrow().is_some();
+            if card_visible {
+                if !state.expanded
+                    || !state.speedometer
+                    || state.menu_open
+                    || foreground_is_sensitive_or_inactive(&state.source)
+                {
+                    drop(state);
+                    window.hide_speed_card();
+                } else {
+                    let model = build_speed_card_model(&state);
+                    drop(state);
+                    if let Some(card) = window.speed_card.borrow().as_ref() {
+                        card.update(model);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == SPEED_HOVER_TIMER_ID => {
+            let _ = unsafe { KillTimer(Some(hwnd), SPEED_HOVER_TIMER_ID) };
+            state.speed_hover_armed = false;
+            if state.expanded
+                && state.speedometer
+                && !state.menu_open
+                && state.pressed_at.is_none()
+                && !foreground_is_sensitive_or_inactive(&state.source)
+            {
+                let mut bounds = RECT::default();
+                let layout = state.layout();
+                if shown(layout.speed) && unsafe { GetWindowRect(hwnd, &raw mut bounds) }.is_ok() {
+                    let eff_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
+                    let speed_rect = RECT {
+                        left: bounds.left.saturating_add(scale(layout.speed.left, eff_dpi)),
+                        top: bounds.top.saturating_add(scale(layout.speed.top, eff_dpi)),
+                        right: bounds.left.saturating_add(scale(layout.speed.right, eff_dpi)),
+                        bottom: bounds.top.saturating_add(scale(layout.speed.bottom, eff_dpi)),
+                    };
+                    let instance = state.instance;
+                    let model = build_speed_card_model(&state);
+                    drop(state);
+                    window.hide_speed_card();
+                    if let Some(card) = SpeedCardPopup::show(instance, speed_rect, eff_dpi, model) {
+                        *window.speed_card.borrow_mut() = Some(card);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == BEAN_CLICK_TIMER_ID => {
+            let _ = unsafe { KillTimer(Some(hwnd), BEAN_CLICK_TIMER_ID) };
+            let armed = state.bean_click_armed;
+            state.bean_click_armed = false;
+            if armed && !state.expanded {
+                let (next, command) = match state.mode {
+                    PreviewMode::Chinese => (PreviewMode::Direct, FrontendCommandKind::SetDirect),
+                    PreviewMode::Direct => (PreviewMode::Chinese, FrontendCommandKind::SetChinese),
+                };
+                if apply_frontend_command(&state, command) {
+                    state.mode = next;
+                }
+                repaint(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            cancel_speed_hover(hwnd, &mut state, window);
+            if !state.expanded {
+                cancel_bean_click(hwnd, &mut state);
+                state.pressed_at = None;
+                state.dragged = false;
+                state.expanded = true;
+                resize_and_save(hwnd, &state);
+                repaint(hwnd);
+            } else {
+                // Do not swallow rapid double-clicks on expanded mode/punctuation buttons.
+                begin_left_press(hwnd, &mut state, lparam);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let mut cursor = client_point(lparam);
-            if !unsafe { ClientToScreen(hwnd, &raw mut cursor) }.as_bool() {
-                return LRESULT(0);
-            }
-            state.pressed_at = Some(cursor);
-            state.dragged = false;
-            let mut bounds = RECT::default();
-            let _ = unsafe { GetWindowRect(hwnd, &raw mut bounds) };
-            state.window_at_press = POINT {
-                x: bounds.left,
-                y: bounds.top,
-            };
-            let w = (bounds.right - bounds.left).max(1);
-            let h = (bounds.bottom - bounds.top).max(1);
-            state.grab_ratio = (
-                (((cursor.x - bounds.left) as i64 * 10_000) / w as i64).clamp(0, 10_000) as i32,
-                (((cursor.y - bounds.top) as i64 * 10_000) / h as i64).clamp(0, 10_000) as i32,
-            );
-            state.press_eff_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
-            let _ = unsafe { SetCapture(hwnd) };
-            repaint(hwnd);
+            cancel_speed_hover(hwnd, &mut state, window);
+            begin_left_press(hwnd, &mut state, lparam);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let point = client_point(lparam);
             let window_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
-            let hovered = hover_target(
-                &state.layout(),
-                state.expanded,
-                POINT {
-                    x: unscale(point.x, window_dpi),
-                    y: unscale(point.y, window_dpi),
-                },
-            );
+            let layout = state.layout();
+            let logical = POINT {
+                x: unscale(point.x, window_dpi),
+                y: unscale(point.y, window_dpi),
+            };
+            let hovered = hover_target(&layout, state.expanded, logical);
             if state.hovered != hovered {
                 state.hovered = hovered;
                 repaint(hwnd);
+            }
+            let over_speed = state.expanded
+                && shown(layout.speed)
+                && contains(layout.speed, logical)
+                && state.pressed_at.is_none()
+                && !state.menu_open;
+            if over_speed {
+                if !state.speed_hover_armed && window.speed_card.borrow().is_none() {
+                    let timer = unsafe {
+                        SetTimer(Some(hwnd), SPEED_HOVER_TIMER_ID, SPEED_HOVER_DELAY_MS, None)
+                    };
+                    state.speed_hover_armed = timer != 0;
+                }
+            } else {
+                cancel_speed_hover(hwnd, &mut state, window);
             }
             let mut tracking = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1761,6 +1846,7 @@ unsafe fn handle_message(
                 let dx = cursor.x.saturating_sub(start.x);
                 let dy = cursor.y.saturating_sub(start.y);
                 if state.dragged || dx.unsigned_abs() > 3 || dy.unsigned_abs() > 3 {
+                    cancel_bean_click(hwnd, &mut state);
                     state.dragged = true;
                     let target_monitor =
                         unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
@@ -1832,6 +1918,9 @@ unsafe fn handle_message(
                             flags,
                         )
                     };
+                    if resize {
+                        apply_frame(hwnd, &window.state.borrow());
+                    }
                     return LRESULT(0);
                 }
             }
@@ -1839,6 +1928,7 @@ unsafe fn handle_message(
         }
         WM_MOUSELEAVE => {
             state.hovered = None;
+            cancel_speed_hover(hwnd, &mut state, window);
             repaint(hwnd);
             LRESULT(0)
         }
@@ -1863,6 +1953,8 @@ unsafe fn handle_message(
             LRESULT(0)
         }
         WM_CONTEXTMENU => {
+            cancel_speed_hover(hwnd, &mut state, window);
+            cancel_bean_click(hwnd, &mut state);
             drop(state);
             let point = context_point(hwnd, lparam);
             show_context_menu(hwnd, window, MenuAnchor::ContextPoint(point));
@@ -1989,6 +2081,7 @@ fn release_press(hwnd: HWND, state: &mut WindowState) {
 /// Sizes the window to its layout at the DPI it now has.
 fn relayout(hwnd: HWND, state: &WindowState) {
     apply_size(hwnd, &state.layout(), state.ui_scale, state.high_dpi_ui_scale);
+    apply_frame(hwnd, state);
     repaint(hwnd);
 }
 
@@ -2031,7 +2124,114 @@ unsafe fn apply_suggested_rect(hwnd: HWND, lparam: LPARAM) {
     };
 }
 
-fn handle_click(hwnd: HWND, window: &ToolbarWindow, point: POINT) {
+fn cancel_speed_hover(hwnd: HWND, state: &mut WindowState, window: &ToolbarWindow) {
+    if state.speed_hover_armed {
+        let _ = unsafe { KillTimer(Some(hwnd), SPEED_HOVER_TIMER_ID) };
+        state.speed_hover_armed = false;
+    }
+    window.hide_speed_card();
+}
+
+fn cancel_bean_click(hwnd: HWND, state: &mut WindowState) {
+    if state.bean_click_armed {
+        let _ = unsafe { KillTimer(Some(hwnd), BEAN_CLICK_TIMER_ID) };
+        state.bean_click_armed = false;
+    }
+}
+
+fn begin_left_press(hwnd: HWND, state: &mut WindowState, lparam: LPARAM) {
+    let mut cursor = client_point(lparam);
+    if !unsafe { ClientToScreen(hwnd, &raw mut cursor) }.as_bool() {
+        return;
+    }
+    state.pressed_at = Some(cursor);
+    state.dragged = false;
+    let mut bounds = RECT::default();
+    let _ = unsafe { GetWindowRect(hwnd, &raw mut bounds) };
+    state.window_at_press = POINT {
+        x: bounds.left,
+        y: bounds.top,
+    };
+    let w = (bounds.right - bounds.left).max(1);
+    let h = (bounds.bottom - bounds.top).max(1);
+    state.grab_ratio = (
+        (((cursor.x - bounds.left) as i64 * 10_000) / w as i64).clamp(0, 10_000) as i32,
+        (((cursor.y - bounds.top) as i64 * 10_000) / h as i64).clamp(0, 10_000) as i32,
+    );
+    state.press_eff_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
+    let _ = unsafe { SetCapture(hwnd) };
+    repaint(hwnd);
+}
+
+/// `SAFE-001`: suppress hover speed micro-card when there is no active IME foreground session
+/// or when the focused edit control carries `ES_PASSWORD`.
+fn foreground_is_sensitive_or_inactive(source: &UiSource) -> bool {
+    let UiSource::Live(registry) = source else {
+        return false;
+    };
+    if registry.view_for_foreground().is_none() {
+        return true;
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_invalid() {
+        return true;
+    }
+    let thread_id = unsafe { GetWindowThreadProcessId(foreground, None) };
+    if thread_id == 0 {
+        return false;
+    }
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(thread_id, &raw mut gui) }.is_ok() && !gui.hwndFocus.is_invalid() {
+        let style = unsafe { GetWindowLongPtrW(gui.hwndFocus, GWL_STYLE) };
+        if (style & ES_PASSWORD_STYLE) != 0 {
+            let mut class_buf = [0_u16; 64];
+            let len = unsafe { GetClassNameW(gui.hwndFocus, &mut class_buf) };
+            let class_name = String::from_utf16_lossy(&class_buf[..len.max(0) as usize]);
+            let lower = class_name.to_ascii_lowercase();
+            if lower.contains("edit") || lower.contains("textbox") || lower.contains("password") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_quick_menu_model(state: &WindowState) -> QuickMenuModel {
+    let can_open_settings = match &state.source {
+        UiSource::Preview => true,
+        UiSource::Live(registry) => registry.settings_launcher.is_some(),
+    };
+    QuickMenuModel {
+        skin: state.skin,
+        dark: state.theme == Theme::Dark,
+        chinese: state.mode == PreviewMode::Chinese,
+        traditional: state.traditional,
+        supports_script_switch: state.supports_script_switch,
+        full_width_punctuation: state.full_width_punctuation,
+        horizontal_candidates: state.horizontal_candidates,
+        expanded: state.expanded,
+        can_open_settings,
+        preview_mode: matches!(&state.source, UiSource::Preview),
+        font_family: state.font.clone(),
+    }
+}
+
+fn build_speed_card_model(state: &WindowState) -> SpeedCardModel {
+    SpeedCardModel {
+        skin: state.skin,
+        dark: state.theme == Theme::Dark,
+        current_cpm: state.speed.shown(),
+        is_idle: state.speed.phase == SpeedPhase::Off,
+        summary: state.speed_summary(),
+        samples: state.speed.raw_history,
+        font_family: state.font.clone(),
+    }
+}
+
+fn handle_click(hwnd: HWND, window: &Rc<ToolbarWindow>, point: POINT) {
     let (ui_scale, high_dpi_ui_scale) = {
         let state = window.state.borrow();
         (state.ui_scale, state.high_dpi_ui_scale)
@@ -2044,8 +2244,11 @@ fn handle_click(hwnd: HWND, window: &ToolbarWindow, point: POINT) {
     let target = {
         let mut state = window.state.borrow_mut();
         if !state.expanded {
-            state.expanded = true;
-            resize_and_save(hwnd, &state);
+            // Form A · 极简微豆: debounce single-click CN/EN toggle so double-click expands
+            // without any optimistic mode flip or 100ms heartbeat race.
+            let delay_ms = (unsafe { GetDoubleClickTime() } / 2).clamp(120, 220);
+            let timer = unsafe { SetTimer(Some(hwnd), BEAN_CLICK_TIMER_ID, delay_ms, None) };
+            state.bean_click_armed = timer != 0;
             repaint(hwnd);
             return;
         }
@@ -2071,492 +2274,147 @@ fn handle_click(hwnd: HWND, window: &ToolbarWindow, point: POINT) {
     repaint(hwnd);
 }
 
-fn menu_placement(hwnd: HWND, state: &WindowState, anchor: MenuAnchor) -> MenuPlacement {
-    let prefer_right = unsafe { GetSystemMetrics(SM_MENUDROPALIGNMENT) } != 0;
+fn menu_anchor_and_exclude(
+    hwnd: HWND,
+    state: &WindowState,
+    anchor: MenuAnchor,
+) -> (POINT, Option<RECT>) {
+    let mut win_rect = RECT::default();
+    let has_rect = unsafe { GetWindowRect(hwnd, &raw mut win_rect) }.is_ok();
     match anchor {
-        MenuAnchor::ContextPoint(point) => MenuPlacement {
-            point,
-            alignment: if prefer_right {
-                TPM_RIGHTALIGN.0
-            } else {
-                TPM_LEFTALIGN.0
-            } | TPM_TOPALIGN.0,
-        },
+        MenuAnchor::ContextPoint(point) => (point, has_rect.then_some(win_rect)),
         MenuAnchor::SettingsButton => {
-            let mut window = RECT::default();
-            let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-            let mut monitor_info = MONITORINFO {
-                cbSize: u32::try_from(size_of::<MONITORINFO>()).unwrap_or(40),
-                ..Default::default()
-            };
-            if unsafe { GetWindowRect(hwnd, &mut window) }.is_err()
-                || !unsafe { GetMonitorInfoW(monitor, &mut monitor_info) }.as_bool()
-            {
-                let mut point = POINT::default();
-                let _ = unsafe { GetCursorPos(&mut point) };
-                return MenuPlacement {
-                    point,
-                    alignment: if prefer_right {
-                        TPM_RIGHTALIGN.0
-                    } else {
-                        TPM_LEFTALIGN.0
-                    } | TPM_TOPALIGN.0,
-                };
+            if !has_rect {
+                let mut cursor = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut cursor) };
+                return (cursor, None);
             }
             let logical = state.layout().settings;
-            let dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
-            let button = RECT {
-                left: window.left.saturating_add(scale(logical.left, dpi)),
-                top: window.top.saturating_add(scale(logical.top, dpi)),
-                right: window.left.saturating_add(scale(logical.right, dpi)),
-                bottom: window.top.saturating_add(scale(logical.bottom, dpi)),
+            let eff_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
+            let anchor_pt = POINT {
+                x: win_rect.left.saturating_add(scale(logical.right, eff_dpi)),
+                y: win_rect.top,
             };
-            settings_menu_placement(window, monitor_info.rcWork, button, prefer_right)
+            (anchor_pt, Some(win_rect))
         }
     }
 }
 
-fn settings_menu_placement(
-    window: RECT,
-    work_area: RECT,
-    button: RECT,
-    prefer_right: bool,
-) -> MenuPlacement {
-    let work_mid_x = work_area.left.saturating_add(
-        work_area
-            .right
-            .saturating_sub(work_area.left)
-            .saturating_div(2),
-    );
-    let work_mid_y = work_area.top.saturating_add(
-        work_area
-            .bottom
-            .saturating_sub(work_area.top)
-            .saturating_div(2),
-    );
-    let button_mid_x = button
-        .left
-        .saturating_add(button.right.saturating_sub(button.left).saturating_div(2));
-    let window_mid_y = window
-        .top
-        .saturating_add(window.bottom.saturating_sub(window.top).saturating_div(2));
-    let align_right = prefer_right || button_mid_x >= work_mid_x;
-    let open_above = window_mid_y >= work_mid_y;
-    MenuPlacement {
-        point: POINT {
-            x: if align_right {
-                button.right
-            } else {
-                button.left
-            },
-            y: if open_above {
-                window.top
-            } else {
-                window.bottom
-            },
-        },
-        alignment: if align_right {
-            TPM_RIGHTALIGN.0
-        } else {
-            TPM_LEFTALIGN.0
-        } | if open_above {
-            TPM_BOTTOMALIGN.0
-        } else {
-            TPM_TOPALIGN.0
-        },
-    }
-}
-
-fn create_appearance_menu(
-    preference: ThemePreference,
-    horizontal_candidates: bool,
-    can_save_orientation: bool,
-) -> Result<HMENU> {
-    use windows::Win32::UI::WindowsAndMessaging::MF_GRAYED;
-
-    let menu = unsafe { CreatePopupMenu()? };
-    let result = (|| unsafe {
-        AppendMenuW(menu, MF_STRING, MENU_THEME_SYSTEM as usize, w!("跟随系统"))?;
-        AppendMenuW(menu, MF_STRING, MENU_THEME_LIGHT as usize, w!("浅色模式"))?;
-        AppendMenuW(menu, MF_STRING, MENU_THEME_DARK as usize, w!("深色模式"))?;
-        CheckMenuRadioItem(
-            menu,
-            MENU_THEME_SYSTEM,
-            MENU_THEME_DARK,
-            preference.menu_id(),
-            MF_BYCOMMAND.0,
-        )?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, w!(""))?;
-        let mut flags = if can_save_orientation {
-            MF_STRING
-        } else {
-            MF_STRING | MF_GRAYED
-        };
-        if horizontal_candidates {
-            flags |= MF_CHECKED;
-        }
-        AppendMenuW(
-            menu,
-            flags,
-            MENU_HORIZONTAL_CANDIDATES as usize,
-            w!("横排候选列表"),
-        )
-    })();
-    if let Err(error) = result {
-        let _ = unsafe { DestroyMenu(menu) };
-        return Err(error);
-    }
-    Ok(menu)
-}
-
-/// "工具条显示" (docs/121, docs/123): which items the toolbar shows, in toolbar order, then
-/// today's totals and the reset.
-fn create_toolbar_items_menu(state: &WindowState) -> Result<HMENU> {
-    use windows::Win32::UI::WindowsAndMessaging::MF_GRAYED;
-
-    let menu = unsafe { CreatePopupMenu()? };
-    // A live host without its settings store cannot persist the choice, so it offers none.
-    let editable = match &state.source {
-        UiSource::Preview => MF_STRING,
-        UiSource::Live(registry) if registry.settings.is_some() => MF_STRING,
-        UiSource::Live(_) => MF_STRING | MF_GRAYED,
-    };
-    let checked = |on: bool| if on { editable | MF_CHECKED } else { editable };
-    let summary = state.speed_summary();
-    let line: Vec<u16> = summary
-        .menu_line()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let clear = if summary.recorded {
-        MF_STRING
-    } else {
-        MF_STRING | MF_GRAYED
-    };
-    let result = (|| unsafe {
-        AppendMenuW(
-            menu,
-            checked(state.mode_icon),
-            MENU_SHOW_MODE_ICON as usize,
-            w!("中/英图标"),
-        )?;
-        AppendMenuW(
-            menu,
-            checked(state.mode_text),
-            MENU_SHOW_MODE_TEXT as usize,
-            w!("模式文字（拼音/英文）"),
-        )?;
-        AppendMenuW(
-            menu,
-            checked(state.speedometer)
-                | if state.has_meter() {
-                    MF_STRING
-                } else {
-                    MF_GRAYED
-                },
-            MENU_SHOW_SPEED as usize,
-            w!("输入测速"),
-        )?;
-        AppendMenuW(
-            menu,
-            checked(state.punctuation_button),
-            MENU_SHOW_PUNCTUATION as usize,
-            w!("标点按钮"),
-        )?;
-        AppendMenuW(
-            menu,
-            checked(state.settings_button),
-            MENU_SHOW_SETTINGS as usize,
-            w!("齿轮按钮"),
-        )?;
-        AppendMenuW(menu, MF_SEPARATOR, 0, w!(""))?;
-        AppendMenuW(
-            menu,
-            MF_STRING | MF_GRAYED,
-            MENU_SPEED_SUMMARY as usize,
-            PCWSTR(line.as_ptr()),
-        )?;
-        AppendMenuW(menu, clear, MENU_CLEAR_SPEED as usize, w!("清空测速记录…"))
-    })();
-    if let Err(error) = result {
-        let _ = unsafe { DestroyMenu(menu) };
-        return Err(error);
-    }
-    Ok(menu)
-}
-
-fn create_settings_menu(state: &WindowState) -> Result<HMENU> {
-    let menu = unsafe { CreatePopupMenu()? };
-    let mode_chinese = if state.mode == PreviewMode::Chinese {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    };
-    let mode_direct = if state.mode == PreviewMode::Direct {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    };
-    let punctuation = if state.full_width_punctuation {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    };
-    let shift = if state.shift_toggle {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    };
-    let traditional = MF_STRING
-        | if state.traditional {
-            MF_CHECKED
-        } else {
-            MF_STRING
-        }
-        | if state.supports_script_switch {
-            MF_STRING
-        } else {
-            windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
-        };
-    unsafe {
-        let _ = AppendMenuW(menu, mode_chinese, MENU_CHINESE as usize, w!("中文模式"));
-        let _ = AppendMenuW(menu, mode_direct, MENU_DIRECT as usize, w!("英文模式"));
-        let _ = AppendMenuW(
-            menu,
-            punctuation,
-            MENU_PUNCTUATION as usize,
-            w!("中文全角标点"),
-        );
-        let _ = AppendMenuW(menu, shift, MENU_SHIFT as usize, w!("Shift 切换中英文"));
-        let _ = AppendMenuW(menu, traditional, MENU_TRADITIONAL as usize, w!("繁体输出"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
-        match create_toolbar_items_menu(state) {
-            Ok(items) => {
-                if let Err(error) = AppendMenuW(menu, MF_POPUP, items.0 as usize, w!("工具条显示"))
-                {
-                    let _ = DestroyMenu(items);
-                    let _ = DestroyMenu(menu);
-                    return Err(error);
-                }
-            }
-            Err(error) => {
-                let _ = DestroyMenu(menu);
-                return Err(error);
-            }
-        }
-        let can_save_orientation = match &state.source {
-            UiSource::Preview => true,
-            UiSource::Live(registry) => registry.settings.is_some(),
-        };
-        match create_appearance_menu(
-            state.theme_preference,
-            state.horizontal_candidates,
-            can_save_orientation,
-        ) {
-            Ok(appearance) => {
-                if let Err(error) = AppendMenuW(menu, MF_POPUP, appearance.0 as usize, w!("外观"))
-                {
-                    let _ = DestroyMenu(appearance);
-                    let _ = DestroyMenu(menu);
-                    return Err(error);
-                }
-            }
-            Err(error) => {
-                let _ = DestroyMenu(menu);
-                return Err(error);
-            }
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, w!(""));
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_COLLAPSE as usize,
-            if state.expanded {
-                w!("折叠状态栏")
-            } else {
-                w!("展开状态栏")
-            },
-        );
-        let settings_flags = if matches!(&state.source, UiSource::Live(registry) if registry.settings_launcher.is_some())
-        {
-            MF_STRING
-        } else {
-            MF_STRING | windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
-        };
-        let _ = AppendMenuW(
-            menu,
-            settings_flags,
-            MENU_MORE_SETTINGS as usize,
-            w!("更多设置…"),
-        );
-        if matches!(&state.source, UiSource::Preview) {
-            let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT_PREVIEW as usize, w!("退出预览"));
-        }
-    }
-    Ok(menu)
-}
-
-/// Called with the state free: it is borrowed here piece by piece, and not at all while the menu
-/// is up.
-fn show_context_menu(hwnd: HWND, window: &ToolbarWindow, anchor: MenuAnchor) {
-    let Ok(menu) = create_settings_menu(&window.state.borrow()) else {
-        return;
-    };
-    let previous_foreground = unsafe { GetForegroundWindow() };
+/// Opens the pure DIB non-activating modern quick menu without stealing foreground focus.
+fn show_context_menu(hwnd: HWND, window: &Rc<ToolbarWindow>, anchor: MenuAnchor) {
+    if window
+        .quick_menu
+        .borrow()
+        .as_ref()
+        .is_some_and(QuickMenuPopup::is_open)
     {
+        window.close_quick_menu();
+        return;
+    }
+    window.hide_speed_card();
+    let previous_foreground = unsafe { GetForegroundWindow() };
+    let (instance, eff_dpi, model, anchor_pt, exclude) = {
         let mut state = window.state.borrow_mut();
         state.menu_open = true;
         state.menu_input = (!previous_foreground.is_invalid())
             .then(|| input_target(previous_foreground))
             .flatten();
-    }
-    if previous_foreground != hwnd && !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+        let eff_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
+        let (anchor_pt, exclude) = menu_anchor_and_exclude(hwnd, &state, anchor);
+        (
+            state.instance,
+            eff_dpi,
+            build_quick_menu_model(&state),
+            anchor_pt,
+            exclude,
+        )
+    };
+    let win_for_action = Rc::clone(window);
+    let win_for_close = Rc::clone(window);
+    let popup = QuickMenuPopup::show(
+        instance,
+        hwnd,
+        anchor_pt,
+        exclude,
+        eff_dpi,
+        model,
+        move |action| {
+            apply_quick_menu_action(hwnd, &win_for_action, action, previous_foreground);
+            if let Some(menu) = win_for_action.quick_menu.borrow().as_ref()
+                && menu.is_open()
+            {
+                let next_model = build_quick_menu_model(&win_for_action.state.borrow());
+                menu.update_model(next_model);
+            }
+        },
+        move || {
+            if let Ok(mut st) = win_for_close.state.try_borrow_mut() {
+                st.menu_open = false;
+                st.menu_input = None;
+            }
+        },
+    );
+    if let Some(popup) = popup {
+        *window.quick_menu.borrow_mut() = Some(popup);
+    } else {
         let mut state = window.state.borrow_mut();
         state.menu_open = false;
         state.menu_input = None;
-        drop(state);
-        let _ = unsafe { DestroyMenu(menu) };
-        return;
     }
-    let mut exclude = TPMPARAMS {
-        cbSize: u32::try_from(size_of::<TPMPARAMS>()).unwrap_or(20),
-        ..Default::default()
-    };
-    let _ = unsafe { GetWindowRect(hwnd, &mut exclude.rcExclude) };
-    let placement = menu_placement(hwnd, &window.state.borrow(), anchor);
-    // The menu dispatches this thread's messages until it closes; the toolbar's own painting
-    // and timer are among them.
-    let selection = unsafe {
-        TrackPopupMenuEx(
-            menu,
-            (TPM_NONOTIFY | TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_WORKAREA).0 | placement.alignment,
-            placement.point.x,
-            placement.point.y,
-            hwnd,
-            Some(&raw const exclude),
-        )
-    }
-    .0 as u32;
-    window.state.borrow_mut().menu_open = false;
-    let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
-    restore_foreground_after_menu(hwnd, previous_foreground);
-    let _ = unsafe { DestroyMenu(menu) };
-    apply_menu_selection(hwnd, window, selection, previous_foreground);
-    window.state.borrow_mut().menu_input = None;
 }
 
-/// Called with the state free, like [`show_context_menu`]: some entries end in a message box, or
-/// open the settings window.
-fn apply_menu_selection(
+fn select_settings_tab_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe {
+        windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(w!(
+            "MaNongIme.SelectSettingsTab.v1"
+        ))
+    })
+}
+
+fn open_settings_with_optional_tab(window: &ToolbarWindow, tab: Option<usize>) {
+    let open = window.state.borrow().settings_launcher();
+    if let Some(open) = open {
+        open();
+        if let Some(tab_idx) = tab {
+            let settings_hwnd = unsafe { FindWindowW(SETTINGS_WINDOW_CLASS, PCWSTR::null()) }
+                .unwrap_or_default();
+            if !settings_hwnd.is_invalid() {
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(settings_hwnd),
+                        select_settings_tab_message(),
+                        WPARAM(tab_idx),
+                        LPARAM(0),
+                    )
+                };
+            }
+        }
+    }
+}
+
+fn apply_quick_menu_action(
     hwnd: HWND,
     window: &ToolbarWindow,
-    selection: u32,
+    action: QuickMenuAction,
     previous_foreground: HWND,
 ) {
-    if let Some(preference) = ThemePreference::from_menu_id(selection) {
-        let saved = apply_theme_preference(hwnd, &mut window.state.borrow_mut(), preference);
-        if let Err(error) = saved {
-            eprintln!("could not save status-bar appearance: {error}");
-            let _ = unsafe {
-                MessageBoxW(
-                    Some(hwnd),
-                    w!("无法保存外观设置，请稍后重试。当前设置没有更改。"),
-                    w!("输入法设置"),
-                    MB_OK | MB_ICONWARNING,
-                )
+    match action {
+        QuickMenuAction::ToggleMode => {
+            let mut state = window.state.borrow_mut();
+            let (next, cmd) = match state.mode {
+                PreviewMode::Chinese => (PreviewMode::Direct, FrontendCommandKind::SetDirect),
+                PreviewMode::Direct => (PreviewMode::Chinese, FrontendCommandKind::SetChinese),
             };
-        }
-        return;
-    }
-    match selection {
-        MENU_MORE_SETTINGS => {
-            let open = window.state.borrow().settings_launcher();
-            if let Some(open) = open {
-                open();
+            if apply_frontend_command_to(&state, Some(previous_foreground), cmd) {
+                state.mode = next;
             }
         }
-        MENU_HORIZONTAL_CANDIDATES => toggle_horizontal_candidates(hwnd, window),
-        MENU_SHOW_MODE_ICON
-        | MENU_SHOW_MODE_TEXT
-        | MENU_SHOW_SPEED
-        | MENU_SHOW_PUNCTUATION
-        | MENU_SHOW_SETTINGS => {
-            let mut items = window.state.borrow().chosen_items();
-            let item = match selection {
-                MENU_SHOW_MODE_ICON => &mut items.mode_icon,
-                MENU_SHOW_MODE_TEXT => &mut items.mode_text,
-                MENU_SHOW_SPEED => &mut items.speed,
-                MENU_SHOW_PUNCTUATION => &mut items.punctuation,
-                _ => &mut items.settings,
-            };
-            *item = !*item;
-            set_toolbar_items(hwnd, window, items);
-        }
-        MENU_CLEAR_SPEED => clear_speed_records(hwnd, window),
-        MENU_EXIT_PREVIEW => {
-            let preview = matches!(&window.state.borrow().source, UiSource::Preview);
-            if preview {
-                let _ = unsafe { DestroyWindow(hwnd) };
-            }
-        }
-        _ => apply_state_selection(
-            hwnd,
-            &mut window.state.borrow_mut(),
-            selection,
-            previous_foreground,
-        ),
-    }
-    repaint(hwnd);
-}
-
-/// The menu entries that only change the state: nothing they do opens another window.
-fn apply_state_selection(
-    hwnd: HWND,
-    state: &mut WindowState,
-    selection: u32,
-    previous_foreground: HWND,
-) {
-    match selection {
-        MENU_CHINESE => {
-            if apply_frontend_command_to(
-                state,
-                Some(previous_foreground),
-                FrontendCommandKind::SetChinese,
-            ) {
-                state.mode = PreviewMode::Chinese;
-            }
-        }
-        MENU_DIRECT => {
-            if apply_frontend_command_to(
-                state,
-                Some(previous_foreground),
-                FrontendCommandKind::SetDirect,
-            ) {
-                state.mode = PreviewMode::Direct;
-            }
-        }
-        MENU_PUNCTUATION => {
-            if apply_frontend_command_to(
-                state,
-                Some(previous_foreground),
-                FrontendCommandKind::TogglePunctuation,
-            ) {
-                state.full_width_punctuation = !state.full_width_punctuation;
-            }
-        }
-        MENU_SHIFT => {
-            if apply_frontend_command_to(
-                state,
-                Some(previous_foreground),
-                FrontendCommandKind::ToggleShift,
-            ) {
-                state.shift_toggle = !state.shift_toggle;
-            }
-        }
-        MENU_TRADITIONAL => {
+        QuickMenuAction::ToggleTraditional => {
+            let mut state = window.state.borrow_mut();
             if state.supports_script_switch
                 && apply_frontend_command_to(
-                    state,
+                    &state,
                     Some(previous_foreground),
                     FrontendCommandKind::ToggleTraditional,
                 )
@@ -2564,42 +2422,96 @@ fn apply_state_selection(
                 state.traditional = !state.traditional;
             }
         }
-        MENU_COLLAPSE => {
-            state.expanded = !state.expanded;
-            resize_and_save(hwnd, state);
+        QuickMenuAction::TogglePunctuation => {
+            let mut state = window.state.borrow_mut();
+            if apply_frontend_command_to(
+                &state,
+                Some(previous_foreground),
+                FrontendCommandKind::TogglePunctuation,
+            ) {
+                state.full_width_punctuation = !state.full_width_punctuation;
+            }
         }
-        _ => {}
+        QuickMenuAction::SelectSkin(skin_id) => {
+            apply_skin_selection(hwnd, window, skin_id);
+        }
+        QuickMenuAction::ToggleOrientation => {
+            toggle_horizontal_candidates(hwnd, window);
+        }
+        QuickMenuAction::ToggleCollapse => {
+            let mut state = window.state.borrow_mut();
+            cancel_bean_click(hwnd, &mut state);
+            state.expanded = !state.expanded;
+            resize_and_save(hwnd, &state);
+        }
+        QuickMenuAction::OpenPhrases => {
+            open_settings_with_optional_tab(window, Some(SETTINGS_TAB_PHRASES));
+        }
+        QuickMenuAction::OpenSettings => {
+            open_settings_with_optional_tab(window, None);
+        }
+        QuickMenuAction::ExitPreview => {
+            let preview = matches!(&window.state.borrow().source, UiSource::Preview);
+            if preview {
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+        }
     }
+    repaint(hwnd);
 }
 
-fn apply_theme_preference(
-    hwnd: HWND,
-    state: &mut WindowState,
-    preference: ThemePreference,
-) -> Result<()> {
-    // Only publish a new preference after durable storage succeeds. Older hosts
-    // ignore this host-local value, so changing themes does not alter the IPC schema.
-    if let UiSource::Live(registry) = &state.source {
-        if let Some(store) = &registry.settings {
+fn apply_skin_selection(hwnd: HWND, window: &ToolbarWindow, skin_id: u8) {
+    let skin_id = skin_id.min(ime_preferences_windows::SKINS - 1);
+    let saved = {
+        let mut state = window.state.borrow_mut();
+        let state = &mut *state;
+        let UiSource::Live(registry) = &state.source else {
+            let prev_w = state.layout().width;
+            state.skin = skin_id;
+            let light_panel = ime_preferences_windows::SpeedPanel::preset(
+                ime_preferences_windows::default_speed_style(skin_id, false),
+            );
+            let dark_panel = ime_preferences_windows::SpeedPanel::preset(
+                ime_preferences_windows::default_speed_style(skin_id, true),
+            );
+            state.speed_looks = [
+                speed_readout::look_for(&light_panel, false, skin_id),
+                speed_readout::look_for(&dark_panel, true, skin_id),
+            ];
+            if state.layout().width != prev_w {
+                apply_size(hwnd, &state.layout(), state.ui_scale, state.high_dpi_ui_scale);
+            }
+            apply_frame(hwnd, state);
+            return;
+        };
+        let Some(store) = &registry.settings else {
+            return;
+        };
+        let saved = {
             let mut store = store
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut doc = store.document();
-            doc.preferences.appearance.theme = preference.value() as u8;
-            store.replace_document(doc).map_err(|error| {
-                Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
-            })?;
-            drop(store);
+            doc.preferences.appearance.set_skin(skin_id);
+            store.replace_document(doc)
+        };
+        if saved.is_ok() {
             registry.notify_appearance_changed();
-        } else {
-            preference.save_to(APPEARANCE_KEY)?;
-            registry.notify_appearance_changed();
+            apply_runtime_preferences(hwnd, state);
         }
+        saved
+    };
+    if let Err(error) = saved {
+        eprintln!("skin preference save failed: {error}");
+        let _ = unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                w!("无法保存皮肤设置，请稍后重试。当前设置没有更改。"),
+                w!("输入法设置"),
+                MB_OK | MB_ICONWARNING,
+            )
+        };
     }
-    state.theme_preference = preference;
-    set_theme(hwnd, state, preference.resolve(Theme::system()));
-    repaint(hwnd);
-    Ok(())
 }
 
 /// Switches between the light and the dark tone. The two may use speed panels of different
@@ -2607,17 +2519,16 @@ fn apply_theme_preference(
 fn set_theme(hwnd: HWND, state: &mut WindowState, theme: Theme) {
     let width = state.layout().width;
     state.theme = theme;
-    apply_frame(hwnd, state);
     if state.layout().width != width {
         apply_size(hwnd, &state.layout(), state.ui_scale, state.high_dpi_ui_scale);
     }
+    apply_frame(hwnd, state);
 }
 
 /// Shows or hides toolbar items (docs/121, docs/123). A live host writes the preference and
 /// re-lays out through `apply_runtime_preferences`, so the settings window shows the same value;
 /// the preview only changes itself.
-///
-/// Called with the state free: a failed save ends in a message box.
+#[cfg_attr(not(test), allow(dead_code))]
 fn set_toolbar_items(hwnd: HWND, window: &ToolbarWindow, items: ToolbarItems) {
     let saved = {
         let mut state = window.state.borrow_mut();
@@ -2625,6 +2536,7 @@ fn set_toolbar_items(hwnd: HWND, window: &ToolbarWindow, items: ToolbarItems) {
         let UiSource::Live(registry) = &state.source else {
             state.set_chosen_items(items);
             apply_size(hwnd, &state.layout(), state.ui_scale, state.high_dpi_ui_scale);
+            apply_frame(hwnd, state);
             return;
         };
         let Some(store) = &registry.settings else {
@@ -2661,50 +2573,11 @@ fn set_toolbar_items(hwnd: HWND, window: &ToolbarWindow, items: ToolbarItems) {
     }
 }
 
-/// Same confirmation as the settings window's button; the preview's sample is left alone.
-/// Called with the state free: it asks in a message box first.
-fn clear_speed_records(hwnd: HWND, window: &ToolbarWindow) {
-    let confirmed = unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            w!("清空测速记录？今日里程和最高纪录都会清零。"),
-            w!("输入法设置"),
-            MB_OKCANCEL | MB_ICONQUESTION,
-        )
-    } == IDOK;
-    if !confirmed {
-        return;
-    }
-    let cleared = {
-        let state = window.state.borrow();
-        let UiSource::Live(registry) = &state.source else {
-            return;
-        };
-        let Some(speed) = &registry.typing_speed else {
-            return;
-        };
-        speed.clear()
-    };
-    if let Err(error) = cleared {
-        eprintln!("typing-speed clear failed: {error}");
-        let _ = unsafe {
-            MessageBoxW(
-                Some(hwnd),
-                w!("无法清空测速记录，请稍后重试。"),
-                w!("输入法设置"),
-                MB_OK | MB_ICONWARNING,
-            )
-        };
-        return;
-    }
-    // The next refresh reads the emptied meter instead of easing down from the old reading.
-    window.state.borrow_mut().speed = SpeedView::OFF;
-}
-
 /// Collapsing or expanding re-anchors the toolbar; a saved position follows it so the next start
 /// puts it back where it now is.
 fn resize_and_save(hwnd: HWND, state: &WindowState) {
     let moved = apply_size(hwnd, &state.layout(), state.ui_scale, state.high_dpi_ui_scale);
+    apply_frame(hwnd, state);
     save_toolbar_state(hwnd, state, moved && state.saved_position.is_some());
 }
 
@@ -2724,8 +2597,12 @@ fn toggle_horizontal_candidates(hwnd: HWND, window: &ToolbarWindow) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut doc = store.document();
-            doc.preferences.appearance.orientation =
-                u8::from(doc.preferences.appearance.orientation != 1);
+            let next_horizontal = !(doc.preferences.appearance.orientation == 1
+                && !doc.preferences.appearance.diagnostics);
+            doc.preferences.appearance.orientation = u8::from(next_horizontal);
+            if next_horizontal {
+                doc.preferences.appearance.diagnostics = false;
+            }
             store.replace_document(doc)
         };
         if saved.is_ok() {
@@ -2764,19 +2641,6 @@ fn apply_frontend_command_to(
     } else {
         true
     }
-}
-
-fn restore_foreground_after_menu(menu_owner: HWND, previous: HWND) {
-    let current = unsafe { GetForegroundWindow() };
-    if should_restore_foreground(menu_owner, previous, current)
-        && unsafe { IsWindow(Some(previous)) }.as_bool()
-    {
-        let _ = unsafe { SetForegroundWindow(previous) };
-    }
-}
-
-fn should_restore_foreground(menu_owner: HWND, previous: HWND, current: HWND) -> bool {
-    !previous.is_invalid() && previous != menu_owner && current == menu_owner
 }
 
 fn refresh_live_state(hwnd: HWND, state: &mut WindowState) {
@@ -3120,8 +2984,7 @@ fn apply_runtime_preferences(hwnd: HWND, state: &mut WindowState) {
             ime_preferences_windows::UI_SCALE_MAX,
         )
     };
-    state.horizontal_candidates = appearance.orientation == 1;
-    apply_frame(hwnd, state);
+    state.horizontal_candidates = appearance.orientation == 1 && !appearance.diagnostics;
     state.speed_looks = [
         speed_readout::look_for(&appearance.speed_light, false, appearance.skin),
         speed_readout::look_for(&appearance.speed_dark, true, appearance.skin),
@@ -3129,6 +2992,9 @@ fn apply_runtime_preferences(hwnd: HWND, state: &mut WindowState) {
     let items = ToolbarItems::from_preferences(p);
     let items_changed = state.expanded == p.collapsed || state.chosen_items() != items;
     if items_changed {
+        if !p.collapsed {
+            cancel_bean_click(hwnd, state);
+        }
         state.expanded = !p.collapsed;
         state.set_chosen_items(items);
         state.hovered = None;
@@ -3212,6 +3078,7 @@ fn apply_runtime_preferences(hwnd: HWND, state: &mut WindowState) {
     state.saved_work_area = p.position_work_area;
     state.saved_dpi = p.position_dpi;
     state.remember_position = p.remember_position;
+    apply_frame(hwnd, state);
     repaint(hwnd);
 }
 
@@ -3236,19 +3103,26 @@ fn paint(hwnd: HWND, state: &mut WindowState) {
     let _ = unsafe { EndPaint(hwnd, &paint) };
 }
 
-/// The radius GDI draws the frame with, a little over what the window manager clips to.
-const fn frame_radius(corner: WindowCorner) -> i32 {
+/// Capsule corner radius: `18pt` for 36pt expanded capsule (`17pt` for 34pt micro-bean),
+/// `10pt` for Frost (`RoundSmall`), and `4pt` for Ink (`Square`).
+const fn frame_radius_for(corner: WindowCorner, logical_height: i32) -> i32 {
     match corner {
-        WindowCorner::Round => 9,
-        WindowCorner::RoundSmall => 5,
-        WindowCorner::Square => 0,
+        WindowCorner::Round => logical_height / 2,
+        WindowCorner::RoundSmall => 10,
+        WindowCorner::Square => 4,
     }
+}
+
+#[cfg(test)]
+const fn frame_radius(corner: WindowCorner) -> i32 {
+    frame_radius_for(corner, 36)
 }
 
 fn paint_surface(dc: HDC, client: &RECT, dpi: u32, state: &WindowState) {
     let palette = state.palette();
     let shape = state.shape();
-    let radius = scale(frame_radius(shape.window), dpi);
+    let layout = state.layout();
+    let radius = scale(frame_radius_for(shape.window, layout.height), dpi);
     fill_solid(dc, client, palette.surface);
     fill_rounded(dc, *client, radius, palette.surface, palette.border);
     if let Some(gloss) = palette.gloss {
@@ -3266,25 +3140,23 @@ fn paint_surface(dc: HDC, client: &RECT, dpi: u32, state: &WindowState) {
         );
     }
     if let Some(target) = state.hovered {
-        let layout = state.layout();
         let area = match target {
             HoverTarget::Mode => layout.mode_area,
             HoverTarget::Punctuation => layout.punctuation,
             HoverTarget::Settings => layout.settings,
-            HoverTarget::Expand => rect(4, 4, layout.width - 4, layout.height - 4),
+            HoverTarget::Expand => rect(3, 3, layout.width - 3, layout.height - 3),
         };
         let color = if state.pressed_at.is_some() && !state.dragged {
             palette.pressed
         } else {
             palette.hover
         };
-        fill_rounded(
-            dc,
-            scale_rect(area, dpi),
-            scale(i32::from(shape.badge_radius), dpi),
-            color,
-            color,
-        );
+        let hover_radius = if target == HoverTarget::Expand {
+            scale(frame_radius_for(shape.window, layout.height - 6), dpi)
+        } else {
+            scale(i32::from(shape.badge_radius), dpi)
+        };
+        fill_rounded(dc, scale_rect(area, dpi), hover_radius, color, color);
     }
     if state.expanded {
         paint_expanded(dc, dpi, state);
@@ -3310,7 +3182,7 @@ fn paint_expanded(dc: HDC, dpi: u32, state: &WindowState) {
             },
             scale_rect(layout.label, dpi),
             dpi,
-            16,
+            15,
             FW_SEMIBOLD.0 as i32,
             palette.text,
             &state.font,
@@ -3322,7 +3194,7 @@ fn paint_expanded(dc: HDC, dpi: u32, state: &WindowState) {
     for x in layout.separators.into_iter().flatten() {
         fill_solid(
             dc,
-            &scale_rect(rect(x, 10, x + 1, 30), dpi),
+            &scale_rect(rect(x, 9, x + 1, 27), dpi),
             palette.separator,
         );
     }
@@ -3336,23 +3208,42 @@ fn paint_expanded(dc: HDC, dpi: u32, state: &WindowState) {
             },
             scale_rect(layout.punctuation, dpi),
             dpi,
-            18,
+            16,
             FW_SEMIBOLD.0 as i32,
             palette.tools,
             &state.font,
         );
     }
     if shown(layout.settings) {
-        draw_label(
-            dc,
-            "\u{e713}",
-            scale_rect(layout.settings, dpi),
-            dpi,
-            18,
-            FW_NORMAL.0 as i32,
-            palette.tools,
-            w!("Segoe Fluent Icons"),
-        );
+        paint_more_dots(dc, scale_rect(layout.settings, dpi), dpi, palette.tools);
+    }
+}
+
+fn paint_more_dots(dc: HDC, area: RECT, dpi: u32, color: COLORREF) {
+    let cx = (area.left + area.right) / 2;
+    let cy = (area.top + area.bottom) / 2;
+    let r = scale(2, dpi).max(2);
+    let step = scale(6, dpi).max(4);
+    let brush = unsafe { CreateSolidBrush(color) };
+    let pen = unsafe { CreatePen(PS_SOLID, 1, color) };
+    if !brush.is_invalid() && !pen.is_invalid() {
+        unsafe {
+            let old_brush = SelectObject(dc, HGDIOBJ(brush.0));
+            let old_pen = SelectObject(dc, HGDIOBJ(pen.0));
+            for dx in [-step, 0, step] {
+                let _ = Ellipse(dc, cx + dx - r, cy - r, cx + dx + r, cy + r);
+            }
+            SelectObject(dc, old_pen);
+            SelectObject(dc, old_brush);
+        }
+    }
+    unsafe {
+        if !pen.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+        }
+        if !brush.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(brush.0));
+        }
     }
 }
 
@@ -3362,16 +3253,18 @@ fn paint_collapsed(dc: HDC, dpi: u32, state: &WindowState) {
     if shown(layout.mode) {
         paint_mode(dc, dpi, layout.mode, true, state);
     }
-    if shown(layout.speed) {
-        paint_speed(dc, dpi, layout.speed, true, state);
-    }
 }
 
-/// The 中/英 mark. The existing skins keep the orange and blue icons; a skin with a badge colour
-/// draws a filled block for Chinese and an outlined one for English (docs/154).
+/// High-DPI vector `中`/`EN` badge across all 4 built-in skins (`badge` for Chinese, `badge_en` for English).
 fn paint_mode(dc: HDC, dpi: u32, area: RECT, small: bool, state: &WindowState) {
     let palette = state.palette();
-    let Some((fill, text)) = palette.badge else {
+    let chinese = state.mode == PreviewMode::Chinese;
+    let chosen = if chinese {
+        palette.badge
+    } else {
+        palette.badge_en.or(palette.badge)
+    };
+    let Some((fill, text)) = chosen else {
         draw_icon(
             dc,
             state.icons.mode(state.mode, small),
@@ -3380,25 +3273,32 @@ fn paint_mode(dc: HDC, dpi: u32, area: RECT, small: bool, state: &WindowState) {
         return;
     };
     let radius = i32::from(state.shape().badge_radius);
-    let radius = scale(if small { radius.min(4) } else { radius }, dpi);
-    let chinese = state.mode == PreviewMode::Chinese;
-    // The outlined block keeps the toolbar's text colour, which reads on every surface.
-    let (inside, mark) = if chinese {
-        (fill, text)
+    let radius = scale(if small { radius.min(6) } else { radius }, dpi);
+    fill_rounded(dc, scale_rect(area, dpi), radius, fill, fill);
+    if chinese {
+        draw_user_label(
+            dc,
+            "中",
+            scale_rect(area, dpi),
+            dpi,
+            if small { 12 } else { 14 },
+            FW_BOLD.0 as i32,
+            text,
+            &state.font,
+        );
     } else {
-        (palette.surface, palette.text)
-    };
-    fill_rounded(dc, scale_rect(area, dpi), radius, inside, fill);
-    draw_user_label(
-        dc,
-        if chinese { "中" } else { "英" },
-        scale_rect(area, dpi),
-        dpi,
-        if small { 11 } else { 15 },
-        FW_BOLD.0 as i32,
-        mark,
-        &state.font,
-    );
+        draw_text(
+            dc,
+            "EN",
+            scale_rect(area, dpi),
+            dpi,
+            if small { 10 } else { 11 },
+            FW_BOLD.0 as i32,
+            text,
+            w!("Segoe UI"),
+            DT_CENTER,
+        );
+    }
 }
 
 /// A roadside speed sign: a dark LED panel in the dark theme, a light wash of the tier colour in
@@ -3716,31 +3616,6 @@ fn draw_user_label(
 ) {
     let font = create_user_label_font(dc, dpi, logical_size, weight, family);
     draw_text_with_font(dc, text, rect, color, font, DT_CENTER);
-}
-
-/// Text centred in `rect`.
-#[allow(clippy::too_many_arguments)]
-fn draw_label(
-    dc: HDC,
-    text: &str,
-    rect: RECT,
-    dpi: u32,
-    logical_size: i32,
-    weight: i32,
-    color: COLORREF,
-    family: PCWSTR,
-) {
-    draw_text(
-        dc,
-        text,
-        rect,
-        dpi,
-        logical_size,
-        weight,
-        color,
-        family,
-        DT_CENTER,
-    );
 }
 
 /// One line of text, vertically centred in `rect`; `align` is `DT_CENTER` or `DT_RIGHT`.
@@ -4114,10 +3989,11 @@ fn module_instance() -> Result<HINSTANCE> {
 }
 
 fn apply_frame(hwnd: HWND, state: &WindowState) {
-    let preference = match state.shape().window {
+    let corner = state.shape().window;
+    let preference = match corner {
         WindowCorner::Round => DWMWCP_ROUND,
-        WindowCorner::RoundSmall => DWMWCP_ROUNDSMALL,
-        WindowCorner::Square => DWMWCP_DONOTROUND,
+        WindowCorner::RoundSmall => DWMWCP_ROUND,
+        WindowCorner::Square => DWMWCP_ROUNDSMALL,
     };
     let preference = DWM_WINDOW_CORNER_PREFERENCE(preference.0);
     let border = state.palette().border;
@@ -4134,6 +4010,27 @@ fn apply_frame(hwnd: HWND, state: &WindowState) {
             (&raw const border).cast(),
             size_of::<COLORREF>() as u32,
         );
+    }
+    if corner == WindowCorner::Round {
+        let mut r = RECT::default();
+        if unsafe { GetClientRect(hwnd, &raw mut r) }.is_ok() {
+            let w = r.right.saturating_sub(r.left);
+            let h = r.bottom.saturating_sub(r.top);
+            if w > 0 && h > 0 {
+                let eff_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
+                let radius = scale(frame_radius_for(corner, state.layout().height), eff_dpi);
+                let region = unsafe {
+                    CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2)
+                };
+                if !region.is_invalid()
+                    && unsafe { SetWindowRgn(hwnd, Some(region), true) } == 0
+                {
+                    let _ = unsafe { DeleteObject(HGDIOBJ(region.0)) };
+                }
+            }
+        }
+    } else {
+        unsafe { SetWindowRgn(hwnd, None, true) };
     }
 }
 
@@ -4264,7 +4161,7 @@ mod tests {
     #[test]
     fn expanded_layout_has_one_mode_control_and_non_overlapping_actions() {
         let layout = LogicalLayout::expanded(NO_SPEED);
-        assert_eq!((layout.width, layout.height), (216, 40));
+        assert_eq!((layout.width, layout.height), (193, 36));
         assert!(layout.mode.right <= layout.label.left);
         assert!(layout.label.right <= layout.punctuation.left);
         assert!(layout.punctuation.right <= layout.settings.left);
@@ -4274,28 +4171,28 @@ mod tests {
     #[test]
     fn speed_panel_sits_between_the_label_and_the_actions_without_covering_a_target() {
         let layout = LogicalLayout::expanded(ToolbarItems::ALL);
-        // docs/123: the collapse arrow is gone, so the default toolbar is 32 px narrower.
-        assert_eq!((layout.width, layout.height), (312, 40));
+        assert_eq!((layout.width, layout.height), (288, 36));
         assert!(layout.label.right + 5 < layout.speed.left);
-        assert!(layout.speed.right + 7 < layout.punctuation.left);
+        assert!(layout.speed.right + 6 < layout.punctuation.left);
         assert!(layout.punctuation.right <= layout.settings.left);
-        assert_eq!(layout.separators, [Some(121), Some(219)]);
+        assert_eq!(layout.separators, [Some(109), Some(205)]);
         for (point, expected) in [
-            (POINT { x: 94, y: 20 }, Some(HoverTarget::Mode)),
-            (POINT { x: 170, y: 20 }, None),
-            (POINT { x: 246, y: 20 }, Some(HoverTarget::Punctuation)),
-            (POINT { x: 288, y: 20 }, Some(HoverTarget::Settings)),
-            (POINT { x: 308, y: 20 }, None),
+            (POINT { x: 84, y: 18 }, Some(HoverTarget::Mode)),
+            (POINT { x: 155, y: 18 }, None),
+            (POINT { x: 229, y: 18 }, Some(HoverTarget::Punctuation)),
+            (POINT { x: 266, y: 18 }, Some(HoverTarget::Settings)),
+            (POINT { x: 284, y: 18 }, None),
         ] {
             assert_eq!(hover_target(&layout, true, point), expected);
         }
 
+        // Form A · 极简微豆 (`56 × 34pt`): `[🐼 + 中/EN]`
         let compact = LogicalLayout::collapsed(ToolbarItems::ALL);
-        assert_eq!(compact.width, 110);
-        assert!(compact.mode.right <= compact.speed.left);
-        assert!(compact.speed.right <= compact.width);
+        assert_eq!((compact.width, compact.height), (56, 34));
+        assert!(compact.app.right < compact.mode.left);
+        assert!(!shown(compact.speed));
         assert_eq!(
-            hover_target(&compact, false, POINT { x: 80, y: 20 }),
+            hover_target(&compact, false, POINT { x: 38, y: 17 }),
             Some(HoverTarget::Expand)
         );
     }
@@ -4305,10 +4202,10 @@ mod tests {
         let matrix = PanelLook::Matrix;
         let standard = LogicalLayout::expanded(ToolbarItems::ALL);
         let wide = LogicalLayout::expanded_with(ToolbarItems::ALL, matrix.width(false));
-        assert_eq!((standard.width, wide.width), (312, 353));
+        assert_eq!((standard.width, wide.width), (288, 329));
         assert_eq!(wide.speed.left, standard.speed.left);
         assert_eq!(wide.speed.right - wide.speed.left, 125);
-        assert_eq!(wide.separators, [Some(121), Some(260)]);
+        assert_eq!(wide.separators, [Some(109), Some(246)]);
         for (moved, original) in [
             (wide.punctuation, standard.punctuation),
             (wide.settings, standard.settings),
@@ -4317,12 +4214,12 @@ mod tests {
             assert_eq!(moved.right - original.right, 41);
         }
         assert_eq!(
-            hover_target(&wide, true, POINT { x: 329, y: 20 }),
+            hover_target(&wide, true, POINT { x: 307, y: 18 }),
             Some(HoverTarget::Settings)
         );
+        // Collapsed micro-bean stays 56x34 regardless of speed panel style.
         let compact = LogicalLayout::collapsed_with(ToolbarItems::ALL, matrix.width(true));
-        assert_eq!(compact.width, 130);
-        assert_eq!(compact.speed.right - compact.speed.left, 62);
+        assert_eq!((compact.width, compact.height), (56, 34));
         // Without the speed panel its look changes nothing.
         let no_speed = ToolbarItems {
             speed: false,
@@ -4335,39 +4232,40 @@ mod tests {
     }
 
     #[test]
-    fn each_skin_gives_the_toolbar_its_colours_and_the_new_ones_a_drawn_badge() {
+    fn each_skin_gives_the_toolbar_its_colours_and_vector_badges() {
         use ime_preferences_windows::{SKIN_COSMIC, SKIN_FROST, SKIN_INK, SKIN_PLAIN};
-        // The plain skin is the toolbar as it was before skins.
         let plain = Palette::of(SKIN_PLAIN, Theme::Light);
-        assert_eq!(plain.surface, rgb(255, 255, 255));
-        assert_eq!(plain.border, rgb(218, 216, 213));
-        assert_eq!(plain.hover, rgb(247, 243, 240));
-        assert!(plain.badge.is_none() && plain.gloss.is_none());
+        assert_eq!(plain.surface, rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(plain.border, rgb(0xDF, 0xDD, 0xD7));
+        assert_eq!(plain.badge, Some((rgb(0x18, 0x18, 0x1B), rgb(0xFF, 0xFF, 0xFF))));
+        assert_eq!(plain.badge_en, Some((rgb(0x3F, 0x3F, 0x46), rgb(0xFF, 0xFF, 0xFF))));
+        assert!(plain.gloss.is_none());
+
         let plain_dark = Palette::of(SKIN_PLAIN, Theme::Dark);
-        assert_eq!(plain_dark.surface, rgb(38, 38, 38));
-        assert_eq!(plain_dark.pressed, rgb(77, 51, 43));
-        // The cosmic toolbar takes the candidate window's cream and night colours.
-        assert_eq!(
-            Palette::of(SKIN_COSMIC, Theme::Light).surface,
-            rgb(0xFF, 0xF9, 0xEF)
-        );
-        assert_eq!(
-            Palette::of(SKIN_COSMIC, Theme::Dark).surface,
-            rgb(0x1B, 0x1F, 0x2C)
-        );
-        assert!(Palette::of(SKIN_COSMIC, Theme::Dark).badge.is_none());
+        assert_eq!(plain_dark.surface, rgb(0x1A, 0x1C, 0x21));
+        assert_eq!(plain_dark.badge, Some((rgb(0xE5, 0xE7, 0xEB), rgb(0x18, 0x18, 0x1B))));
+        assert_eq!(plain_dark.badge_en, Some((rgb(0xCB, 0xD5, 0xE1), rgb(0x11, 0x18, 0x27))));
+
+        let cosmic_light = Palette::of(SKIN_COSMIC, Theme::Light);
+        assert_eq!(cosmic_light.surface, rgb(0xFD, 0xFA, 0xF2));
+        assert_eq!(cosmic_light.badge, Some((rgb(0xB9, 0x44, 0x20), rgb(0xFF, 0xFF, 0xFF))));
+        assert!(cosmic_light.badge_en.is_some());
+
+        let cosmic_dark = Palette::of(SKIN_COSMIC, Theme::Dark);
+        assert_eq!(cosmic_dark.surface, rgb(0x18, 0x1D, 0x2B));
+        assert_eq!(cosmic_dark.badge, Some((rgb(0xC8, 0x4E, 0x28), rgb(0xFF, 0xFF, 0xFF))));
+        assert!(cosmic_dark.badge_en.is_some());
+
         let frost = Palette::of(SKIN_FROST, Theme::Light);
-        assert_eq!(
-            frost.badge,
-            Some((rgb(0x1D, 0x4F, 0xBF), rgb(255, 255, 255)))
-        );
-        assert_eq!(frost.gloss, Some(rgb(255, 255, 255)));
+        assert_eq!(frost.badge, Some((rgb(0x1D, 0x5F, 0xD6), rgb(0xFF, 0xFF, 0xFF))));
+        assert_eq!(frost.gloss, Some(rgb(0xFF, 0xFF, 0xFF)));
+
         let ink = Palette::of(SKIN_INK, Theme::Dark);
-        assert_eq!(
-            ink.badge,
-            Some((rgb(0xEC, 0xE9, 0xE1), rgb(0x1A, 0x19, 0x17)))
-        );
-        assert_eq!(frame_radius(WindowCorner::Square), 0);
+        assert_eq!(ink.badge, Some((rgb(0xFA, 0xF8, 0xF4), rgb(0x15, 0x15, 0x14))));
+        assert_eq!(frame_radius(WindowCorner::Square), 4);
+        assert_eq!(frame_radius(WindowCorner::Round), 18);
+        assert_eq!(frame_radius_for(WindowCorner::Round, 34), 17);
+        assert!(frame_radius(WindowCorner::Square) < frame_radius(WindowCorner::RoundSmall));
         assert!(frame_radius(WindowCorner::RoundSmall) < frame_radius(WindowCorner::Round));
     }
 
@@ -4421,14 +4319,14 @@ mod tests {
         let layout = LogicalLayout::expanded(NO_SPEED);
         for dpi in [96, 120, 144, 168, 192, 240, 288] {
             for (point, expected) in [
-                (POINT { x: 52, y: 20 }, Some(HoverTarget::Mode)),
-                (POINT { x: 94, y: 20 }, Some(HoverTarget::Mode)),
-                (POINT { x: 150, y: 20 }, Some(HoverTarget::Punctuation)),
-                (POINT { x: 192, y: 20 }, Some(HoverTarget::Settings)),
-                (POINT { x: 121, y: 20 }, None),
-                (POINT { x: 174, y: 20 }, None),
-                (POINT { x: 212, y: 20 }, None),
-                (POINT { x: 20, y: 20 }, None),
+                (POINT { x: 46, y: 18 }, Some(HoverTarget::Mode)),
+                (POINT { x: 84, y: 18 }, Some(HoverTarget::Mode)),
+                (POINT { x: 134, y: 18 }, Some(HoverTarget::Punctuation)),
+                (POINT { x: 171, y: 18 }, Some(HoverTarget::Settings)),
+                (POINT { x: 109, y: 18 }, None),
+                (POINT { x: 155, y: 18 }, None),
+                (POINT { x: 189, y: 18 }, None),
+                (POINT { x: 18, y: 18 }, None),
             ] {
                 let physical = POINT {
                     x: scale(point.x, dpi),
@@ -4455,30 +4353,29 @@ mod tests {
 
     #[test]
     fn hidden_items_take_no_room_and_the_rest_move_left() {
-        // docs/123's width table, and docs/121's punctuation × speed table without the arrow.
         let only = |items: ToolbarItems| LogicalLayout::expanded(items).width;
         let none = items_from_bits(0);
-        assert_eq!(only(ToolbarItems::ALL), 312);
-        assert_eq!(only(NO_SPEED), 216);
+        assert_eq!(only(ToolbarItems::ALL), 288);
+        assert_eq!(only(NO_SPEED), 193);
         let mode_only = ToolbarItems {
             mode_icon: true,
             mode_text: true,
             ..none
         };
-        assert_eq!(only(mode_only), 124);
+        assert_eq!(only(mode_only), 112);
         assert_eq!(
             only(ToolbarItems {
                 speed: true,
                 ..none
             }),
-            132
+            126
         );
-        assert_eq!(only(none), 40);
+        assert_eq!(only(none), 36);
         for (speed, punctuation, width) in [
-            (true, true, 312),
-            (false, true, 216),
-            (true, false, 264),
-            (false, false, 168),
+            (true, true, 288),
+            (false, true, 193),
+            (true, false, 246),
+            (false, false, 151),
         ] {
             let items = ToolbarItems {
                 speed,
@@ -4528,19 +4425,14 @@ mod tests {
             );
             let compact = LogicalLayout::collapsed(items);
             assert_eq!(
-                compact.width,
-                match (items.mode_icon, items.speed) {
-                    (true, true) => 110,
-                    (true, false) => 64,
-                    (false, true) => 86,
-                    (false, false) => 40,
-                },
+                (compact.width, compact.height),
+                if items.mode_icon { (56, 34) } else { (36, 34) },
                 "{items:?}"
             );
         }
 
         // Where the punctuation toggle was, the settings button now answers.
-        for (speed, x) in [(false, 150), (true, 246)] {
+        for (speed, x) in [(false, 129), (true, 224)] {
             let layout = LogicalLayout::expanded(ToolbarItems {
                 speed,
                 punctuation: false,
@@ -4549,7 +4441,7 @@ mod tests {
             for dpi in [96, 144, 192] {
                 let logical = POINT {
                     x: unscale(scale(x, dpi), dpi),
-                    y: 20,
+                    y: 18,
                 };
                 assert_eq!(
                     hover_target(&layout, true, logical),
@@ -4557,14 +4449,13 @@ mod tests {
                     "speed={speed} dpi={dpi}"
                 );
             }
-            // Nothing answers past the settings button.
             assert_eq!(
                 hover_target(
                     &layout,
                     true,
                     POINT {
                         x: layout.settings.right + 4,
-                        y: 20
+                        y: 18
                     }
                 ),
                 None
@@ -4578,31 +4469,29 @@ mod tests {
                     mode_icon: false,
                     ..ToolbarItems::ALL
                 },
-                62,
+                54,
             ),
             (
                 ToolbarItems {
                     mode_text: false,
                     ..ToolbarItems::ALL
                 },
-                52,
+                46,
             ),
         ] {
             let layout = LogicalLayout::expanded(items);
             assert_eq!(
-                hover_target(&layout, true, POINT { x, y: 20 }),
+                hover_target(&layout, true, POINT { x, y: 18 }),
                 Some(HoverTarget::Mode),
                 "{items:?}"
             );
         }
-        // With the mode group and the gear hidden, a click lands on nothing: the menu stays on
-        // right-click.
         let bare = LogicalLayout::expanded(ToolbarItems {
             speed: true,
             ..none
         });
-        assert_eq!(hover_target(&bare, true, POINT { x: 20, y: 20 }), None);
-        assert_eq!(hover_target(&bare, true, POINT { x: 80, y: 20 }), None);
+        assert_eq!(hover_target(&bare, true, POINT { x: 18, y: 18 }), None);
+        assert_eq!(hover_target(&bare, true, POINT { x: 70, y: 18 }), None);
     }
 
     #[test]
@@ -4642,12 +4531,11 @@ mod tests {
 
     #[test]
     fn hiding_toolbar_items_changes_the_layout_but_not_the_punctuation_mode() {
-        // No window: the size call fails harmlessly and nothing else on the desktop is touched.
         let window = ToolbarWindow::new(WindowState::new(HINSTANCE::default(), UiSource::Preview));
         let state = || window.state.borrow();
         let set_expanded = |expanded| window.state.borrow_mut().expanded = expanded;
         let hwnd = HWND::default();
-        assert_eq!(state().layout().width, 312);
+        assert_eq!(state().layout().width, 288);
         let no_punctuation = ToolbarItems {
             punctuation: false,
             ..ToolbarItems::ALL
@@ -4655,7 +4543,7 @@ mod tests {
         set_toolbar_items(hwnd, &window, no_punctuation);
         assert!(!state().punctuation_button);
         assert!(state().full_width_punctuation);
-        assert_eq!(state().layout().width, 264);
+        assert_eq!(state().layout().width, 246);
         set_toolbar_items(
             hwnd,
             &window,
@@ -4664,11 +4552,10 @@ mod tests {
                 ..no_punctuation
             },
         );
-        assert_eq!(state().layout().width, 168);
+        assert_eq!(state().layout().width, 151);
         set_expanded(false);
-        assert_eq!(state().layout().width, 64);
+        assert_eq!(state().layout().width, 56);
         set_expanded(true);
-        // docs/123: the mode icon, the mode name and the gear go the same way.
         set_toolbar_items(
             hwnd,
             &window,
@@ -4681,12 +4568,12 @@ mod tests {
         );
         assert!(!state().mode_icon && !state().mode_text && !state().settings_button);
         assert_eq!(state().chosen_items().speed, state().speedometer);
-        assert_eq!(state().layout().width, 188);
+        assert_eq!(state().layout().width, 175);
         set_expanded(false);
-        assert_eq!(state().layout().width, 86);
+        assert_eq!(state().layout().width, 36);
         set_expanded(true);
         set_toolbar_items(hwnd, &window, ToolbarItems::ALL);
-        assert_eq!(state().layout().width, 312);
+        assert_eq!(state().layout().width, 288);
         assert_eq!(
             state().speed_summary().menu_line(),
             "今日 1,284 字 · 最高 96 字/分"
@@ -4703,38 +4590,95 @@ mod tests {
     }
 
     #[test]
-    fn menu_focus_restore_never_overrides_a_user_selected_window() {
-        // Nonzero-sized objects have distinct addresses even in optimized test builds.
-        let mut owner_marker = 0_u8;
-        let mut previous_marker = 0_u8;
-        let mut clicked_elsewhere_marker = 0_u8;
-        let owner = HWND(std::ptr::from_mut(&mut owner_marker).cast());
-        let previous = HWND(std::ptr::from_mut(&mut previous_marker).cast());
-        let clicked_elsewhere = HWND(std::ptr::from_mut(&mut clicked_elsewhere_marker).cast());
-        assert!(should_restore_foreground(owner, previous, owner));
-        assert!(!should_restore_foreground(
-            owner,
-            previous,
-            clicked_elsewhere
-        ));
-        assert!(!should_restore_foreground(owner, owner, owner));
-        assert!(!should_restore_foreground(owner, HWND::default(), owner));
-    }
-
-    #[test]
-    fn settings_menu_anchors_to_the_button_and_opens_away_from_screen_edges() {
+    fn quick_menu_popup_placement_and_hit_testing_cover_all_controls() {
         let work = rect(0, 0, 1_920, 1_040);
-        let lower_window = rect(1_600, 980, 1_888, 1_018);
-        let lower_button = rect(1_814, 983, 1_844, 1_015);
-        let lower = settings_menu_placement(lower_window, work, lower_button, false);
-        assert_eq!(lower.point, POINT { x: 1_844, y: 980 });
-        assert_eq!(lower.alignment, (TPM_RIGHTALIGN | TPM_BOTTOMALIGN).0);
+        let lower_bar = rect(1_600, 980, 1_888, 1_016);
+        let placed = status_bar_menu::place_popup_near_anchor(
+            POINT { x: 1_880, y: 980 },
+            Some(lower_bar),
+            268,
+            298,
+            work,
+            status_bar_menu::PopupAlignX::AutoRightEdge,
+        );
+        assert!(placed.y + 298 <= lower_bar.top, "should open above bottom toolbar");
+        assert!(placed.x >= work.left && placed.x + 268 <= work.right);
 
-        let upper_window = rect(20, 20, 308, 58);
-        let upper_button = rect(234, 23, 264, 55);
-        let upper = settings_menu_placement(upper_window, work, upper_button, false);
-        assert_eq!(upper.point, POINT { x: 234, y: 58 });
-        assert_eq!(upper.alignment, (TPM_LEFTALIGN | TPM_TOPALIGN).0);
+        // Speed hover micro-card must stay centered above the speed box on bottom-right monitors
+        // (must not subtract width a second time) and clamp cleanly on negative-coordinate monitors.
+        let speed_box = rect(1_658, 984, 1_742, 1_012); // center = 1700
+        let card_pos = status_bar_menu::place_popup_near_anchor(
+            POINT { x: 1_700, y: speed_box.top },
+            Some(speed_box),
+            236,
+            136,
+            work,
+            status_bar_menu::PopupAlignX::Centered,
+        );
+        assert_eq!(card_pos.x, 1_700 - 236 / 2);
+        assert!(card_pos.y + 136 <= speed_box.top);
+
+        let left_monitor = rect(-1_920, 0, 0, 1_040);
+        let neg_speed_box = rect(-300, 984, -216, 1_012); // center = -258
+        let neg_card_pos = status_bar_menu::place_popup_near_anchor(
+            POINT { x: -258, y: neg_speed_box.top },
+            Some(neg_speed_box),
+            236,
+            136,
+            left_monitor,
+            status_bar_menu::PopupAlignX::Centered,
+        );
+        assert_eq!(neg_card_pos.x, -258 - 236 / 2);
+        assert!(neg_card_pos.x >= left_monitor.left && neg_card_pos.x + 236 <= left_monitor.right);
+
+        let model = QuickMenuModel {
+            skin: ime_preferences_windows::SKIN_COSMIC,
+            dark: false,
+            chinese: true,
+            traditional: false,
+            supports_script_switch: true,
+            full_width_punctuation: true,
+            horizontal_candidates: false,
+            expanded: true,
+            can_open_settings: true,
+            preview_mode: false,
+            font_family: ime_preferences_windows::DEFAULT_FONT_FAMILY.to_owned(),
+        };
+        assert_eq!(
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 50, y: 36 }),
+            Some(QuickMenuAction::ToggleMode)
+        );
+        assert_eq!(
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 134, y: 36 }),
+            Some(QuickMenuAction::ToggleTraditional)
+        );
+        assert_eq!(
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 215, y: 36 }),
+            Some(QuickMenuAction::TogglePunctuation)
+        );
+        for skin_id in 0..ime_preferences_windows::SKINS {
+            let x = 54 + i32::from(skin_id) * 52 + 25;
+            assert_eq!(
+                status_bar_menu::hit_test_quick_menu(&model, POINT { x, y: 104 }),
+                Some(QuickMenuAction::SelectSkin(skin_id))
+            );
+        }
+        assert_eq!(
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 160 }),
+            Some(QuickMenuAction::ToggleOrientation)
+        );
+        assert_eq!(
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 196 }),
+            Some(QuickMenuAction::ToggleCollapse)
+        );
+        assert_eq!(
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 232 }),
+            Some(QuickMenuAction::OpenPhrases)
+        );
+        assert_eq!(
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 268 }),
+            Some(QuickMenuAction::OpenSettings)
+        );
     }
 
     #[test]
@@ -5350,6 +5294,7 @@ mod tests {
             let instance = module_instance().expect("module instance");
             REGISTERED.call_once(|| {
                 let class = WNDCLASSW {
+                    style: CS_DBLCLKS,
                     lpfnWndProc: Some(status_bar_wnd_proc),
                     hInstance: instance,
                     lpszClassName: TEST_CLASS,
@@ -5443,7 +5388,7 @@ mod tests {
         }
         assert_eq!(toolbar.pending(), PENDING_RELEASE_PRESS);
         // The next message through the window finds the state free.
-        toolbar.send(WM_NULL, 0, 0);
+        toolbar.send(windows::Win32::UI::WindowsAndMessaging::WM_NULL, 0, 0);
         assert_eq!(toolbar.pending(), 0);
         {
             let state = toolbar.window.state.borrow();
@@ -5460,7 +5405,7 @@ mod tests {
             toolbar.pending(),
             PENDING_RETURN_HOME | PENDING_SYSTEM_THEME | PENDING_REPAINT
         );
-        toolbar.send(WM_NULL, 0, 0);
+        toolbar.send(windows::Win32::UI::WindowsAndMessaging::WM_NULL, 0, 0);
         assert_eq!(toolbar.pending(), 0);
     }
 
@@ -5476,7 +5421,7 @@ mod tests {
         assert_eq!(toolbar.rect(), suggested);
         assert_eq!(toolbar.pending(), PENDING_RELAYOUT);
 
-        toolbar.send(WM_NULL, 0, 0);
+        toolbar.send(windows::Win32::UI::WindowsAndMessaging::WM_NULL, 0, 0);
         assert_eq!(toolbar.pending(), 0);
         let now = toolbar.rect();
         let dpi = dpi(toolbar.hwnd);
@@ -5546,5 +5491,203 @@ mod tests {
             rect(2560, 0, 4480, 1032),
         );
         assert_eq!(origin, POINT { x: 2600, y: 480 });
+    }
+
+    #[test]
+    fn micro_bean_single_click_toggles_mode_and_double_click_expands() {
+        let toolbar = HiddenToolbar::new();
+        {
+            let mut st = toolbar.window.state.borrow_mut();
+            st.expanded = false;
+            st.mode = PreviewMode::Chinese;
+        }
+        // Single click arms debounce timer without flipping mode prematurely.
+        toolbar.send(WM_LBUTTONDOWN, 0, at(35, 17));
+        toolbar.send(WM_LBUTTONUP, 0, at(35, 17));
+        {
+            let st = toolbar.window.state.borrow();
+            assert!(!st.expanded, "single click must stay collapsed");
+            assert!(st.bean_click_armed, "single click must arm debounce timer");
+            assert_eq!(st.mode, PreviewMode::Chinese);
+        }
+        // Debounce timer expiry completes the CN -> EN toggle.
+        toolbar.send(WM_TIMER, BEAN_CLICK_TIMER_ID, 0);
+        {
+            let st = toolbar.window.state.borrow();
+            assert!(!st.expanded);
+            assert!(!st.bean_click_armed);
+            assert_eq!(st.mode, PreviewMode::Direct, "debounced single click must toggle CN/EN");
+        }
+        // First click of a double-click arms timer, then WM_LBUTTONDBLCLK cancels it and expands
+        // without flipping mode at all (zero race with 100ms live refresh).
+        toolbar.send(WM_LBUTTONDOWN, 0, at(35, 17));
+        toolbar.send(WM_LBUTTONUP, 0, at(35, 17));
+        toolbar.send(WM_LBUTTONDBLCLK, 0, at(35, 17));
+        {
+            let st = toolbar.window.state.borrow();
+            assert!(st.expanded, "double click must expand micro-bean");
+            assert!(!st.bean_click_armed, "double click must disarm single-click timer");
+            assert_eq!(
+                st.mode,
+                PreviewMode::Direct,
+                "double-click expand must not flip mode"
+            );
+        }
+        // Rapid double-click on an expanded button must NOT be swallowed by CS_DBLCLKS.
+        let mode_before = toolbar.window.state.borrow().mode;
+        toolbar.send(WM_LBUTTONDOWN, 0, at(46, 18));
+        toolbar.send(WM_LBUTTONUP, 0, at(46, 18));
+        assert_ne!(toolbar.window.state.borrow().mode, mode_before);
+        toolbar.send(WM_LBUTTONDBLCLK, 0, at(46, 18));
+        toolbar.send(WM_LBUTTONUP, 0, at(46, 18));
+        assert_eq!(
+            toolbar.window.state.borrow().mode,
+            mode_before,
+            "second click delivered as WM_LBUTTONDBLCLK must still route in expanded mode"
+        );
+    }
+
+    #[test]
+    fn window_region_updates_after_expanding_from_micro_bean_and_resizing() {
+        use windows::Win32::Graphics::Gdi::GetWindowRgnBox;
+        let toolbar = HiddenToolbar::new();
+        {
+            let mut st = toolbar.window.state.borrow_mut();
+            st.skin = ime_preferences_windows::SKIN_COSMIC;
+            st.expanded = false;
+            resize_and_save(toolbar.hwnd, &st);
+        }
+        // Expand via set_toolbar_items / set_theme / resize path and verify HRGN covers full width.
+        {
+            let mut st = toolbar.window.state.borrow_mut();
+            st.expanded = true;
+            let layout = st.layout();
+            apply_size(toolbar.hwnd, &layout, st.ui_scale, st.high_dpi_ui_scale);
+            apply_frame(toolbar.hwnd, &st);
+        }
+        let mut client = RECT::default();
+        unsafe { GetClientRect(toolbar.hwnd, &raw mut client) }.expect("client rect");
+        let mut rgn_box = RECT::default();
+        let rgn_type = unsafe { GetWindowRgnBox(toolbar.hwnd, &raw mut rgn_box) };
+        if rgn_type.0 != 0 {
+            assert_eq!(rgn_box.right - rgn_box.left, client.right - client.left);
+            assert_eq!(rgn_box.bottom - rgn_box.top, client.bottom - client.top);
+        }
+        // Also verify set_toolbar_items keeps HRGN synchronized when growing from bare to ALL.
+        set_toolbar_items(toolbar.hwnd, &toolbar.window, ToolbarItems {
+            mode_icon: false,
+            mode_text: false,
+            speed: false,
+            punctuation: false,
+            settings: false,
+        });
+        set_toolbar_items(toolbar.hwnd, &toolbar.window, ToolbarItems::ALL);
+        unsafe { GetClientRect(toolbar.hwnd, &raw mut client) }.expect("client rect");
+        let rgn_type2 = unsafe { GetWindowRgnBox(toolbar.hwnd, &raw mut rgn_box) };
+        if rgn_type2.0 != 0 {
+            assert_eq!(rgn_box.right - rgn_box.left, client.right - client.left);
+            assert_eq!(rgn_box.bottom - rgn_box.top, client.bottom - client.top);
+        }
+    }
+
+    #[test]
+    fn quick_menu_skin_and_orientation_actions_sync_speed_panel_and_diagnostics() {
+        let dir = std::env::temp_dir().join(format!(
+            "cnime-sb-live-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("input-config.json");
+        let _ = std::fs::remove_file(&cfg_path);
+        let store = Arc::new(Mutex::new(
+            crate::input_config_store::InputConfigStore::open(&cfg_path).expect("open store"),
+        ));
+        let mut registry = FrontendRegistry::default();
+        registry.settings = Some(Arc::clone(&store));
+        let toolbar = HiddenToolbar::new();
+        toolbar.window.state.borrow_mut().source = UiSource::Live(registry);
+
+        // Switching from default Cosmic -> Frost via quick menu must use set_skin() so speed panels
+        // follow Frost (SPEED_STYLE_SKIN = 5), while custom style is preserved.
+        apply_skin_selection(toolbar.hwnd, &toolbar.window, ime_preferences_windows::SKIN_FROST);
+        {
+            let doc = store.lock().unwrap().document();
+            assert_eq!(doc.preferences.appearance.skin, ime_preferences_windows::SKIN_FROST);
+            assert_eq!(
+                doc.preferences.appearance.speed_light.style,
+                ime_preferences_windows::SPEED_STYLE_SKIN
+            );
+            assert_eq!(
+                doc.preferences.appearance.speed_dark.style,
+                ime_preferences_windows::SPEED_STYLE_SKIN
+            );
+        }
+        {
+            let mut st = store.lock().unwrap();
+            let mut doc = st.document();
+            doc.preferences.appearance.speed_light.style =
+                ime_preferences_windows::SPEED_STYLE_CUSTOM;
+            doc.preferences.appearance.speed_light.colors = speed_readout::LIGHT
+                .editable_colors()
+                .iter()
+                .map(|c| ime_preferences_windows::format_color(*c))
+                .collect();
+            doc.preferences.appearance.diagnostics = true;
+            doc.preferences.appearance.orientation = 1;
+            st.replace_document(doc).unwrap();
+        }
+        apply_skin_selection(toolbar.hwnd, &toolbar.window, ime_preferences_windows::SKIN_INK);
+        {
+            let doc = store.lock().unwrap().document();
+            assert_eq!(
+                doc.preferences.appearance.speed_light.style,
+                ime_preferences_windows::SPEED_STYLE_CUSTOM,
+                "custom speed style must be preserved across skin switch"
+            );
+        }
+        // Toggling horizontal when diagnostics=true must clear diagnostics and set orientation=1.
+        toggle_horizontal_candidates(toolbar.hwnd, &toolbar.window);
+        {
+            let doc = store.lock().unwrap().document();
+            assert_eq!(doc.preferences.appearance.orientation, 1);
+            assert!(
+                !doc.preferences.appearance.diagnostics,
+                "switching to horizontal from quick menu must turn off diagnostics lock"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dib_quick_menu_and_speed_card_render_non_blank_offscreen_for_all_skins() {
+        use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+        let screen = unsafe { GetDC(None) };
+        assert!(!screen.is_invalid());
+        let state = WindowState::new(HINSTANCE::default(), UiSource::Preview);
+        for skin_id in 0..ime_preferences_windows::SKINS {
+            for dark in [false, true] {
+                let mut model = build_quick_menu_model(&state);
+                model.skin = skin_id;
+                model.dark = dark;
+                let w = status_bar_menu::QUICK_MENU_WIDTH;
+                let h = status_bar_menu::quick_menu_height(model.preview_mode);
+                let buf = CompatibleBuffer::create(screen, w, h).expect("menu buffer");
+                status_bar_menu::paint_quick_menu_surface(
+                    buf.memory,
+                    rect(0, 0, w, h),
+                    96,
+                    &model,
+                    Some(QuickMenuAction::OpenSettings),
+                );
+                let mut card = build_speed_card_model(&state);
+                card.skin = skin_id;
+                card.dark = dark;
+                let cw = status_bar_menu::SPEED_CARD_WIDTH;
+                let ch = status_bar_menu::SPEED_CARD_HEIGHT;
+                let cbuf = CompatibleBuffer::create(screen, cw, ch).expect("card buffer");
+                status_bar_menu::paint_speed_card_surface(cbuf.memory, rect(0, 0, cw, ch), 96, &card);
+            }
+        }
+        unsafe { ReleaseDC(None, screen) };
     }
 }

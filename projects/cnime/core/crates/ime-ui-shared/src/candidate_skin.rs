@@ -56,6 +56,11 @@ pub struct CandidateSkinSpec {
     pub selected_start: Color,
     pub selected_end: Color,
     pub selected_text: Color,
+    pub selection_indicator: Color,
+    pub selection_index: Color,
+    pub selection_bar_width: i32,
+    pub selection_bar_height: i32,
+    pub custom_manifest_colors: bool,
     pub decoration_color: Color,
     pub planet: Color,
     pub planet_shadow: Color,
@@ -79,36 +84,41 @@ impl Default for CandidateSkinSpec {
             generation_id: "builtin-safe-default".to_owned(),
             width: 304,
             max_width: 760,
-            row_height: 38,
+            row_height: i32::from(ime_preferences::DEFAULT_ROW_HEIGHT),
             padding: 3,
             gap: 6,
-            header_height: 48,
+            header_height: i32::from(ime_preferences::DEFAULT_HEADER_HEIGHT),
             corner_radius: 12,
             window_corner: WindowCorner::Round,
             selection_radius: 8,
             selection_inset: 6,
-            border_width: 0,
+            border_width: 1,
             separator_width: 1,
             font_family: ime_preferences::DEFAULT_FONT_FAMILY.to_owned(),
-            candidate_font_size: 18,
+            candidate_font_size: i32::from(ime_preferences::DEFAULT_CANDIDATE_SIZE),
             annotation_font_size: 14,
-            preedit_font_size: 20,
+            preedit_font_size: i32::from(ime_preferences::DEFAULT_PREEDIT_SIZE),
             preview_font_size: 14,
-            surface: [0xFF, 0xF9, 0xEF],
-            header_surface: [0xFF, 0xF0, 0xCA],
-            header_end: [0xFF, 0xF9, 0xEF],
-            header_card: [0xFF, 0xFC, 0xF6],
-            header_wave: [0xFF, 0xF3, 0xD4],
-            border: [0xE9, 0xD6, 0xAF],
-            separator: [0xF0, 0xE1, 0xC3],
-            row_separator: [0xF0, 0xE1, 0xC3],
+            surface: [0xFD, 0xFA, 0xF2],
+            header_surface: [0xFD, 0xF8, 0xEC],
+            header_end: [0xFD, 0xFA, 0xF2],
+            header_card: [0xFD, 0xFA, 0xF2],
+            header_wave: [0xFD, 0xFA, 0xF2],
+            border: [0xE2, 0xD8, 0xC5],
+            separator: [0xED, 0xE4, 0xD3],
+            row_separator: [0xED, 0xE4, 0xD3],
             gloss: None,
-            text: [0x2B, 0x21, 0x1A],
-            muted_text: [0x9C, 0x7B, 0x52],
-            preedit_text: [0x7B, 0x5F, 0x44],
-            selected_start: [0x3B, 0x70, 0xB2],
-            selected_end: [0x2F, 0x60, 0x9F],
-            selected_text: [0xFF, 0xFF, 0xFF],
+            text: [0x23, 0x1D, 0x16],
+            muted_text: [0x7A, 0x6D, 0x5D],
+            preedit_text: [0x5F, 0x50, 0x3F],
+            selected_start: [0xE9, 0xEF, 0xF9],
+            selected_end: [0xE9, 0xEF, 0xF9],
+            selected_text: [0x16, 0x24, 0x3D],
+            selection_indicator: [0x2B, 0x5B, 0x9E],
+            selection_index: [0x2B, 0x5B, 0x9E],
+            selection_bar_width: 3,
+            selection_bar_height: 16,
+            custom_manifest_colors: false,
             decoration_color: [0xE3, 0xB5, 0x4A],
             planet: [0x7F, 0xC4, 0xDB],
             planet_shadow: [0x4D, 0x90, 0xB3],
@@ -119,7 +129,7 @@ impl Default for CandidateSkinSpec {
             show_classics_subtitle: true,
             show_segmented_preview: false,
             show_separators: false,
-            selection_gradient: true,
+            selection_gradient: false,
             horizontal: false,
             ui_scale: 100,
             high_dpi_ui_scale: 0,
@@ -137,11 +147,22 @@ impl CandidateSkinSpec {
 
     pub fn load_skin_json(path: &Path) -> Result<Self, Box<dyn Error>> {
         let bytes = std::fs::read(path)?;
+        Self::from_skin_json_bytes(&bytes, "standalone-skin-json".to_owned())
+    }
+
+    pub fn from_skin_json_bytes(
+        bytes: &[u8],
+        generation_id: String,
+    ) -> Result<Self, Box<dyn Error>> {
         if bytes.len() as u64 > MAX_SKIN_BYTES {
             return Err("candidate skin exceeds the size limit".into());
         }
-        let document: SkinDocument = serde_json::from_slice(&bytes)?;
-        document.into_skin("standalone-skin-json".to_owned())
+        let document: SkinDocument = serde_json::from_slice(bytes)?;
+        document.into_skin(generation_id)
+    }
+
+    pub fn generation_id(&self) -> &str {
+        &self.generation_id
     }
 
     pub fn resolve_from_base(
@@ -185,13 +206,16 @@ impl CandidateSkinSpec {
         self.show_annotations = p.annotations && p.diagnostics;
         self.show_classics_subtitle = p.classics_subtitle;
         self.horizontal = p.orientation == 1 && !p.diagnostics;
-        if p.header_height < 48 || p.candidate_size < 18 {
-            let by_header = (self.width * i32::from(p.header_height)) / 48;
-            let by_font = (self.width * (i32::from(p.candidate_size) + 12)) / 30;
+        let ref_header = i32::from(ime_preferences::DEFAULT_HEADER_HEIGHT);
+        let ref_font = i32::from(ime_preferences::DEFAULT_CANDIDATE_SIZE);
+        let ref_font_denom = ref_font + 12;
+        if i32::from(p.header_height) < ref_header || i32::from(p.candidate_size) < ref_font {
+            let by_header = (self.width * i32::from(p.header_height)) / ref_header;
+            let by_font = (self.width * (i32::from(p.candidate_size) + 12)) / ref_font_denom;
             self.width = by_header.min(by_font).clamp(210, self.width);
-        } else if p.header_height > 48 || p.candidate_size > 18 {
-            let by_header = (self.width * i32::from(p.header_height)) / 48;
-            let by_font = (self.width * (i32::from(p.candidate_size) + 12)) / 30;
+        } else if i32::from(p.header_height) > ref_header || i32::from(p.candidate_size) > ref_font {
+            let by_header = (self.width * i32::from(p.header_height)) / ref_header;
+            let by_font = (self.width * (i32::from(p.candidate_size) + 12)) / ref_font_denom;
             self.width = self
                 .width
                 .max(by_header.max(by_font))
@@ -199,13 +223,26 @@ impl CandidateSkinSpec {
         }
         let dark = p.dark(system_dark);
         let skin = skins::skin(p.skin);
+        let is_cosmic = p.skin == ime_preferences::SKIN_COSMIC;
+        if is_cosmic && self.custom_manifest_colors && !dark {
+            self.window_corner = skin.shape.window;
+            self.selection_radius = i32::from(skin.shape.selection_radius);
+            self.selection_inset = i32::from(skin.shape.selection_inset);
+            self.selection_bar_width = 3;
+            self.selection_bar_height = 16;
+            return;
+        }
         let Some(colors) = skin.tone(dark).candidate else {
             if dark && self.decoration == DecorationPreset::Cosmic {
                 self.apply_cosmic_night();
             }
             return;
         };
-        self.decoration = DecorationPreset::None;
+        self.decoration = if is_cosmic {
+            DecorationPreset::Cosmic
+        } else {
+            DecorationPreset::None
+        };
         self.selection_gradient = false;
         self.show_separators = colors.row_separator.is_some();
         self.surface = colors.surface;
@@ -223,12 +260,30 @@ impl CandidateSkinSpec {
         self.selected_start = colors.selected;
         self.selected_end = self.selected_start;
         self.selected_text = colors.selected_text;
+        self.selection_indicator = colors.selection_indicator;
+        self.selection_index = colors.selection_index;
+        self.selection_bar_width = 3;
+        self.selection_bar_height = 16;
+        if is_cosmic {
+            if dark {
+                self.decoration_color = colors.selection_indicator;
+                self.planet = [0x86, 0xC9, 0xDF];
+                self.planet_shadow = [0x4A, 0x8D, 0xB0];
+                self.planet_ring = [0xF2, 0xCE, 0x86];
+            } else {
+                self.decoration_color = [0xE3, 0xB5, 0x4A];
+                self.planet = [0x7F, 0xC4, 0xDB];
+                self.planet_shadow = [0x4D, 0x90, 0xB3];
+                self.planet_ring = [0xF1, 0xB4, 0x3C];
+            }
+        }
         self.border_width = 1;
         self.window_corner = skin.shape.window;
-        self.corner_radius = match skin.shape.window {
-            WindowCorner::Round => self.corner_radius,
-            WindowCorner::RoundSmall => 4,
-            WindowCorner::Square => 0,
+        self.corner_radius = match p.skin {
+            ime_preferences::SKIN_PLAIN => 11,
+            ime_preferences::SKIN_FROST => 10,
+            ime_preferences::SKIN_INK => 4,
+            _ => 12,
         };
         self.selection_radius = i32::from(skin.shape.selection_radius);
         self.selection_inset = i32::from(skin.shape.selection_inset);
@@ -303,14 +358,25 @@ impl CandidateSkinSpec {
         h
     }
 
+    /// Logical left x-offset for the preedit header text (left-aligned without legacy 40px indent).
+    pub fn header_text_left(&self) -> i32 {
+        if self.horizontal {
+            self.selection_inset.max(4).saturating_add(8)
+        } else {
+            14
+        }
+    }
+
+    /// Logical left x-offset for candidate body text column.
     pub fn text_left(&self) -> i32 {
         if self.horizontal {
-            return self.selection_inset.max(4).saturating_add(10);
+            return self.selection_inset.max(4).saturating_add(8);
         }
-        if self.header_height >= 44 && self.candidate_font_size >= 16 {
-            40
+        let ref_font = i32::from(ime_preferences::DEFAULT_CANDIDATE_SIZE);
+        if self.candidate_font_size >= ref_font {
+            38
         } else {
-            (40 * self.candidate_font_size.max(11) / 18).clamp(26, 40)
+            (38 * self.candidate_font_size.max(11) / ref_font).clamp(28, 38)
         }
     }
 
@@ -323,25 +389,33 @@ impl CandidateSkinSpec {
     }
 
     pub fn apply_cosmic_night(&mut self) {
-        self.surface = [0x1B, 0x1F, 0x2C];
-        self.header_surface = [0x26, 0x2D, 0x45];
-        self.header_end = self.surface;
-        self.header_card = [0x23, 0x29, 0x3B];
-        self.header_wave = self.header_card;
-        self.border = [0x36, 0x3D, 0x55];
-        self.separator = [0x2D, 0x33, 0x48];
-        self.text = [0xF2, 0xE9, 0xDA];
-        self.muted_text = [0x8A, 0x92, 0xA8];
-        self.preedit_text = [0xCB, 0xBF, 0xAA];
-        self.selected_start = [0xF7, 0xE0, 0xA6];
-        self.selected_end = [0xEF, 0xD0, 0x8A];
-        self.selected_text = [0x2A, 0x20, 0x18];
-        self.decoration_color = self.text;
-        self.planet = [0x86, 0xC9, 0xDF];
-        self.planet_shadow = [0x4A, 0x8D, 0xB0];
+        if let Some(colors) = skins::skin(ime_preferences::SKIN_COSMIC).dark.candidate {
+            self.surface = colors.surface;
+            self.header_surface = colors.header_top;
+            self.header_end = colors.header_bottom;
+            self.header_card = colors.surface;
+            self.header_wave = colors.surface;
+            self.border = colors.border;
+            self.separator = colors.separator;
+            self.row_separator = colors.row_separator.unwrap_or(colors.separator);
+            self.gloss = colors.gloss;
+            self.text = colors.text;
+            self.muted_text = colors.muted;
+            self.preedit_text = colors.preedit;
+            self.selected_start = colors.selected;
+            self.selected_end = colors.selected;
+            self.selected_text = colors.selected_text;
+            self.selection_indicator = colors.selection_indicator;
+            self.selection_index = colors.selection_index;
+            self.selection_gradient = false;
+            self.decoration_color = colors.selection_indicator;
+            self.planet = [0x86, 0xC9, 0xDF];
+            self.planet_shadow = [0x4A, 0x8D, 0xB0];
+            self.planet_ring = [0xF2, 0xCE, 0x86];
+        }
     }
 
-    fn load(manifest_path: &Path) -> Result<Self, Box<dyn Error>> {
+    pub fn load(manifest_path: &Path) -> Result<Self, Box<dyn Error>> {
         let manifest_path = manifest_path.canonicalize()?;
         let root = manifest_path
             .parent()
@@ -385,8 +459,8 @@ impl CandidateSkinSpec {
         if !skin_path.starts_with(&generation_root) {
             return Err("candidate skin is outside the active generation".into());
         }
-        let document: SkinDocument = serde_json::from_slice(&std::fs::read(skin_path)?)?;
-        document.into_skin(manifest.generation_id)
+        let bytes = std::fs::read(skin_path)?;
+        Self::from_skin_json_bytes(&bytes, manifest.generation_id)
     }
 }
 
@@ -485,6 +559,10 @@ struct SkinColors {
     selected_start: String,
     selected_end: String,
     selected_text: String,
+    #[serde(default)]
+    selection_indicator: Option<String>,
+    #[serde(default)]
+    selection_index: Option<String>,
     decoration: String,
     #[serde(default)]
     planet: Option<String>,
@@ -536,6 +614,23 @@ impl SkinDocument {
             "cosmic" => DecorationPreset::Cosmic,
             _ => return Err("candidate skin decoration preset is invalid".into()),
         };
+        let custom_manifest_colors = self.name != "manongime-cosmic-cream";
+        let selected_start = parse_color(&self.colors.selected_start)?;
+        let selected_end = parse_color(&self.colors.selected_end)?;
+        let selected_text = parse_color(&self.colors.selected_text)?;
+        let default_indicator = if custom_manifest_colors {
+            selected_text
+        } else {
+            [0x2B, 0x5B, 0x9E]
+        };
+        let selection_indicator = match self.colors.selection_indicator.as_deref() {
+            Some(value) => parse_color(value)?,
+            None => default_indicator,
+        };
+        let selection_index = match self.colors.selection_index.as_deref() {
+            Some(value) => parse_color(value)?,
+            None => default_indicator,
+        };
         Ok(CandidateSkinSpec {
             show_diagnostics: false,
             show_annotations: false,
@@ -576,9 +671,14 @@ impl SkinDocument {
             text: parse_color(&self.colors.text)?,
             muted_text: parse_color(&self.colors.muted_text)?,
             preedit_text: parse_color(&self.colors.preedit_text)?,
-            selected_start: parse_color(&self.colors.selected_start)?,
-            selected_end: parse_color(&self.colors.selected_end)?,
-            selected_text: parse_color(&self.colors.selected_text)?,
+            selected_start,
+            selected_end,
+            selected_text,
+            selection_indicator,
+            selection_index,
+            selection_bar_width: 3,
+            selection_bar_height: 16,
+            custom_manifest_colors,
             decoration_color: parse_color(&self.colors.decoration)?,
             planet: parse_optional_color(self.colors.planet.as_deref(), "#7EC7DC")?,
             planet_shadow: parse_optional_color(self.colors.planet_shadow.as_deref(), "#62ABC8")?,
@@ -651,24 +751,160 @@ mod tests {
 
     #[test]
     fn resolves_all_four_skins_in_light_and_dark_themes() {
-        for (skin_id, expected_corner, expected_surface_light, expected_surface_dark) in [
-            (ime_preferences::SKIN_COSMIC, WindowCorner::Round, [0xFF, 0xF9, 0xEF], [0x1B, 0x1F, 0x2C]),
-            (ime_preferences::SKIN_PLAIN, WindowCorner::Round, [0xFF, 0xFF, 0xFF], [0x26, 0x26, 0x26]),
-            (ime_preferences::SKIN_FROST, WindowCorner::RoundSmall, [0xF6, 0xF9, 0xFD], [0x12, 0x1A, 0x28]),
-            (ime_preferences::SKIN_INK, WindowCorner::Square, [0xF5, 0xF4, 0xF0], [0x1A, 0x19, 0x17]),
+        for (
+            skin_id,
+            expected_corner,
+            expected_radius,
+            expected_deco,
+            expected_surface_light,
+            expected_surface_dark,
+            expected_indicator_light,
+            expected_indicator_dark,
+        ) in [
+            (
+                ime_preferences::SKIN_COSMIC,
+                WindowCorner::Round,
+                12,
+                DecorationPreset::Cosmic,
+                [0xFD, 0xFA, 0xF2],
+                [0x18, 0x1D, 0x2B],
+                [0x2B, 0x5B, 0x9E],
+                [0xF2, 0xCE, 0x86],
+            ),
+            (
+                ime_preferences::SKIN_PLAIN,
+                WindowCorner::Round,
+                11,
+                DecorationPreset::None,
+                [0xFF, 0xFF, 0xFF],
+                [0x1A, 0x1C, 0x21],
+                [0x18, 0x18, 0x1B],
+                [0xE5, 0xE7, 0xEB],
+            ),
+            (
+                ime_preferences::SKIN_FROST,
+                WindowCorner::RoundSmall,
+                10,
+                DecorationPreset::None,
+                [0xF5, 0xF9, 0xFF],
+                [0x11, 0x18, 0x27],
+                [0x1D, 0x5F, 0xD6],
+                [0x60, 0xA5, 0xFA],
+            ),
+            (
+                ime_preferences::SKIN_INK,
+                WindowCorner::Square,
+                4,
+                DecorationPreset::None,
+                [0xFA, 0xF8, 0xF4],
+                [0x15, 0x15, 0x14],
+                [0xD4, 0x55, 0x2B],
+                [0xB9, 0x44, 0x20],
+            ),
         ] {
             let mut cfg = ime_preferences::Configuration::default();
             cfg.preferences.appearance.skin = skin_id;
             cfg.preferences.appearance.theme = 1;
-            let light = CandidateSkinSpec::resolve_from_base(&CandidateSkinSpec::default(), Some(&cfg), false);
+            let light = CandidateSkinSpec::resolve_from_base(
+                &CandidateSkinSpec::default(),
+                Some(&cfg),
+                false,
+            );
             assert_eq!(light.window_corner, expected_corner);
+            assert_eq!(light.corner_radius, expected_radius);
+            assert_eq!(light.decoration, expected_deco);
             assert_eq!(light.surface, expected_surface_light);
+            assert_eq!(light.selection_indicator, expected_indicator_light);
+            assert_eq!((light.selection_bar_width, light.selection_bar_height), (3, 16));
+            assert_eq!(light.width, 304);
+            assert_eq!(light.header_text_left(), 14);
+            assert_eq!(light.text_left(), 38);
 
             cfg.preferences.appearance.theme = 2;
-            let dark = CandidateSkinSpec::resolve_from_base(&CandidateSkinSpec::default(), Some(&cfg), false);
+            let dark = CandidateSkinSpec::resolve_from_base(
+                &CandidateSkinSpec::default(),
+                Some(&cfg),
+                false,
+            );
             assert_eq!(dark.window_corner, expected_corner);
+            assert_eq!(dark.corner_radius, expected_radius);
+            assert_eq!(dark.decoration, expected_deco);
             assert_eq!(dark.surface, expected_surface_dark);
+            assert_eq!(dark.selection_indicator, expected_indicator_dark);
+            assert_eq!((dark.selection_bar_width, dark.selection_bar_height), (3, 16));
         }
+    }
+
+    #[test]
+    fn custom_manifest_variant_preserves_light_colors_and_header_left_separates_from_body() {
+        let variant_json = br##"{
+            "schema":"cnime-candidate-skin-v2",
+            "schema_version":2,
+            "name":"m07-custom-variant",
+            "layout":{
+                "width":304,"max_width":760,"row_height":34,"padding":3,"gap":6,
+                "header_height":34,"corner_radius":14,"selection_radius":8,
+                "border_width":1,"separator_width":1
+            },
+            "typography":{
+                "family":"LXGW WenKai","candidate_size":16,
+                "annotation_size":14,"preedit_size":15,"preview_size":14
+            },
+            "colors":{
+                "surface":"#112233","header_surface":"#223344",
+                "header_card":"#334455","border":"#445566",
+                "separator":"#556677","text":"#667788",
+                "muted_text":"#778899","preedit_text":"#8899AA",
+                "selected_start":"#99AABB","selected_end":"#AABBCC",
+                "selected_text":"#BBCCDD","decoration":"#CCDDEE"
+            },
+            "features":{
+                "header":true,"segmented_preview":false,"separators":false,
+                "selection_gradient":true,"decoration":"cosmic"
+            }
+        }"##;
+        let base =
+            CandidateSkinSpec::from_skin_json_bytes(variant_json, "A".repeat(64)).expect("parse");
+        assert_eq!(base.generation_id(), "A".repeat(64));
+        assert!(base.custom_manifest_colors);
+
+        let mut cfg = ime_preferences::Configuration::default();
+        cfg.preferences.appearance.skin = ime_preferences::SKIN_COSMIC;
+        cfg.preferences.appearance.theme = 1;
+        let light = CandidateSkinSpec::resolve_from_base(&base, Some(&cfg), false);
+        assert_eq!(light.surface, [0x11, 0x22, 0x33]);
+        assert_eq!(light.decoration, DecorationPreset::Cosmic);
+        assert_eq!(light.width, 304);
+
+        // Compact font shrinks width and clamps vertical text_left in 28..=38 while keeping header_text_left = 14.
+        cfg.preferences.appearance.header_height = 28;
+        cfg.preferences.appearance.candidate_size = 12;
+        let compact = CandidateSkinSpec::resolve_from_base(&CandidateSkinSpec::default(), Some(&cfg), false);
+        assert!(compact.width < 304 && compact.width >= 210);
+        assert_eq!(compact.header_text_left(), 14);
+        assert!((28..38).contains(&compact.text_left()));
+
+        // Horizontal mode aligns both header_text_left and text_left to selection_inset.max(4) + 8.
+        cfg.preferences.appearance.orientation = 1;
+        let horiz = CandidateSkinSpec::resolve_from_base(&CandidateSkinSpec::default(), Some(&cfg), false);
+        assert_eq!(horiz.header_text_left(), horiz.selection_inset.max(4) + 8);
+        assert_eq!(horiz.text_left(), horiz.header_text_left());
+    }
+
+    #[test]
+    fn checked_in_default_skin_asset_matches_cosmic_2_baseline() {
+        let asset_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../assets/skins/candidate-skin.json");
+        let spec = CandidateSkinSpec::load_skin_json(&asset_path).expect("load asset skin json");
+        assert!(!spec.custom_manifest_colors);
+        assert_eq!(spec.decoration, DecorationPreset::Cosmic);
+        assert_eq!(
+            (spec.width, spec.header_height, spec.row_height, spec.preedit_font_size, spec.candidate_font_size),
+            (304, 34, 34, 15, 16)
+        );
+        assert_eq!(spec.surface, [0xFD, 0xFA, 0xF2]);
+        assert_eq!(spec.selected_start, [0xE9, 0xEF, 0xF9]);
+        assert_eq!(spec.selection_indicator, [0x2B, 0x5B, 0x9E]);
     }
 
     #[test]

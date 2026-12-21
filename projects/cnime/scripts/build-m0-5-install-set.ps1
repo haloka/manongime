@@ -9,6 +9,7 @@ param(
     [string]$AsciiAdjacencyPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-ascii-adjacency.tsv'),
     [string]$WorldNamesPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-world-names.bin'),
     [string]$ClassicsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-classics.bin'),
+    [string]$SpokenCollocationsPath = (Join-Path $PSScriptRoot '..\assets\lexicon\cnime-spoken-collocations.bin'),
     [switch]$SkipBuild
 )
 
@@ -99,6 +100,9 @@ foreach ($item in @(
 }
 if (-not [string]::IsNullOrWhiteSpace($ClassicsPath) -and (Test-Path -LiteralPath $ClassicsPath -PathType Leaf)) {
     $sourceInputs.Add(@{ relative = 'model-runtime/cnime-classics.bin'; source = [IO.Path]::GetFullPath($ClassicsPath) })
+}
+if (-not [string]::IsNullOrWhiteSpace($SpokenCollocationsPath) -and (Test-Path -LiteralPath $SpokenCollocationsPath -PathType Leaf)) {
+    $sourceInputs.Add(@{ relative = 'model-runtime/cnime-spoken-collocations.bin'; source = [IO.Path]::GetFullPath($SpokenCollocationsPath) })
 }
 $sourceFiles = [System.Collections.Generic.List[object]]::new()
 foreach ($item in $sourceInputs) {

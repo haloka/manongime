@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod spoken_collocations;
 pub mod t9;
 pub mod structured_adjacency;
 
@@ -119,6 +120,7 @@ pub(crate) struct RankedCandidate {
     pub(crate) is_personal: bool,
     pub(crate) has_whole_entry: bool,
     pub(crate) chimera_penalized: bool,
+    pub(crate) spoken_total_bonus: f32,
 }
 
 /// Optional long-range semantic association scoring closure `(context, candidate) -> score`.
@@ -145,6 +147,7 @@ pub struct EngineRequest<'a> {
     pub association_scorer: Option<AssociationScorer<'a>>,
     pub explicit_literal_in_context: bool,
     pub ephemeral_penalties: Option<&'a HashMap<u64, f32>>,
+    pub spoken_collocations: Option<&'a dyn spoken_collocations::SpokenCollocationScorer>,
 }
 
 /// Executes the unified 3-stage IME decoding and ranking pipeline:
@@ -1030,6 +1033,7 @@ fn rank_single_syllable(
             is_personal: req.personal_term_ids.contains(&cand.stable_id),
             has_whole_entry: whole_entry(cand),
             chimera_penalized: false,
+            spoken_total_bonus: 0.0,
         });
     }
 
@@ -2652,6 +2656,839 @@ fn query_engages_non_han_struct(
     false
 }
 
+const SPOKEN_RECALL_MAX_PER_SPAN: usize = 2;
+const SPOKEN_RECALL_MAX_TOTAL: usize = 8;
+const SPOKEN_VO_RECALL_MAX_TOTAL: usize = 6;
+const SPOKEN_PHRASE_SPAN_MAX_BONUS: f32 = 2.2;
+const SPOKEN_PHRASE_LONG_SPAN_MAX_BONUS: f32 = 3.2;
+const SPOKEN_PHRASE_FRAG_LONG_SPAN_MAX_BONUS: f32 = 5.5;
+const SPOKEN_PHRASE_TOTAL_MAX_BONUS: f32 = 6.0;
+const SPOKEN_PHRASE_COLD_FORMAL_WEIGHT: f32 = 35_000.0;
+const SPOKEN_PARITY_MIN_LLR: f32 = 0.8;
+const SPOKEN_PARITY_FORMAL_WEIGHT: f32 = 15_000.0;
+const SPOKEN_PARITY_CTX_FORMAL_WEIGHT: f32 = 25_000.0;
+const SPOKEN_PARITY_MAX_BONUS: f32 = 3.5;
+const SPOKEN_PARITY_FRAG_LONG_MAX_BONUS: f32 = 4.5;
+const SPOKEN_VO_SPLIT_PARITY_MAX_BONUS: f32 = 6.0;
+const SPOKEN_LOW_WEIGHT_WHOLE_THRESHOLD: f32 = 5_000.0;
+const SPOKEN_LOW_WEIGHT_FRAG_LONG_THRESHOLD: f32 = 35_000.0;
+const SPOKEN_LOW_WEIGHT_TOP_CAP: f32 = 30_000.0;
+const SPOKEN_LOW_WEIGHT_PARITY_MAX: f32 = 2.4;
+const SPOKEN_LOW_WEIGHT_FRAG_LONG_PARITY_MAX: f32 = 3.8;
+const SPOKEN_PHRASE_VO_COMBINED_CAP: f32 = 7.0;
+const SPOKEN_TOTAL_MAX_BONUS: f32 = 11.0;
+const SPOKEN_PRIORITY_NEURAL_MAX: usize = 1;
+
+#[derive(Clone, Debug)]
+struct SpokenPinyinScan {
+    /// Active `(start, span_len, span_reading)` ordered longest-span-first `(2..=6.min(len)).rev()`
+    /// where `scorer.has_reading(&span_reading)` returned `true`.
+    active_phrase_spans: Vec<(usize, usize, String)>,
+    /// Precomputed non-slang separable `(i, j, SeparableVoHit)` pairs for this unique pinyin
+    /// segmentation (eliminating all per-candidate binary searches on the 50-candidate loop).
+    active_vo_pairs: Vec<(usize, usize, spoken_collocations::SeparableVoHit)>,
+}
+
+fn scan_spoken_pinyin(
+    scorer: &dyn spoken_collocations::SpokenCollocationScorer,
+    pinyin: &str,
+) -> SpokenPinyinScan {
+    let syls: Vec<&str> = pinyin.split_ascii_whitespace().collect();
+    let len = syls.len();
+    let mut active_phrase_spans = Vec::new();
+    if len >= 2 {
+        let mut reading_buf = String::with_capacity(48);
+        for span_len in (2..=len.min(6)).rev() {
+            for start in 0..=len - span_len {
+                reading_buf.clear();
+                for (idx, s) in syls[start..start + span_len].iter().enumerate() {
+                    if idx > 0 {
+                        reading_buf.push(' ');
+                    }
+                    reading_buf.push_str(s);
+                }
+                if scorer.has_reading(&reading_buf) {
+                    active_phrase_spans.push((start, span_len, reading_buf.clone()));
+                }
+            }
+        }
+    }
+    let mut active_vo_pairs = Vec::new();
+    if len >= 3 {
+        scorer.collect_vo_pairs_for_syls(&syls, &mut active_vo_pairs);
+    }
+    SpokenPinyinScan {
+        active_phrase_spans,
+        active_vo_pairs,
+    }
+}
+
+fn get_or_scan_spoken_pinyin<'a>(
+    scorer: &dyn spoken_collocations::SpokenCollocationScorer,
+    pinyin: &str,
+    cache: &'a mut HashMap<String, SpokenPinyinScan>,
+) -> &'a SpokenPinyinScan {
+    if !cache.contains_key(pinyin) {
+        let scan = scan_spoken_pinyin(scorer, pinyin);
+        cache.insert(pinyin.to_owned(), scan);
+    }
+    &cache[pinyin]
+}
+
+fn fill_candidate_char_map(
+    cand: &Candidate,
+    flat_chars: &mut Vec<char>,
+    flat_term_ids: &mut Vec<usize>,
+    term_syl_counts: &mut Vec<usize>,
+) -> bool {
+    flat_chars.clear();
+    flat_term_ids.clear();
+    term_syl_counts.clear();
+    if cand.terms.len() != cand.term_pinyin.len() || cand.terms.is_empty() {
+        return false;
+    }
+    for (term_idx, (term, reading)) in cand.terms.iter().zip(&cand.term_pinyin).enumerate() {
+        let char_start = flat_chars.len();
+        flat_chars.extend(term.chars());
+        let char_cnt = flat_chars.len() - char_start;
+        let syl_cnt = reading.split_ascii_whitespace().count();
+        if char_cnt != syl_cnt || char_cnt == 0 {
+            return false;
+        }
+        term_syl_counts.push(syl_cnt);
+        for _ in 0..char_cnt {
+            flat_term_ids.push(term_idx);
+        }
+    }
+    true
+}
+
+fn flatten_candidate_chars_and_syls(cand: &Candidate) -> Option<(Vec<char>, Vec<String>, Vec<usize>)> {
+    if cand.terms.len() != cand.term_pinyin.len() || cand.terms.is_empty() {
+        return None;
+    }
+    let mut flat_chars = Vec::new();
+    let mut flat_syls = Vec::new();
+    let mut term_ids = Vec::new();
+    for (term_idx, (term, reading)) in cand.terms.iter().zip(&cand.term_pinyin).enumerate() {
+        let chars: Vec<char> = term.chars().collect();
+        let syls: Vec<&str> = reading.split_ascii_whitespace().collect();
+        if chars.len() != syls.len() || chars.is_empty() {
+            return None;
+        }
+        flat_chars.extend(chars);
+        for s in syls {
+            flat_syls.push(s.to_owned());
+            term_ids.push(term_idx);
+        }
+    }
+    Some((flat_chars, flat_syls, term_ids))
+}
+
+fn slice_terms_before_syllable_single_safe(
+    base: &Candidate,
+    end_syl: usize,
+) -> Option<(Vec<String>, Vec<String>)> {
+    let mut offset = 0_usize;
+    let mut out_terms = Vec::new();
+    let mut out_readings = Vec::new();
+    for (term, reading) in base.terms.iter().zip(&base.term_pinyin) {
+        if offset >= end_syl {
+            break;
+        }
+        let syls: Vec<&str> = reading.split_ascii_whitespace().collect();
+        let end = offset + syls.len();
+        if end <= end_syl {
+            out_terms.push(term.clone());
+            out_readings.push(reading.clone());
+        } else {
+            let keep = end_syl - offset;
+            let chars: Vec<char> = term.chars().collect();
+            if chars.len() != syls.len() || keep == 0 || keep >= chars.len() {
+                return None;
+            }
+            for idx in 0..keep {
+                out_terms.push(chars[idx].to_string());
+                out_readings.push(syls[idx].to_owned());
+            }
+        }
+        offset = end;
+    }
+    Some((out_terms, out_readings))
+}
+
+fn select_spoken_recall_bases(
+    pool: &[(Candidate, CandidateSource, Option<usize>, f32, bool)],
+) -> Vec<Candidate> {
+    let mut bases = Vec::<Candidate>::with_capacity(2);
+    let Some((first, _, _, _, _)) = pool.first() else {
+        return bases;
+    };
+    bases.push(first.clone());
+    let first_py = first.pinyin.as_str();
+    // Up to 1 base with a distinct syllable segmentation (prefer Guided).
+    if let Some((second, _, _, _, _)) = pool
+        .iter()
+        .skip(1)
+        .find(|(c, src, _, _, _)| *src == CandidateSource::Guided && c.pinyin != first_py)
+        .or_else(|| pool.iter().skip(1).find(|(c, _, _, _, _)| c.pinyin != first_py))
+    {
+        bases.push(second.clone());
+        return bases;
+    }
+    // Otherwise up to 1 same-pinyin base with a distinct surface term (highest primary/lexical rank).
+    let best_same_py = pool
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, (c, _, _, _, _))| {
+            c.pinyin == first_py && !bases.iter().any(|b| b.term == c.term)
+        })
+        .min_by(|&(ia, a), &(ib, b)| {
+            let pa = a.2.unwrap_or(usize::MAX);
+            let pb = b.2.unwrap_or(usize::MAX);
+            pa.cmp(&pb)
+                .then_with(|| b.3.total_cmp(&a.3))
+                .then_with(|| ia.cmp(&ib))
+        });
+    if let Some((_, (cand, _, _, _, _))) = best_same_py
+        && bases.len() < 2
+    {
+        bases.push(cand.clone());
+    }
+    bases
+}
+
+fn cached_span_peek_top_weight(
+    lexicon: &Lexicon,
+    reading: &str,
+    cache: &mut HashMap<String, Option<f32>>,
+) -> io::Result<Option<f32>> {
+    if let Some(&cached) = cache.get(reading) {
+        return Ok(cached);
+    }
+    let fetched = lexicon.peek_top_weight(reading)?.map(|(w, _)| w);
+    cache.insert(reading.to_owned(), fetched);
+    Ok(fetched)
+}
+
+fn cached_span_top_entries<'a>(
+    lexicon: &Lexicon,
+    reading: &str,
+    cache: &'a mut HashMap<String, Vec<(f32, String)>>,
+) -> io::Result<&'a [(f32, String)]> {
+    if !cache.contains_key(reading) {
+        let entries = lexicon
+            .query_dictionary_key(reading, 2)?
+            .into_iter()
+            .map(|c| (c.weight, c.term))
+            .collect();
+        cache.insert(reading.to_owned(), entries);
+    }
+    Ok(cache[reading].as_slice())
+}
+
+fn cached_term_weight(
+    lexicon: &Lexicon,
+    term: &str,
+    reading: &str,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+) -> io::Result<Option<f32>> {
+    let key = (term.to_owned(), reading.to_owned());
+    if let Some(&cached) = weight_cache.get(&key) {
+        return Ok(cached);
+    }
+    let fetched = lexicon.term_weight(term, reading)?;
+    weight_cache.insert(key, fetched);
+    Ok(fetched)
+}
+
+fn cached_top2_single_chars(
+    lexicon: &Lexicon,
+    syl: &str,
+    single_char_cache: &mut HashMap<String, Vec<String>>,
+) -> io::Result<Vec<String>> {
+    if let Some(cached) = single_char_cache.get(syl) {
+        return Ok(cached.clone());
+    }
+    let mut singles = Vec::<String>::with_capacity(2);
+    for entry in lexicon.query_dictionary_key(syl, 6)? {
+        if entry.term.chars().count() == 1
+            && entry.term.chars().all(han)
+            && !singles.iter().any(|s| s == &entry.term)
+        {
+            singles.push(entry.term);
+            if singles.len() >= 2 {
+                break;
+            }
+        }
+    }
+    single_char_cache.insert(syl.to_owned(), singles.clone());
+    Ok(singles)
+}
+
+fn term_straddles_syllable_boundary(base: &Candidate, boundary: usize) -> bool {
+    if boundary == 0 {
+        return false;
+    }
+    let mut offset = 0_usize;
+    for reading in &base.term_pinyin {
+        let end = offset + reading.split_ascii_whitespace().count();
+        if offset < boundary && boundary < end {
+            return true;
+        }
+        offset = end;
+        if offset >= boundary {
+            break;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_compose_spliced_span_candidates(
+    lexicon: &Lexicon,
+    base: &Candidate,
+    start: usize,
+    end: usize,
+    mid_terms: &[String],
+    mid_readings: &[String],
+    min_syls: usize,
+    single_char_cache: &mut HashMap<String, Vec<String>>,
+) -> io::Result<Vec<Candidate>> {
+    let mut out = Vec::with_capacity(3);
+    let Some((suf_terms, suf_readings)) = slice_terms_from_syllable(base, end) else {
+        return Ok(out);
+    };
+    let straddled = term_straddles_syllable_boundary(base, start);
+    let mut chosen_pre: Option<(Vec<String>, Vec<String>)> = None;
+    if let Some((pre_terms, pre_readings)) = slice_terms_before_syllable(base, start) {
+        let mut terms = pre_terms.clone();
+        let mut readings = pre_readings.clone();
+        terms.extend(mid_terms.iter().cloned());
+        readings.extend(mid_readings.iter().cloned());
+        terms.extend(suf_terms.iter().cloned());
+        readings.extend(suf_readings.iter().cloned());
+        if let Some(rebuilt) = lexicon.compose_selectable_path_with_min_syls(
+            &terms,
+            &readings,
+            min_syls,
+            STAGE1_RECALL_ONLY_MIN_WEIGHT,
+        )? {
+            out.push(rebuilt);
+            chosen_pre = Some((pre_terms, pre_readings));
+        }
+    }
+    if chosen_pre.is_none()
+        && let Some((pre_terms, pre_readings)) =
+            slice_terms_before_syllable_single_safe(base, start)
+    {
+        let mut terms = pre_terms.clone();
+        let mut readings = pre_readings.clone();
+        terms.extend(mid_terms.iter().cloned());
+        readings.extend(mid_readings.iter().cloned());
+        terms.extend(suf_terms.iter().cloned());
+        readings.extend(suf_readings.iter().cloned());
+        if let Some(rebuilt) = lexicon.compose_selectable_path_with_min_syls(
+            &terms,
+            &readings,
+            min_syls,
+            STAGE1_RECALL_ONLY_MIN_WEIGHT,
+        )? {
+            out.push(rebuilt);
+        }
+        chosen_pre = Some((pre_terms, pre_readings));
+    }
+    // Cross-boundary orphan ghost-char repair: when a multi-char word in `base` straddled
+    // `start` (e.g. `折磨` torn into orphan single char `折` at `start - 1`), also try the
+    // top-2 single-char readings for `syls[start - 1]` (e.g. `zhe -> 这/着`).
+    if straddled
+        && let Some((pre_terms, pre_readings)) = chosen_pre
+        && let (Some(orphan_term), Some(orphan_syl)) = (pre_terms.last(), pre_readings.last())
+        && orphan_term.chars().count() == 1
+    {
+        let top2 = cached_top2_single_chars(lexicon, orphan_syl, single_char_cache)?;
+        let last_idx = pre_terms.len() - 1;
+        for alt_ch in top2 {
+            if alt_ch == *orphan_term {
+                continue;
+            }
+            let mut terms = pre_terms.clone();
+            let mut readings = pre_readings.clone();
+            terms[last_idx] = alt_ch;
+            terms.extend(mid_terms.iter().cloned());
+            readings.extend(mid_readings.iter().cloned());
+            terms.extend(suf_terms.iter().cloned());
+            readings.extend(suf_readings.iter().cloned());
+            if let Some(rebuilt) = lexicon.compose_selectable_path_with_min_syls(
+                &terms,
+                &readings,
+                min_syls,
+                STAGE1_RECALL_ONLY_MIN_WEIGHT,
+            )? {
+                out.push(rebuilt);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage1_spoken_collocation_recall(
+    req: &EngineRequest<'_>,
+    held_by_dictionary: bool,
+    syllables: usize,
+    min_syls: usize,
+    pool: &mut Vec<(Candidate, CandidateSource, Option<usize>, f32, bool)>,
+    best_idx_by_term: &mut HashMap<String, usize>,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+    spoken_scan_cache: &mut HashMap<String, SpokenPinyinScan>,
+) -> io::Result<()> {
+    let Some(scorer) = req.spoken_collocations else {
+        return Ok(());
+    };
+    if !scorer.allows_stage1_recall()
+        || held_by_dictionary
+        || req.locks_first
+        || req.locks_homepage
+        || req.explicit_literal_in_context
+        || !(2..=24).contains(&syllables)
+    {
+        return Ok(());
+    }
+    let bases = select_spoken_recall_bases(pool);
+    if bases.is_empty() {
+        return Ok(());
+    }
+    let mut distinct_pinyins = Vec::<String>::with_capacity(2);
+    for base in &bases {
+        if !distinct_pinyins.iter().any(|py| py == &base.pinyin) {
+            distinct_pinyins.push(base.pinyin.clone());
+        }
+        let _ = get_or_scan_spoken_pinyin(scorer, &base.pinyin, spoken_scan_cache);
+    }
+
+    let mut inserted = 0_usize;
+    let mut hits = Vec::new();
+    let mut single_char_cache = HashMap::<String, Vec<String>>::new();
+    for py in &distinct_pinyins {
+        let Some(scan) = spoken_scan_cache.get(py) else {
+            continue;
+        };
+        if scan.active_phrase_spans.is_empty() {
+            continue;
+        }
+        let group_bases: Vec<(&Candidate, Vec<char>, Vec<String>)> = bases
+            .iter()
+            .filter(|b| b.pinyin == *py)
+            .filter_map(|b| {
+                let (fc, fs, _) = flatten_candidate_chars_and_syls(b)?;
+                Some((b, fc, fs))
+            })
+            .collect();
+        if group_bases.is_empty() {
+            continue;
+        }
+        // `active_phrase_spans` is already ordered longest-span-first `(2..=6.min(len)).rev()`.
+        for &(start, span_len, ref span_reading) in &scan.active_phrase_spans {
+            if span_len > 5 {
+                continue;
+            }
+            if inserted >= SPOKEN_RECALL_MAX_TOTAL {
+                return Ok(());
+            }
+            scorer.lookup_recall_phrases(span_reading, &mut hits);
+            if hits.is_empty() {
+                continue;
+            }
+            for hit in hits.iter().take(SPOKEN_RECALL_MAX_PER_SPAN) {
+                if inserted >= SPOKEN_RECALL_MAX_TOTAL {
+                    return Ok(());
+                }
+                let mid_chars: Vec<char> = hit.surface.chars().collect();
+                if mid_chars.len() != span_len {
+                    continue;
+                }
+                for &(base, ref flat_chars, ref flat_syls) in &group_bases {
+                    if inserted >= SPOKEN_RECALL_MAX_TOTAL {
+                        return Ok(());
+                    }
+                    if start + span_len > flat_chars.len()
+                        || mid_chars == flat_chars[start..start + span_len]
+                    {
+                        continue;
+                    }
+                    let mid_syls = &flat_syls[start..start + span_len];
+
+                    // Level 1: whole lexicon term (`[hit.surface]`).
+                    let mut rebuilt_list = try_compose_spliced_span_candidates(
+                        req.lexicon,
+                        base,
+                        start,
+                        start + span_len,
+                        &[hit.surface.to_owned()],
+                        std::slice::from_ref(span_reading),
+                        min_syls,
+                        &mut single_char_cache,
+                    )?;
+
+                    // Level 2: optimal 2-segment lexicon split (e.g. `2+1`, `1+2`, `2+2`).
+                    if rebuilt_list.is_empty() && span_len >= 3 {
+                        let mut best_split: Option<(f32, [String; 2], [String; 2])> = None;
+                        for split in 1..span_len {
+                            let left_t: String = mid_chars[..split].iter().collect();
+                            let right_t: String = mid_chars[split..].iter().collect();
+                            let left_r = mid_syls[..split].join(" ");
+                            let right_r = mid_syls[split..].join(" ");
+                            let lw =
+                                cached_term_weight(req.lexicon, &left_t, &left_r, weight_cache)?;
+                            let rw =
+                                cached_term_weight(req.lexicon, &right_t, &right_r, weight_cache)?;
+                            if let (Some(lw), Some(rw)) = (lw, rw)
+                                && lw > 0.0
+                                && rw > 0.0
+                            {
+                                let score = lw.ln() + rw.ln();
+                                if best_split.as_ref().is_none_or(|(best, _, _)| score > *best) {
+                                    best_split =
+                                        Some((score, [left_t, right_t], [left_r, right_r]));
+                                }
+                            }
+                        }
+                        if let Some((_, pair_t, pair_r)) = best_split {
+                            rebuilt_list = try_compose_spliced_span_candidates(
+                                req.lexicon,
+                                base,
+                                start,
+                                start + span_len,
+                                &pair_t,
+                                &pair_r,
+                                min_syls,
+                                &mut single_char_cache,
+                            )?;
+                        }
+                    }
+
+                    // Level 3: fallback single-char splice.
+                    if rebuilt_list.is_empty() {
+                        let single_t: Vec<String> =
+                            mid_chars.iter().map(char::to_string).collect();
+                        rebuilt_list = try_compose_spliced_span_candidates(
+                            req.lexicon,
+                            base,
+                            start,
+                            start + span_len,
+                            &single_t,
+                            mid_syls,
+                            min_syls,
+                            &mut single_char_cache,
+                        )?;
+                    }
+
+                    for rebuilt in rebuilt_list {
+                        if inserted >= SPOKEN_RECALL_MAX_TOTAL {
+                            return Ok(());
+                        }
+                        if scorer.is_blunt_emotional_slang_blocked(&rebuilt.term) {
+                            continue;
+                        }
+                        let is_new = !best_idx_by_term.contains_key(&rebuilt.term);
+                        insert_pool_cand(
+                            req.lexicon,
+                            req.raw_pinyin,
+                            min_syls,
+                            pool,
+                            best_idx_by_term,
+                            weight_cache,
+                            rebuilt,
+                            CandidateSource::Recall,
+                            None,
+                        )?;
+                        if is_new {
+                            inserted += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn splice_two_single_chars(
+    lexicon: &Lexicon,
+    base: &Candidate,
+    i: usize,
+    v_ch: char,
+    j: usize,
+    o_ch: char,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+) -> io::Result<Option<(Vec<String>, Vec<String>)>> {
+    let mut out_terms = Vec::with_capacity(base.terms.len() + 2);
+    let mut out_readings = Vec::with_capacity(base.term_pinyin.len() + 2);
+    let mut offset = 0_usize;
+    for (term, reading) in base.terms.iter().zip(&base.term_pinyin) {
+        let chars: Vec<char> = term.chars().collect();
+        let syls: Vec<&str> = reading.split_ascii_whitespace().collect();
+        if chars.len() != syls.len() || chars.is_empty() {
+            return Ok(None);
+        }
+        let end = offset + chars.len();
+        let changed_i = i >= offset && i < end && chars[i - offset] != v_ch;
+        let changed_j = j >= offset && j < end && chars[j - offset] != o_ch;
+        // Preserve already-matched multi-char V or O words intact instead of shattering them.
+        if !changed_i && !changed_j {
+            out_terms.push(term.clone());
+            out_readings.push(reading.clone());
+        } else {
+            let replaced_chars: Vec<char> = (0..chars.len())
+                .map(|k| {
+                    let pos = offset + k;
+                    if pos == i {
+                        v_ch
+                    } else if pos == j {
+                        o_ch
+                    } else {
+                        chars[k]
+                    }
+                })
+                .collect();
+            let mut emitted = false;
+            let len = chars.len();
+            if len >= 2 {
+                let replaced_term: String = replaced_chars.iter().collect();
+                if cached_term_weight(lexicon, &replaced_term, reading, weight_cache)?
+                    .is_some_and(|w| w >= STAGE1_RECALL_ONLY_MIN_WEIGHT)
+                {
+                    out_terms.push(replaced_term);
+                    out_readings.push(reading.clone());
+                    emitted = true;
+                }
+            }
+            // For 3–4 char words where ONLY the first char (`k == 0`) or ONLY the last char
+            // (`k == len - 1`) changed (e.g. `叫什么 -> 较|什么`, `请不下来 -> 请|不下来`),
+            // preserve the unchanged multi-char subword as a lexicon word instead of shattering it.
+            if !emitted && len >= 3 {
+                let only_first_changed =
+                    replaced_chars[0] != chars[0] && replaced_chars[1..] == chars[1..];
+                let only_last_changed = replaced_chars[len - 1] != chars[len - 1]
+                    && replaced_chars[..len - 1] == chars[..len - 1];
+                if only_first_changed {
+                    let tail_term: String = chars[1..].iter().collect();
+                    let tail_reading = syls[1..].join(" ");
+                    if cached_term_weight(lexicon, &tail_term, &tail_reading, weight_cache)?
+                        .is_some_and(|w| w >= STAGE1_RECALL_ONLY_MIN_WEIGHT)
+                    {
+                        out_terms.push(replaced_chars[0].to_string());
+                        out_readings.push(syls[0].to_owned());
+                        out_terms.push(tail_term);
+                        out_readings.push(tail_reading);
+                        emitted = true;
+                    } else if len == 4 {
+                        let tail2_term: String = chars[2..4].iter().collect();
+                        let tail2_reading = syls[2..4].join(" ");
+                        let mid2_term: String = chars[1..3].iter().collect();
+                        let mid2_reading = syls[1..3].join(" ");
+                        if cached_term_weight(lexicon, &tail2_term, &tail2_reading, weight_cache)?
+                            .is_some_and(|w| w >= STAGE1_RECALL_ONLY_MIN_WEIGHT)
+                        {
+                            out_terms.push(replaced_chars[0].to_string());
+                            out_readings.push(syls[0].to_owned());
+                            out_terms.push(chars[1].to_string());
+                            out_readings.push(syls[1].to_owned());
+                            out_terms.push(tail2_term);
+                            out_readings.push(tail2_reading);
+                            emitted = true;
+                        } else if cached_term_weight(
+                            lexicon,
+                            &mid2_term,
+                            &mid2_reading,
+                            weight_cache,
+                        )?
+                        .is_some_and(|w| w >= STAGE1_RECALL_ONLY_MIN_WEIGHT)
+                        {
+                            out_terms.push(replaced_chars[0].to_string());
+                            out_readings.push(syls[0].to_owned());
+                            out_terms.push(mid2_term);
+                            out_readings.push(mid2_reading);
+                            out_terms.push(chars[3].to_string());
+                            out_readings.push(syls[3].to_owned());
+                            emitted = true;
+                        }
+                    }
+                } else if only_last_changed {
+                    let head_term: String = chars[..len - 1].iter().collect();
+                    let head_reading = syls[..len - 1].join(" ");
+                    if cached_term_weight(lexicon, &head_term, &head_reading, weight_cache)?
+                        .is_some_and(|w| w >= STAGE1_RECALL_ONLY_MIN_WEIGHT)
+                    {
+                        out_terms.push(head_term);
+                        out_readings.push(head_reading);
+                        out_terms.push(replaced_chars[len - 1].to_string());
+                        out_readings.push(syls[len - 1].to_owned());
+                        emitted = true;
+                    } else if len == 4 {
+                        let head2_term: String = chars[0..2].iter().collect();
+                        let head2_reading = syls[0..2].join(" ");
+                        let mid2_term: String = chars[1..3].iter().collect();
+                        let mid2_reading = syls[1..3].join(" ");
+                        if cached_term_weight(lexicon, &head2_term, &head2_reading, weight_cache)?
+                            .is_some_and(|w| w >= STAGE1_RECALL_ONLY_MIN_WEIGHT)
+                        {
+                            out_terms.push(head2_term);
+                            out_readings.push(head2_reading);
+                            out_terms.push(chars[2].to_string());
+                            out_readings.push(syls[2].to_owned());
+                            out_terms.push(replaced_chars[3].to_string());
+                            out_readings.push(syls[3].to_owned());
+                            emitted = true;
+                        } else if cached_term_weight(
+                            lexicon,
+                            &mid2_term,
+                            &mid2_reading,
+                            weight_cache,
+                        )?
+                        .is_some_and(|w| w >= STAGE1_RECALL_ONLY_MIN_WEIGHT)
+                        {
+                            out_terms.push(chars[0].to_string());
+                            out_readings.push(syls[0].to_owned());
+                            out_terms.push(mid2_term);
+                            out_readings.push(mid2_reading);
+                            out_terms.push(replaced_chars[3].to_string());
+                            out_readings.push(syls[3].to_owned());
+                            emitted = true;
+                        }
+                    }
+                }
+            }
+            if !emitted {
+                for k in 0..replaced_chars.len() {
+                    out_terms.push(replaced_chars[k].to_string());
+                    out_readings.push(syls[k].to_owned());
+                }
+            }
+        }
+        offset = end;
+    }
+    Ok(Some((out_terms, out_readings)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage1_separable_vo_recall(
+    req: &EngineRequest<'_>,
+    held_by_dictionary: bool,
+    syllables: usize,
+    min_syls: usize,
+    pool: &mut Vec<(Candidate, CandidateSource, Option<usize>, f32, bool)>,
+    best_idx_by_term: &mut HashMap<String, usize>,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+    spoken_scan_cache: &mut HashMap<String, SpokenPinyinScan>,
+) -> io::Result<()> {
+    let Some(scorer) = req.spoken_collocations else {
+        return Ok(());
+    };
+    if !scorer.allows_stage1_recall()
+        || held_by_dictionary
+        || req.locks_first
+        || req.locks_homepage
+        || req.explicit_literal_in_context
+        || !(3..=24).contains(&syllables)
+    {
+        return Ok(());
+    }
+    let bases = select_spoken_recall_bases(pool);
+    if bases.is_empty() {
+        return Ok(());
+    }
+    let mut distinct_pinyins = Vec::<String>::with_capacity(2);
+    for base in &bases {
+        if !distinct_pinyins.iter().any(|py| py == &base.pinyin) {
+            distinct_pinyins.push(base.pinyin.clone());
+        }
+        let _ = get_or_scan_spoken_pinyin(scorer, &base.pinyin, spoken_scan_cache);
+    }
+
+    let mut inserted = 0_usize;
+    for py in &distinct_pinyins {
+        let Some(scan) = spoken_scan_cache.get(py) else {
+            continue;
+        };
+        if scan.active_vo_pairs.is_empty() {
+            continue;
+        }
+        let group_bases: Vec<(&Candidate, Vec<char>)> = bases
+            .iter()
+            .filter(|b| b.pinyin == *py)
+            .take(2)
+            .filter_map(|b| {
+                let (fc, _, _) = flatten_candidate_chars_and_syls(b)?;
+                Some((b, fc))
+            })
+            .collect();
+        if group_bases.is_empty() {
+            continue;
+        }
+        // Single-side anchored VO recall only (`v_matches != o_matches`): reuses precomputed
+        // `scan.active_vo_pairs` (zero redundant binary lookups) and avoids unanchored blind splices.
+        for &(i, j, hit) in &scan.active_vo_pairs {
+            if inserted >= SPOKEN_VO_RECALL_MAX_TOTAL {
+                return Ok(());
+            }
+            for &(base, ref flat_chars) in &group_bases {
+                if inserted >= SPOKEN_VO_RECALL_MAX_TOTAL {
+                    return Ok(());
+                }
+                if j >= flat_chars.len() {
+                    continue;
+                }
+                let v_matches = flat_chars[i] == hit.v_char;
+                let o_matches = flat_chars[j] == hit.o_char;
+                if v_matches == o_matches {
+                    continue;
+                }
+                let Some((new_terms, new_readings)) = splice_two_single_chars(
+                    req.lexicon,
+                    base,
+                    i,
+                    hit.v_char,
+                    j,
+                    hit.o_char,
+                    weight_cache,
+                )?
+                else {
+                    continue;
+                };
+                if let Some(rebuilt) = req.lexicon.compose_selectable_path_with_min_syls(
+                    &new_terms,
+                    &new_readings,
+                    min_syls,
+                    STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                )? {
+                    if scorer.is_blunt_emotional_slang_blocked(&rebuilt.term) {
+                        continue;
+                    }
+                    let is_new = !best_idx_by_term.contains_key(&rebuilt.term);
+                    insert_pool_cand(
+                        req.lexicon,
+                        req.raw_pinyin,
+                        min_syls,
+                        pool,
+                        best_idx_by_term,
+                        weight_cache,
+                        rebuilt,
+                        CandidateSource::Recall,
+                        None,
+                    )?;
+                    if is_new {
+                        inserted += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage1_collect_and_score(
     req: &EngineRequest<'_>,
@@ -3470,6 +4307,29 @@ fn stage1_collect_and_score(
         Vec::new()
     };
 
+    // L3: Phonetic-bound spoken collocation recall & separable V...O skip recall (never writes `whole_trusted`)
+    let mut spoken_scan_cache = HashMap::<String, SpokenPinyinScan>::new();
+    stage1_spoken_collocation_recall(
+        req,
+        held_by_dictionary,
+        syllables,
+        min_syls,
+        &mut pool,
+        &mut best_idx_by_term,
+        &mut weight_cache,
+        &mut spoken_scan_cache,
+    )?;
+    stage1_separable_vo_recall(
+        req,
+        held_by_dictionary,
+        syllables,
+        min_syls,
+        &mut pool,
+        &mut best_idx_by_term,
+        &mut weight_cache,
+        &mut spoken_scan_cache,
+    )?;
+
     let mut overlap_pivots = HashSet::<(usize, char)>::new();
     let mut two_syl_word_starts = HashSet::<usize>::new();
     for (cand, _, _, _, _) in &pool {
@@ -3512,6 +4372,48 @@ fn stage1_collect_and_score(
         let (pre_w1, pre_w2) = req.hybrid_lm.word_context_state(pre_han);
         (pre_c1, pre_c2, char_alpha, pre_w1, pre_w2, word_alpha, word_cap)
     });
+    let mut span_peek_weight_cache = HashMap::<String, Option<f32>>::new();
+    let mut span_top_entries_cache = HashMap::<String, Vec<(f32, String)>>::new();
+    if let Some(r0_pos) = pool.iter().position(|(_, _, pr, _, _)| *pr == Some(0))
+        && r0_pos != 0
+    {
+        pool.swap(0, r0_pos);
+    }
+    let (rank0_pinyin, rank0_term_text, rank0_chars, rank0_term_spans) =
+        if req.spoken_collocations.is_some() {
+            if let Some((r0_cand, _, _, _, _)) = pool.first() {
+                let mut spans = Vec::with_capacity(r0_cand.terms.len());
+                let mut off = 0_usize;
+                for r in &r0_cand.term_pinyin {
+                    let s = r.split_ascii_whitespace().count();
+                    spans.push((off, off + s));
+                    off += s;
+                }
+                let chars: Vec<char> = r0_cand.term.chars().collect();
+                (r0_cand.pinyin.clone(), r0_cand.term.clone(), chars, spans)
+            } else {
+                (String::new(), String::new(), Vec::new(), Vec::new())
+            }
+        } else {
+            (String::new(), String::new(), Vec::new(), Vec::new())
+        };
+    let rank0_terms_len = rank0_term_spans.len();
+    if let Some(scorer) = req.spoken_collocations
+        && !held_by_dictionary
+        && !rank0_pinyin.is_empty()
+    {
+        // Ensure `rank0_pinyin` is always pre-scanned even when Stage-1 recall is disabled or
+        // skipped on short inputs; the 50-candidate loop only consults pre-scanned top pinyins.
+        let _ = get_or_scan_spoken_pinyin(scorer, &rank0_pinyin, &mut spoken_scan_cache);
+    }
+    let mut rank0_chimera_penalty = 0.0_f32;
+    let mut rank0_per_char_lp_cache: Option<f32> = None;
+    let mut spoken_surface_buf = String::with_capacity(32);
+    let mut spoken_used_buf = Vec::<bool>::with_capacity(24);
+    let mut spoken_flat_chars = Vec::<char>::with_capacity(24);
+    let mut spoken_flat_term_ids = Vec::<usize>::with_capacity(24);
+    let mut spoken_term_syl_counts = Vec::<usize>::with_capacity(16);
+    let mut spoken_priorities = Vec::<(f32, String)>::new();
     let mut ranked = Vec::with_capacity(pool.len());
     for (cand, source, primary_rank, lex_score, has_whole_entry) in pool {
         let (char_lp, unknown_chars) = if let Some((pre_c1, pre_c2, char_alpha, _, _, _, _)) =
@@ -3890,6 +4792,343 @@ fn stage1_collect_and_score(
             &cand.term,
             &cand.terms,
         );
+        if primary_rank == Some(0) {
+            rank0_chimera_penalty = chimera_penalty;
+        }
+        let mut spoken_phrase_bonus = 0.0_f32;
+        let mut missing_phrase_parity_bonus = 0.0_f32;
+        let mut parity_cap = SPOKEN_PARITY_MAX_BONUS;
+        let mut spoken_extra_covered_syls = 0_usize;
+        let mut vo_skip_bonus = 0.0_f32;
+        if let Some(scorer) = req.spoken_collocations
+            && !held_by_dictionary
+            && let Some(scan) = spoken_scan_cache.get(&cand.pinyin)
+        {
+            let same_pinyin_as_rank0 = cand.pinyin == rank0_pinyin;
+            // Inheriting `rank0`'s existing prefix chimera penalty (e.g. shared `在+那`) must not
+            // suppress a clean `CNIMESC1` idiom/V...O bonus; introducing NEW chimera still blocks.
+            let no_extra_chimera = chimera_penalty == 0.0
+                || (same_pinyin_as_rank0 && chimera_penalty <= rank0_chimera_penalty + 0.01);
+            let mut has_char_map = false;
+            if !scan.active_phrase_spans.is_empty()
+                && fill_candidate_char_map(
+                    &cand,
+                    &mut spoken_flat_chars,
+                    &mut spoken_flat_term_ids,
+                    &mut spoken_term_syl_counts,
+                )
+            {
+                has_char_map = true;
+                let len = spoken_flat_chars.len();
+                spoken_used_buf.clear();
+                spoken_used_buf.resize(len, false);
+                for &(start, span_len, ref span_reading) in &scan.active_phrase_spans {
+                    if start + span_len > len
+                        || spoken_used_buf[start..start + span_len].iter().any(|&u| u)
+                    {
+                        continue;
+                    }
+                    // Prevent 2-char colloquial fragments from tearing apart an existing >=3-syl
+                    // whole word in rank0 (e.g. `纳闷儿` covering [0,3) vs `门儿` on [1,3)).
+                    if span_len == 2
+                        && same_pinyin_as_rank0
+                        && rank0_term_spans
+                            .iter()
+                            .any(|&(ts, te)| te - ts >= 3 && ts < start + 2 && te > start)
+                    {
+                        continue;
+                    }
+                    spoken_surface_buf.clear();
+                    for &ch in &spoken_flat_chars[start..start + span_len] {
+                        spoken_surface_buf.push(ch);
+                    }
+                    let Some(hit) = scorer.phrase_record(span_reading, &spoken_surface_buf) else {
+                        continue;
+                    };
+                    if hit.register_tier == spoken_collocations::RegisterTier::BluntEmotionalSlang
+                        || hit.llr_nats <= 0.0
+                    {
+                        continue;
+                    }
+                    for flag in &mut spoken_used_buf[start..start + span_len] {
+                        *flag = true;
+                    }
+                    // O(1) `peek_top_weight` fast path (zero Huffman decoding on >95% of spans):
+                    // only lazily query top-2 dictionary entries when `peek_w >= 15_000` AND
+                    // `spoken_surface_buf` itself matches `peek_w` (preventing self-throttling while
+                    // keeping external formal homophones 100% protected).
+                    let peek_w = cached_span_peek_top_weight(
+                        req.lexicon,
+                        span_reading,
+                        &mut span_peek_weight_cache,
+                    )?
+                    .unwrap_or(0.0);
+                    let competing_formal_w = if peek_w < SPOKEN_PARITY_FORMAL_WEIGHT {
+                        peek_w
+                    } else {
+                        let self_w = cached_term_weight(
+                            req.lexicon,
+                            &spoken_surface_buf,
+                            span_reading,
+                            &mut weight_cache,
+                        )?
+                        .unwrap_or(0.0);
+                        if self_w + 0.5 < peek_w {
+                            peek_w
+                        } else {
+                            let top_entries = cached_span_top_entries(
+                                req.lexicon,
+                                span_reading,
+                                &mut span_top_entries_cache,
+                            )?;
+                            top_entries
+                                .iter()
+                                .find(|(_, top_surf)| {
+                                    top_surf.as_str() != spoken_surface_buf.as_str()
+                                })
+                                .map_or(0.0, |(w, _)| *w)
+                        }
+                    };
+                    let rank0_fragmented = same_pinyin_as_rank0
+                        && !rank0_term_spans
+                            .iter()
+                            .any(|&(ts, te)| ts <= start && te >= start + span_len);
+                    let rank0_has_same_surface = same_pinyin_as_rank0
+                        && rank0_chars
+                            .get(start..start + span_len)
+                            .is_some_and(|slice| slice.iter().copied().eq(spoken_surface_buf.chars()));
+                    let frag_long_safe = span_len >= 3
+                        && (rank0_fragmented || rank0_has_same_surface)
+                        && competing_formal_w < SPOKEN_PARITY_FORMAL_WEIGHT
+                        && hit.allow_stage1_recall
+                        && no_extra_chimera;
+                    let mut llr = if frag_long_safe {
+                        (hit.llr_nats * 3.0).min(SPOKEN_PHRASE_FRAG_LONG_SPAN_MAX_BONUS)
+                    } else if span_len >= 3 && competing_formal_w < SPOKEN_PARITY_FORMAL_WEIGHT {
+                        (hit.llr_nats * 1.45).min(SPOKEN_PHRASE_LONG_SPAN_MAX_BONUS)
+                    } else {
+                        hit.llr_nats.min(SPOKEN_PHRASE_SPAN_MAX_BONUS)
+                    };
+                    if span_len == 2
+                        && !effective_ctx
+                        && !soft_active
+                        && competing_formal_w >= SPOKEN_PHRASE_COLD_FORMAL_WEIGHT
+                    {
+                        llr = (llr * 0.5).min(1.1);
+                    }
+                    spoken_phrase_bonus += llr;
+
+                    // Missing whole-entry & low-weight whole-word parity compensation (`SA-P2-02`).
+                    let mut crossed_terms = 1_usize;
+                    for pos in (start + 1)..(start + span_len) {
+                        if spoken_flat_term_ids[pos] != spoken_flat_term_ids[pos - 1] {
+                            crossed_terms += 1;
+                        }
+                    }
+                    if hit.allow_stage1_recall
+                        && hit.llr_nats >= SPOKEN_PARITY_MIN_LLR
+                        && no_extra_chimera
+                    {
+                        let ctx_formal_limit = if han_ctx {
+                            SPOKEN_PARITY_CTX_FORMAL_WEIGHT
+                        } else {
+                            SPOKEN_PARITY_FORMAL_WEIGHT
+                        };
+                        let formal_ok = if competing_formal_w < ctx_formal_limit {
+                            true
+                        } else if han_ctx && rank0_fragmented {
+                            true
+                        } else if han_ctx {
+                            let r0_lp_per_char = *rank0_per_char_lp_cache.get_or_insert_with(|| {
+                                let (r0_lp, _) = if let Some((
+                                    pre_c1,
+                                    pre_c2,
+                                    char_alpha,
+                                    _,
+                                    _,
+                                    _,
+                                    _,
+                                )) = decayed_pre_states
+                                {
+                                    req.hybrid_lm.score_char_with_decayed_pre_clause_state(
+                                        pre_c1,
+                                        pre_c2,
+                                        char_alpha,
+                                        &rank0_term_text,
+                                    )
+                                } else {
+                                    req.hybrid_lm
+                                        .score_char_with_state(c1, c2, &rank0_term_text)
+                                };
+                                r0_lp / (syllables.max(1) as f32)
+                            });
+                            r0_lp_per_char < -5.2
+                        } else {
+                            false
+                        };
+                        if formal_ok {
+                            if frag_long_safe {
+                                parity_cap = SPOKEN_PARITY_FRAG_LONG_MAX_BONUS;
+                            }
+                            if crossed_terms >= 2 {
+                                let step = if frag_long_safe { 2.5 } else { 2.0 };
+                                let span_cap = if frag_long_safe {
+                                    SPOKEN_PARITY_FRAG_LONG_MAX_BONUS
+                                } else {
+                                    SPOKEN_PARITY_MAX_BONUS
+                                };
+                                missing_phrase_parity_bonus +=
+                                    (((crossed_terms - 1) as f32) * step).min(span_cap);
+                                for &tid in &spoken_flat_term_ids[start..start + span_len] {
+                                    if spoken_term_syl_counts.get(tid).copied().unwrap_or(0) == 1 {
+                                        spoken_extra_covered_syls += 1;
+                                    }
+                                }
+                            } else if competing_formal_w < SPOKEN_LOW_WEIGHT_TOP_CAP {
+                                let tid = spoken_flat_term_ids[start];
+                                if spoken_term_syl_counts.get(tid).copied().unwrap_or(0) == span_len
+                                {
+                                    let cand_w = cached_term_weight(
+                                        req.lexicon,
+                                        &spoken_surface_buf,
+                                        span_reading,
+                                        &mut weight_cache,
+                                    )?;
+                                    let (thresh, slope, cap) = if frag_long_safe {
+                                        (
+                                            SPOKEN_LOW_WEIGHT_FRAG_LONG_THRESHOLD,
+                                            0.90,
+                                            SPOKEN_LOW_WEIGHT_FRAG_LONG_PARITY_MAX,
+                                        )
+                                    } else {
+                                        (
+                                            SPOKEN_LOW_WEIGHT_WHOLE_THRESHOLD,
+                                            0.70,
+                                            SPOKEN_LOW_WEIGHT_PARITY_MAX,
+                                        )
+                                    };
+                                    if let Some(w) = cand_w
+                                        && w > 0.0
+                                        && w < thresh
+                                    {
+                                        missing_phrase_parity_bonus +=
+                                            ((thresh / w.max(100.0)).ln() * slope).clamp(0.0, cap);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            spoken_phrase_bonus = spoken_phrase_bonus.min(SPOKEN_PHRASE_TOTAL_MAX_BONUS);
+            if !scan.active_vo_pairs.is_empty() {
+                // Lazy char-map fast path: when there were no phrase spans, inspect only
+                // `cand.term.chars()` first (>98% candidates miss in 2ns without ever splitting
+                // `term_pinyin`); only fill term/syllable maps when both V & O chars actually match.
+                let vo_ready = if has_char_map {
+                    true
+                } else {
+                    spoken_flat_chars.clear();
+                    spoken_flat_chars.extend(cand.term.chars());
+                    let char_hit = scan.active_vo_pairs.iter().any(|&(i, j, hit)| {
+                        j < spoken_flat_chars.len()
+                            && spoken_flat_chars[i] == hit.v_char
+                            && spoken_flat_chars[j] == hit.o_char
+                    });
+                    char_hit
+                        && fill_candidate_char_map(
+                            &cand,
+                            &mut spoken_flat_chars,
+                            &mut spoken_flat_term_ids,
+                            &mut spoken_term_syl_counts,
+                        )
+                };
+                if vo_ready {
+                    let vo_match = spoken_collocations::evaluate_precomputed_vo_pairs(
+                        &scan.active_vo_pairs,
+                        &spoken_flat_chars,
+                        &spoken_flat_term_ids,
+                        &spoken_term_syl_counts,
+                    );
+                    vo_skip_bonus = vo_match.bonus.min(spoken_collocations::MAX_VO_SKIP_BONUS);
+                    if vo_skip_bonus >= 1.2 && no_extra_chimera {
+                        spoken_extra_covered_syls += vo_match.single_anchor_count().min(2);
+                    }
+                    // Only award swallowed-anchor split parity when `rank0` has a DIFFERENT homophone
+                    // character inside a >=2-syl glued word at that anchor (e.g. `叫 != 较`, `家 != 假`),
+                    // NEVER when `rank0` already holds the exact same V/O char (e.g. `丢尽了` == `丢`).
+                    if vo_skip_bonus >= 1.5
+                        && vo_match.has_explicit_intervening
+                        && no_extra_chimera
+                        && same_pinyin_as_rank0
+                    {
+                        let v_same =
+                            rank0_chars.get(vo_match.v_syl_pos).copied() == Some(vo_match.v_char);
+                        let o_same =
+                            rank0_chars.get(vo_match.o_syl_pos).copied() == Some(vo_match.o_char);
+                        let v_span_len = if vo_match.v_is_single && !v_same {
+                            rank0_term_spans
+                                .iter()
+                                .find(|&&(ts, te)| {
+                                    te - ts >= 2
+                                        && ts <= vo_match.v_syl_pos
+                                        && vo_match.v_syl_pos < te
+                                })
+                                .map_or(0, |&(ts, te)| te - ts)
+                        } else {
+                            0
+                        };
+                        let o_span_len = if vo_match.o_is_single && !o_same {
+                            rank0_term_spans
+                                .iter()
+                                .find(|&&(ts, te)| {
+                                    te - ts >= 2
+                                        && ts <= vo_match.o_syl_pos
+                                        && vo_match.o_syl_pos < te
+                                })
+                                .map_or(0, |&(ts, te)| te - ts)
+                        } else {
+                            0
+                        };
+                        // Tightly scoped 3+ char single-side anchored swallow parity (`+6.0`): offsets
+                        // the 3-char lexical split tax only when the opposite anchor is already
+                        // matched in `rank0` (leaving 2-char splits untouched at +2.2).
+                        let one_sided_3plus_swallow = cand.terms.len() > rank0_terms_len
+                            && ((v_span_len >= 3 && o_same) || (o_span_len >= 3 && v_same));
+                        if one_sided_3plus_swallow {
+                            missing_phrase_parity_bonus += SPOKEN_VO_SPLIT_PARITY_MAX_BONUS;
+                            parity_cap = parity_cap.max(SPOKEN_VO_SPLIT_PARITY_MAX_BONUS);
+                        } else {
+                            let swallowed =
+                                usize::from(v_span_len >= 2) + usize::from(o_span_len >= 2);
+                            if swallowed > 0 {
+                                let vo_split_parity = ((swallowed as f32) * 2.2).min(3.2);
+                                missing_phrase_parity_bonus += vo_split_parity;
+                            }
+                        }
+                    }
+                }
+            }
+            // Decision 2A invariant (`D3b` zero extra boost): if the full candidate contains any
+            // Tier-2 `BluntEmotionalSlang` entry, passive full-pinyin decoding stays untouched (no
+            // censorship or demotion), while all L3 spoken bonuses & extra coverage are strictly 0.
+            if (spoken_phrase_bonus > 0.0
+                || vo_skip_bonus > 0.0
+                || missing_phrase_parity_bonus > 0.0
+                || spoken_extra_covered_syls > 0)
+                && scorer.is_blunt_emotional_slang_blocked(&cand.term)
+            {
+                spoken_phrase_bonus = 0.0;
+                vo_skip_bonus = 0.0;
+                missing_phrase_parity_bonus = 0.0;
+                spoken_extra_covered_syls = 0;
+            }
+            missing_phrase_parity_bonus = missing_phrase_parity_bonus.min(parity_cap);
+        }
+        let spoken_total_bonus = ((spoken_phrase_bonus + vo_skip_bonus)
+            .min(SPOKEN_PHRASE_VO_COMBINED_CAP)
+            + missing_phrase_parity_bonus)
+            .min(SPOKEN_TOTAL_MAX_BONUS);
         let stage1 = lex_score
             + req.weights.lm_weight * char_lp
             + req.weights.collocation_weight * word_pmi
@@ -3899,9 +5138,13 @@ fn stage1_collect_and_score(
             + verb_pivot_bonus
             + erhua_adhesion
             + bridge_bonus
+            + spoken_total_bonus
             - non_initial_na_pullback
             - ba_lexical_cancel
             - chimera_penalty;
+        if spoken_total_bonus > 0.0 && primary_rank != Some(0) {
+            spoken_priorities.push((stage1, cand.term.clone()));
+        }
         let is_personal = req.personal_term_ids.contains(&cand.stable_id);
         let mut covered_syllables = cand.lexical_coverage.covered_syllables;
         if cand.terms.len() == cand.term_pinyin.len() {
@@ -3920,6 +5163,11 @@ fn stage1_collect_and_score(
             }
             covered_syllables = covered_syllables.max(selectable_covered);
         }
+        if spoken_extra_covered_syls > 0 {
+            covered_syllables = covered_syllables
+                .saturating_add(spoken_extra_covered_syls)
+                .min(syllables);
+        }
 
         ranked.push(RankedCandidate {
             candidate: cand,
@@ -3937,7 +5185,15 @@ fn stage1_collect_and_score(
             is_personal,
             has_whole_entry,
             chimera_penalized: chimera_penalty > 0.0,
+            spoken_total_bonus,
         });
+    }
+
+    if !spoken_priorities.is_empty() {
+        spoken_priorities.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, term) in spoken_priorities.into_iter().take(SPOKEN_PRIORITY_NEURAL_MAX) {
+            stage1_hints.priority_neural_terms.insert(term);
+        }
     }
 
     Ok((ranked, whole_trusted, stage1_hints))
@@ -4327,6 +5583,17 @@ fn select_top_candidate_with_soft_carry_and_hints(
         } else {
             2.0
         };
+        if !exact_res
+            && !rank0_trusted
+            && (!cand.chimera_penalized || rank0.chimera_penalized)
+            && !protect_rank0_modal
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && cand.covered_syllables >= rank0.covered_syllables
+            && cand.spoken_total_bonus >= 1.5
+            && rank0.spoken_total_bonus == 0.0
+        {
+            required = required.min(0.55);
+        }
         // S3.2 / C2: Fair arbitration between sibling candidates sharing the same monotonic
         // construction frame (>= 3.2 covers F2b `把` disposal as well as F1a~F1d / F2a / F2d).
         if !exact_res
@@ -5210,6 +6477,7 @@ mod tests {
             association_scorer: None,
             explicit_literal_in_context: false,
             ephemeral_penalties: None,
+            spoken_collocations: None,
         }
     }
 
@@ -8078,6 +9346,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
             RankedCandidate {
                 candidate: c_non_modal,
@@ -8095,6 +9364,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
         ];
         let picked_modal = select_top_candidate_with_soft_carry_and_hints(
@@ -8160,6 +9430,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
             RankedCandidate {
                 candidate: c_long_good,
@@ -8177,6 +9448,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
         ];
         let mut hints_long = Stage1Hints::default();
@@ -8445,6 +9717,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
             RankedCandidate {
                 candidate: c_bashou_bad,
@@ -8462,6 +9735,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
         ];
         assert_eq!(
@@ -8529,6 +9803,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
             RankedCandidate {
                 candidate: c_diujin_bad,
@@ -8546,6 +9821,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
         ];
         assert_eq!(
@@ -8939,6 +10215,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
             RankedCandidate {
                 candidate: c_nongde_bad,
@@ -8956,6 +10233,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
         ];
         let mut hints_shared = Stage1Hints::default();
@@ -9072,6 +10350,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
             RankedCandidate {
                 candidate: c_yue_win,
@@ -9089,6 +10368,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
         ];
         assert_eq!(
@@ -9500,6 +10780,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
             RankedCandidate {
                 candidate: c_fg045_bad,
@@ -9517,6 +10798,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
         ];
         for sample_w in [800.0_f32, 3_200.0_f32] {
@@ -9591,6 +10873,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
             RankedCandidate {
                 candidate: c_xts_good,
@@ -9608,6 +10891,7 @@ mod tests {
                 is_personal: false,
                 has_whole_entry: false,
                 chimera_penalized: false,
+            spoken_total_bonus: 0.0,
             },
         ];
         let mut hints_xts = Stage1Hints::default();
@@ -10349,6 +11633,7 @@ mod tests {
             is_personal: false,
             has_whole_entry: false,
             chimera_penalized: false,
+            spoken_total_bonus: 0.0,
         };
         let seen = HashSet::from(['天', '被']);
         let s1_top = 15.0_f32;
@@ -10401,5 +11686,1973 @@ mod tests {
             s1_top,
             true
         ));
+    }
+
+    #[test]
+    fn phase2_l3_spoken_collocations_recall_vo_skip_formal_guards_and_tier2_zero_boost() {
+        use crate::spoken_collocations::{
+            PHRASE_FLAG_ALLOW_STAGE1_RECALL, PHRASE_FLAG_SUBSTR_SLANG_GUARD, RegisterTier,
+            SeparableVoSourceRecord, SpokenCollocationsIndex, SpokenPhraseSourceRecord,
+        };
+        let entries = [
+            ("别", "bie", 8000.0),
+            ("光", "guang", 6000.0),
+            ("画", "hua", 5000.0),
+            ("饼", "bing", 5000.0),
+            ("画饼", "hua bing", 600.0),
+            ("滑冰", "hua bing", 60_000.0),
+            ("这事", "zhe shi", 20_000.0),
+            ("这", "zhe", 8000.0),
+            ("事", "shi", 8000.0),
+            ("甩", "shuai", 3000.0),
+            ("锅", "guo", 3000.0),
+            ("率", "shuai", 5000.0),
+            ("国", "guo", 5000.0),
+            ("帮", "bang", 7000.0),
+            ("我", "wo", 9000.0),
+            ("个", "ge", 9000.0),
+            ("大", "da", 8000.0),
+            ("忙", "mang", 4000.0),
+            ("茫", "mang", 6000.0),
+            ("操", "cao", 4000.0),
+            ("蛋", "dan", 4000.0),
+            ("草", "cao", 5000.0),
+            ("单", "dan", 5000.0),
+            ("草单", "cao dan", 8000.0),
+            ("操蛋", "cao dan", 2000.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("别".into(), 0.03, 0.5),
+                ("光".into(), 0.02, 0.5),
+                ("画饼".into(), 0.005, 0.5),
+                ("滑冰".into(), 0.04, 0.5),
+                ("这事".into(), 0.04, 0.5),
+                ("这".into(), 0.04, 0.5),
+                ("事".into(), 0.04, 0.5),
+                ("率".into(), 0.01, 0.5),
+                ("国".into(), 0.01, 0.5),
+                ("甩".into(), 0.005, 0.5),
+                ("锅".into(), 0.005, 0.5),
+                ("帮".into(), 0.03, 0.5),
+                ("我".into(), 0.04, 0.5),
+                ("个".into(), 0.04, 0.5),
+                ("大".into(), 0.03, 0.5),
+                ("忙".into(), 0.01, 0.5),
+                ("茫".into(), 0.01, 0.5),
+                ("草单".into(), 0.02, 0.5),
+                ("操蛋".into(), 0.005, 0.5),
+            ],
+            chars: [
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('别', 0.03, 0.5),
+                ('光', 0.02, 0.5),
+                ('画', 0.02, 0.5),
+                ('饼', 0.02, 0.5),
+                ('滑', 0.03, 0.5),
+                ('冰', 0.03, 0.5),
+                ('这', 0.04, 0.5),
+                ('事', 0.04, 0.5),
+                ('甩', 0.02, 0.5),
+                ('锅', 0.02, 0.5),
+                ('率', 0.02, 0.5),
+                ('国', 0.02, 0.5),
+                ('帮', 0.03, 0.5),
+                ('我', 0.04, 0.5),
+                ('个', 0.04, 0.5),
+                ('大', 0.03, 0.5),
+                ('忙', 0.02, 0.5),
+                ('茫', 0.02, 0.5),
+                ('操', 0.01, 0.5),
+                ('蛋', 0.01, 0.5),
+                ('草', 0.02, 0.5),
+                ('单', 0.02, 0.5),
+            ]
+            .to_vec(),
+            word_bigrams: vec![],
+            word_trigrams: vec![],
+            char_bigrams: vec![],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let spoken = SpokenCollocationsIndex::from_synthetic_records(
+            &[
+                SpokenPhraseSourceRecord {
+                    reading: "shuai guo".into(),
+                    surface: "甩锅".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40, // +2.0 nats
+                },
+                SpokenPhraseSourceRecord {
+                    reading: "hua bing".into(),
+                    surface: "画饼".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 32, // +1.6 nats
+                },
+                SpokenPhraseSourceRecord {
+                    reading: "cao dan".into(),
+                    surface: "操蛋".into(),
+                    register_tier: RegisterTier::BluntEmotionalSlang,
+                    flags: PHRASE_FLAG_SUBSTR_SLANG_GUARD,
+                    llr_q20: 0,
+                },
+            ],
+            &[SeparableVoSourceRecord {
+                v_char: '帮',
+                o_char: '忙',
+                v_syl: "bang".into(),
+                o_syl: "mang".into(),
+                max_gap_syls: 4,
+                register_tier: RegisterTier::Neutral,
+                pmi_centinats: 180, // +1.8 nats
+            }],
+        )
+        .unwrap();
+
+        let personal = HashSet::new();
+        let mut decoder = IncrementalDecoder::default();
+
+        // 1. Missing whole word `甩锅` (`zheshishuaiguo`): Stage-1 recall + parity bonus rescues it
+        // without mutating `whole_trusted`.
+        let res_sg = decoder
+            .resolve_with_policy(&lex, "zheshishuaiguo", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_sg: Vec<(Candidate, usize)> = res_sg
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_sg.consumed_input_bytes))
+            .collect();
+        let mut req_sg = base_request(&lex, &lm, &personal, "zheshishuaiguo", &res_sg, &rows_sg);
+        req_sg.spoken_collocations = Some(&spoken);
+        let out_sg = rank_and_format(req_sg).unwrap();
+        assert_eq!(out_sg[0].0.term, "这事甩锅");
+
+        // 2. Cold-start 2-syl `Exact` formal word `滑冰` (weight 60,000) is protected by
+        // `held_by_dictionary` and cold-start formal halving -> never hijacked by `画饼`.
+        let res_hb = decoder
+            .resolve_with_policy(&lex, "huabing", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_hb: Vec<(Candidate, usize)> = res_hb
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_hb.consumed_input_bytes))
+            .collect();
+        let mut req_hb = base_request(&lex, &lm, &personal, "huabing", &res_hb, &rows_hb);
+        req_hb.spoken_collocations = Some(&spoken);
+        let out_hb = rank_and_format(req_hb).unwrap();
+        assert_eq!(out_hb[0].0.term, "滑冰");
+
+        // 3. Separable V...O recall & skip bonus rescues `帮我个大忙` over `帮我个大茫`.
+        let res_vo = decoder
+            .resolve_with_policy(&lex, "bangwogedamang", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_vo: Vec<(Candidate, usize)> = res_vo
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_vo.consumed_input_bytes))
+            .collect();
+        let mut req_vo = base_request(&lex, &lm, &personal, "bangwogedamang", &res_vo, &rows_vo);
+        req_vo.spoken_collocations = Some(&spoken);
+        let out_vo = rank_and_format(req_vo).unwrap();
+        assert!(
+            out_vo.iter().any(|(c, _)| c.term == "帮我个大忙"),
+            "V...O recall must bring 帮我个大忙 into ranked candidates: {:?}",
+            out_vo.iter().map(|(c, _)| &c.term).collect::<Vec<_>>()
+        );
+
+        // 4. Tier 2 (`操蛋`) receives ZERO boost over `草单` (`llr_q20 == 0`).
+        let res_cd = decoder
+            .resolve_with_policy(&lex, "caodan", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_cd: Vec<(Candidate, usize)> = res_cd
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_cd.consumed_input_bytes))
+            .collect();
+        let mut req_cd = base_request(&lex, &lm, &personal, "caodan", &res_cd, &rows_cd);
+        req_cd.spoken_collocations = Some(&spoken);
+        let out_cd = rank_and_format(req_cd).unwrap();
+        assert_eq!(out_cd[0].0.term, "草单");
+    }
+
+    #[test]
+    fn phase2_l3_fixes_rank0_3char_guard_multi_base_recall_vo_intact_and_low_weight_parity() {
+        use crate::spoken_collocations::{
+            PHRASE_FLAG_ALLOW_STAGE1_RECALL, RegisterTier, SeparableVoSourceRecord,
+            SpokenCollocationsIndex, SpokenPhraseSourceRecord,
+        };
+
+        let entries = [
+            // D7 guard: 3-char whole word `纳闷儿` vs 2-char colloquial `门儿`
+            ("纳闷儿", "na men er", 18_000.0),
+            ("哪", "na", 9_000.0),
+            ("门儿", "men er", 12_000.0),
+            ("了", "le", 20_000.0),
+            // Multi-base recall: competing prefix families `初始` (rank0) vs `出事` (rank1) + low-weight `甩锅`
+            ("初始", "chu shi", 14_000.0),
+            ("出事", "chu shi", 13_500.0),
+            ("就", "jiu", 18_000.0),
+            ("知道", "zhi dao", 25_000.0),
+            ("帅锅", "shuai guo", 6_000.0),
+            ("甩锅", "shuai guo", 400.0),
+            // V...O intact splice: `丢尽了` + `人`/`仁`, and `帮` + `个` + `大忙`/`大茫`
+            ("丢尽了", "diu jin le", 8_000.0),
+            ("丢", "diu", 4_000.0),
+            ("进", "jin", 4_000.0),
+            ("人", "ren", 12_000.0),
+            ("仁", "ren", 14_000.0),
+            ("帮", "bang", 7_000.0),
+            ("个", "ge", 9_000.0),
+            ("大忙", "da mang", 6_000.0),
+            ("大茫", "da mang", 7_000.0),
+            ("大", "da", 8_000.0),
+            ("忙", "mang", 4_000.0),
+            ("茫", "mang", 5_000.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("纳闷儿".into(), 0.02, 0.5),
+                ("哪".into(), 0.02, 0.5),
+                ("门儿".into(), 0.02, 0.5),
+                ("了".into(), 0.04, 0.5),
+                ("初始".into(), 0.02, 0.5),
+                ("出事".into(), 0.02, 0.5),
+                ("就".into(), 0.04, 0.5),
+                ("知道".into(), 0.04, 0.5),
+                ("帅锅".into(), 0.005, 0.5),
+                ("甩锅".into(), 0.004, 0.5),
+                ("丢尽了".into(), 0.02, 0.5),
+                ("人".into(), 0.03, 0.5),
+                ("仁".into(), 0.03, 0.5),
+                ("帮".into(), 0.03, 0.5),
+                ("个".into(), 0.04, 0.5),
+                ("大忙".into(), 0.02, 0.5),
+                ("大茫".into(), 0.02, 0.5),
+            ],
+            chars: [
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('纳', 0.02, 0.5),
+                ('闷', 0.02, 0.5),
+                ('儿', 0.03, 0.5),
+                ('哪', 0.02, 0.5),
+                ('门', 0.02, 0.5),
+                ('了', 0.04, 0.5),
+                ('初', 0.02, 0.5),
+                ('始', 0.02, 0.5),
+                ('出', 0.02, 0.5),
+                ('事', 0.02, 0.5),
+                ('就', 0.04, 0.5),
+                ('知', 0.03, 0.5),
+                ('道', 0.03, 0.5),
+                ('帅', 0.01, 0.5),
+                ('锅', 0.01, 0.5),
+                ('甩', 0.01, 0.5),
+                ('丢', 0.02, 0.5),
+                ('尽', 0.02, 0.5),
+                ('进', 0.02, 0.5),
+                ('人', 0.03, 0.5),
+                ('仁', 0.03, 0.5),
+                ('帮', 0.03, 0.5),
+                ('个', 0.04, 0.5),
+                ('大', 0.03, 0.5),
+                ('忙', 0.02, 0.5),
+                ('茫', 0.02, 0.5),
+            ]
+            .to_vec(),
+            word_bigrams: vec![],
+            word_trigrams: vec![],
+            char_bigrams: vec![],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let spoken = SpokenCollocationsIndex::from_synthetic_records(
+            &[
+                SpokenPhraseSourceRecord {
+                    reading: "men er".into(),
+                    surface: "门儿".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40, // +2.0 nats
+                },
+                SpokenPhraseSourceRecord {
+                    reading: "shuai guo".into(),
+                    surface: "甩锅".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40, // +2.0 nats
+                },
+            ],
+            &[
+                SeparableVoSourceRecord {
+                    v_char: '丢',
+                    o_char: '人',
+                    v_syl: "diu".into(),
+                    o_syl: "ren".into(),
+                    max_gap_syls: 4,
+                    register_tier: RegisterTier::Neutral,
+                    pmi_centinats: 160,
+                },
+                SeparableVoSourceRecord {
+                    v_char: '帮',
+                    o_char: '忙',
+                    v_syl: "bang".into(),
+                    o_syl: "mang".into(),
+                    max_gap_syls: 4,
+                    register_tier: RegisterTier::Neutral,
+                    pmi_centinats: 160,
+                },
+            ],
+        )
+        .unwrap();
+
+        let personal = HashSet::new();
+        let mut decoder = IncrementalDecoder::default();
+
+        // 1. `rank0` 3-char whole word `纳闷儿` blocks 2-char `门儿` fragment bonus (`哪门儿了` never hijacks).
+        let res_nm = decoder
+            .resolve_with_policy(&lex, "namenerle", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_nm: Vec<(Candidate, usize)> = res_nm
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_nm.consumed_input_bytes))
+            .collect();
+        let mut req_nm = base_request(&lex, &lm, &personal, "namenerle", &res_nm, &rows_nm);
+        req_nm.spoken_collocations = Some(&spoken);
+        let complete_nm: Vec<(usize, &Candidate)> = rows_nm
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked_nm, _, _) = stage1_collect_and_score(
+            &req_nm,
+            &complete_nm,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            4,
+            &Default::default(),
+        )
+        .unwrap();
+        let na_men_er = ranked_nm.iter().find(|r| r.candidate.term == "纳闷儿了").unwrap();
+        assert_eq!(na_men_er.spoken_total_bonus, 0.0);
+        if let Some(na_fragment) = ranked_nm.iter().find(|r| r.candidate.term == "哪门儿了") {
+            assert_eq!(
+                na_fragment.spoken_total_bonus, 0.0,
+                "2-char spoken fragment must not tear apart rank0 3-char whole word"
+            );
+        }
+        let out_nm = rank_and_format(req_nm).unwrap();
+        assert_eq!(out_nm[0].0.term, "纳闷儿了");
+
+        // 2. Multi-base recall splices `甩锅` onto BOTH rank0 (`初始...`) AND rank1 (`出事...`),
+        // and low-weight whole-word parity + priority_neural_terms elevate both into Stage-2 contention.
+        let res_sg = decoder
+            .resolve_with_policy(
+                &lex,
+                "chushijiuzhidaoshuaiguo",
+                8,
+                16,
+                TolerancePolicy::disabled(),
+            )
+            .unwrap()
+            .unwrap();
+        let rows_sg: Vec<(Candidate, usize)> = res_sg
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_sg.consumed_input_bytes))
+            .collect();
+        let mut req_sg = base_request(
+            &lex,
+            &lm,
+            &personal,
+            "chushijiuzhidaoshuaiguo",
+            &res_sg,
+            &rows_sg,
+        );
+        req_sg.spoken_collocations = Some(&spoken);
+        let complete_sg: Vec<(usize, &Candidate)> = rows_sg
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked_sg, _, hints_sg) = stage1_collect_and_score(
+            &req_sg,
+            &complete_sg,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            7,
+            &Default::default(),
+        )
+        .unwrap();
+        let c_chushi = ranked_sg.iter().find(|r| r.candidate.term == "初始就知道甩锅");
+        let c_chushi_alt = ranked_sg.iter().find(|r| r.candidate.term == "出事就知道甩锅");
+        assert!(c_chushi.is_some(), "rank0 base must splice 甩锅");
+        assert!(c_chushi_alt.is_some(), "rank1 competing prefix base must also splice 甩锅");
+        // Low-weight whole-word parity (`cand_w = 400 < 5_000`) adds > 1.5 nats on top of llr=2.0.
+        assert!(
+            c_chushi_alt.unwrap().spoken_total_bonus > 3.5,
+            "expected llr + low-weight whole-word parity > 3.5, got {}",
+            c_chushi_alt.unwrap().spoken_total_bonus
+        );
+        // With `SPOKEN_PRIORITY_NEURAL_MAX == 1` (`docs/171 §3.3.3(4)`), the top-1 spoken candidate
+        // is guaranteed a Stage-2 neural slot while bounding latency overhead.
+        assert_eq!(hints_sg.priority_neural_terms.len(), 1);
+        assert!(hints_sg.priority_neural_terms.contains("初始就知道甩锅"));
+
+        // 3. `splice_two_single_chars` preserves already-matched multi-char V (`丢尽了`) intact AND
+        // preserves 2-char lexicon O (`大忙`) instead of shattering into 1+1 single chars.
+        let mut wcache = HashMap::new();
+        let base_diu = lex
+            .compose_selectable_path_with_min_syls(
+                &["丢尽了".into(), "仁".into()],
+                &["diu jin le".into(), "ren".into()],
+                4,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let (terms_diu, _) =
+            splice_two_single_chars(&lex, &base_diu, 0, '丢', 3, '人', &mut wcache)
+                .unwrap()
+                .unwrap();
+        assert_eq!(terms_diu, vec!["丢尽了".to_string(), "人".to_string()]);
+
+        let base_bang = lex
+            .compose_selectable_path_with_min_syls(
+                &["帮".into(), "个".into(), "大茫".into()],
+                &["bang".into(), "ge".into(), "da mang".into()],
+                4,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let (terms_bang, _) =
+            splice_two_single_chars(&lex, &base_bang, 0, '帮', 3, '忙', &mut wcache)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            terms_bang,
+            vec!["帮".to_string(), "个".to_string(), "大忙".to_string()]
+        );
+    }
+
+    #[test]
+    fn phase2_l3_round3_vo_subword_preserve_orphan_char_repair_and_frag_long_calibration() {
+        use crate::spoken_collocations::{
+            PHRASE_FLAG_ALLOW_STAGE1_RECALL, RegisterTier, SeparableVoSourceRecord,
+            SpokenCollocationsIndex, SpokenPhraseSourceRecord,
+        };
+
+        let entries = [
+            // 3-4 char V subword preservation: `叫什么 -> 较|什么`, `请不下来 -> 请|不下来`
+            ("叫什么", "jiao shen me", 15_000.0),
+            ("什么", "shen me", 40_000.0),
+            ("较", "jiao", 3_000.0),
+            ("真", "zhen", 12_000.0),
+            ("请不下来", "qing bu xia lai", 10_000.0),
+            ("不下来", "bu xia lai", 8_000.0),
+            ("请", "qing", 9_000.0),
+            ("家", "jia", 20_000.0),
+            ("假", "jia", 8_000.0),
+            // Cross-boundary orphan ghost-char repair: `别在折磨及 -> 别在这磨叽`
+            ("别", "bie", 12_000.0),
+            ("在", "zai", 35_000.0),
+            ("折磨", "zhe mo", 16_000.0),
+            ("折", "zhe", 4_000.0),
+            ("这", "zhe", 45_000.0),
+            ("着", "zhe", 30_000.0),
+            ("及", "ji", 14_000.0),
+            ("磨叽", "mo ji", 900.0),
+            // 3-char fragmented rank0 low-collision idiom calibration: `整天在那模样攻` (rank0) vs `整天在那磨洋工`
+            ("整天", "zheng tian", 12_000.0),
+            ("那", "na", 30_000.0),
+            ("模样", "mo yang", 900_000.0),
+            ("攻", "gong", 900_000.0),
+            ("磨洋工", "mo yang gong", 100.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("别".into(), 0.03, 0.5),
+                ("在".into(), 0.04, 0.5),
+                ("折磨".into(), 0.02, 0.5),
+                ("这".into(), 0.04, 0.5),
+                ("着".into(), 0.03, 0.5),
+                ("及".into(), 0.01, 0.5),
+                ("磨叽".into(), 0.01, 0.5),
+                ("整天".into(), 0.02, 0.5),
+                ("那".into(), 0.03, 0.5),
+                ("模样".into(), 0.02, 0.5),
+                ("攻".into(), 0.01, 0.5),
+                ("磨洋工".into(), 0.01, 0.5),
+            ],
+            chars: [
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('别', 0.03, 0.5),
+                ('在', 0.04, 0.5),
+                ('折', 0.02, 0.5),
+                ('磨', 0.02, 0.5),
+                ('这', 0.04, 0.5),
+                ('着', 0.03, 0.5),
+                ('及', 0.01, 0.5),
+                ('叽', 0.01, 0.5),
+                ('整', 0.02, 0.5),
+                ('天', 0.03, 0.5),
+                ('那', 0.03, 0.5),
+                ('模', 0.02, 0.5),
+                ('样', 0.02, 0.5),
+                ('攻', 0.01, 0.5),
+                ('洋', 0.02, 0.5),
+                ('工', 0.03, 0.5),
+            ]
+            .to_vec(),
+            word_bigrams: vec![],
+            word_trigrams: vec![],
+            char_bigrams: vec![],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let spoken = SpokenCollocationsIndex::from_synthetic_records(
+            &[
+                SpokenPhraseSourceRecord {
+                    reading: "mo ji".into(),
+                    surface: "磨叽".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40, // +2.0
+                },
+                SpokenPhraseSourceRecord {
+                    reading: "mo yang gong".into(),
+                    surface: "磨洋工".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40, // +2.0 -> frag_long_safe scales to 4.4 + low-weight parity
+                },
+            ],
+            &[
+                SeparableVoSourceRecord {
+                    v_char: '较',
+                    o_char: '真',
+                    v_syl: "jiao".into(),
+                    o_syl: "zhen".into(),
+                    max_gap_syls: 4,
+                    register_tier: RegisterTier::Neutral,
+                    pmi_centinats: 160,
+                },
+                SeparableVoSourceRecord {
+                    v_char: '请',
+                    o_char: '假',
+                    v_syl: "qing".into(),
+                    o_syl: "jia".into(),
+                    max_gap_syls: 4,
+                    register_tier: RegisterTier::Neutral,
+                    pmi_centinats: 160,
+                },
+            ],
+        )
+        .unwrap();
+
+        // 1. 3-char word `叫什么` changing only `k=0` (`叫 -> 较`) preserves `"什么"` as a whole word.
+        let mut wcache = HashMap::new();
+        let base_jsm = lex
+            .compose_selectable_path_with_min_syls(
+                &["叫什么".into(), "真".into()],
+                &["jiao shen me".into(), "zhen".into()],
+                4,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let (terms_jsm, _) =
+            splice_two_single_chars(&lex, &base_jsm, 0, '较', 3, '真', &mut wcache)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            terms_jsm,
+            vec!["较".to_string(), "什么".to_string(), "真".to_string()]
+        );
+
+        // 2. 4-char word `请不下来` with matching `请` stays intact while `家 -> 假` changes.
+        let base_qbxl = lex
+            .compose_selectable_path_with_min_syls(
+                &["请不下来".into(), "家".into()],
+                &["qing bu xia lai".into(), "jia".into()],
+                5,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let (terms_qbxl, _) =
+            splice_two_single_chars(&lex, &base_qbxl, 0, '请', 4, '假', &mut wcache)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            terms_qbxl,
+            vec!["请不下来".to_string(), "假".to_string()]
+        );
+
+        // 3. Cross-boundary orphan repair: splicing `磨叽` onto `["别","在","折磨","及"]` tears
+        // `"折磨"` at `start=3` and repairs orphan `'折'` -> `'这'`, recalling `"别在这磨叽"`.
+        let base_zhemo = lex
+            .compose_selectable_path_with_min_syls(
+                &["别".into(), "在".into(), "折磨".into(), "及".into()],
+                &["bie".into(), "zai".into(), "zhe mo".into(), "ji".into()],
+                5,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let mut sc_cache = HashMap::new();
+        let spliced = try_compose_spliced_span_candidates(
+            &lex,
+            &base_zhemo,
+            3,
+            5,
+            &["磨叽".into()],
+            &["mo ji".into()],
+            5,
+            &mut sc_cache,
+        )
+        .unwrap();
+        assert!(
+            spliced.iter().any(|c| c.term == "别在这磨叽"),
+            "cross-boundary orphan repair must recall 别在这磨叽: {:?}",
+            spliced.iter().map(|c| &c.term).collect::<Vec<_>>()
+        );
+
+        // 4. 3-char fragmented rank0 low-collision idiom (`磨洋工` vs `模样+攻`) earns calibrated
+        // LLR (4.4) + low-weight whole-word parity (> 2.6) -> spoken_total_bonus > 6.5!
+        let personal = HashSet::new();
+        let mut decoder = IncrementalDecoder::default();
+        let res_myg = decoder
+            .resolve_with_policy(
+                &lex,
+                "zhengtianzainamoyanggong",
+                8,
+                16,
+                TolerancePolicy::disabled(),
+            )
+            .unwrap()
+            .unwrap();
+        let rows_myg: Vec<(Candidate, usize)> = res_myg
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_myg.consumed_input_bytes))
+            .collect();
+        assert_eq!(
+            rows_myg[0].0.term, "整天在那模样攻",
+            "baseline rank0 must be fragmented 模样+攻"
+        );
+        let mut req_myg = base_request(
+            &lex,
+            &lm,
+            &personal,
+            "zhengtianzainamoyanggong",
+            &res_myg,
+            &rows_myg,
+        );
+        req_myg.spoken_collocations = Some(&spoken);
+        let complete_myg: Vec<(usize, &Candidate)> = rows_myg
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked_myg, _, _) = stage1_collect_and_score(
+            &req_myg,
+            &complete_myg,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            7,
+            &Default::default(),
+        )
+        .unwrap();
+        let cand_myg = ranked_myg
+            .iter()
+            .find(|r| r.candidate.term == "整天在那磨洋工")
+            .expect("磨洋工 must be recalled and scored");
+        assert!(
+            cand_myg.spoken_total_bonus > 6.5,
+            "3-char fragmented rank0 low-collision idiom should earn > 6.5, got {}",
+            cand_myg.spoken_total_bonus
+        );
+    }
+
+    #[test]
+    fn phase2_l3_round4_no_self_throttling_and_vo_swallowed_anchor_split_parity() {
+        use crate::spoken_collocations::{
+            PHRASE_FLAG_ALLOW_STAGE1_RECALL, RegisterTier, SeparableVoSourceRecord,
+            SpokenCollocationsIndex, SpokenPhraseSourceRecord,
+        };
+
+        let entries = [
+            // Self-throttling regression guard: `磨洋工` IS the sole top entry for `mo yang gong`
+            // with weight 18_000 (>= 15_000), yet rank0 is fragmented `模样+攻`!
+            ("整天", "zheng tian", 12_000.0),
+            ("在", "zai", 35_000.0),
+            ("那", "na", 30_000.0),
+            ("模样", "mo yang", 9_000_000.0),
+            ("攻", "gong", 9_000_000.0),
+            ("磨洋工", "mo yang gong", 18_000.0),
+            // External formal homophone guard: `滑冰` (60_000) vs `画饼` (600) MUST still throttle!
+            ("滑冰", "hua bing", 60_000.0),
+            ("画饼", "hua bing", 600.0),
+            ("别", "bie", 12_000.0),
+            ("光", "guang", 9_000.0),
+            // V...O swallowed-anchor split parity: rank0 `["叫什么", "真"]` swallows V at pos 0.
+            ("叫什么", "jiao shen me", 60_000.0),
+            ("什么", "shen me", 40_000.0),
+            ("较", "jiao", 3_000.0),
+            ("真", "zhen", 20_000.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("整天".into(), 0.02, 0.5),
+                ("在".into(), 0.04, 0.5),
+                ("那".into(), 0.03, 0.5),
+                ("模样".into(), 0.02, 0.5),
+                ("攻".into(), 0.01, 0.5),
+                ("磨洋工".into(), 0.01, 0.5),
+                ("别".into(), 0.03, 0.5),
+                ("光".into(), 0.02, 0.5),
+                ("滑冰".into(), 0.04, 0.5),
+                ("画饼".into(), 0.005, 0.5),
+                ("叫什么".into(), 0.02, 0.5),
+                ("什么".into(), 0.04, 0.5),
+                ("较".into(), 0.01, 0.5),
+                ("真".into(), 0.03, 0.5),
+            ],
+            chars: [
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('整', 0.02, 0.5),
+                ('天', 0.03, 0.5),
+                ('在', 0.04, 0.5),
+                ('那', 0.03, 0.5),
+                ('模', 0.02, 0.5),
+                ('样', 0.02, 0.5),
+                ('攻', 0.01, 0.5),
+                ('磨', 0.02, 0.5),
+                ('洋', 0.02, 0.5),
+                ('工', 0.03, 0.5),
+                ('别', 0.03, 0.5),
+                ('光', 0.02, 0.5),
+                ('滑', 0.03, 0.5),
+                ('冰', 0.03, 0.5),
+                ('画', 0.02, 0.5),
+                ('饼', 0.02, 0.5),
+                ('叫', 0.03, 0.5),
+                ('什', 0.04, 0.5),
+                ('么', 0.04, 0.5),
+                ('较', 0.01, 0.5),
+                ('真', 0.03, 0.5),
+            ]
+            .to_vec(),
+            word_bigrams: vec![],
+            word_trigrams: vec![],
+            char_bigrams: vec![],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let spoken = SpokenCollocationsIndex::from_synthetic_records(
+            &[
+                SpokenPhraseSourceRecord {
+                    reading: "mo yang gong".into(),
+                    surface: "磨洋工".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40, // +2.0 -> frag_long_safe -> 5.5 + self low-w parity (35000/18000)
+                },
+                SpokenPhraseSourceRecord {
+                    reading: "hua bing".into(),
+                    surface: "画饼".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40, // +2.0 -> external 滑冰 60_000 throttles cold-start to <= 1.1
+                },
+            ],
+            &[SeparableVoSourceRecord {
+                v_char: '较',
+                o_char: '真',
+                v_syl: "jiao".into(),
+                o_syl: "zhen".into(),
+                max_gap_syls: 4,
+                register_tier: RegisterTier::Neutral,
+                pmi_centinats: 160, // 1.60 * 1.95 = 3.12 + 2.2 swallowed parity = 5.32
+            }],
+        )
+        .unwrap();
+
+        let personal = HashSet::new();
+        let mut decoder = IncrementalDecoder::default();
+
+        // 1. Self top-entry `磨洋工` (18_000 >= 15_000) is NOT self-throttled: `competing_formal_w == 0`
+        // so `frag_long_safe` fires and yields > 5.9 nats!
+        let res_myg = decoder
+            .resolve_with_policy(
+                &lex,
+                "zhengtianzainamoyanggong",
+                8,
+                16,
+                TolerancePolicy::disabled(),
+            )
+            .unwrap()
+            .unwrap();
+        let rows_myg: Vec<(Candidate, usize)> = res_myg
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_myg.consumed_input_bytes))
+            .collect();
+        assert_eq!(rows_myg[0].0.term, "整天在那模样攻");
+        let mut req_myg = base_request(
+            &lex,
+            &lm,
+            &personal,
+            "zhengtianzainamoyanggong",
+            &res_myg,
+            &rows_myg,
+        );
+        req_myg.spoken_collocations = Some(&spoken);
+        let complete_myg: Vec<(usize, &Candidate)> = rows_myg
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked_myg, _, _) = stage1_collect_and_score(
+            &req_myg,
+            &complete_myg,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            7,
+            &Default::default(),
+        )
+        .unwrap();
+        let cand_myg = ranked_myg
+            .iter()
+            .find(|r| r.candidate.term == "整天在那磨洋工")
+            .expect("磨洋工 recalled");
+        assert!(
+            cand_myg.spoken_total_bonus > 5.9,
+            "self top entry must not self-throttle; expected > 5.9, got {}",
+            cand_myg.spoken_total_bonus
+        );
+
+        // 2. External high-weight formal homophone (`滑冰 60_000`) STILL throttles cold-start `画饼`
+        // to `<= 1.1` (0 parity).
+        let res_hb = decoder
+            .resolve_with_policy(&lex, "bieguanghuabing", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_hb: Vec<(Candidate, usize)> = res_hb
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_hb.consumed_input_bytes))
+            .collect();
+        let mut req_hb = base_request(&lex, &lm, &personal, "bieguanghuabing", &res_hb, &rows_hb);
+        req_hb.spoken_collocations = Some(&spoken);
+        let complete_hb: Vec<(usize, &Candidate)> = rows_hb
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked_hb, _, _) = stage1_collect_and_score(
+            &req_hb,
+            &complete_hb,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            4,
+            &Default::default(),
+        )
+        .unwrap();
+        let cand_hb = ranked_hb
+            .iter()
+            .find(|r| r.candidate.term == "别光画饼")
+            .expect("别光画饼 recalled");
+        assert!(
+            cand_hb.spoken_total_bonus <= 1.101,
+            "external formal homophone 60_000 must still halve cold-start 2-char phrase to <= 1.1, got {}",
+            cand_hb.spoken_total_bonus
+        );
+
+        // 3. Separable V...O swallowed-anchor split parity: `rank0 = ["叫什么", "真"]` swallows pos 0,
+        // so `["较", "什么", "真"]` receives `vo_skip_bonus (3.12) + swallowed_parity (2.20) = 5.32`!
+        let res_jsm = decoder
+            .resolve_with_policy(&lex, "jiaoshenmezhen", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_jsm: Vec<(Candidate, usize)> = res_jsm
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_jsm.consumed_input_bytes))
+            .collect();
+        assert_eq!(rows_jsm[0].0.term, "叫什么真");
+        let mut req_jsm = base_request(&lex, &lm, &personal, "jiaoshenmezhen", &res_jsm, &rows_jsm);
+        req_jsm.spoken_collocations = Some(&spoken);
+        let complete_jsm: Vec<(usize, &Candidate)> = rows_jsm
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked_jsm, _, _) = stage1_collect_and_score(
+            &req_jsm,
+            &complete_jsm,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            4,
+            &Default::default(),
+        )
+        .unwrap();
+        let cand_jsm = ranked_jsm
+            .iter()
+            .find(|r| r.candidate.term == "较什么真")
+            .expect("较什么真 recalled");
+        assert!(
+            cand_jsm.spoken_total_bonus > 5.0,
+            "swallowed V anchor split parity + explicit V...O bonus should exceed 5.0, got {}",
+            cand_jsm.spoken_total_bonus
+        );
+    }
+
+    #[test]
+    fn phase2_l3_round5_diujinleren_same_anchor_guard_and_shared_prefix_no_extra_chimera() {
+        use crate::spoken_collocations::{
+            PHRASE_FLAG_ALLOW_STAGE1_RECALL, RegisterTier, SeparableVoSourceRecord,
+            SpokenCollocationsIndex, SpokenPhraseSourceRecord,
+        };
+
+        let entries = [
+            // `丢尽了人` (`rank0`) vs `丢进了人`: same V char `'丢'` MUST NOT get swallowed parity!
+            ("丢尽了", "diu jin le", 25_000.0),
+            ("丢", "diu", 4_000.0),
+            ("进", "jin", 4_000.0),
+            ("了", "le", 20_000.0),
+            ("人", "ren", 20_000.0),
+            // Shared prefix chimera (`在+那` repelling singletons with 2-syl `在哪` competing):
+            // `整天在那模样攻` (`rank0`) carries chimera_penalty > 0; `整天在那磨洋工` inherits
+            // `rank0`'s exact chimera_penalty (`no_extra_chimera == true`).
+            ("整天", "zheng tian", 12_000.0),
+            ("在哪", "zai na", 500.0),
+            ("在", "zai", 350_000.0),
+            ("那", "na", 300_000.0),
+            ("模样", "mo yang", 9_000_000.0),
+            ("攻", "gong", 9_000_000.0),
+            ("磨洋工", "mo yang gong", 18_000.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("丢尽了".into(), 0.02, 0.5),
+                ("丢".into(), 0.01, 0.5),
+                ("进".into(), 0.01, 0.5),
+                ("了".into(), 0.04, 0.5),
+                ("人".into(), 0.03, 0.5),
+                ("整天".into(), 0.02, 0.5),
+                ("在哪".into(), 0.02, 0.5),
+                ("在".into(), 0.04, 0.5),
+                ("那".into(), 0.03, 0.5),
+                ("模样".into(), 0.02, 0.5),
+                ("攻".into(), 0.01, 0.5),
+                ("磨洋工".into(), 0.01, 0.5),
+            ],
+            chars: [
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('丢', 0.02, 0.5),
+                ('尽', 0.02, 0.5),
+                ('进', 0.02, 0.5),
+                ('了', 0.04, 0.5),
+                ('人', 0.03, 0.5),
+                ('整', 0.02, 0.5),
+                ('天', 0.03, 0.5),
+                ('在', 0.04, 0.5),
+                ('哪', 0.02, 0.5),
+                ('那', 0.03, 0.5),
+                ('模', 0.02, 0.5),
+                ('样', 0.02, 0.5),
+                ('攻', 0.01, 0.5),
+                ('磨', 0.02, 0.5),
+                ('洋', 0.02, 0.5),
+                ('工', 0.03, 0.5),
+            ]
+            .to_vec(),
+            word_bigrams: vec![],
+            word_trigrams: vec![],
+            char_bigrams: vec![],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let spoken = SpokenCollocationsIndex::from_synthetic_records(
+            &[SpokenPhraseSourceRecord {
+                reading: "mo yang gong".into(),
+                surface: "磨洋工".into(),
+                register_tier: RegisterTier::ColloquialInformal,
+                flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                llr_q20: 40,
+            }],
+            &[SeparableVoSourceRecord {
+                v_char: '丢',
+                o_char: '人',
+                v_syl: "diu".into(),
+                o_syl: "ren".into(),
+                max_gap_syls: 4,
+                register_tier: RegisterTier::Neutral,
+                pmi_centinats: 150, // 1.50 * 1.95 = 2.925
+            }],
+        )
+        .unwrap();
+
+        let personal = HashSet::new();
+        let mut decoder = IncrementalDecoder::default();
+
+        // 1. `丢尽了人` vs `丢进了人`: because `rank0` already has `'丢'` at pos 0, `丢进了人`
+        // must NOT receive swallowed-anchor split parity (+2.2); both receive equal 2.925!
+        let res_diu = decoder
+            .resolve_with_policy(&lex, "diujinleren", 8, 16, TolerancePolicy::disabled())
+            .unwrap()
+            .unwrap();
+        let rows_diu: Vec<(Candidate, usize)> = res_diu
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), res_diu.consumed_input_bytes))
+            .collect();
+        assert_eq!(rows_diu[0].0.term, "丢尽了人");
+        let mut req_diu = base_request(&lex, &lm, &personal, "diujinleren", &res_diu, &rows_diu);
+        req_diu.spoken_collocations = Some(&spoken);
+        let complete_diu: Vec<(usize, &Candidate)> = rows_diu
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked_diu, _, _) = stage1_collect_and_score(
+            &req_diu,
+            &complete_diu,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            4,
+            &Default::default(),
+        )
+        .unwrap();
+        let r_jin = ranked_diu
+            .iter()
+            .find(|r| r.candidate.term == "丢尽了人")
+            .unwrap();
+        let r_into = ranked_diu
+            .iter()
+            .find(|r| r.candidate.term == "丢进了人")
+            .unwrap();
+        assert!(
+            (r_jin.spoken_total_bonus - r_into.spoken_total_bonus).abs() < 1e-4,
+            "same-char anchor must earn identical V...O bonus (no false +2.2): 丢尽了人={} vs 丢进了人={}",
+            r_jin.spoken_total_bonus,
+            r_into.spoken_total_bonus
+        );
+        let out_diu = rank_and_format(req_diu).unwrap();
+        assert_eq!(out_diu[0].0.term, "丢尽了人");
+
+        // 2. Shared-prefix `no_extra_chimera`: `rank0 = ["整天", "在", "那", "模样", "攻"]` and
+        // `["整天", "在哪", "模样", "攻"]` (putting pos 2 into `two_syl_word_starts`, so `在+那`
+        // incurs `repelling_singleton_pair_deficit > 0` on BOTH `rank0` and `整天在那磨洋工`).
+        let c_r0 = lex
+            .compose_selectable_path_with_min_syls(
+                &[
+                    "整天".into(),
+                    "在".into(),
+                    "那".into(),
+                    "模样".into(),
+                    "攻".into(),
+                ],
+                &[
+                    "zheng tian".into(),
+                    "zai".into(),
+                    "na".into(),
+                    "mo yang".into(),
+                    "gong".into(),
+                ],
+                7,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let c_r1 = lex
+            .compose_selectable_path_with_min_syls(
+                &["整天".into(), "在哪".into(), "模样".into(), "攻".into()],
+                &[
+                    "zheng tian".into(),
+                    "zai na".into(),
+                    "mo yang".into(),
+                    "gong".into(),
+                ],
+                7,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let res_myg = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "zhengtianzainamoyanggong".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![c_r0.clone(), c_r1.clone()],
+        };
+        let rows_myg = vec![
+            (c_r0, "zhengtianzainamoyanggong".len()),
+            (c_r1, "zhengtianzainamoyanggong".len()),
+        ];
+        let mut req_myg = base_request(
+            &lex,
+            &lm,
+            &personal,
+            "zhengtianzainamoyanggong",
+            &res_myg,
+            &rows_myg,
+        );
+        req_myg.spoken_collocations = Some(&spoken);
+        let complete_myg: Vec<(usize, &Candidate)> = rows_myg
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked_myg, _, _) = stage1_collect_and_score(
+            &req_myg,
+            &complete_myg,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            7,
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(
+            ranked_myg[0].chimera_penalized,
+            "rank0 must carry shared-prefix chimera penalty for this test"
+        );
+        let r_myg = ranked_myg
+            .iter()
+            .find(|r| r.candidate.term == "整天在那磨洋工")
+            .expect("磨洋工 recalled");
+        assert!(r_myg.chimera_penalized);
+        assert!(
+            r_myg.spoken_total_bonus > 5.9,
+            "shared-prefix chimera must still unlock frag_long_safe (>5.9), got {}",
+            r_myg.spoken_total_bonus
+        );
+    }
+
+    #[test]
+    fn phase2_l3_round7_symmetric_frag_long_safe_preserves_sibling_tie_and_protects_rank0_idiom() {
+        use crate::spoken_collocations::{
+            PHRASE_FLAG_ALLOW_STAGE1_RECALL, RegisterTier, SpokenCollocationsIndex,
+            SpokenPhraseSourceRecord,
+        };
+        let entries = [
+            ("算了吧", "suan le ba", 8_000.0),
+            ("她", "ta", 30_000.0),
+            ("他", "ta", 30_000.0),
+            ("刚", "gang", 20_000.0),
+            ("下班", "xia ban", 25_000.0),
+            ("整天", "zheng tian", 18_000.0),
+            ("在", "zai", 40_000.0),
+            ("那", "na", 35_000.0),
+            ("磨洋工", "mo yang gong", 8_000.0),
+            ("墨阳宫", "mo yang gong", 10_000.0),
+            ("模样", "mo yang", 12_000.0),
+            ("攻", "gong", 6_000.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("算了吧".into(), 0.01, 0.5),
+                ("她".into(), 0.03, 0.5),
+                ("他".into(), 0.03, 0.5),
+                ("刚".into(), 0.02, 0.5),
+                ("下班".into(), 0.02, 0.5),
+                ("整天".into(), 0.02, 0.5),
+                ("在".into(), 0.04, 0.5),
+                ("那".into(), 0.03, 0.5),
+                ("磨洋工".into(), 0.01, 0.5),
+                ("模样".into(), 0.02, 0.5),
+                ("攻".into(), 0.01, 0.5),
+            ],
+            chars: [
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('算', 0.02, 0.5),
+                ('了', 0.04, 0.5),
+                ('吧', 0.03, 0.5),
+                ('她', 0.03, 0.5),
+                ('他', 0.03, 0.5),
+                ('刚', 0.02, 0.5),
+                ('下', 0.03, 0.5),
+                ('班', 0.02, 0.5),
+                ('整', 0.02, 0.5),
+                ('天', 0.03, 0.5),
+                ('在', 0.04, 0.5),
+                ('那', 0.03, 0.5),
+                ('磨', 0.02, 0.5),
+                ('洋', 0.02, 0.5),
+                ('工', 0.03, 0.5),
+                ('模', 0.02, 0.5),
+                ('样', 0.02, 0.5),
+                ('攻', 0.01, 0.5),
+            ]
+            .to_vec(),
+            word_bigrams: vec![],
+            word_trigrams: vec![],
+            char_bigrams: vec![],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let spoken = SpokenCollocationsIndex::from_synthetic_records(
+            &[
+                SpokenPhraseSourceRecord {
+                    reading: "suan le ba".into(),
+                    surface: "算了吧".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40,
+                },
+                SpokenPhraseSourceRecord {
+                    reading: "mo yang gong".into(),
+                    surface: "磨洋工".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+        let personal = HashSet::new();
+
+        // 1. Sibling symmetry (`FG_059` guard): when both `rank0` (`算了吧她刚下班`) and a sibling
+        // (`算了吧他刚下班`) share the exact same 3-char CNIMESC1 span `算了吧`, their spoken bonuses
+        // MUST be bit-for-bit identical (zero artificial bias against Stage-2 neural selection).
+        let s_r0 = lex
+            .compose_selectable_path_with_min_syls(
+                &["算了吧".into(), "她".into(), "刚".into(), "下班".into()],
+                &[
+                    "suan le ba".into(),
+                    "ta".into(),
+                    "gang".into(),
+                    "xia ban".into(),
+                ],
+                7,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let s_sib = lex
+            .compose_selectable_path_with_min_syls(
+                &["算了吧".into(), "他".into(), "刚".into(), "下班".into()],
+                &[
+                    "suan le ba".into(),
+                    "ta".into(),
+                    "gang".into(),
+                    "xia ban".into(),
+                ],
+                7,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let res_slb = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "suanlebatagangxiaban".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![s_r0.clone(), s_sib.clone()],
+        };
+        let rows_slb = vec![
+            (s_r0, "suanlebatagangxiaban".len()),
+            (s_sib, "suanlebatagangxiaban".len()),
+        ];
+        let mut req_slb = base_request(
+            &lex,
+            &lm,
+            &personal,
+            "suanlebatagangxiaban",
+            &res_slb,
+            &rows_slb,
+        );
+        req_slb.spoken_collocations = Some(&spoken);
+        let complete_slb: Vec<(usize, &Candidate)> = rows_slb
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked_slb, _, _) = stage1_collect_and_score(
+            &req_slb,
+            &complete_slb,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            7,
+            &Default::default(),
+        )
+        .unwrap();
+        let r_slb0 = ranked_slb
+            .iter()
+            .find(|r| r.candidate.term == "算了吧她刚下班")
+            .unwrap();
+        let r_slb1 = ranked_slb
+            .iter()
+            .find(|r| r.candidate.term == "算了吧他刚下班")
+            .unwrap();
+        assert!(
+            r_slb0.spoken_total_bonus > 6.5
+                && (r_slb0.spoken_total_bonus - r_slb1.spoken_total_bonus).abs() < 1e-6,
+            "shared 3-char CNIMESC1 span must score symmetrically on rank0 ({}) and sibling ({})",
+            r_slb0.spoken_total_bonus,
+            r_slb1.spoken_total_bonus
+        );
+
+        // 2. `rank0` 3-char idiom protection (`D3a`): `整天在那磨洋工` unlocks symmetric frag_long_safe
+        // (>6.5) while fragmented `整天在那模样攻` receives 0.0!
+        let c_r0 = lex
+            .compose_selectable_path_with_min_syls(
+                &["整天".into(), "在".into(), "那".into(), "磨洋工".into()],
+                &[
+                    "zheng tian".into(),
+                    "zai".into(),
+                    "na".into(),
+                    "mo yang gong".into(),
+                ],
+                7,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let c_frag = lex
+            .compose_selectable_path_with_min_syls(
+                &[
+                    "整天".into(),
+                    "在".into(),
+                    "那".into(),
+                    "模样".into(),
+                    "攻".into(),
+                ],
+                &[
+                    "zheng tian".into(),
+                    "zai".into(),
+                    "na".into(),
+                    "mo yang".into(),
+                    "gong".into(),
+                ],
+                7,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let res = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "zhengtianzainamoyanggong".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![c_r0.clone(), c_frag.clone()],
+        };
+        let rows = vec![
+            (c_r0, "zhengtianzainamoyanggong".len()),
+            (c_frag, "zhengtianzainamoyanggong".len()),
+        ];
+        let mut req = base_request(
+            &lex,
+            &lm,
+            &personal,
+            "zhengtianzainamoyanggong",
+            &res,
+            &rows,
+        );
+        req.spoken_collocations = Some(&spoken);
+        let complete: Vec<(usize, &Candidate)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| (i, c))
+            .collect();
+        let (ranked, _, _) = stage1_collect_and_score(
+            &req,
+            &complete,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            7,
+            &Default::default(),
+        )
+        .unwrap();
+        let r0 = ranked
+            .iter()
+            .find(|r| r.candidate.term == "整天在那磨洋工")
+            .unwrap();
+        let r_frag = ranked
+            .iter()
+            .find(|r| r.candidate.term == "整天在那模样攻")
+            .unwrap();
+        assert_eq!(r0.primary_rank, Some(0));
+        assert!(
+            r0.spoken_total_bonus > 6.5,
+            "rank0 containing >=3-char CNIMESC1 idiom with competing_formal_w < 15_000 must unlock frag_long_safe (>6.5), got {}",
+            r0.spoken_total_bonus
+        );
+        assert_eq!(r_frag.spoken_total_bonus, 0.0);
+        let out = rank_and_format(req).unwrap();
+        assert_eq!(out[0].0.term, "整天在那磨洋工");
+
+        // 3. Non-fragmented `rank0` with DIFFERENT 3-char surface (`墨阳宫` != `磨洋工`):
+        // challenger `磨洋工` must NOT unlock `frag_long_safe` (stays at `llr * 1.45 = 2.90 <= 3.2`).
+        let c_diff_r0 = lex
+            .compose_selectable_path_with_min_syls(
+                &["整天".into(), "在".into(), "那".into(), "墨阳宫".into()],
+                &[
+                    "zheng tian".into(),
+                    "zai".into(),
+                    "na".into(),
+                    "mo yang gong".into(),
+                ],
+                7,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let c_diff_alt = lex
+            .compose_selectable_path_with_min_syls(
+                &["整天".into(), "在".into(), "那".into(), "磨洋工".into()],
+                &[
+                    "zheng tian".into(),
+                    "zai".into(),
+                    "na".into(),
+                    "mo yang gong".into(),
+                ],
+                7,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let res_diff = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "zhengtianzainamoyanggong".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![c_diff_r0.clone(), c_diff_alt.clone()],
+        };
+        let rows_diff = vec![
+            (c_diff_r0, "zhengtianzainamoyanggong".len()),
+            (c_diff_alt, "zhengtianzainamoyanggong".len()),
+        ];
+        let mut req_diff = base_request(
+            &lex,
+            &lm,
+            &personal,
+            "zhengtianzainamoyanggong",
+            &res_diff,
+            &rows_diff,
+        );
+        req_diff.spoken_collocations = Some(&spoken);
+        let complete_diff = vec![(0, &rows_diff[0].0), (1, &rows_diff[1].0)];
+        let (ranked_diff, _, _) = stage1_collect_and_score(
+            &req_diff,
+            &complete_diff,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            7,
+            &Default::default(),
+        )
+        .unwrap();
+        let r_diff_alt = ranked_diff
+            .iter()
+            .find(|r| r.candidate.term == "整天在那磨洋工")
+            .unwrap();
+        assert!(
+            (r_diff_alt.spoken_total_bonus - 2.90).abs() < 1e-3,
+            "non-fragmented different-surface rank0 must keep challenger at standard 1.45x (2.90), got {}",
+            r_diff_alt.spoken_total_bonus
+        );
+    }
+
+    #[test]
+    fn phase2_l3_round7_vo_one_sided_3plus_swallow_parity_and_2char_same_char_guards() {
+        use crate::spoken_collocations::{
+            RegisterTier, SeparableVoSourceRecord, SpokenCollocationsIndex,
+        };
+        let entries = [
+            ("叫什么", "jiao shen me", 25_000.0),
+            ("什么", "shen me", 60_000.0),
+            ("较", "jiao", 3_000.0),
+            ("真", "zhen", 20_000.0),
+            ("请不下", "qing bu xia", 18_000.0),
+            ("来家", "lai jia", 16_000.0),
+            ("来", "lai", 40_000.0),
+            ("假", "jia", 12_000.0),
+            ("丢尽了", "diu jin le", 18_000.0),
+            ("丢", "diu", 8_000.0),
+            ("进了", "jin le", 14_000.0),
+            ("人", "ren", 40_000.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("叫什么".into(), 0.02, 0.5),
+                ("什么".into(), 0.05, 0.5),
+                ("较".into(), 0.01, 0.5),
+                ("真".into(), 0.03, 0.5),
+                ("请不下".into(), 0.02, 0.5),
+                ("来家".into(), 0.02, 0.5),
+                ("来".into(), 0.04, 0.5),
+                ("假".into(), 0.02, 0.5),
+                ("丢尽了".into(), 0.02, 0.5),
+                ("丢".into(), 0.01, 0.5),
+                ("进了".into(), 0.02, 0.5),
+                ("人".into(), 0.04, 0.5),
+            ],
+            chars: [
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('叫', 0.02, 0.5),
+                ('什', 0.04, 0.5),
+                ('么', 0.04, 0.5),
+                ('较', 0.01, 0.5),
+                ('真', 0.03, 0.5),
+                ('请', 0.03, 0.5),
+                ('不', 0.05, 0.5),
+                ('下', 0.03, 0.5),
+                ('来', 0.04, 0.5),
+                ('家', 0.03, 0.5),
+                ('假', 0.02, 0.5),
+                ('丢', 0.02, 0.5),
+                ('尽', 0.02, 0.5),
+                ('进', 0.02, 0.5),
+                ('了', 0.04, 0.5),
+                ('人', 0.04, 0.5),
+            ]
+            .to_vec(),
+            word_bigrams: vec![(8, 9, 0.2, 0.5)],
+            word_trigrams: vec![],
+            char_bigrams: vec![(10, 12, 0.2, 0.5)],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let spoken = SpokenCollocationsIndex::from_synthetic_records(
+            &[],
+            &[
+                SeparableVoSourceRecord {
+                    v_char: '较',
+                    o_char: '真',
+                    v_syl: "jiao".into(),
+                    o_syl: "zhen".into(),
+                    max_gap_syls: 4,
+                    register_tier: RegisterTier::Neutral,
+                    pmi_centinats: 160, // 1.60 * 1.95 = 3.12
+                },
+                SeparableVoSourceRecord {
+                    v_char: '请',
+                    o_char: '假',
+                    v_syl: "qing".into(),
+                    o_syl: "jia".into(),
+                    max_gap_syls: 4,
+                    register_tier: RegisterTier::Neutral,
+                    pmi_centinats: 150, // 1.50 * 1.95 = 2.925
+                },
+                SeparableVoSourceRecord {
+                    v_char: '丢',
+                    o_char: '人',
+                    v_syl: "diu".into(),
+                    o_syl: "ren".into(),
+                    max_gap_syls: 4,
+                    register_tier: RegisterTier::Neutral,
+                    pmi_centinats: 150, // 1.50 * 1.95 = 2.925
+                },
+            ],
+        )
+        .unwrap();
+        let personal = HashSet::new();
+
+        // 1. 3-char one-sided anchored swallowed wrong-char anchor (`["叫什么", "真"]` -> `["较", "什么", "真"]`,
+        // where `'真'` is already matched in `rank0`): receives `+6.0` split parity (`3.12 + 6.00 = 9.12`)!
+        let jsm_r0 = lex
+            .compose_selectable_path_with_min_syls(
+                &["叫什么".into(), "真".into()],
+                &["jiao shen me".into(), "zhen".into()],
+                4,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let res_jsm = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "jiaoshenmezhen".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![jsm_r0.clone()],
+        };
+        let rows_jsm = vec![(jsm_r0, "jiaoshenmezhen".len())];
+        let mut req_jsm = base_request(&lex, &lm, &personal, "jiaoshenmezhen", &res_jsm, &rows_jsm);
+        req_jsm.spoken_collocations = Some(&spoken);
+        let complete_jsm = vec![(0, &rows_jsm[0].0)];
+        let (ranked_jsm, _, _) = stage1_collect_and_score(
+            &req_jsm,
+            &complete_jsm,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            4,
+            &Default::default(),
+        )
+        .unwrap();
+        let r_jiao = ranked_jsm
+            .iter()
+            .find(|r| r.candidate.term == "较什么真")
+            .expect("较什么真 recalled");
+        assert!(
+            (r_jiao.spoken_total_bonus - (1.60 * 3.1 + 6.00)).abs() < 1e-3,
+            "3-char one-sided anchored swallowed wrong anchor must receive strong VO (4.96) + 6.00 = 10.96, got {}",
+            r_jiao.spoken_total_bonus
+        );
+
+        // 2. 2-char swallowed wrong-char anchor (`["请不下", "来家"]` -> `["请不下", "来", "假"]`):
+        // stays strictly on Round 5 `+2.2` split parity (`2.925 + 2.20 = 5.125`, never +6.0/+3.6)!
+        let qing_r0 = lex
+            .compose_selectable_path_with_min_syls(
+                &["请不下".into(), "来家".into()],
+                &["qing bu xia".into(), "lai jia".into()],
+                5,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let res_qing = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "qingbuxialaijia".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![qing_r0.clone()],
+        };
+        let rows_qing = vec![(qing_r0, "qingbuxialaijia".len())];
+        let mut req_qing =
+            base_request(&lex, &lm, &personal, "qingbuxialaijia", &res_qing, &rows_qing);
+        req_qing.spoken_collocations = Some(&spoken);
+        let complete_qing = vec![(0, &rows_qing[0].0)];
+        let (ranked_qing, _, _) = stage1_collect_and_score(
+            &req_qing,
+            &complete_qing,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            5,
+            &Default::default(),
+        )
+        .unwrap();
+        let r_qing_jia = ranked_qing
+            .iter()
+            .find(|r| r.candidate.term == "请不下来假")
+            .expect("请不下来假 recalled");
+        assert!(
+            (r_qing_jia.spoken_total_bonus - (1.50 * 3.1 + 2.20)).abs() < 1e-3,
+            "2-char swallowed wrong anchor must stay strictly on Round 5 +2.2 split parity (total 6.85), got {}",
+            r_qing_jia.spoken_total_bonus
+        );
+
+        // 3. Same-char anchor (`["丢尽了", "人"]` vs `["丢", "进了", "人"]`): split parity stays 0.0!
+        let diu_r0 = lex
+            .compose_selectable_path_with_min_syls(
+                &["丢尽了".into(), "人".into()],
+                &["diu jin le".into(), "ren".into()],
+                4,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let diu_alt = lex
+            .compose_selectable_path_with_min_syls(
+                &["丢".into(), "进了".into(), "人".into()],
+                &["diu".into(), "jin le".into(), "ren".into()],
+                4,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let res_diu = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "diujinleren".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![diu_r0.clone(), diu_alt.clone()],
+        };
+        let rows_diu = vec![
+            (diu_r0, "diujinleren".len()),
+            (diu_alt, "diujinleren".len()),
+        ];
+        let mut req_diu = base_request(&lex, &lm, &personal, "diujinleren", &res_diu, &rows_diu);
+        req_diu.spoken_collocations = Some(&spoken);
+        let complete_diu = vec![(0, &rows_diu[0].0), (1, &rows_diu[1].0)];
+        let (ranked_diu, _, _) = stage1_collect_and_score(
+            &req_diu,
+            &complete_diu,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            4,
+            &Default::default(),
+        )
+        .unwrap();
+        let r_diu_r0 = ranked_diu
+            .iter()
+            .find(|r| r.candidate.term == "丢尽了人")
+            .unwrap();
+        let r_diu_alt = ranked_diu
+            .iter()
+            .find(|r| r.candidate.term == "丢进了人")
+            .unwrap();
+        assert!(
+            (r_diu_r0.spoken_total_bonus - 1.50 * 3.1).abs() < 1e-3
+                && (r_diu_alt.spoken_total_bonus - 1.50 * 3.1).abs() < 1e-3,
+            "same-char anchor must receive 0.0 split parity: 丢尽了人={} vs 丢进了人={}",
+            r_diu_r0.spoken_total_bonus,
+            r_diu_alt.spoken_total_bonus
+        );
+    }
+
+    #[test]
+    fn phase2_l3_round8_tier2_slang_sentence_gets_zero_l3_boost_even_with_tier1_idiom() {
+        use crate::spoken_collocations::{
+            PHRASE_FLAG_ALLOW_STAGE1_RECALL, PHRASE_FLAG_SUBSTR_SLANG_GUARD, RegisterTier,
+            SpokenCollocationsIndex, SpokenPhraseSourceRecord,
+        };
+        let entries = [
+            ("真", "zhen", 30_000.0),
+            ("操蛋", "cao dan", 25_000.0),
+            ("算了吧", "suan le ba", 8_000.0),
+        ]
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.into(),
+            pinyin: pinyin.into(),
+            weight,
+        });
+        let lex = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("真".into(), 0.03, 0.5),
+                ("操蛋".into(), 0.02, 0.5),
+                ("算了吧".into(), 0.01, 0.5),
+            ],
+            chars: [
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('真', 0.03, 0.5),
+                ('操', 0.02, 0.5),
+                ('蛋', 0.02, 0.5),
+                ('算', 0.02, 0.5),
+                ('了', 0.04, 0.5),
+                ('吧', 0.03, 0.5),
+            ]
+            .to_vec(),
+            word_bigrams: vec![],
+            word_trigrams: vec![],
+            char_bigrams: vec![],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let spoken = SpokenCollocationsIndex::from_synthetic_records(
+            &[
+                SpokenPhraseSourceRecord {
+                    reading: "suan le ba".into(),
+                    surface: "算了吧".into(),
+                    register_tier: RegisterTier::ColloquialInformal,
+                    flags: PHRASE_FLAG_ALLOW_STAGE1_RECALL,
+                    llr_q20: 40,
+                },
+                SpokenPhraseSourceRecord {
+                    reading: "cao dan".into(),
+                    surface: "操蛋".into(),
+                    register_tier: RegisterTier::BluntEmotionalSlang,
+                    flags: PHRASE_FLAG_SUBSTR_SLANG_GUARD,
+                    llr_q20: 0,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+        let personal = HashSet::new();
+        let cand = lex
+            .compose_selectable_path_with_min_syls(
+                &["算了吧".into(), "真".into(), "操蛋".into()],
+                &["suan le ba".into(), "zhen".into(), "cao dan".into()],
+                6,
+                1.0,
+            )
+            .unwrap()
+            .unwrap();
+        let res = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "suanlebazhencaodan".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![cand.clone()],
+        };
+        let rows = vec![(cand, "suanlebazhencaodan".len())];
+        let req_off = base_request(&lex, &lm, &personal, "suanlebazhencaodan", &res, &rows);
+        let mut req = base_request(&lex, &lm, &personal, "suanlebazhencaodan", &res, &rows);
+        req.spoken_collocations = Some(&spoken);
+        let complete = vec![(0, &rows[0].0)];
+        let (ranked_off, _, hints_off) = stage1_collect_and_score(
+            &req_off,
+            &complete,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            6,
+            &Default::default(),
+        )
+        .unwrap();
+        let (ranked, _, hints) = stage1_collect_and_score(
+            &req,
+            &complete,
+            "",
+            "",
+            0.0,
+            false,
+            false,
+            6,
+            &Default::default(),
+        )
+        .unwrap();
+        let r_slang_off = ranked_off
+            .iter()
+            .find(|r| r.candidate.term == "算了吧真操蛋")
+            .unwrap();
+        let r_slang = ranked
+            .iter()
+            .find(|r| r.candidate.term == "算了吧真操蛋")
+            .expect("passive full-pinyin decoding must still preserve candidate");
+        assert_eq!(
+            r_slang.spoken_total_bonus, 0.0,
+            "sentence containing Tier-2 slang must receive strictly 0.0 L3 bonus even when co-occurring with Tier-1 phrase"
+        );
+        assert!(
+            (r_slang.stage1_score - r_slang_off.stage1_score).abs() < 1e-6,
+            "Tier-2 slang sentence must have identical Stage-1 score ON ({}) vs OFF ({})",
+            r_slang.stage1_score,
+            r_slang_off.stage1_score
+        );
+        assert_eq!(hints.priority_neural_terms, hints_off.priority_neural_terms);
+        let out = rank_and_format(req).unwrap();
+        assert_eq!(
+            out[0].0.term, "算了吧真操蛋",
+            "passive full-pinyin decoding must remain uncensored"
+        );
     }
 }

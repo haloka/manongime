@@ -947,6 +947,7 @@ dependencies = [
  "ime-lua",
  "ime-p2p-quic",
  "ime-pinyin",
+ "ime-script-convert",
  "ime-user-data",
  "jni",
  "qrcode",

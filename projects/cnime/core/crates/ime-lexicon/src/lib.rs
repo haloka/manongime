@@ -993,10 +993,42 @@ impl IncrementalDecoder {
                     CandidateResolutionKind::Exact | CandidateResolutionKind::Completion
                 )
         }) {
-            // A complete direct dictionary reading is intentional input. Do not reinterpret its
-            // syllables merely because a different reading has a much higher corpus frequency:
-            // `zhang wei` must stay on 张伟 rather than becoming `shang wei` / 尚未. Tolerance
-            // remains available for incomplete or fragmented input such as `niha` -> `ni hao`.
+            // A complete direct dictionary reading is intentional input for typo correction:
+            // `zhang wei` must stay on 张伟 rather than becoming `shang wei` / 尚未.
+            // Only when the user explicitly opted into fuzzy pinyin rules do we also merge
+            // direct dictionary readings reachable via fuzzy initials/finals (e.g. `zongwen`
+            // recalling `中文` even when the rare exact word `宗文` exists in the lexicon).
+            if (tolerance.fuzzy_initials || tolerance.fuzzy_finals)
+                && input.len() <= MAX_SYNCHRONOUS_TOLERANT_INPUT_BYTES
+            {
+                let fuzzy_only = TolerancePolicy {
+                    max_corrections: ime_pinyin::MAX_JOINT_CORRECTIONS as u8,
+                    max_total_cost: 260,
+                    compete_with_exact: true,
+                    ..TolerancePolicy::disabled()
+                }
+                .with_fuzzy(tolerance.fuzzy_initials, tolerance.fuzzy_finals);
+                if let Some(fuzzy) = self.resolve_tolerant(
+                    lexicon,
+                    input,
+                    top_k,
+                    beam_width,
+                    TolerantResolveOptions {
+                        policy: fuzzy_only,
+                        compete_with_exact_segmentation: true,
+                        allow_decoded_fallback: false,
+                    },
+                )? && fuzzy.kind == CandidateResolutionKind::Exact
+                    && let Some(exact_res) = exact.as_ref()
+                {
+                    return Ok(Some(merge_competing_resolutions(
+                        fuzzy,
+                        exact_res,
+                        top_k,
+                        false,
+                    )));
+                }
+            }
             return Ok(exact);
         }
         if exact.as_ref().is_some_and(|resolution| {

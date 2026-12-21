@@ -1,13 +1,13 @@
 {
   "schema": "manongime-build-assets-lock-v1",
-  "bundle_id": "data-2026.12.17-r2",
+  "bundle_id": "data-2026.12.21",
   "license": "GPL-3.0-only",
-  "created_utc": "2026-12-17T07:31:21.6208438Z",
-  "archive_name": "manongime-data-data-2026.12.17-r2.7z",
-  "archive_bytes": 52685352,
-  "archive_sha256": "ED4F66BA07C7BE4DC90339D71714CEA9EC1AA44F7D3B5761B76719DB87B3937E",
+  "created_utc": "2026-12-21T06:08:08.3685844Z",
+  "archive_name": "manongime-data-data-2026.12.21.7z",
+  "archive_bytes": 52804294,
+  "archive_sha256": "7414F64949B561DD95465D89DF7DFC765F325B731CD197ADD5575895CF60853D",
   "urls": [
-    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.17-r2/manongime-data-data-2026.12.17-r2.7z"
+    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.21/manongime-data-data-2026.12.21.7z"
   ],
   "files": [
     {
@@ -49,6 +49,11 @@
       "path": "model-runtime/cnime-english-tokens.tsv",
       "bytes": 680824,
       "sha256": "436F8F0E0A5179EFACACF7F8D6B5BC08A98211DCF306CA1BFC56A1A6D10DC052"
+    },
+    {
+      "path": "model-runtime/cnime-spoken-collocations.bin",
+      "bytes": 296023,
+      "sha256": "7C4DF633B9A24CEB7B54586FB68AD4429F0351EBA177E94A1B29EBEA4C830014"
     },
     {
       "path": "model-runtime/cnime-world-names.bin",

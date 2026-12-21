@@ -1,0 +1,118 @@
+package link.socie.ime
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CustomPhraseAndBackupTest {
+
+    @Test
+    fun customPhraseStoreNormalizesDeduplicatesMatchesAndRoundTrips() {
+        var list = emptyList<CustomPhrase>()
+        list = CustomPhraseStore.upsert(list, "  YX! ", "me@example.com", rank = 2)
+        list = CustomPhraseStore.upsert(list, "yx", "me@example.com", rank = 1)
+        list = CustomPhraseStore.upsert(list, "dz", "北京市海淀区中关村", rank = 1)
+        list = CustomPhraseStore.upsert(list, "!!!", "ignored", rank = 1)
+        list = CustomPhraseStore.upsert(list, "blank", "   ", rank = 1)
+
+        assertEquals(2, list.size)
+        val matched = CustomPhraseStore.matchExact(list, "y'x")
+        assertEquals(1, matched.size)
+        assertEquals("me@example.com", matched[0].text)
+        assertEquals(1, matched[0].rank)
+
+        val json = CustomPhraseStore.encodeJson(list)
+        val decoded = CustomPhraseStore.decodeJson(json)
+        assertEquals(list, decoded)
+
+        val removed = CustomPhraseStore.remove(decoded, "YX", "me@example.com")
+        assertEquals(1, removed.size)
+        assertEquals("dz", removed[0].abbr)
+    }
+
+    @Test
+    fun customPhraseStoreHandlesMalformedJsonAndCapGracefully() {
+        assertTrue(CustomPhraseStore.decodeJson(null).isEmpty())
+        assertTrue(CustomPhraseStore.decodeJson("").isEmpty())
+        assertTrue(CustomPhraseStore.decodeJson("{not-json").isEmpty())
+        assertTrue(CustomPhraseStore.decodeJson("{\"wrong\":\"root\"}").isEmpty())
+
+        var list = emptyList<CustomPhrase>()
+        for (i in 1..220) {
+            list = CustomPhraseStore.upsert(list, "p$i", "phrase-$i", rank = 1)
+        }
+        assertEquals(CustomPhraseStore.MAX_ENTRIES, list.size)
+    }
+
+    @Test
+    fun backupRoundTripPreservesAllSettingsAndEscapedUnicodeStrings() {
+        val original = AndroidBackupData(
+            appVersion = "0.1.0",
+            skin = 4,
+            themeMode = 2,
+            zhLayout = 1,
+            heightPreset = KeyHeightPreset.COMFORTABLE,
+            runMode = 2,
+            haptics = false,
+            sound = true,
+            halfPunct = true,
+            pinyinSymbols = false,
+            ruby = true,
+            learning = false,
+            nextWord = false,
+            doubleSpacePeriod = false,
+            undoCommit = false,
+            inlineComposing = false,
+            traditionalOutput = true,
+            fuzzyInitials = true,
+            fuzzyFinals = true,
+            favorites = listOf("→", "★", "「」"),
+            customPhrases = listOf(
+                CustomPhrase("sig", "Line 1\n\"Quoted\" \\ Path", rank = 2),
+                CustomPhrase("yx", "dev@socie.link", rank = 1),
+            ),
+        )
+
+        val json = AndroidSettingsBackup.encode(original)
+        // Security invariant: backup JSON must never contain credential, clipboard, or key fields.
+        assertFalse(json.contains("clipboardSync"))
+        assertFalse(json.contains("credentials"))
+        assertFalse(json.contains("private"))
+        assertFalse(json.contains("mldsa"))
+        assertFalse(json.contains("token"))
+
+        val restored = AndroidSettingsBackup.decode(json).getOrThrow()
+        assertEquals(original, restored)
+    }
+
+    @Test
+    fun backupDecoderClampsOutOfRangeValuesAndRejectsBadSchemas() {
+        val outOfBounds = """
+            {
+              "schema": "cnime-android-backup-v1",
+              "skin": 999,
+              "themeMode": -5,
+              "zhLayout": 42,
+              "heightPreset": 99,
+              "runMode": -1,
+              "traditionalOutput": true,
+              "favorites": ["→", "bad\nline", "→", ""],
+              "customPhrases": [{"abbr": "HI", "text": "Hello", "rank": 99}]
+            }
+        """.trimIndent()
+        val parsed = AndroidSettingsBackup.decode(outOfBounds).getOrThrow()
+        assertEquals(AndroidSettingsBackup.MAX_SKIN_INDEX, parsed.skin)
+        assertEquals(0, parsed.themeMode)
+        assertEquals(1, parsed.zhLayout)
+        assertEquals(KeyHeightPreset.COMFORTABLE, parsed.heightPreset)
+        assertEquals(0, parsed.runMode)
+        assertTrue(parsed.traditionalOutput)
+        assertEquals(listOf("→"), parsed.favorites)
+        assertEquals(listOf(CustomPhrase("hi", "Hello", CustomPhraseStore.MAX_RANK)), parsed.customPhrases)
+
+        assertTrue(AndroidSettingsBackup.decode("{\"schema\":\"unknown-v99\"}").isFailure)
+        assertTrue(AndroidSettingsBackup.decode("{broken").isFailure)
+        assertTrue(AndroidSettingsBackup.decode("[]").isFailure)
+    }
+}

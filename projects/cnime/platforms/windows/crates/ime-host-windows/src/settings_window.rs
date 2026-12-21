@@ -39,18 +39,106 @@ use windows::{
 };
 
 const CLASS: PCWSTR = w!("MaNongIme.Settings.v1");
-const SIDEBAR_W: i32 = 216;
-const SIDEBAR_MIN_H: i32 = 440;
+const SIDEBAR_W: i32 = 226;
+const SIDEBAR_MIN_H: i32 = 480;
 const HEADER_H: i32 = 66;
-const TABS: [&str; 7] = [
-    "常规",
-    "外观与候选",
-    "工具条",
-    "词库与短语",
-    "学习与记录",
-    "备份恢复",
-    "关于",
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+enum SettingsTab {
+    Appearance = 0,
+    General = 1,
+    Toolbar = 2,
+    Phrases = 3,
+    Privacy = 4,
+    SyncAndBackup = 5,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::General,
+        Self::Toolbar,
+        Self::Phrases,
+        Self::Privacy,
+        Self::SyncAndBackup,
+    ];
+
+    const fn from_index(index: usize) -> Self {
+        match index {
+            0 => Self::Appearance,
+            1 => Self::General,
+            2 => Self::Toolbar,
+            3 => Self::Phrases,
+            4 => Self::Privacy,
+            _ => Self::SyncAndBackup,
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观与皮肤",
+            Self::General => "常规与按键",
+            Self::Toolbar => "浮动托盘与测速",
+            Self::Phrases => "词库与短语",
+            Self::Privacy => "学习与隐私",
+            Self::SyncAndBackup => "多端协同与备份",
+        }
+    }
+
+    const fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "字号、四款皮肤、候选框排版与招牌 7 段测速读数板",
+            Self::General => "输入习惯、简繁输出、快捷键与语言模型选项",
+            Self::Toolbar => "浮动托盘三档胶囊形态、显示项、位置与测速统计",
+            Self::Phrases => "管理自定义快捷短语与 /斜杠缩写，支持导入导出",
+            Self::Privacy => "个性化词频学习与本地诊断观察记录均仅留存本机",
+            Self::SyncAndBackup => "局域网手机协同、跨端剪贴板、配置备份恢复与服务诊断",
+        }
+    }
+
+    /// Logical y-offset of this tab item in the 3-group sidebar.
+    const fn sidebar_y(self) -> i32 {
+        match self {
+            // Group 1: 体验与外观 (header at y=78)
+            Self::Appearance => 100,
+            Self::General => 138,
+            Self::Toolbar => 176,
+            // Group 2: 词库与隐私 (header at y=224)
+            Self::Phrases => 246,
+            Self::Privacy => 284,
+            // Group 3: 系统与协同 (header at y=332)
+            Self::SyncAndBackup => 354,
+        }
+    }
+}
+
+const SIDEBAR_GROUPS: [(&str, i32); 3] = [
+    ("体验与外观", 78),
+    ("词库与隐私", 224),
+    ("系统与协同", 332),
 ];
+
+const TABS: [&str; 6] = [
+    SettingsTab::Appearance.title(),
+    SettingsTab::General.title(),
+    SettingsTab::Toolbar.title(),
+    SettingsTab::Phrases.title(),
+    SettingsTab::Privacy.title(),
+    SettingsTab::SyncAndBackup.title(),
+];
+
+fn select_settings_tab_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe {
+        RegisterWindowMessageW(w!("MaNongIme.SelectSettingsTab.v1"))
+    })
+}
+
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static UI_FAULTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -199,7 +287,6 @@ enum CardTone {
     Recessed,
     PreviewStage(bool),
     OkBanner,
-    DangerSurface,
 }
 #[derive(Clone, Copy)]
 struct CardSpec {
@@ -297,124 +384,126 @@ impl From<&Model> for PaintSnapshot {
     }
 }
 impl PaintSnapshot {
+    // §2.3 Paper & Ink (Light) / Linear Graphite (Dark) unified desktop palette.
     fn bg(&self) -> COLORREF {
         if self.dark {
-            rgb(28, 28, 27)
+            rgb(0x15, 0x18, 0x20)
         } else {
-            rgb(248, 247, 244)
+            rgb(0xFF, 0xFF, 0xFF)
         }
     }
     fn sidebar_bg(&self) -> COLORREF {
         if self.dark {
-            rgb(23, 23, 22)
+            rgb(0x0F, 0x12, 0x18)
         } else {
-            rgb(243, 241, 236)
+            rgb(0xF3, 0xF2, 0xED)
         }
     }
     fn card_bg(&self) -> COLORREF {
         if self.dark {
-            rgb(35, 35, 33)
+            rgb(0x1B, 0x1F, 0x2A)
         } else {
-            rgb(255, 255, 255)
+            rgb(0xF9, 0xF8, 0xF6)
         }
     }
     fn recessed_bg(&self) -> COLORREF {
         if self.dark {
-            rgb(44, 44, 41)
+            rgb(0x22, 0x27, 0x35)
         } else {
-            rgb(240, 238, 233)
+            rgb(0xF1, 0xEF, 0xEA)
         }
     }
     fn text(&self) -> COLORREF {
         if self.dark {
-            rgb(242, 239, 234)
+            rgb(0xF1, 0xF4, 0xF9)
         } else {
-            rgb(24, 24, 23)
+            rgb(0x18, 0x18, 0x1B)
         }
     }
     fn secondary(&self) -> COLORREF {
         if self.dark {
-            rgb(166, 164, 157)
+            rgb(0x98, 0xA2, 0xB6)
         } else {
-            rgb(100, 98, 92)
+            rgb(0x57, 0x53, 0x4E)
         }
     }
     fn muted(&self) -> COLORREF {
         if self.dark {
-            rgb(138, 136, 130)
+            rgb(0x84, 0x8F, 0xA6)
         } else {
-            rgb(134, 131, 124)
+            rgb(0x78, 0x71, 0x6C)
         }
     }
     fn border(&self) -> COLORREF {
         if self.dark {
-            rgb(56, 56, 52)
+            rgb(0x2A, 0x30, 0x3E)
         } else {
-            rgb(227, 224, 216)
+            rgb(0xE2, 0xDF, 0xD8)
         }
     }
     fn border_strong(&self) -> COLORREF {
         if self.dark {
-            rgb(84, 84, 79)
+            rgb(0x3F, 0x48, 0x5C)
         } else {
-            rgb(198, 194, 184)
+            rgb(0xC7, 0xC3, 0xBA)
         }
     }
     fn field(&self) -> COLORREF {
         self.recessed_bg()
     }
     fn accent(&self) -> COLORREF {
+        // Light accent #B24320 keeps all 3 channels < 180 for native contrast probes (5.38:1 vs white).
         if self.dark {
-            rgb(220, 84, 46)
+            rgb(0xC4, 0x4B, 0x26)
         } else {
-            rgb(209, 71, 34)
+            rgb(0xB2, 0x43, 0x20)
         }
     }
     fn accent_soft(&self) -> COLORREF {
         if self.dark {
-            rgb(56, 34, 28)
+            rgb(0x2D, 0x1F, 0x1D)
         } else {
-            rgb(252, 236, 231)
+            rgb(0xFA, 0xF0, 0xEC)
         }
     }
     fn accent_text(&self) -> COLORREF {
         // Keep light text < 180 on every channel and dark text > 120 on every channel so
         // automated native-control contrast probes measure clear glyph ink in both themes.
         if self.dark {
-            rgb(246, 152, 128)
+            rgb(0xF0, 0x9A, 0x7E)
         } else {
-            rgb(168, 53, 22)
+            rgb(0x9E, 0x39, 0x19)
         }
     }
     fn ok_bg(&self) -> COLORREF {
         if self.dark {
-            rgb(24, 51, 37)
+            rgb(0x13, 0x2B, 0x1E)
         } else {
-            rgb(227, 246, 236)
+            rgb(0xEB, 0xF7, 0xEE)
         }
     }
     fn ok_text(&self) -> COLORREF {
         if self.dark {
-            rgb(63, 185, 122)
+            rgb(0x4A, 0xDE, 0x80)
         } else {
-            rgb(25, 123, 72)
+            rgb(0x15, 0x80, 0x3D)
         }
     }
     fn danger(&self) -> COLORREF {
-        rgb(223, 84, 69)
+        rgb(0xD6, 0x45, 0x3D)
     }
     fn danger_bg(&self) -> COLORREF {
         if self.dark {
-            rgb(58, 32, 32)
+            rgb(0x35, 0x1D, 0x20)
         } else {
-            rgb(253, 236, 235)
+            rgb(0xFD, 0xEC, 0xEB)
         }
     }
     fn danger_text(&self) -> COLORREF {
         if self.dark {
-            rgb(242, 139, 130)
+            rgb(0xF2, 0x8B, 0x82)
         } else {
-            rgb(172, 46, 32)
+            rgb(0xA6, 0x2A, 0x1D)
         }
     }
     fn backdrop_color(&self, surface: ControlSurface) -> COLORREF {
@@ -548,10 +637,19 @@ fn active_screen_preset(app: &ime_preferences_windows::Appearance) -> Option<u16
         app.candidate_size,
         app.row_height,
     ) {
-        (90, 0, 38, 18, 16, 32) => Some(23),
-        (100, 0, 48, 20, 18, 38) => Some(24),
-        (100, 125, 48, 20, 18, 38) => Some(25),
+        (90, 0, 30, 13, 14, 28) | (90, 0, 38, 18, 16, 32) => Some(23),
+        (100, 0, 34, 15, 16, 34) | (100, 0, 48, 20, 18, 38) => Some(24),
+        (100, 125, 34, 15, 16, 34) | (100, 125, 48, 20, 18, 38) => Some(25),
         _ => None,
+    }
+}
+fn active_toolbar_form_preset(tb: &ime_preferences_windows::Toolbar) -> Option<u16> {
+    if tb.collapsed {
+        Some(27)
+    } else if !tb.speedometer {
+        Some(28)
+    } else {
+        Some(29)
     }
 }
 impl Model {
@@ -560,16 +658,16 @@ impl Model {
     }
     fn field(&self) -> COLORREF {
         if self.dark {
-            rgb(44, 44, 41)
+            rgb(0x22, 0x27, 0x35)
         } else {
-            rgb(240, 238, 233)
+            rgb(0xF1, 0xEF, 0xEA)
         }
     }
     fn card_bg(&self) -> COLORREF {
         if self.dark {
-            rgb(35, 35, 33)
+            rgb(0x1B, 0x1F, 0x2A)
         } else {
-            rgb(255, 255, 255)
+            rgb(0xF9, 0xF8, 0xF6)
         }
     }
     fn value(&self, key: &str) -> Value {
@@ -744,7 +842,8 @@ impl Model {
         self.child(label, w!("BUTTON"), BS_OWNERDRAW as u32, area, kind)
     }
     fn toggle_row(&mut self, label: &str, key: &'static str, x: i32, y: i32, width: i32) {
-        let toggle_w = 104;
+        // Silent high-contrast switch: 42pt track + >=12pt trailing backdrop margin for native probes.
+        let toggle_w = 56;
         self.label(label, rect(x, y, x + width - toggle_w - 8, y + 32), 14, false);
         let area = rect(x + width - toggle_w, y, x + width, y + 32);
         self.button(label, area, BindingKind::Toggle(key));
@@ -811,9 +910,11 @@ impl Model {
             .into_iter()
             .filter(|panel| panel.style == SPEED_STYLE_CUSTOM)
             .count() as i32;
-        match self.page {
-            0 if self.advanced => 710,
-            1 => 696 + 44 * custom,
+        match SettingsTab::from_index(self.page) {
+            SettingsTab::Appearance => 716 + 44 * custom,
+            SettingsTab::General if self.advanced => 710,
+            SettingsTab::Toolbar => 692,
+            SettingsTab::SyncAndBackup => 764,
             _ => 640,
         }
     }
@@ -931,51 +1032,354 @@ impl Model {
         let left = SIDEBAR_W + 26;
         let right_edge = w - 26;
         let inner_w = right_edge - left;
-        for (index, tab) in TABS.iter().enumerate() {
-            let y = 84 + index as i32 * 40;
+        for tab in SettingsTab::ALL {
+            let y = tab.sidebar_y();
             self.button(
-                tab,
-                rect(12, y, SIDEBAR_W - 12, y + 36),
-                BindingKind::Tab(index),
+                tab.title(),
+                rect(12, y, SIDEBAR_W - 12, y + 34),
+                BindingKind::Tab(tab.index()),
             );
         }
 
-        self.label(TABS[self.page], rect(left, 12, right_edge - 230, 38), 20, true);
-        let subtitle = match self.page {
-            0 => "输入习惯、简繁输出、快捷键与语言模型选项",
-            1 => "字号、皮肤与布局在下一次输入时立即生效",
-            2 => "控制桌面浮动状态栏的显示项、位置与测速统计",
-            3 => "管理你自己的快捷短语与输入缩写，支持导入导出",
-            4 => "个性化词频学习与本地诊断观察记录均仅留存本机",
-            5 => "跨设备迁移配置与自定义短语，或将偏好恢复默认",
-            _ => "本机输入服务状态、版本信息与手机跨端协同",
-        };
+        let current_tab = SettingsTab::from_index(self.page);
+        self.label(
+            current_tab.title(),
+            rect(left, 12, right_edge - 230, 38),
+            20,
+            true,
+        );
         self.label_toned(
-            subtitle,
+            current_tab.subtitle(),
             rect(left, 39, right_edge - 230, 58),
             12,
             false,
             LabelTone::Secondary,
         );
         self.next_surface = ControlSurface::Window;
-        if matches!(self.page, 0 | 1 | 2 | 4) {
+        if matches!(
+            current_tab,
+            SettingsTab::Appearance
+                | SettingsTab::General
+                | SettingsTab::Toolbar
+                | SettingsTab::Privacy
+        ) {
             self.action("恢复本页默认", right_edge - 126, 17, 126, 32, 15);
-        } else if self.page == 3 {
+        } else if matches!(current_tab, SettingsTab::Phrases) {
             self.action("导入短语", right_edge - 224, 17, 108, 32, 5);
             self.action("导出短语", right_edge - 108, 17, 108, 32, 6);
         }
 
         self.next_surface = ControlSurface::Card;
-        match self.page {
-            0 => {
+        match current_tab {
+            SettingsTab::Appearance => {
+                let stage_dark = match self.config.preferences.appearance.theme {
+                    1 => false,
+                    2 => true,
+                    _ => self.dark,
+                };
+                self.card(
+                    rect(left, 76, right_edge, 210),
+                    10,
+                    CardTone::PreviewStage(stage_dark),
+                );
+
+                self.card(rect(left, 220, right_edge, 354), 10, CardTone::Surface);
+                self.inline_choice(
+                    "候选排列",
+                    "preferences.appearance.orientation",
+                    left + 18,
+                    230,
+                    78,
+                    124,
+                    Self::choices(&[("竖排", 0), ("横排", 1)]),
+                );
+                self.inline_choice(
+                    "整体缩放",
+                    "preferences.appearance.ui_scale",
+                    left + 18,
+                    268,
+                    78,
+                    124,
+                    Self::choices(&[
+                        ("75%", 75),
+                        ("85%", 85),
+                        ("90%", 90),
+                        ("100% (标准)", 100),
+                        ("110%", 110),
+                        ("125%", 125),
+                        ("140%", 140),
+                        ("150%", 150),
+                        ("175%", 175),
+                        ("200%", 200),
+                    ]),
+                );
+                self.inline_choice(
+                    "高分屏缩放",
+                    "preferences.appearance.high_dpi_ui_scale",
+                    left + 18,
+                    306,
+                    78,
+                    124,
+                    Self::choices(&[
+                        ("跟随整体", 0),
+                        ("100%", 100),
+                        ("110%", 110),
+                        ("115%", 115),
+                        ("125% (推荐)", 125),
+                        ("140%", 140),
+                        ("150%", 150),
+                        ("175%", 175),
+                        ("200%", 200),
+                    ]),
+                );
+                let preset_x = left + 244;
+                let preset_w = (right_edge - 18 - preset_x - 16) / 3;
+                self.label(
+                    "场景与双屏预设（高亮当前生效项）",
+                    rect(preset_x, 232, right_edge - 18, 254),
+                    13,
+                    true,
+                );
+                self.action("紧凑 90%", preset_x, 262, preset_w, 34, 23);
+                self.action("标准 100%", preset_x + preset_w + 8, 262, preset_w, 34, 24);
+                self.action(
+                    "双屏高分 125%",
+                    preset_x + (preset_w + 8) * 2,
+                    262,
+                    right_edge - 18 - (preset_x + (preset_w + 8) * 2),
+                    34,
+                    25,
+                );
+                self.label_toned(
+                    "高分屏缩放对系统 ≥150% 屏幕单独生效，外接 1080p 屏自动保持整体缩放",
+                    rect(preset_x, 306, right_edge - 18, 336),
+                    12,
+                    false,
+                    LabelTone::Secondary,
+                );
+
+                self.card(rect(left, 364, right_edge, 460), 10, CardTone::Surface);
+                self.label(
+                    "皮肤与明暗主题",
+                    rect(left + 18, 376, right_edge - 210, 400),
+                    14,
+                    true,
+                );
+                self.inline_choice(
+                    "明暗主题",
+                    "preferences.appearance.theme",
+                    right_edge - 210,
+                    372,
+                    64,
+                    128,
+                    Self::choices(&[("跟随系统", 0), ("浅色", 1), ("深色", 2)]),
+                );
+                let skin_gap = 10;
+                let skin_w = (inner_w - 36 - skin_gap * 3) / 4;
+                for skin_id in 0..ime_preferences_windows::SKINS {
+                    let sx = left + 18 + i32::from(skin_id) * (skin_w + skin_gap);
+                    self.button(
+                        SKIN_NAMES.get(usize::from(skin_id)).copied().unwrap_or("奶油宇宙"),
+                        rect(sx, 410, sx + skin_w, 450),
+                        BindingKind::Skin(skin_id),
+                    );
+                }
+
+                let app_cfg = &self.config.preferences.appearance;
+                let custom_count = [&app_cfg.speed_light, &app_cfg.speed_dark]
+                    .into_iter()
+                    .filter(|p| p.style == SPEED_STYLE_CUSTOM)
+                    .count() as i32;
+                let font_choices = crate::system_fonts::installed_chinese_font_choices(&app_cfg.font);
+                let card3_bottom = 692 + 44 * custom_count;
+                self.card(rect(left, 470, right_edge, card3_bottom), 10, CardTone::Surface);
+                self.label(
+                    "字体排版与测速读数板",
+                    rect(left + 18, 480, right_edge - 200, 504),
+                    14,
+                    true,
+                );
+                self.toggle_row(
+                    "候选注解",
+                    "preferences.appearance.annotations",
+                    right_edge - 178,
+                    476,
+                    160,
+                );
+
+                let g_gap = 12;
+                let cell_w = (inner_w - 36 - g_gap * 2) / 3;
+                let cx1 = left + 18;
+                let cx2 = cx1 + cell_w + g_gap;
+                let cx3 = cx2 + cell_w + g_gap;
+                self.labeled_choice(
+                    "字体",
+                    "preferences.appearance.font",
+                    cx1,
+                    512,
+                    cell_w,
+                    font_choices,
+                );
+                self.labeled_choice(
+                    "拼音字号",
+                    "preferences.appearance.preedit_size",
+                    cx2,
+                    512,
+                    cell_w,
+                    Self::choices(&[
+                        ("11", 11),
+                        ("12", 12),
+                        ("13", 13),
+                        ("14", 14),
+                        ("15 (默认)", 15),
+                        ("16", 16),
+                        ("18", 18),
+                        ("20", 20),
+                        ("22", 22),
+                        ("24", 24),
+                        ("28", 28),
+                        ("32", 32),
+                    ]),
+                );
+                self.labeled_choice(
+                    "候选字号",
+                    "preferences.appearance.candidate_size",
+                    cx3,
+                    512,
+                    cell_w,
+                    Self::choices(&[
+                        ("11", 11),
+                        ("12", 12),
+                        ("13", 13),
+                        ("14", 14),
+                        ("16 (默认)", 16),
+                        ("18", 18),
+                        ("20", 20),
+                        ("22", 22),
+                        ("24", 24),
+                        ("28", 28),
+                        ("32", 32),
+                    ]),
+                );
+                self.labeled_choice(
+                    "输入框高度",
+                    "preferences.appearance.header_height",
+                    cx1,
+                    568,
+                    cell_w,
+                    Self::choices(&[
+                        ("极紧凑 (26)", 26),
+                        ("紧凑 (30)", 30),
+                        ("标准 (34)", 34),
+                        ("适中 (38)", 38),
+                        ("舒展 (48)", 48),
+                        ("宽松 (56)", 56),
+                    ]),
+                );
+                self.labeled_choice(
+                    "候选行高",
+                    "preferences.appearance.row_height",
+                    cx2,
+                    568,
+                    cell_w,
+                    Self::choices(&[
+                        ("极紧凑 (24)", 24),
+                        ("紧凑 (28)", 28),
+                        ("适中 (32)", 32),
+                        ("标准 (34)", 34),
+                        ("宽松 (38)", 38),
+                        ("舒展 (44)", 44),
+                        ("大号 (60)", 60),
+                    ]),
+                );
+                self.labeled_choice(
+                    "每页候选数",
+                    "preferences.appearance.page_size",
+                    cx3,
+                    568,
+                    cell_w,
+                    Self::choices(&[("3 个", 3), ("5 个", 5), ("7 个", 7), ("9 个", 9)]),
+                );
+
+                let styles = Self::choices(&[
+                    ("色调底板", 0),
+                    ("灰色面板", 1),
+                    ("细框", 2),
+                    ("黑底霓虹", 3),
+                    ("跟随皮肤", SPEED_STYLE_SKIN),
+                    ("点阵", SPEED_STYLE_MATRIX),
+                    ("自定义", SPEED_STYLE_CUSTOM),
+                ]);
+                self.labeled_choice(
+                    "显示模式",
+                    "preferences.appearance.diagnostics",
+                    cx1,
+                    624,
+                    cell_w,
+                    vec![("日常", json!(false)), ("调试对照", json!(true))],
+                );
+                self.labeled_choice(
+                    "浅色测速读数板",
+                    "preferences.appearance.speed_light.style",
+                    cx2,
+                    624,
+                    cell_w,
+                    styles.clone(),
+                );
+                self.labeled_choice(
+                    "深色测速读数板",
+                    "preferences.appearance.speed_dark.style",
+                    cx3,
+                    624,
+                    cell_w,
+                    styles,
+                );
+
+                let mut cy = 686;
+                for (dark_mode, name, reset_id) in [(false, "浅色配色", 18), (true, "深色配色", 19)] {
+                    let appearance = &self.config.preferences.appearance;
+                    let panel = if dark_mode {
+                        &appearance.speed_dark
+                    } else {
+                        &appearance.speed_light
+                    };
+                    if panel.style != SPEED_STYLE_CUSTOM {
+                        continue;
+                    }
+                    self.label(name, rect(left + 18, cy, left + 92, cy + 32), 13, false);
+                    let sw_w = ((inner_w - 36 - 80 - 94) / SPEED_COLORS as i32 - 4).clamp(48, 66);
+                    for (slot, swatch) in SPEED_SWATCHES.iter().enumerate() {
+                        let sx = left + 96 + slot as i32 * (sw_w + 4);
+                        self.button(
+                            swatch,
+                            rect(sx, cy, sx + sw_w, cy + 32),
+                            BindingKind::Color(dark_mode, slot),
+                        );
+                    }
+                    self.action("恢复预设", right_edge - 104, cy, 86, 32, reset_id);
+                    cy += 44;
+                }
+            }
+            SettingsTab::General => {
                 let col_gap = 28;
                 let col_w = (inner_w - col_gap) / 2;
                 let col2_x = left + col_w + col_gap;
 
                 self.card(rect(left, 80, right_edge, 318), 10, CardTone::Surface);
-                self.label("输入模式与简繁输出", rect(left + 18, 92, right_edge - 18, 114), 14, true);
+                self.label(
+                    "输入模式与简繁输出",
+                    rect(left + 18, 92, right_edge - 18, 114),
+                    14,
+                    true,
+                );
                 self.toggle_row("默认中文输入", "chinese_mode", left + 18, 120, col_w - 18);
-                self.toggle_row("中文全角标点", "full_width_punctuation", left + 18, 156, col_w - 18);
+                self.toggle_row(
+                    "中文全角标点",
+                    "full_width_punctuation",
+                    left + 18,
+                    156,
+                    col_w - 18,
+                );
                 self.toggle_row(
                     "符号与表情候选",
                     "preferences.general.symbol_candidates",
@@ -1033,7 +1437,12 @@ impl Model {
                 self.card(sample_box, 6, CardTone::Recessed);
 
                 self.card(rect(left, 332, right_edge, 480), 10, CardTone::Surface);
-                self.label("快捷键与翻页习惯", rect(left + 18, 344, right_edge - 18, 366), 14, true);
+                self.label(
+                    "快捷键与翻页习惯",
+                    rect(left + 18, 344, right_edge - 18, 366),
+                    14,
+                    true,
+                );
                 let key_w = (inner_w - 36 - 24) / 3;
                 self.labeled_choice(
                     "Shift 切换",
@@ -1096,8 +1505,20 @@ impl Model {
                     1,
                 );
                 if self.advanced {
-                    self.toggle_row("错拼纠正", "preferences.general.correction", left + 18, 550, col_w - 18);
-                    self.toggle_row("模糊声母", "preferences.general.fuzzy_initials", col2_x, 550, col_w - 18);
+                    self.toggle_row(
+                        "错拼纠正",
+                        "preferences.general.correction",
+                        left + 18,
+                        550,
+                        col_w - 18,
+                    );
+                    self.toggle_row(
+                        "模糊声母",
+                        "preferences.general.fuzzy_initials",
+                        col2_x,
+                        550,
+                        col_w - 18,
+                    );
                     self.toggle_row(
                         "增强语言模型",
                         "preferences.general.enhanced_model",
@@ -1105,7 +1526,13 @@ impl Model {
                         592,
                         col_w - 18,
                     );
-                    self.toggle_row("模糊韵母", "preferences.general.fuzzy_finals", col2_x, 592, col_w - 18);
+                    self.toggle_row(
+                        "模糊韵母",
+                        "preferences.general.fuzzy_finals",
+                        col2_x,
+                        592,
+                        col_w - 18,
+                    );
                     self.label_toned(
                         "增强语言模型：整句候选更准确，会稍增内存与首次启动耗时，可随时关闭。",
                         rect(left + 18, 640, right_edge - 18, 670),
@@ -1123,284 +1550,52 @@ impl Model {
                     );
                 }
             }
-            1 => {
+            SettingsTab::Toolbar => {
                 let stage_dark = match self.config.preferences.appearance.theme {
                     1 => false,
                     2 => true,
                     _ => self.dark,
                 };
-                self.card(rect(left, 76, right_edge, 198), 10, CardTone::PreviewStage(stage_dark));
+                self.card(
+                    rect(left, 76, right_edge, 170),
+                    10,
+                    CardTone::PreviewStage(stage_dark),
+                );
 
-                self.card(rect(left, 208, right_edge, 342), 10, CardTone::Surface);
-                self.inline_choice(
-                    "候选排列",
-                    "preferences.appearance.orientation",
-                    left + 18,
-                    218,
-                    78,
-                    124,
-                    Self::choices(&[("竖排", 0), ("横排", 1)]),
-                );
-                self.inline_choice(
-                    "整体缩放",
-                    "preferences.appearance.ui_scale",
-                    left + 18,
-                    256,
-                    78,
-                    124,
-                    Self::choices(&[
-                        ("75%", 75),
-                        ("85%", 85),
-                        ("90%", 90),
-                        ("100% (标准)", 100),
-                        ("110%", 110),
-                        ("125%", 125),
-                        ("140%", 140),
-                        ("150%", 150),
-                        ("175%", 175),
-                        ("200%", 200),
-                    ]),
-                );
-                self.inline_choice(
-                    "高分屏缩放",
-                    "preferences.appearance.high_dpi_ui_scale",
-                    left + 18,
-                    294,
-                    78,
-                    124,
-                    Self::choices(&[
-                        ("跟随整体", 0),
-                        ("100%", 100),
-                        ("110%", 110),
-                        ("115%", 115),
-                        ("125% (推荐)", 125),
-                        ("140%", 140),
-                        ("150%", 150),
-                        ("175%", 175),
-                        ("200%", 200),
-                    ]),
-                );
-                let preset_x = left + 244;
-                let preset_w = (right_edge - 18 - preset_x - 16) / 3;
+                self.card(rect(left, 180, right_edge, 254), 10, CardTone::Surface);
                 self.label(
-                    "场景与双屏预设（高亮当前生效项）",
-                    rect(preset_x, 220, right_edge - 18, 242),
+                    "托盘快捷形态预设（高亮当前生效形态）",
+                    rect(left + 18, 188, right_edge - 18, 206),
                     13,
                     true,
                 );
-                self.action("紧凑 90%", preset_x, 250, preset_w, 34, 23);
-                self.action("标准 100%", preset_x + preset_w + 8, 250, preset_w, 34, 24);
+                let form_gap = 10;
+                let form_w = (inner_w - 36 - form_gap * 2) / 3;
+                self.action("极简微豆", left + 18, 210, form_w, 34, 27);
                 self.action(
-                    "双屏高分 125%",
-                    preset_x + (preset_w + 8) * 2,
-                    250,
-                    right_edge - 18 - (preset_x + (preset_w + 8) * 2),
+                    "日常精简胶囊",
+                    left + 18 + form_w + form_gap,
+                    210,
+                    form_w,
                     34,
-                    25,
+                    28,
                 );
-                self.label_toned(
-                    "高分屏缩放对系统 ≥150% 屏幕单独生效，外接 1080p 屏自动保持整体缩放",
-                    rect(preset_x, 294, right_edge - 18, 324),
-                    12,
-                    false,
-                    LabelTone::Secondary,
-                );
-
-                self.card(rect(left, 352, right_edge, 448), 10, CardTone::Surface);
-                self.label("皮肤与明暗主题", rect(left + 18, 364, right_edge - 210, 388), 14, true);
-                self.inline_choice(
-                    "明暗主题",
-                    "preferences.appearance.theme",
-                    right_edge - 210,
-                    360,
-                    64,
-                    128,
-                    Self::choices(&[("跟随系统", 0), ("浅色", 1), ("深色", 2)]),
-                );
-                let skin_gap = 10;
-                let skin_w = (inner_w - 36 - skin_gap * 3) / 4;
-                for skin_id in 0..ime_preferences_windows::SKINS {
-                    let sx = left + 18 + i32::from(skin_id) * (skin_w + skin_gap);
-                    self.button(
-                        SKIN_NAMES.get(usize::from(skin_id)).copied().unwrap_or("奶油宇宙"),
-                        rect(sx, 398, sx + skin_w, 438),
-                        BindingKind::Skin(skin_id),
-                    );
-                }
-
-                let app_cfg = &self.config.preferences.appearance;
-                let custom_count = [&app_cfg.speed_light, &app_cfg.speed_dark]
-                    .into_iter()
-                    .filter(|p| p.style == SPEED_STYLE_CUSTOM)
-                    .count() as i32;
-                let font_choices = crate::system_fonts::installed_chinese_font_choices(&app_cfg.font);
-                let card3_bottom = 678 + 44 * custom_count;
-                self.card(rect(left, 458, right_edge, card3_bottom), 10, CardTone::Surface);
-                self.label("字体排版与测速读数板", rect(left + 18, 468, right_edge - 200, 492), 14, true);
-                self.toggle_row("候选注解", "preferences.appearance.annotations", right_edge - 190, 464, 172);
-
-                let g_gap = 12;
-                let cell_w = (inner_w - 36 - g_gap * 2) / 3;
-                let cx1 = left + 18;
-                let cx2 = cx1 + cell_w + g_gap;
-                let cx3 = cx2 + cell_w + g_gap;
-                self.labeled_choice(
-                    "字体",
-                    "preferences.appearance.font",
-                    cx1,
-                    500,
-                    cell_w,
-                    font_choices,
-                );
-                self.labeled_choice(
-                    "拼音字号",
-                    "preferences.appearance.preedit_size",
-                    cx2,
-                    500,
-                    cell_w,
-                    Self::choices(&[
-                        ("11", 11),
-                        ("12", 12),
-                        ("13", 13),
-                        ("14", 14),
-                        ("16", 16),
-                        ("18", 18),
-                        ("20", 20),
-                        ("22", 22),
-                        ("24", 24),
-                        ("28", 28),
-                        ("32", 32),
-                    ]),
-                );
-                self.labeled_choice(
-                    "候选字号",
-                    "preferences.appearance.candidate_size",
-                    cx3,
-                    500,
-                    cell_w,
-                    Self::choices(&[
-                        ("11", 11),
-                        ("12", 12),
-                        ("13", 13),
-                        ("14", 14),
-                        ("16", 16),
-                        ("18", 18),
-                        ("20", 20),
-                        ("22", 22),
-                        ("24", 24),
-                        ("28", 28),
-                        ("32", 32),
-                    ]),
-                );
-                self.labeled_choice(
-                    "输入框高度",
-                    "preferences.appearance.header_height",
-                    cx1,
-                    556,
-                    cell_w,
-                    Self::choices(&[
-                        ("极紧凑 (26)", 26),
-                        ("紧凑 (30)", 30),
-                        ("适中 (38)", 38),
-                        ("标准 (48)", 48),
-                        ("舒展 (52)", 52),
-                        ("宽松 (56)", 56),
-                    ]),
-                );
-                self.labeled_choice(
-                    "候选行高",
-                    "preferences.appearance.row_height",
-                    cx2,
-                    556,
-                    cell_w,
-                    Self::choices(&[
-                        ("极紧凑 (24)", 24),
-                        ("紧凑 (28)", 28),
-                        ("适中 (32)", 32),
-                        ("标准 (38)", 38),
-                        ("宽松 (44)", 44),
-                        ("舒展 (48)", 48),
-                        ("大号 (60)", 60),
-                    ]),
-                );
-                self.labeled_choice(
-                    "每页候选数",
-                    "preferences.appearance.page_size",
-                    cx3,
-                    556,
-                    cell_w,
-                    Self::choices(&[("3 个", 3), ("5 个", 5), ("7 个", 7), ("9 个", 9)]),
+                self.action(
+                    "特色测速胶囊",
+                    left + 18 + (form_w + form_gap) * 2,
+                    210,
+                    right_edge - 18 - (left + 18 + (form_w + form_gap) * 2),
+                    34,
+                    29,
                 );
 
-                let styles = Self::choices(&[
-                    ("色调底板", 0),
-                    ("灰色面板", 1),
-                    ("细框", 2),
-                    ("黑底霓虹", 3),
-                    ("跟随皮肤", SPEED_STYLE_SKIN),
-                    ("点阵", SPEED_STYLE_MATRIX),
-                    ("自定义", SPEED_STYLE_CUSTOM),
-                ]);
-                self.labeled_choice(
-                    "显示模式",
-                    "preferences.appearance.diagnostics",
-                    cx1,
-                    612,
-                    cell_w,
-                    vec![("日常", json!(false)), ("调试对照", json!(true))],
+                self.card(rect(left, 264, right_edge, 496), 10, CardTone::Surface);
+                self.label(
+                    "浮动托盘行为与显示项",
+                    rect(left + 18, 276, right_edge - 18, 300),
+                    14,
+                    true,
                 );
-                self.labeled_choice(
-                    "浅色测速读数板",
-                    "preferences.appearance.speed_light.style",
-                    cx2,
-                    612,
-                    cell_w,
-                    styles.clone(),
-                );
-                self.labeled_choice(
-                    "深色测速读数板",
-                    "preferences.appearance.speed_dark.style",
-                    cx3,
-                    612,
-                    cell_w,
-                    styles,
-                );
-
-                let mut cy = 674;
-                for (dark_mode, name, reset_id) in [(false, "浅色配色", 18), (true, "深色配色", 19)] {
-                    let appearance = &self.config.preferences.appearance;
-                    let panel = if dark_mode {
-                        &appearance.speed_dark
-                    } else {
-                        &appearance.speed_light
-                    };
-                    if panel.style != SPEED_STYLE_CUSTOM {
-                        continue;
-                    }
-                    self.label(name, rect(left + 18, cy, left + 92, cy + 32), 13, false);
-                    let sw_w = ((inner_w - 36 - 80 - 94) / SPEED_COLORS as i32 - 4).clamp(48, 66);
-                    for (slot, swatch) in SPEED_SWATCHES.iter().enumerate() {
-                        let sx = left + 96 + slot as i32 * (sw_w + 4);
-                        self.button(
-                            swatch,
-                            rect(sx, cy, sx + sw_w, cy + 32),
-                            BindingKind::Color(dark_mode, slot),
-                        );
-                    }
-                    self.action("恢复预设", right_edge - 104, cy, 86, 32, reset_id);
-                    cy += 44;
-                }
-            }
-            2 => {
-                let stage_dark = match self.config.preferences.appearance.theme {
-                    1 => false,
-                    2 => true,
-                    _ => self.dark,
-                };
-                self.card(rect(left, 80, right_edge, 174), 10, CardTone::PreviewStage(stage_dark));
-
-                self.card(rect(left, 188, right_edge, 422), 10, CardTone::Surface);
-                self.label("工具条行为与显示项", rect(left + 18, 200, right_edge - 18, 224), 14, true);
                 let col_gap = 28;
                 let col_w = (inner_w - 36 - col_gap) / 2;
                 let col1_x = left + 18;
@@ -1409,47 +1604,62 @@ impl Model {
                     ("显示浮动工具条", "preferences.toolbar.visible"),
                     ("仅在输入法活动时显示", "preferences.toolbar.auto_hide"),
                     ("记住工具条位置", "preferences.toolbar.remember_position"),
-                    ("收起工具条", "preferences.toolbar.collapsed"),
-                    ("显示中/英状态图标", "preferences.toolbar.mode_icon"),
+                    ("折叠为极简微豆", "preferences.toolbar.collapsed"),
+                    ("显示中/英状态徽章", "preferences.toolbar.mode_icon"),
                     ("显示 简/繁 状态文字", "preferences.toolbar.mode_text"),
                     ("显示标点按钮", "preferences.toolbar.punctuation"),
-                    ("显示输入测速面板", "preferences.toolbar.speedometer"),
-                    ("显示快捷设置按钮", "preferences.toolbar.settings_button"),
+                    ("显示 7 段测速读数板", "preferences.toolbar.speedometer"),
+                    ("显示更多菜单按钮", "preferences.toolbar.settings_button"),
                 ]
                 .into_iter()
                 .enumerate()
                 {
                     let x = if idx % 2 == 0 { col1_x } else { col2_x };
-                    let y = 232 + (idx as i32 / 2) * 36;
+                    let y = 308 + (idx as i32 / 2) * 36;
                     self.toggle_row(label, key, x, y, col_w);
                 }
                 self.label_toned(
-                    "隐藏快捷设置按钮后，可在工具条上右键打开菜单。",
-                    rect(col2_x, 376, right_edge - 18, 408),
+                    "极简微豆单击切中/英、双击展开，右键随时打开自绘快捷菜单。",
+                    rect(col2_x, 452, right_edge - 18, 484),
                     12,
                     false,
                     LabelTone::Muted,
                 );
 
-                self.card(rect(left, 436, right_edge, 600), 10, CardTone::Surface);
-                self.label("今日输入测速与窗口位置", rect(left + 18, 448, right_edge - 240, 472), 14, true);
+                self.card(rect(left, 506, right_edge, 670), 10, CardTone::Surface);
+                self.label(
+                    "今日输入测速与窗口位置",
+                    rect(left + 18, 518, right_edge - 240, 542),
+                    14,
+                    true,
+                );
                 self.label_toned(
                     "仅计上屏字数与时长，不记录正文且自动跳过密码框",
-                    rect(right_edge - 310, 450, right_edge - 18, 470),
+                    rect(right_edge - 310, 520, right_edge - 18, 540),
                     12,
                     false,
                     LabelTone::Muted,
                 );
-                let stats_box = rect(left + 18, 480, right_edge - 18, 526);
+                let stats_box = rect(left + 18, 550, right_edge - 18, 596);
                 self.card(stats_box, 8, CardTone::Recessed);
                 let summary_copy = self.typing_summary.clone();
-                self.label(&summary_copy, rect(stats_box.left + 14, stats_box.top, stats_box.right - 14, stats_box.bottom), 14, false);
+                self.label(
+                    &summary_copy,
+                    rect(
+                        stats_box.left + 14,
+                        stats_box.top,
+                        stats_box.right - 14,
+                        stats_box.bottom,
+                    ),
+                    14,
+                    false,
+                );
 
-                self.action("恢复默认位置", left + 18, 544, 152, 34, 2);
-                self.action("清空测速记录", left + 182, 544, 152, 34, 17);
+                self.action("恢复默认位置", left + 18, 614, 152, 34, 2);
+                self.action("清空测速记录", left + 182, 614, 152, 34, 17);
                 self.label_toned(
-                    "拖动超出屏幕边缘时会自动移回可见区域。",
-                    rect(left + 348, 544, right_edge - 18, 578),
+                    "悬停测速板 260ms 可展开今日趋势微浮卡，拖动出屏自动回弹。",
+                    rect(left + 348, 614, right_edge - 18, 648),
                     12,
                     false,
                     LabelTone::Secondary,
@@ -1466,7 +1676,7 @@ impl Model {
                     }
                 }
             }
-            3 => {
+            SettingsTab::Phrases => {
                 self.card(rect(left, 80, right_edge, 180), 10, CardTone::Surface);
                 self.label("新增或编辑自定义短语", rect(left + 18, 92, right_edge - 18, 114), 14, true);
                 self.label_toned(
@@ -1546,12 +1756,17 @@ impl Model {
                     LabelTone::Secondary,
                 );
             }
-            4 => {
+            SettingsTab::Privacy => {
                 self.card(rect(left, 82, right_edge, 228), 10, CardTone::Surface);
-                self.label("个性化词频学习", rect(left + 18, 96, right_edge - 140, 120), 15, true);
+                self.label(
+                    "个性化词频学习",
+                    rect(left + 18, 96, right_edge - 96, 120),
+                    15,
+                    true,
+                );
                 self.button(
                     "个性化词频学习",
-                    rect(right_edge - 122, 94, right_edge - 18, 126),
+                    rect(right_edge - 74, 94, right_edge - 18, 126),
                     BindingKind::Toggle("preferences.privacy.learning"),
                 );
                 self.label_toned(
@@ -1565,10 +1780,15 @@ impl Model {
                 self.action("清空学习记录", left + 178, 174, 148, 34, 7);
 
                 self.card(rect(left, 242, right_edge, 480), 10, CardTone::Surface);
-                self.label("本地使用观察记录", rect(left + 18, 256, right_edge - 140, 280), 15, true);
+                self.label(
+                    "本地使用观察记录",
+                    rect(left + 18, 256, right_edge - 96, 280),
+                    15,
+                    true,
+                );
                 self.button(
                     "本地使用观察记录",
-                    rect(right_edge - 122, 254, right_edge - 18, 286),
+                    rect(right_edge - 74, 254, right_edge - 18, 286),
                     BindingKind::Toggle("preferences.privacy.observations"),
                 );
                 self.label_toned(
@@ -1620,41 +1840,80 @@ impl Model {
                     }
                 }
             }
-            5 => {
-                self.card(rect(left, 84, right_edge, 266), 10, CardTone::Surface);
-                self.label("设置与自定义短语备份", rect(left + 22, 104, right_edge - 22, 130), 16, true);
+            SettingsTab::SyncAndBackup => {
+                self.card(rect(left, 80, right_edge, 324), 10, CardTone::Surface);
+                self.label(
+                    "手机协同与跨端剪贴板",
+                    rect(left + 20, 94, right_edge - 20, 118),
+                    15,
+                    true,
+                );
+                let phone_copy = self.phone_link_status.clone();
                 self.label_toned(
-                    "导出文件包含外观皮肤、按键偏好、应用状态记忆和自定义短语，不包含观察记录与学习历史。",
-                    rect(left + 22, 138, right_edge - 22, 174),
-                    13,
+                    &phone_copy,
+                    rect(left + 20, 120, right_edge - 20, 142),
+                    12,
                     false,
                     LabelTone::Secondary,
                 );
-                self.action("导出配置文件…", left + 22, 198, 168, 36, 10);
-                self.action("导入配置文件…", left + 202, 198, 168, 36, 11);
+                self.toggle_row(
+                    "启用局域网手机协同",
+                    PHONE_LINK_KEY,
+                    left + 20,
+                    152,
+                    inner_w - 40,
+                );
+                self.toggle_row(
+                    "跨端加密剪贴板同步（自动跳过密码管理器）",
+                    PHONE_CLIPBOARD_KEY,
+                    left + 20,
+                    192,
+                    inner_w - 40,
+                );
+                self.label_toned(
+                    "配对二维码、已配对手机与跨网协同中心（含 Lua 同步审查）均在本机完成端到端握手。",
+                    rect(left + 20, 232, right_edge - 20, 254),
+                    12,
+                    false,
+                    LabelTone::Muted,
+                );
+                self.action("配对新手机", left + 20, 268, 144, 34, 21);
+                self.action("已配对手机", left + 176, 268, 144, 34, 22);
+                self.action("多端协同中心", left + 332, 268, 152, 34, 20);
 
-                self.card(rect(left, 286, right_edge, 468), 10, CardTone::DangerSurface);
-                self.label("恢复全部默认设置", rect(left + 22, 306, right_edge - 22, 332), 16, true);
+                self.card(rect(left, 336, right_edge, 488), 10, CardTone::Surface);
+                self.label(
+                    "配置与自定义短语备份恢复",
+                    rect(left + 20, 350, right_edge - 20, 374),
+                    15,
+                    true,
+                );
                 self.label_toned(
-                    "重置偏好设置和应用模式记忆，仍会保留你的自定义短语与个人学习数据。",
-                    rect(left + 22, 340, right_edge - 22, 376),
+                    "导出文件包含外观皮肤、按键偏好、应用状态记忆和自定义短语；恢复全部默认不会删除自定义短语与个人学习数据。",
+                    rect(left + 20, 380, right_edge - 20, 412),
+                    12,
+                    false,
+                    LabelTone::Secondary,
+                );
+                self.action("导出配置文件…", left + 20, 428, 154, 36, 10);
+                self.action("导入配置文件…", left + 186, 428, 154, 36, 11);
+                self.action("恢复全部默认设置", right_edge - 188, 428, 168, 36, 12);
+
+                self.card(rect(left, 500, right_edge, 738), 10, CardTone::Surface);
+                self.label(
+                    "当码农想要个输入法",
+                    rect(left + 84, 520, right_edge - 246, 548),
+                    18,
+                    true,
+                );
+                self.label_toned(
+                    "本地中文拼音输入法 · GPL-3.0-only · 零云端上传",
+                    rect(left + 84, 550, right_edge - 246, 574),
                     13,
                     false,
                     LabelTone::Secondary,
                 );
-                self.action("恢复全部默认设置", left + 22, 400, 184, 36, 12);
-            }
-            _ => {
-                self.card(rect(left, 82, right_edge, 308), 10, CardTone::Surface);
-                self.label("当码农想要个输入法", rect(left + 84, 102, right_edge - 246, 130), 19, true);
-                self.label_toned(
-                    "本地中文拼音输入法 · 原生 Windows 设置 · 零云端上传",
-                    rect(left + 84, 133, right_edge - 246, 158),
-                    13,
-                    false,
-                    LabelTone::Secondary,
-                );
-                let pill_rect = rect(right_edge - 220, 102, right_edge - 18, 128);
+                let pill_rect = rect(right_edge - 220, 520, right_edge - 18, 546);
                 self.card(pill_rect, 13, CardTone::OkBanner);
                 self.label_toned(
                     if self.service.actions.is_some() {
@@ -1662,57 +1921,40 @@ impl Model {
                     } else {
                         "● 独立设置预览（隔离配置）"
                     },
-                    rect(pill_rect.left + 12, pill_rect.top, pill_rect.right - 12, pill_rect.bottom),
+                    rect(
+                        pill_rect.left + 12,
+                        pill_rect.top,
+                        pill_rect.right - 12,
+                        pill_rect.bottom,
+                    ),
                     12,
                     true,
                     LabelTone::Ok,
                 );
                 self.label_toned(
                     &format!("版本：{}", self.service.generation),
-                    rect(right_edge - 240, 134, right_edge - 18, 158),
+                    rect(right_edge - 240, 552, right_edge - 18, 574),
                     12,
                     false,
                     LabelTone::Muted,
                 );
-                self.action("打开配置目录", left + 20, 186, 140, 34, 13);
-                self.action("打开日志目录", left + 170, 186, 140, 34, 26);
-                self.action("导出诊断摘要", left + 320, 186, 140, 34, 14);
+                self.action("打开配置目录", left + 20, 592, 140, 34, 13);
+                self.action("打开日志目录", left + 170, 592, 140, 34, 26);
+                self.action("导出诊断摘要", left + 320, 592, 140, 34, 14);
                 self.toggle_row(
                     "启用本地故障诊断日志（默认关闭，不含输入内容）",
                     "preferences.privacy.diagnostic_log",
                     left + 20,
-                    232,
+                    642,
                     inner_w - 40,
                 );
                 self.label_toned(
                     "诊断日志与摘要仅记录皮肤、渲染与连接状态，不包含短语文字或实际输入内容。",
-                    rect(left + 20, 272, right_edge - 20, 296),
+                    rect(left + 20, 686, right_edge - 20, 712),
                     12,
                     false,
                     LabelTone::Muted,
                 );
-
-                self.card(rect(left, 324, right_edge, 584), 10, CardTone::Surface);
-                self.label("手机协同与跨端剪贴板", rect(left + 20, 340, right_edge - 340, 364), 15, true);
-                let phone_copy = self.phone_link_status.clone();
-                self.label_toned(
-                    &phone_copy,
-                    rect(left + 20, 366, right_edge - 20, 388),
-                    12,
-                    false,
-                    LabelTone::Secondary,
-                );
-                self.toggle_row("启用局域网手机协同", PHONE_LINK_KEY, left + 20, 402, inner_w - 40);
-                self.toggle_row(
-                    "跨端加密剪贴板同步（自动跳过密码管理器）",
-                    PHONE_CLIPBOARD_KEY,
-                    left + 20,
-                    444,
-                    inner_w - 40,
-                );
-                self.action("配对新手机", left + 20, 512, 148, 34, 21);
-                self.action("已配对手机", left + 180, 512, 148, 34, 22);
-                self.action("多端协同中心", left + 340, 512, 156, 34, 20);
             }
         }
         for control in self.reusable_controls.drain(..) {
@@ -2106,6 +2348,19 @@ unsafe fn dispatch(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> 
             mis.itemHeight = scale(38, state.dpi).max(20) as u32;
             return LRESULT(1);
         }
+    }
+    if message == select_settings_tab_message() {
+        let target = wparam.0.min(TABS.len() - 1);
+        if let Ok(mut state) = owner.try_borrow_mut() {
+            if state.page != target {
+                state.page = target;
+                state.selected_phrase = None;
+                state.scroll_x = 0;
+                state.scroll_y = 0;
+                state.layout();
+            }
+        }
+        return LRESULT(0);
     }
     if message == rendering::PRESENT {
         unsafe {
@@ -2624,42 +2879,219 @@ fn draw_product_icon(dc: HDC, x: i32, y: i32, size: i32) {
     }
 }
 
-fn preview_palette(app: &ime_preferences_windows::Appearance, preview_dark: bool) -> (COLORREF, COLORREF, COLORREF, COLORREF, COLORREF, COLORREF, COLORREF, COLORREF) {
+struct PreviewCandidatePalette {
+    surface: COLORREF,
+    header_top: COLORREF,
+    border: COLORREF,
+    text: COLORREF,
+    preedit: COLORREF,
+    selected: COLORREF,
+    selected_text: COLORREF,
+    selection_indicator: COLORREF,
+    selection_index: COLORREF,
+    muted: COLORREF,
+}
+
+fn preview_palette(
+    app: &ime_preferences_windows::Appearance,
+    preview_dark: bool,
+) -> PreviewCandidatePalette {
     let tone = ime_preferences_windows::skins::skin(app.skin).tone(preview_dark);
     let to_ref = |c: ime_preferences_windows::skins::Color| rgb(c[0], c[1], c[2]);
     if let Some(c) = tone.candidate {
-        (
-            to_ref(c.surface),
-            to_ref(c.header_top),
-            to_ref(c.border),
-            to_ref(c.text),
-            to_ref(c.preedit),
-            to_ref(c.selected),
-            to_ref(c.selected_text),
-            to_ref(c.muted),
-        )
+        PreviewCandidatePalette {
+            surface: to_ref(c.surface),
+            header_top: to_ref(c.header_top),
+            border: to_ref(c.border),
+            text: to_ref(c.text),
+            preedit: to_ref(c.preedit),
+            selected: to_ref(c.selected),
+            selected_text: to_ref(c.selected_text),
+            selection_indicator: to_ref(c.selection_indicator),
+            selection_index: to_ref(c.selection_index),
+            muted: to_ref(c.muted),
+        }
     } else if preview_dark {
-        (
-            rgb(0x1B, 0x1F, 0x2C),
-            rgb(0x26, 0x2D, 0x45),
-            rgb(0x36, 0x3D, 0x55),
-            rgb(0xF2, 0xE9, 0xDA),
-            rgb(0xCB, 0xBE, 0xAA),
-            rgb(0xF7, 0xE0, 0xA6),
-            rgb(0x2A, 0x20, 0x18),
-            rgb(0x8A, 0x92, 0xA8),
-        )
+        PreviewCandidatePalette {
+            surface: rgb(0x18, 0x1D, 0x2A),
+            header_top: rgb(0x21, 0x27, 0x3A),
+            border: rgb(0x31, 0x39, 0x52),
+            text: rgb(0xF3, 0xEC, 0xDF),
+            preedit: rgb(0xC9, 0xBD, 0xA8),
+            selected: rgb(0x2D, 0x35, 0x50),
+            selected_text: rgb(0xFF, 0xF5, 0xDC),
+            selection_indicator: rgb(0xF5, 0xCE, 0x7A),
+            selection_index: rgb(0xF5, 0xCE, 0x7A),
+            muted: rgb(0x8E, 0x97, 0xAE),
+        }
     } else {
-        (
-            rgb(0xFF, 0xF9, 0xEF),
-            rgb(0xFF, 0xF0, 0xCA),
-            rgb(0xE9, 0xD6, 0xAF),
-            rgb(0x2B, 0x21, 0x1A),
-            rgb(0x7B, 0x5F, 0x44),
-            rgb(0x3B, 0x70, 0xB2),
-            rgb(0xFF, 0xFF, 0xFF),
-            rgb(0x9C, 0x7B, 0x52),
-        )
+        PreviewCandidatePalette {
+            surface: rgb(0xFF, 0xFA, 0xF2),
+            header_top: rgb(0xFF, 0xF4, 0xDD),
+            border: rgb(0xE8, 0xD9, 0xBC),
+            text: rgb(0x28, 0x20, 0x18),
+            preedit: rgb(0x74, 0x5B, 0x43),
+            selected: rgb(0xFA, 0xEC, 0xCF),
+            selected_text: rgb(0x22, 0x1A, 0x13),
+            selection_indicator: rgb(0xC9, 0x7A, 0x2B),
+            selection_index: rgb(0xA6, 0x5F, 0x1B),
+            muted: rgb(0x96, 0x7A, 0x58),
+        }
+    }
+}
+
+fn paint_preview_speed_panel(
+    dc: HDC,
+    dpi: u32,
+    skin_id: u8,
+    dark: bool,
+    sp_logical: RECT,
+    panel_radius: i32,
+    app: &ime_preferences_windows::Appearance,
+) {
+    let panel = if dark { &app.speed_dark } else { &app.speed_light };
+    let look = crate::speed_readout::look_for(panel, dark, skin_id);
+    let to_ref = |c: [u8; 3]| rgb(c[0], c[1], c[2]);
+    let sp_phys = physical(sp_logical, dpi);
+    match look {
+        crate::speed_readout::PanelLook::Readout(style) => {
+            let cpm = 128_u32;
+            let color = style.tier(cpm);
+            let fill_rgb = style.fill(color);
+            let border_rgb = style.outline(color);
+            rounded(
+                dc,
+                sp_phys,
+                scale(panel_radius, dpi),
+                to_ref(fill_rgb),
+                to_ref(border_rgb),
+            );
+            let inner_w = (sp_phys.right - sp_phys.left - 4).max(8) as usize;
+            let inner_h = (sp_phys.bottom - sp_phys.top - 4).max(8) as usize;
+            let scale_f = dpi.max(96) as f32 / 96.0;
+            let mut pixels = crate::speed_readout::Pixels::new(
+                inner_w,
+                inner_h,
+                scale_f,
+                0.0,
+                0.0,
+                fill_rgb,
+            );
+            let logical_w = inner_w as f32 / scale_f;
+            let logical_h = inner_h as f32 / scale_f;
+            let bar_h = 2.6_f32;
+            let digit_h = (logical_h - bar_h - 6.0).clamp(9.0, 14.0);
+            let digit_w = (digit_h * 0.56).clamp(5.0, 8.2);
+            let geometry = crate::speed_readout::ReadoutGeometry {
+                digit_left: 4.0,
+                digit_top: 2.0,
+                digit_width: digit_w,
+                digit_height: digit_h,
+                stroke: (digit_h * 0.14).clamp(1.2, 2.0),
+                digit_gap: 2.2,
+                bar: Some([4.0, (logical_h - bar_h - 1.5).max(digit_h + 3.0), (logical_w - 8.0).max(20.0), bar_h]),
+            };
+            crate::speed_readout::paint(
+                &mut pixels,
+                &geometry,
+                ['1', '2', '8'],
+                7,
+                style.colors(color, false),
+            );
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: inner_w as i32,
+                    biHeight: -(inner_h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            unsafe {
+                let _ = SetDIBitsToDevice(
+                    dc,
+                    sp_phys.left + 2,
+                    sp_phys.top + 2,
+                    inner_w as u32,
+                    inner_h as u32,
+                    0,
+                    0,
+                    0,
+                    inner_h as u32,
+                    pixels.data.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                );
+            }
+            let unit_left = sp_logical.left + 44;
+            if sp_logical.right - unit_left >= 22 {
+                text_aligned(
+                    dc,
+                    "字/分",
+                    physical(
+                        rect(unit_left, sp_logical.top + 1, sp_logical.right - 3, sp_logical.bottom - 5),
+                        dpi,
+                    ),
+                    to_ref(style.label(color, false)),
+                    8,
+                    true,
+                    dpi,
+                    DT_RIGHT,
+                );
+            }
+        }
+        crate::speed_readout::PanelLook::Matrix => {
+            rounded(
+                dc,
+                sp_phys,
+                scale(panel_radius, dpi),
+                to_ref(crate::speed_readout::MATRIX_PANEL),
+                to_ref(crate::speed_readout::MATRIX_BORDER),
+            );
+            let sample = [1_u8, 2, 2, 3, 4, 4, 3, 2, 2, 3, 4, 4, 3, 3, 4];
+            let frame = crate::speed_readout::render_matrix_dots_rgba(
+                &sample,
+                false,
+                dpi.max(96) as f32 / 96.0,
+            );
+            let mut bgra: Vec<u32> = Vec::with_capacity((frame.width * frame.height) as usize);
+            for px in frame.rgba.chunks_exact(4) {
+                bgra.push(((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32));
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: frame.width as i32,
+                    biHeight: -(frame.height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dx = sp_phys.left + ((sp_phys.right - sp_phys.left - frame.width as i32) / 2).max(2);
+            let dy = sp_phys.top + ((sp_phys.bottom - sp_phys.top - frame.height as i32) / 2).max(2);
+            unsafe {
+                let _ = SetDIBitsToDevice(
+                    dc,
+                    dx,
+                    dy,
+                    frame.width,
+                    frame.height,
+                    0,
+                    0,
+                    0,
+                    frame.height,
+                    bgra.as_ptr().cast(),
+                    &info,
+                    DIB_RGB_COLORS,
+                );
+            }
+        }
     }
 }
 
@@ -2682,39 +3114,85 @@ fn paint_mini_toolbar(
     let text_col = to_ref(tone.text);
     let sep_col = to_ref(tone.separator);
     let tool_col = to_ref(tone.tools);
+
+    if toolbar.collapsed {
+        let h = 34;
+        let radius = match shape.window {
+            ime_preferences_windows::skins::WindowCorner::Round => 17,
+            ime_preferences_windows::skins::WindowCorner::RoundSmall => 10,
+            ime_preferences_windows::skins::WindowCorner::Square => 4,
+        };
+        let total_w = if toolbar.mode_icon { 56 } else { 36 };
+        let bar = rect(cx - total_w / 2, cy - h / 2, cx + total_w / 2, cy + h / 2);
+        rounded(dc, physical(bar, dpi), scale(radius, dpi), surface, border);
+        draw_product_icon(
+            dc,
+            scale(bar.left + if toolbar.mode_icon { 6 } else { 8 }, dpi),
+            scale(bar.top + 7, dpi),
+            scale(20, dpi),
+        );
+        if toolbar.mode_icon {
+            let badge = rect(bar.left + 30, bar.top + 7, bar.left + 50, bar.top + 27);
+            let (b_fill, b_text) = match tone.badge {
+                Some((bf, bt)) => (to_ref(bf), to_ref(bt)),
+                None => (rgb(0xC9, 0x7A, 0x2B), rgb(0xFF, 0xFF, 0xFF)),
+            };
+            rounded(
+                dc,
+                physical(badge, dpi),
+                scale(i32::from(shape.badge_radius), dpi),
+                b_fill,
+                b_fill,
+            );
+            text_aligned(dc, "中", physical(badge, dpi), b_text, 11, true, dpi, DT_CENTER);
+        }
+        return;
+    }
+
+    let h = 36;
     let radius = match shape.window {
-        ime_preferences_windows::skins::WindowCorner::Round => 9,
-        ime_preferences_windows::skins::WindowCorner::RoundSmall => 4,
-        ime_preferences_windows::skins::WindowCorner::Square => 0,
+        ime_preferences_windows::skins::WindowCorner::Round => 18,
+        ime_preferences_windows::skins::WindowCorner::RoundSmall => 10,
+        ime_preferences_windows::skins::WindowCorner::Square => 4,
+    };
+    let panel = if dark { &app.speed_dark } else { &app.speed_light };
+    let speed_w = match crate::speed_readout::look_for(panel, dark, skin_id) {
+        crate::speed_readout::PanelLook::Matrix => 96,
+        crate::speed_readout::PanelLook::Readout(_) => 82,
     };
 
-    let mut total_w = 14;
+    let mut total_w = 34;
     if toolbar.mode_icon {
-        total_w += 28;
+        total_w += 24;
     }
     if toolbar.mode_text {
-        total_w += 24;
-    }
-    if toolbar.punctuation {
-        total_w += 24;
+        total_w += 22;
     }
     if toolbar.speedometer {
-        total_w += 72;
+        total_w += speed_w + 10;
+    }
+    if toolbar.punctuation {
+        total_w += 26;
     }
     if toolbar.settings_button {
         total_w += 24;
     }
-    total_w = total_w.max(88);
-    let h = 34;
+    total_w = total_w.max(92);
     let bar = rect(cx - total_w / 2, cy - h / 2, cx + total_w / 2, cy + h / 2);
     rounded(dc, physical(bar, dpi), scale(radius, dpi), surface, border);
 
-    let mut x = bar.left + 8;
+    draw_product_icon(
+        dc,
+        scale(bar.left + 8, dpi),
+        scale(bar.top + 8, dpi),
+        scale(20, dpi),
+    );
+    let mut x = bar.left + 32;
     if toolbar.mode_icon {
-        let badge = rect(x, bar.top + 6, x + 22, bar.bottom - 6);
+        let badge = rect(x, bar.top + 8, x + 20, bar.top + 28);
         let (b_fill, b_text) = match tone.badge {
             Some((bf, bt)) => (to_ref(bf), to_ref(bt)),
-            None => (rgb(0xDF, 0x59, 0x2E), rgb(0xFF, 0xFF, 0xFF)),
+            None => (rgb(0xC9, 0x7A, 0x2B), rgb(0xFF, 0xFF, 0xFF)),
         };
         rounded(
             dc,
@@ -2724,7 +3202,7 @@ fn paint_mini_toolbar(
             b_fill,
         );
         text_aligned(dc, "中", physical(badge, dpi), b_text, 11, true, dpi, DT_CENTER);
-        x += 28;
+        x += 23;
     }
     if toolbar.mode_text {
         text_aligned(
@@ -2737,56 +3215,64 @@ fn paint_mini_toolbar(
             dpi,
             DT_CENTER,
         );
-        x += 22;
+        x += 20;
+    }
+    if toolbar.speedometer {
+        fill(
+            dc,
+            physical(rect(x + 2, bar.top + 11, x + 3, bar.bottom - 11), dpi),
+            sep_col,
+        );
+        x += 6;
+        let sp = rect(x, bar.top + 4, (x + speed_w).min(bar.right - 6), bar.bottom - 4);
+        paint_preview_speed_panel(
+            dc,
+            dpi,
+            skin_id,
+            dark,
+            sp,
+            i32::from(shape.panel_radius),
+            app,
+        );
+        x += speed_w + 5;
     }
     if toolbar.punctuation {
-        fill(dc, physical(rect(x, bar.top + 10, x + 1, bar.bottom - 10), dpi), sep_col);
+        fill(
+            dc,
+            physical(rect(x, bar.top + 11, x + 1, bar.bottom - 11), dpi),
+            sep_col,
+        );
         text_aligned(
             dc,
-            "。",
-            physical(rect(x + 3, bar.top, x + 23, bar.bottom), dpi),
+            "，。",
+            physical(rect(x + 3, bar.top, x + 24, bar.bottom), dpi),
             text_col,
-            14,
+            11,
             true,
             dpi,
             DT_CENTER,
         );
-        x += 26;
+        x += 25;
     }
-    if toolbar.speedometer {
-        let panel = if dark { &app.speed_dark } else { &app.speed_light };
-        let (sp_bg, sp_bd, sp_fg) = match crate::speed_readout::look_for(panel, dark, skin_id) {
-            crate::speed_readout::PanelLook::Matrix => (
-                rgb(0x07, 0x0E, 0x22),
-                rgb(0x1E, 0x3A, 0x8A),
-                rgb(0xEC, 0xFE, 0xFF),
-            ),
-            crate::speed_readout::PanelLook::Readout(st) => {
-                (to_ref(st.panel), to_ref(st.border), to_ref(st.tiers[2]))
-            }
-        };
-        let sp = rect(x, bar.top + 6, (x + 68).min(bar.right - 6), bar.bottom - 6);
-        rounded(
-            dc,
-            physical(sp, dpi),
-            scale(i32::from(shape.panel_radius), dpi),
-            sp_bg,
-            sp_bd,
-        );
-        text_aligned(dc, "128 字/分", physical(sp, dpi), sp_fg, 10, true, dpi, DT_CENTER);
-        x += 72;
-    }
-    if toolbar.settings_button && x + 18 <= bar.right {
-        text_aligned(
-            dc,
-            "⚙",
-            physical(rect(x, bar.top, bar.right - 6, bar.bottom), dpi),
-            tool_col,
-            12,
-            false,
-            dpi,
-            DT_CENTER,
-        );
+    if toolbar.settings_button && x + 16 <= bar.right {
+        let dot_cy = scale(bar.top + h / 2, dpi);
+        let dot_r = scale(2, dpi).max(2);
+        let center_x = scale(x + 9, dpi);
+        let step = scale(5, dpi).max(4);
+        for offset in [-step, 0, step] {
+            rounded(
+                dc,
+                rect(
+                    center_x + offset - dot_r / 2,
+                    dot_cy - dot_r / 2,
+                    center_x + offset + dot_r / 2 + 1,
+                    dot_cy + dot_r / 2 + 1,
+                ),
+                dot_r,
+                tool_col,
+                tool_col,
+            );
+        }
     }
 }
 
@@ -2799,18 +3285,18 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
     };
     let left = SIDEBAR_W + 26;
     let right_edge = state.width - 26;
-    let box_rect = rect(left, 76, right_edge, 198);
+    let box_rect = rect(left, 76, right_edge, 210);
     let stage_muted = if preview_dark {
-        rgb(156, 163, 184)
+        rgb(0x98, 0xA2, 0xB6)
     } else {
-        rgb(111, 100, 85)
+        rgb(0x57, 0x53, 0x4E)
     };
     let monitor_pct = ((i64::from(state.dpi.max(96)) * 100 + 48) / 96) as i32;
     let ui_pct = i32::from(app.effective_ui_scale_for_dpi(state.dpi));
     let horizontal = app.orientation == 1 && !app.diagnostics;
     let skin_name = SKIN_NAMES.get(usize::from(app.skin)).copied().unwrap_or("奶油宇宙");
     let mode_tag = format!(
-        "实时预览 · {} · {} · 当前屏 {}% · 生效 {}%",
+        "双组件联动预览 · {} · {} · 当前屏 {}% · 生效 {}%",
         if horizontal { "横排" } else { "竖排" },
         skin_name,
         monitor_pct,
@@ -2819,7 +3305,15 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
     text(
         dc,
         &mode_tag,
-        physical(rect(box_rect.left + 16, box_rect.top + 8, box_rect.right - 224, box_rect.top + 26), state.dpi),
+        physical(
+            rect(
+                box_rect.left + 16,
+                box_rect.top + 8,
+                box_rect.right - 224,
+                box_rect.top + 26,
+            ),
+            state.dpi,
+        ),
         stage_muted,
         12,
         true,
@@ -2827,8 +3321,16 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
     );
     text_aligned(
         dc,
-        "候选栏与工具条联动预览",
-        physical(rect(box_rect.right - 220, box_rect.top + 8, box_rect.right - 16, box_rect.top + 26), state.dpi),
+        "候选框 + 7 段测速浮动托盘实时联动",
+        physical(
+            rect(
+                box_rect.right - 228,
+                box_rect.top + 8,
+                box_rect.right - 16,
+                box_rect.top + 26,
+            ),
+            state.dpi,
+        ),
         stage_muted,
         11,
         false,
@@ -2836,34 +3338,39 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
         DT_RIGHT,
     );
 
-    let (bg, header_bg, border, text_col, preedit_col, sel_bg, sel_text, muted_col) =
-        preview_palette(app, preview_dark);
+    let pal = preview_palette(app, preview_dark);
     let shape = ime_preferences_windows::skins::skin(app.skin).shape;
     let card_radius = match shape.window {
-        ime_preferences_windows::skins::WindowCorner::Round => 10,
-        ime_preferences_windows::skins::WindowCorner::RoundSmall => 4,
-        ime_preferences_windows::skins::WindowCorner::Square => 0,
+        ime_preferences_windows::skins::WindowCorner::Round => 12,
+        ime_preferences_windows::skins::WindowCorner::RoundSmall => 10,
+        ime_preferences_windows::skins::WindowCorner::Square => 4,
     };
     let sel_radius = i32::from(shape.selection_radius.min(8));
 
-    let win_w = if horizontal { 274 } else { 226 };
-    let header_h = if horizontal { 28 } else { 30 };
-    let row_h = if horizontal { 26 } else { 24 };
+    let win_w = if horizontal { 290 } else { 256 };
+    let header_h = 28;
+    let row_h = 26;
     let body_pad = 4;
     let card_h = if horizontal {
         header_h + body_pad * 2 + row_h
     } else {
         header_h + body_pad * 2 + row_h * 2
     };
-    let card_top = box_rect.top + 30 + ((box_rect.bottom - box_rect.top - 36 - card_h).max(0) / 2);
-    let card_rect = rect(box_rect.left + 16, card_top, box_rect.left + 16 + win_w, card_top + card_h);
+    let card_top =
+        box_rect.top + 30 + ((box_rect.bottom - box_rect.top - 36 - card_h).max(0) / 2);
+    let card_rect = rect(
+        box_rect.left + 16,
+        card_top,
+        box_rect.left + 16 + win_w,
+        card_top + card_h,
+    );
 
     rounded(
         dc,
         physical(card_rect, state.dpi),
         scale(card_radius, state.dpi),
-        bg,
-        border,
+        pal.surface,
+        pal.border,
     );
     let hdr_rect = rect(
         card_rect.left + 1,
@@ -2875,9 +3382,9 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
         dc,
         physical(hdr_rect, state.dpi),
         scale((card_radius - 1).max(0), state.dpi),
-        header_bg,
+        pal.header_top,
     ) {
-        fill(dc, physical(hdr_rect, state.dpi), header_bg);
+        fill(dc, physical(hdr_rect, state.dpi), pal.header_top);
     }
     if app.skin == ime_preferences_windows::SKIN_COSMIC {
         rendering::draw_saturn_emblem(
@@ -2890,19 +3397,31 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
     }
     fill(
         dc,
-        physical(rect(card_rect.left + 10, hdr_rect.bottom, card_rect.right - 10, hdr_rect.bottom + 1), state.dpi),
-        border,
+        physical(
+            rect(
+                card_rect.left + 10,
+                hdr_rect.bottom,
+                card_rect.right - 10,
+                hdr_rect.bottom + 1,
+            ),
+            state.dpi,
+        ),
+        pal.border,
     );
 
-    let header_font = (i32::from(app.preedit_size.clamp(11, 32)) * ui_pct * 65 / 10_000).clamp(11, 16);
-    let cand_font = (i32::from(app.candidate_size.clamp(11, 32)) * ui_pct * 68 / 10_000).clamp(11, 15);
-    let preedit_x = if horizontal { hdr_rect.left + 14 } else { hdr_rect.left + 26 };
+    let header_font = (i32::from(app.preedit_size.clamp(11, 32)) * ui_pct * 75 / 10_000).clamp(11, 15);
+    let cand_font = (i32::from(app.candidate_size.clamp(11, 32)) * ui_pct * 75 / 10_000).clamp(11, 15);
+    // Header left aligned cleanly to 14pt (cancelling old 40px blank indent).
+    let preedit_x = hdr_rect.left + 14;
     preview_text_aligned(
         dc,
         &app.font,
-        "ni'hao",
-        physical(rect(preedit_x, hdr_rect.top + 1, hdr_rect.right - 36, hdr_rect.bottom), state.dpi),
-        preedit_col,
+        "luo'xia",
+        physical(
+            rect(preedit_x, hdr_rect.top + 1, hdr_rect.right - 36, hdr_rect.bottom),
+            state.dpi,
+        ),
+        pal.preedit,
         header_font,
         false,
         state.dpi,
@@ -2911,46 +3430,121 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
 
     let row_top = hdr_rect.bottom + body_pad;
     if horizontal {
-        let slot_w = ((card_rect.right - card_rect.left - 16) / 3).max(48);
-        for (idx, word) in ["1  你好", "2  拟好", "3  你号"].iter().enumerate() {
+        let slot_w = ((card_rect.right - card_rect.left - 16) / 3).max(52);
+        for (idx, (num, word)) in [("1", "落霞"), ("2", "落下"), ("3", "洛下")].iter().enumerate() {
             let x = card_rect.left + 8 + idx as i32 * slot_w;
             let r = rect(x, row_top, (x + slot_w - 4).min(card_rect.right - 8), row_top + row_h);
             if idx == 0 {
-                rounded(dc, physical(r, state.dpi), scale(sel_radius, state.dpi), sel_bg, sel_bg);
+                rounded(
+                    dc,
+                    physical(r, state.dpi),
+                    scale(sel_radius, state.dpi),
+                    pal.selected,
+                    pal.selected,
+                );
+                let bar = rect(r.left + 3, r.top + 5, r.left + 6, r.bottom - 5);
+                rounded(
+                    dc,
+                    physical(bar, state.dpi),
+                    scale(2, state.dpi),
+                    pal.selection_indicator,
+                    pal.selection_indicator,
+                );
             }
             preview_text_aligned(
                 dc,
                 &app.font,
-                word,
-                physical(r, state.dpi),
-                if idx == 0 { sel_text } else { text_col },
-                cand_font,
-                false,
+                num,
+                physical(rect(r.left + 9, r.top, r.left + 21, r.bottom), state.dpi),
+                if idx == 0 { pal.selection_index } else { pal.muted },
+                cand_font - 1,
+                idx == 0,
                 state.dpi,
-                DT_CENTER,
+                DT_LEFT,
             );
-        }
-    } else {
-        for (idx, word) in ["1   你好", "2   拟好"].iter().enumerate() {
-            let y = row_top + idx as i32 * row_h;
-            let r = rect(card_rect.left + 6, y, card_rect.right - 6, y + row_h - 1);
-            if idx == 0 {
-                rounded(dc, physical(r, state.dpi), scale(sel_radius, state.dpi), sel_bg, sel_bg);
-            }
             preview_text_aligned(
                 dc,
                 &app.font,
                 word,
-                physical(rect(r.left + 8, r.top, r.right - 8, r.bottom), state.dpi),
-                if idx == 0 { sel_text } else { text_col },
+                physical(rect(r.left + 22, r.top, r.right - 4, r.bottom), state.dpi),
+                if idx == 0 { pal.selected_text } else { pal.text },
                 cand_font,
-                false,
+                idx == 0,
                 state.dpi,
                 DT_LEFT,
             );
         }
+    } else {
+        let rows: [(&str, &str, Option<&str>); 2] = [
+            (
+                "1",
+                "落霞与孤鹜齐飞",
+                app.classics_subtitle.then_some("王勃·滕王阁序"),
+            ),
+            ("2", "落下", None),
+        ];
+        for (idx, (num, word, subtitle)) in rows.iter().enumerate() {
+            let y = row_top + idx as i32 * row_h;
+            let r = rect(card_rect.left + 6, y, card_rect.right - 6, y + row_h - 1);
+            if idx == 0 {
+                rounded(
+                    dc,
+                    physical(r, state.dpi),
+                    scale(sel_radius, state.dpi),
+                    pal.selected,
+                    pal.selected,
+                );
+                let bar = rect(r.left + 3, r.top + 5, r.left + 6, r.bottom - 5);
+                rounded(
+                    dc,
+                    physical(bar, state.dpi),
+                    scale(2, state.dpi),
+                    pal.selection_indicator,
+                    pal.selection_indicator,
+                );
+            }
+            preview_text_aligned(
+                dc,
+                &app.font,
+                num,
+                physical(rect(r.left + 10, r.top, r.left + 24, r.bottom), state.dpi),
+                if idx == 0 { pal.selection_index } else { pal.muted },
+                cand_font - 1,
+                idx == 0,
+                state.dpi,
+                DT_LEFT,
+            );
+            let word_right = if subtitle.is_some() {
+                r.right - 84
+            } else {
+                r.right - 8
+            };
+            preview_text_aligned(
+                dc,
+                &app.font,
+                word,
+                physical(rect(r.left + 26, r.top, word_right, r.bottom), state.dpi),
+                if idx == 0 { pal.selected_text } else { pal.text },
+                cand_font,
+                idx == 0,
+                state.dpi,
+                DT_LEFT,
+            );
+            if let Some(sub) = subtitle {
+                preview_text_aligned(
+                    dc,
+                    &app.font,
+                    sub,
+                    physical(rect(word_right, r.top, r.right - 6, r.bottom), state.dpi),
+                    pal.muted,
+                    10,
+                    false,
+                    state.dpi,
+                    DT_RIGHT,
+                );
+            }
+        }
     }
-    let _ = muted_col;
 
     let tb_cx = (card_rect.right + box_rect.right) / 2;
     let tb_cy = (card_rect.top + card_rect.bottom) / 2;
@@ -2975,17 +3569,30 @@ fn paint_toolbar_preview(dc: HDC, state: &PaintSnapshot) {
     };
     let left = SIDEBAR_W + 26;
     let right_edge = state.width - 26;
-    let box_rect = rect(left, 80, right_edge, 174);
+    let box_rect = rect(left, 76, right_edge, 170);
     let stage_muted = if preview_dark {
-        rgb(156, 163, 184)
+        rgb(0x98, 0xA2, 0xB6)
     } else {
-        rgb(111, 100, 85)
+        rgb(0x57, 0x53, 0x4E)
     };
     let skin_name = SKIN_NAMES.get(usize::from(app.skin)).copied().unwrap_or("奶油宇宙");
+    let form_name = match active_toolbar_form_preset(&state.config.preferences.toolbar) {
+        Some(27) => "极简微豆",
+        Some(28) => "日常精简胶囊",
+        _ => "特色测速胶囊",
+    };
     text(
         dc,
-        &format!("当前浮动工具条预览 · {skin_name}"),
-        physical(rect(box_rect.left + 16, box_rect.top + 10, box_rect.left + 320, box_rect.top + 28), state.dpi),
+        &format!("当前浮动托盘预览 · {skin_name} · {form_name}"),
+        physical(
+            rect(
+                box_rect.left + 16,
+                box_rect.top + 10,
+                box_rect.left + 360,
+                box_rect.top + 28,
+            ),
+            state.dpi,
+        ),
         stage_muted,
         12,
         true,
@@ -2993,8 +3600,16 @@ fn paint_toolbar_preview(dc: HDC, state: &PaintSnapshot) {
     );
     text_aligned(
         dc,
-        "左键拖动自由停靠 · 右键可快速开关图标",
-        physical(rect(box_rect.right - 280, box_rect.top + 10, box_rect.right - 16, box_rect.top + 28), state.dpi),
+        "拖动自由停靠 · 右键呼出自绘快捷菜单",
+        physical(
+            rect(
+                box_rect.right - 280,
+                box_rect.top + 10,
+                box_rect.right - 16,
+                box_rect.top + 28,
+            ),
+            state.dpi,
+        ),
         stage_muted,
         11,
         false,
@@ -3076,17 +3691,17 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
             CardTone::Recessed => rounded(dc, r, radius, state.recessed_bg(), state.border()),
             CardTone::PreviewStage(stage_dark) => {
                 let stage_bg = if stage_dark {
-                    rgb(19, 21, 27)
+                    rgb(0x13, 0x17, 0x22)
                 } else {
-                    rgb(236, 232, 223)
+                    rgb(0xEC, 0xE8, 0xDF)
                 };
                 rounded(dc, r, radius, stage_bg, state.border());
             }
             CardTone::OkBanner => rounded(dc, r, radius, state.ok_bg(), state.ok_bg()),
-            CardTone::DangerSurface => rounded(dc, r, radius, state.card_bg(), state.danger()),
         }
     }
-    if state.page == 3 {
+    let current_tab = SettingsTab::from_index(state.page);
+    if matches!(current_tab, SettingsTab::Phrases) {
         let left = SIDEBAR_W + 26;
         let right_edge = state.width - 26;
         let hdr = rect(left + 1, 195, right_edge - 1, 229);
@@ -3126,11 +3741,11 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
             state.border(),
         );
     }
-    if state.page == 6 {
+    if matches!(current_tab, SettingsTab::SyncAndBackup) {
         draw_product_icon(
             dc,
             scale(SIDEBAR_W + 26 + 20, state.dpi),
-            scale(102, state.dpi),
+            scale(520, state.dpi),
             scale(48, state.dpi),
         );
     }
@@ -3151,39 +3766,42 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
             state.dpi,
         );
     }
-    if state.page == 0 {
-        let right_edge = state.width - 26;
-        let sample_text = if state.config.traditional {
-            "示例：繁體 · 輸入更從容"
-        } else {
-            "示例：简体 · 输入更从容"
-        };
-        text(
-            dc,
-            sample_text,
-            physical(rect(right_edge - 206, 276, right_edge - 28, 304), state.dpi),
-            state.secondary(),
-            12,
-            false,
-            state.dpi,
-        );
-        let divider_x = SIDEBAR_W + 26 + (right_edge - (SIDEBAR_W + 26)) / 2;
-        fill(
-            dc,
-            physical(rect(divider_x, 118, divider_x + 1, 260), state.dpi),
-            state.border(),
-        );
-        fill(
-            dc,
-            physical(rect(SIDEBAR_W + 44, 266, state.width - 44, 267), state.dpi),
-            state.border(),
-        );
-    } else if state.page == 1 {
-        paint_candidate_preview(dc, state);
-    } else if state.page == 2 {
-        paint_toolbar_preview(dc, state);
-    } else if state.page == 4 {
-        paint_storage_meter(dc, state);
+    match current_tab {
+        SettingsTab::Appearance => paint_candidate_preview(dc, state),
+        SettingsTab::General => {
+            let right_edge = state.width - 26;
+            let sample_text = if state.config.traditional {
+                "示例：繁體 · 輸入更從容"
+            } else {
+                "示例：简体 · 输入更从容"
+            };
+            text(
+                dc,
+                sample_text,
+                physical(
+                    rect(right_edge - 206, 276, right_edge - 28, 304),
+                    state.dpi,
+                ),
+                state.secondary(),
+                12,
+                false,
+                state.dpi,
+            );
+            let divider_x = SIDEBAR_W + 26 + (right_edge - (SIDEBAR_W + 26)) / 2;
+            fill(
+                dc,
+                physical(rect(divider_x, 118, divider_x + 1, 260), state.dpi),
+                state.border(),
+            );
+            fill(
+                dc,
+                physical(rect(SIDEBAR_W + 44, 266, state.width - 44, 267), state.dpi),
+                state.border(),
+            );
+        }
+        SettingsTab::Toolbar => paint_toolbar_preview(dc, state),
+        SettingsTab::Privacy => paint_storage_meter(dc, state),
+        SettingsTab::Phrases | SettingsTab::SyncAndBackup => {}
     }
 
     let sb_scroll_y = sidebar_scroll_y(state.scroll_y, state.visible_height);
@@ -3206,11 +3824,16 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
         physical(rect(SIDEBAR_W - 1, 0, SIDEBAR_W, sb_h), state.dpi),
         state.border(),
     );
-    draw_product_icon(dc, scale(18, state.dpi), scale(22, state.dpi), scale(34, state.dpi));
+    draw_product_icon(
+        dc,
+        scale(18, state.dpi),
+        scale(20, state.dpi),
+        scale(34, state.dpi),
+    );
     text(
         dc,
         "当码农想要个输入法",
-        physical(rect(60, 20, SIDEBAR_W - 10, 39), state.dpi),
+        physical(rect(60, 18, SIDEBAR_W - 10, 37), state.dpi),
         state.text(),
         13,
         true,
@@ -3220,12 +3843,23 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
     text(
         dc,
         &sidebar_sub,
-        physical(rect(60, 39, SIDEBAR_W - 10, 56), state.dpi),
+        physical(rect(60, 37, SIDEBAR_W - 10, 54), state.dpi),
         state.muted(),
         11,
         false,
         state.dpi,
     );
+    for (group_title, gy) in SIDEBAR_GROUPS {
+        text(
+            dc,
+            group_title,
+            physical(rect(20, gy, SIDEBAR_W - 16, gy + 18), state.dpi),
+            state.muted(),
+            11,
+            true,
+            state.dpi,
+        );
+    }
     let foot_pill = rect(12, sb_h - 50, SIDEBAR_W - 12, sb_h - 14);
     rounded(
         dc,
@@ -3269,14 +3903,13 @@ fn draw_control(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
     });
 }
 fn draw_nav_glyph(dc: HDC, area: RECT, page: usize, color: COLORREF, dpi: u32) {
-    let glyph_code = match page {
-        0 => 0xe713_u16,
-        1 => 0xe790_u16,
-        2 => 0xe737_u16,
-        3 => 0xe82d_u16,
-        4 => 0xe945_u16,
-        5 => 0xe896_u16,
-        _ => 0xe946_u16,
+    let glyph_code = match SettingsTab::from_index(page) {
+        SettingsTab::Appearance => 0xe790_u16,
+        SettingsTab::General => 0xe713_u16,
+        SettingsTab::Toolbar => 0xe737_u16,
+        SettingsTab::Phrases => 0xe82d_u16,
+        SettingsTab::Privacy => 0xe945_u16,
+        SettingsTab::SyncAndBackup => 0xe895_u16,
     };
     let font = unsafe {
         CreateFontW(
@@ -3417,20 +4050,31 @@ fn draw_control_content(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
             }
         }
         BindingKind::Toggle(key) => {
+            // Silent high-contrast switch: no redundant "启用/关闭" text; leaves >= 10pt card backdrop
+            // on the right so native control probes sample card_bg accurately, and keeps all Light
+            // track channels < 180 for high-contrast legibility.
             let on = state.value(key).as_bool().unwrap_or(false);
             let track_h = scale(22, dpi);
             let top = r.top + (r.bottom - r.top - track_h) / 2;
             let track = rect(r.left + scale(2, dpi), top, r.left + scale(44, dpi), top + track_h);
             let track_color = if disabled {
-                state.border()
+                if state.dark {
+                    rgb(0x45, 0x4C, 0x5E)
+                } else {
+                    rgb(176, 174, 168)
+                }
             } else if on {
                 accent
             } else if hot {
-                state.border_strong()
+                if state.dark {
+                    rgb(0x4A, 0x52, 0x66)
+                } else {
+                    rgb(154, 150, 143)
+                }
             } else if state.dark {
-                rgb(64, 64, 60)
+                rgb(0x3D, 0x44, 0x56)
             } else {
-                rgb(218, 214, 206)
+                rgb(174, 171, 164)
             };
             rounded(dc, track, scale(11, dpi), track_color, track_color);
             let half = track_h / 2;
@@ -3438,23 +4082,18 @@ fn draw_control_content(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
             let radius = scale(if pressed { 7 } else { 8 }, dpi);
             let cy = top + half;
             let thumb = rect(center - radius, cy - radius, center + radius, cy + radius);
-            let white = if disabled { state.muted() } else { rgb(255, 255, 255) };
+            let white = if disabled {
+                if state.dark { rgb(0x98, 0xA2, 0xB6) } else { rgb(238, 236, 231) }
+            } else {
+                rgb(255, 255, 255)
+            };
             rounded(dc, thumb, radius, white, white);
-            text(
-                dc,
-                if on { "启用" } else { "关闭" },
-                rect(track.right + scale(10, dpi), r.top, r.right - scale(2, dpi), r.bottom),
-                ink,
-                13,
-                false,
-                dpi,
-            );
             if focus {
-                let pad = scale(3, dpi);
+                let pad = scale(2, dpi);
                 rendering::shape(
                     dc,
                     rect(track.left - pad, track.top - pad, track.right + pad, track.bottom + pad),
-                    scale(14, dpi),
+                    scale(13, dpi),
                     None,
                     Some((accent, 1.0)),
                 );
@@ -3485,12 +4124,16 @@ fn draw_control_content(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
             let (sw_bg, sw_dot) = if let Some(c) = tone.candidate {
                 (
                     rgb(c.surface[0], c.surface[1], c.surface[2]),
-                    rgb(c.selected[0], c.selected[1], c.selected[2]),
+                    rgb(
+                        c.selection_indicator[0],
+                        c.selection_indicator[1],
+                        c.selection_indicator[2],
+                    ),
                 )
             } else if state.dark {
-                (rgb(0x26, 0x2D, 0x45), rgb(0xF7, 0xE0, 0xA6))
+                (rgb(0x21, 0x27, 0x3A), rgb(0xF5, 0xCE, 0x7A))
             } else {
-                (rgb(0xFF, 0xF0, 0xCA), rgb(0x3B, 0x70, 0xB2))
+                (rgb(0xFF, 0xF4, 0xDD), rgb(0xC9, 0x7A, 0x2B))
             };
             let chip = scale(20, dpi);
             let top = r.top + (r.bottom - r.top - chip) / 2;
@@ -3646,8 +4289,12 @@ fn draw_control_content(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
             );
         }
         BindingKind::Action(action_id) => {
-            let active_preset = state.page == 1
-                && active_screen_preset(&state.config.preferences.appearance) == Some(*action_id);
+            let current_tab = SettingsTab::from_index(state.page);
+            let active_preset = (matches!(current_tab, SettingsTab::Appearance)
+                && active_screen_preset(&state.config.preferences.appearance) == Some(*action_id))
+                || (matches!(current_tab, SettingsTab::Toolbar)
+                    && active_toolbar_form_preset(&state.config.preferences.toolbar)
+                        == Some(*action_id));
             let is_primary = !disabled && (*action_id == 3 || *action_id == 10);
             let is_danger = !disabled && (*action_id == 4 || *action_id == 12);
             let is_soft = !disabled && (*action_id == 21 || active_preset);
@@ -4221,7 +4868,7 @@ fn command_with_input(
 ) -> io::Result<()> {
     let reflow = matches!(
         binding.kind,
-        BindingKind::Action(1 | 3 | 4 | 5 | 7 | 8 | 17 | 18 | 19 | 23 | 24 | 25)
+        BindingKind::Action(1 | 3 | 4 | 5 | 7 | 8 | 15 | 17 | 18 | 19 | 23 | 24 | 25 | 27 | 28 | 29)
             | BindingKind::Skin(_)
     ) || matches!(
         &binding.kind,
@@ -4505,8 +5152,9 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
             if input.confirmed {
                 let mut config = state.service.snapshot();
                 let defaults = Preferences::default();
-                match state.page {
-                    0 => {
+                match SettingsTab::from_index(state.page) {
+                    SettingsTab::Appearance => config.preferences.appearance = defaults.appearance,
+                    SettingsTab::General => {
                         config.chinese_mode = true;
                         config.full_width_punctuation = true;
                         config.shift_toggle = true;
@@ -4515,10 +5163,13 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
                         config.preferences.appearance.classics_subtitle =
                             defaults.appearance.classics_subtitle;
                     }
-                    1 => config.preferences.appearance = defaults.appearance,
-                    2 => config.preferences.toolbar = defaults.toolbar,
-                    4 => config.preferences.privacy = defaults.privacy,
-                    _ => {}
+                    SettingsTab::Toolbar => config.preferences.toolbar = defaults.toolbar,
+                    SettingsTab::Privacy => {
+                        let diag_log = config.preferences.privacy.diagnostic_log;
+                        config.preferences.privacy = defaults.privacy;
+                        config.preferences.privacy.diagnostic_log = diag_log;
+                    }
+                    SettingsTab::Phrases | SettingsTab::SyncAndBackup => {}
                 }
                 state.service.save(config)?;
             }
@@ -4530,32 +5181,63 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
                 23 => {
                     app.ui_scale = 90;
                     app.high_dpi_ui_scale = 0;
-                    app.header_height = 38;
-                    app.preedit_size = 18;
-                    app.candidate_size = 16;
-                    app.row_height = 32;
+                    app.header_height = 30;
+                    app.preedit_size = 13;
+                    app.candidate_size = 14;
+                    app.row_height = 28;
                     app.page_size = 5;
                     state.footer = "已应用「紧凑 90%」预设 · 自动保存".into();
                 }
                 24 => {
                     app.ui_scale = 100;
                     app.high_dpi_ui_scale = 0;
-                    app.header_height = 48;
-                    app.preedit_size = 20;
-                    app.candidate_size = 18;
-                    app.row_height = 38;
+                    app.header_height = 34;
+                    app.preedit_size = 15;
+                    app.candidate_size = 16;
+                    app.row_height = 34;
                     app.page_size = 5;
                     state.footer = "已应用「标准 100%」默认预设 · 自动保存".into();
                 }
                 _ => {
                     app.ui_scale = 100;
                     app.high_dpi_ui_scale = 125;
-                    app.header_height = 48;
-                    app.preedit_size = 20;
-                    app.candidate_size = 18;
-                    app.row_height = 38;
+                    app.header_height = 34;
+                    app.preedit_size = 15;
+                    app.candidate_size = 16;
+                    app.row_height = 34;
                     app.page_size = 5;
                     state.footer = "已应用「双屏高分 125%」预设 · 自动保存".into();
+                }
+            }
+            state.service.save(config)?;
+        }
+        27 | 28 | 29 => {
+            let mut config = state.service.snapshot();
+            let tb = &mut config.preferences.toolbar;
+            tb.visible = true;
+            match action {
+                27 => {
+                    tb.collapsed = true;
+                    tb.mode_icon = true;
+                    state.footer = "已切换为「极简微豆」托盘 · 自动保存".into();
+                }
+                28 => {
+                    tb.collapsed = false;
+                    tb.mode_icon = true;
+                    tb.mode_text = false;
+                    tb.punctuation = true;
+                    tb.speedometer = false;
+                    tb.settings_button = true;
+                    state.footer = "已切换为「日常精简胶囊」托盘 · 自动保存".into();
+                }
+                _ => {
+                    tb.collapsed = false;
+                    tb.mode_icon = true;
+                    tb.mode_text = false;
+                    tb.punctuation = true;
+                    tb.speedometer = true;
+                    tb.settings_button = true;
+                    state.footer = "已切换为「特色测速胶囊」托盘 · 自动保存".into();
                 }
             }
             state.service.save(config)?;
@@ -4614,10 +5296,26 @@ mod tests {
         let hwnd = open_impl(Arc::clone(&service), false, false).expect("open hidden settings window");
         let owner = unsafe { model(hwnd) }.expect("model");
 
-        // Switch to page 1 (外观与候选) so we exercise the new high_dpi_ui_scale control too.
+        // Page 0 is now 外观与皮肤 (with high_dpi_ui_scale); also verify SelectSettingsTab message.
+        assert_eq!(owner.borrow().page, SettingsTab::Appearance.index());
         unsafe {
-            SendMessageW(hwnd, WM_COMMAND, Some(WPARAM(101)), None);
+            SendMessageW(
+                hwnd,
+                select_settings_tab_message(),
+                Some(WPARAM(SettingsTab::Phrases.index())),
+                None,
+            );
         }
+        assert_eq!(owner.borrow().page, SettingsTab::Phrases.index());
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                Some(WPARAM(100 + SettingsTab::Appearance.index())),
+                None,
+            );
+        }
+        assert_eq!(owner.borrow().page, SettingsTab::Appearance.index());
 
         // Simulate moving from a 200% (192 DPI) display to a 100% (96 DPI) display.
         let suggested_192 = RECT {
@@ -4721,6 +5419,126 @@ mod tests {
             Some(25)
         );
 
+        // Apply toolbar form presets (27=极简微豆, 28=日常精简胶囊, 29=特色测速胶囊) and verify persistence.
+        for (action_id, expect_collapsed, expect_speed) in [
+            (27_u16, true, true),
+            (28_u16, false, false),
+            (29_u16, false, true),
+        ] {
+            let mut st = owner.borrow_mut();
+            st.page = SettingsTab::Toolbar.index();
+            st.config = service.snapshot();
+            command(
+                &mut st,
+                Binding {
+                    hwnd: HWND::default(),
+                    id: 998,
+                    label: "形态预设".into(),
+                    kind: BindingKind::Action(action_id),
+                    area: RECT::default(),
+                    pinned_y: false,
+                    surface: ControlSurface::Card,
+                },
+                BN_CLICKED as u16,
+            )
+            .unwrap();
+            let snap = service.snapshot();
+            assert_eq!(snap.preferences.toolbar.collapsed, expect_collapsed);
+            assert_eq!(snap.preferences.toolbar.speedometer, expect_speed);
+            assert_eq!(
+                active_toolbar_form_preset(&snap.preferences.toolbar),
+                Some(action_id)
+            );
+        }
+
+        // Verify SyncAndBackup tab retains every phone-collaboration, backup, and diagnostic action.
+        {
+            let mut st = owner.borrow_mut();
+            st.page = SettingsTab::SyncAndBackup.index();
+            st.layout();
+            for required_action in [10_u16, 11, 12, 13, 14, 20, 21, 22, 26] {
+                assert!(
+                    st.controls
+                        .iter()
+                        .any(|b| matches!(b.kind, BindingKind::Action(id) if id == required_action)),
+                    "SyncAndBackup tab must preserve action {required_action}"
+                );
+            }
+        }
+
+        // Verify Appearance "恢复本页默认" (Action(15)) reflows and removes custom speed color swatches.
+        {
+            let mut cfg = service.snapshot();
+            cfg.preferences.appearance.speed_light.style = SPEED_STYLE_CUSTOM;
+            cfg.preferences.appearance.speed_light.colors = preset_colors(0, false);
+            service.save(cfg).unwrap();
+            let mut st = owner.borrow_mut();
+            st.page = SettingsTab::Appearance.index();
+            st.config = service.snapshot();
+            st.layout();
+            assert_eq!(
+                st.controls
+                    .iter()
+                    .filter(|b| matches!(b.kind, BindingKind::Color(false, _)))
+                    .count(),
+                SPEED_COLORS
+            );
+            command_with_input(
+                &mut st,
+                Binding {
+                    hwnd: HWND::default(),
+                    id: 997,
+                    label: "恢复本页默认".into(),
+                    kind: BindingKind::Action(15),
+                    area: RECT::default(),
+                    pinned_y: false,
+                    surface: ControlSurface::Window,
+                },
+                BN_CLICKED as u16,
+                &CommandInput {
+                    confirmed: true,
+                    ..CommandInput::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                st.controls
+                    .iter()
+                    .filter(|b| matches!(b.kind, BindingKind::Color(false, _)))
+                    .count(),
+                0,
+                "Action(15) on Appearance must reflow and remove stale custom speed swatches"
+            );
+        }
+
+        // Verify Privacy "恢复本页默认" preserves diagnostic_log (which lives on SyncAndBackup).
+        {
+            service
+                .change("preferences.privacy.diagnostic_log", json!(true))
+                .unwrap();
+            service
+                .change("preferences.privacy.learning", json!(false))
+                .unwrap();
+            let mut st = owner.borrow_mut();
+            st.page = SettingsTab::Privacy.index();
+            st.config = service.snapshot();
+            action_command(
+                &mut st,
+                15,
+                &CommandInput {
+                    confirmed: true,
+                    ..CommandInput::default()
+                },
+            )
+            .unwrap();
+            let snap = service.snapshot();
+            assert!(snap.preferences.privacy.learning);
+            assert!(
+                snap.preferences.privacy.diagnostic_log,
+                "Privacy page reset must not silently clear SyncAndBackup diagnostic_log"
+            );
+        }
+
         // Verify General reconvert_shortcut toggle persists and resets with General defaults.
         assert!(service.snapshot().preferences.general.reconvert_shortcut);
         service
@@ -4729,7 +5547,7 @@ mod tests {
         assert!(!service.snapshot().preferences.general.reconvert_shortcut);
         {
             let mut st = owner.borrow_mut();
-            st.page = 0;
+            st.page = SettingsTab::General.index();
             st.config = service.snapshot();
             assert_eq!(
                 st.value("preferences.general.reconvert_shortcut"),

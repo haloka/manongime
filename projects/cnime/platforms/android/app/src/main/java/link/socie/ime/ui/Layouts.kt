@@ -15,6 +15,12 @@ enum class KeyKind {
 
 enum class KeyIcon { BACKSPACE, SHIFT, SHIFT_ON, SHIFT_LOCK, SPACE, ENTER, LEFT, RIGHT, UP, DOWN }
 
+/** Optional semantic colour role used by multi-tone skins (`Skins.PASTEL`). */
+enum class KeyTone { DEFAULT, SKY, APRICOT, SAGE, CORAL }
+
+/** Marks the four outer corner keys that use an asymmetric pebble corner radius in `Skins.PASTEL`. */
+enum class KeyCorner { NORMAL, TOP_LEFT, TOP_RIGHT, BOTTOM_LEFT, BOTTOM_RIGHT }
+
 enum class EditOp { LEFT, RIGHT, UP, DOWN, HOME, END, SELECT, SELECT_ALL, COPY, CUT, PASTE }
 
 enum class ShiftState { OFF, ON, LOCKED }
@@ -88,6 +94,8 @@ data class KeySpec(
     val selected: Int = -1,
     /** A long press asks the listener for a menu (收藏, 复制, 码位). */
     val menu: Boolean = false,
+    val tone: KeyTone = KeyTone.DEFAULT,
+    val corner: KeyCorner = KeyCorner.NORMAL,
 )
 
 data class RowSpec(val keys: List<KeySpec>, val heightDp: Float = 46f, val gapDp: Float = 6f)
@@ -179,18 +187,24 @@ object Layouts {
 
     /** 中/英 at one size, the active half in full colour (drawn by the key view), the other muted. */
     private fun langKey(chinese: Boolean) = if (chinese) {
-        KeySpec(KeyAction.ToggleLang, "中", KeyKind.FN, units = 1.3f, sub = "/英", labelDp = 16f, subDp = 16f)
+        KeySpec(KeyAction.ToggleLang, "中", KeyKind.FN, units = 1.3f, sub = "/英", labelDp = 16f, subDp = 16f, tone = KeyTone.SAGE)
     } else {
-        KeySpec(KeyAction.ToggleLang, "英", KeyKind.FN, units = 1.3f, pre = "中/", labelDp = 16f, subDp = 16f)
+        KeySpec(KeyAction.ToggleLang, "英", KeyKind.FN, units = 1.3f, pre = "中/", labelDp = 16f, subDp = 16f, tone = KeyTone.SAGE)
     }
 
-    private fun fn(label: String, action: KeyAction, units: Float = 1.3f, fill: Float = 0f) =
-        KeySpec(action = action, label = label, kind = KeyKind.FN, units = units, fill = fill, labelDp = 15f)
+    private fun fn(
+        label: String,
+        action: KeyAction,
+        units: Float = 1.3f,
+        fill: Float = 0f,
+        tone: KeyTone = KeyTone.DEFAULT,
+        corner: KeyCorner = KeyCorner.NORMAL,
+    ) = KeySpec(action = action, label = label, kind = KeyKind.FN, units = units, fill = fill, labelDp = 15f, tone = tone, corner = corner)
 
-    private fun backspace(fill: Float = 1f) =
-        KeySpec(action = KeyAction.Backspace, kind = KeyKind.FN, fill = fill, icon = KeyIcon.BACKSPACE)
+    private fun backspace(fill: Float = 1f, corner: KeyCorner = KeyCorner.TOP_RIGHT) =
+        KeySpec(action = KeyAction.Backspace, kind = KeyKind.FN, fill = fill, icon = KeyIcon.BACKSPACE, tone = KeyTone.APRICOT, corner = corner)
 
-    private fun enter(spec: EnterSpec, units: Float = 1.3f, fill: Float = 0f) = KeySpec(
+    private fun enter(spec: EnterSpec, units: Float = 1.3f, fill: Float = 0f, corner: KeyCorner = KeyCorner.BOTTOM_RIGHT) = KeySpec(
         action = KeyAction.Enter,
         label = spec.label,
         icon = spec.icon,
@@ -198,6 +212,8 @@ object Layouts {
         units = units,
         fill = fill,
         labelDp = 15f,
+        tone = KeyTone.CORAL,
+        corner = corner,
     )
 
     private fun space(label: String?) = KeySpec(
@@ -210,14 +226,14 @@ object Layouts {
             RowSpec(letters("qwertyuiop", H1, upper = false)),
             RowSpec(letters("asdfghjkl", H2, upper = false)),
             RowSpec(
-                listOf(fn("分词", KeyAction.Separator, fill = 1f)) +
+                listOf(fn("分词", KeyAction.Separator, fill = 1f, tone = KeyTone.SKY, corner = KeyCorner.TOP_LEFT)) +
                     letters("zxcvbnm", if (halfPunct) H3_EN else H3_ZH, upper = false) +
                     backspace(),
             ),
             RowSpec(
                 listOf(
-                    fn("符号", KeyAction.ShowSymbols),
-                    fn("123", KeyAction.ShowNumbers),
+                    fn("符号", KeyAction.ShowSymbols, tone = KeyTone.APRICOT, corner = KeyCorner.BOTTOM_LEFT),
+                    fn("123", KeyAction.ShowNumbers, tone = KeyTone.SAGE),
                     if (halfPunct) {
                         KeySpec(KeyAction.Text(","), ",", labelDp = 26f, longPress = EN_COMMA_CHOICES)
                     } else {
@@ -299,7 +315,7 @@ object Layouts {
             longPress = listOf("1") + (if (halfPunct) EN_COMMA_CHOICES else ZH_COMMA_CHOICES),
         )
         val rightMidKey = if (composing) {
-            KeySpec(KeyAction.ClearComposition, "重输", KeyKind.FN, units = 1.35f, labelDp = 15f)
+            KeySpec(KeyAction.ClearComposition, "重输", KeyKind.FN, units = 1.35f, labelDp = 15f, tone = KeyTone.SKY)
         } else {
             KeySpec(
                 KeyAction.Text("@"),
@@ -308,10 +324,11 @@ object Layouts {
                 units = 1.35f,
                 labelDp = 18f,
                 longPress = listOf("@", ".", "/", ":", "_", "-"),
+                tone = KeyTone.SKY,
             )
         }
         val row1 = RowSpec(
-            listOf(oneKey, t9DigitKey('2', "ABC"), t9DigitKey('3', "DEF"), backspace(fill = 0f).copy(units = 1.35f)),
+            listOf(oneKey, t9DigitKey('2', "ABC"), t9DigitKey('3', "DEF"), backspace(fill = 0f, corner = KeyCorner.TOP_RIGHT).copy(units = 1.35f)),
             heightDp = 46f,
             gapDp = 6f,
         )
@@ -321,17 +338,17 @@ object Layouts {
             gapDp = 6f,
         )
         val row3 = RowSpec(
-            listOf(t9DigitKey('7', "PQRS"), t9DigitKey('8', "TUV"), t9DigitKey('9', "WXYZ"), enter(enter, units = 1.35f)),
+            listOf(t9DigitKey('7', "PQRS"), t9DigitKey('8', "TUV"), t9DigitKey('9', "WXYZ"), enter(enter, units = 1.35f, corner = KeyCorner.NORMAL)),
             heightDp = 46f,
             gapDp = 6f,
         )
         val row4 = RowSpec(
             listOf(
-                fn("符号", KeyAction.ShowSymbols, units = 1.4f),
-                fn("123", KeyAction.ShowNumbers, units = 1.3f),
+                fn("符号", KeyAction.ShowSymbols, units = 1.4f, tone = KeyTone.APRICOT, corner = KeyCorner.BOTTOM_LEFT),
+                fn("123", KeyAction.ShowNumbers, units = 1.3f, tone = KeyTone.SAGE),
                 space("码农九宫").copy(fill = 1.6f),
                 KeySpec(KeyAction.Text("0"), "0", KeyKind.FN, units = 1.0f, labelDp = 18f),
-                langKey(chinese = true).copy(units = 1.35f),
+                langKey(chinese = true).copy(units = 1.35f, corner = KeyCorner.BOTTOM_RIGHT),
             ),
             heightDp = 46f,
             gapDp = 6f,
@@ -362,14 +379,14 @@ object Layouts {
                 RowSpec(letters("qwertyuiop", H1, upper, accents)),
                 RowSpec(letters("asdfghjkl", H2, upper, accents)),
                 RowSpec(
-                    listOf(KeySpec(KeyAction.Shift, kind = KeyKind.FN, fill = 1f, icon = shiftIcon)) +
+                    listOf(KeySpec(KeyAction.Shift, kind = KeyKind.FN, fill = 1f, icon = shiftIcon, tone = KeyTone.SKY, corner = KeyCorner.TOP_LEFT)) +
                         letters("zxcvbnm", H3_EN, upper, accents) +
                         backspace(),
                 ),
                 RowSpec(
                     listOf(
-                        fn("符号", KeyAction.ShowSymbols),
-                        fn("123", KeyAction.ShowNumbers),
+                        fn("符号", KeyAction.ShowSymbols, tone = KeyTone.APRICOT, corner = KeyCorner.BOTTOM_LEFT),
+                        fn("123", KeyAction.ShowNumbers, tone = KeyTone.SAGE),
                         KeySpec(KeyAction.Text(","), ",", labelDp = 24f, longPress = EN_COMMA_CHOICES),
                         space("码农 English"),
                         langKey(chinese = false),
@@ -394,13 +411,13 @@ object Layouts {
                 RowSpec(letters("qwertyuiop", null, upper)),
                 RowSpec(letters("asdfghjkl", H2, upper)),
                 RowSpec(
-                    listOf(KeySpec(KeyAction.Shift, kind = KeyKind.FN, fill = 1f, icon = shiftIcon)) +
+                    listOf(KeySpec(KeyAction.Shift, kind = KeyKind.FN, fill = 1f, icon = shiftIcon, tone = KeyTone.SKY, corner = KeyCorner.TOP_LEFT)) +
                         letters("zxcvbnm", H3_EN, upper) +
                         backspace(),
                 ),
                 RowSpec(
                     listOf(
-                        fn("123", KeyAction.ShowNumbers),
+                        fn("123", KeyAction.ShowNumbers, tone = KeyTone.SAGE, corner = KeyCorner.BOTTOM_LEFT),
                         KeySpec(KeyAction.Text(","), ",", labelDp = 24f),
                         space("码农 English"),
                         KeySpec(KeyAction.Text("."), ".", labelDp = 24f),
@@ -418,14 +435,14 @@ object Layouts {
                 RowSpec(chars("1234567890", 22f)),
                 RowSpec(chars("@#$%&-+()/", 22f)),
                 RowSpec(
-                    listOf(fn("=\\<", KeyAction.MoreSymbols, fill = 1f).copy(labelDp = 15f)) +
+                    listOf(fn("=\\<", KeyAction.MoreSymbols, fill = 1f, tone = KeyTone.SKY, corner = KeyCorner.TOP_LEFT).copy(labelDp = 15f)) +
                         chars("*\"':;!?", 23f) +
                         backspace(),
                 ),
                 RowSpec(
                     listOf(
-                        fn("返回", KeyAction.ShowLetters),
-                        fn("符号", KeyAction.ShowSymbols),
+                        fn("返回", KeyAction.ShowLetters, tone = KeyTone.SAGE, corner = KeyCorner.BOTTOM_LEFT),
+                        fn("符号", KeyAction.ShowSymbols, tone = KeyTone.APRICOT),
                         KeySpec(KeyAction.Text(","), ",", labelDp = 24f),
                         space(null),
                         KeySpec(KeyAction.Text("."), ".", labelDp = 24f),
@@ -438,18 +455,19 @@ object Layouts {
 
     fun numberPad(enter: EnterSpec): KeyboardLayout {
         fun digit(d: String) = KeySpec(KeyAction.Text(d), d, fill = 1f, labelDp = 24f)
-        fun side(spec: KeySpec) = spec.copy(kind = KeyKind.FN, fill = 0.75f, labelDp = 20f)
+        fun side(spec: KeySpec, tone: KeyTone = KeyTone.DEFAULT, corner: KeyCorner = KeyCorner.NORMAL) =
+            spec.copy(kind = KeyKind.FN, fill = 0.75f, labelDp = 20f, tone = tone, corner = corner)
         return KeyboardLayout(
             listOf(
-                RowSpec(listOf(digit("1"), digit("2"), digit("3"), side(KeySpec(KeyAction.Text("-"), "-")))),
+                RowSpec(listOf(digit("1"), digit("2"), digit("3"), side(KeySpec(KeyAction.Text("-"), "-"), tone = KeyTone.SKY, corner = KeyCorner.TOP_RIGHT))),
                 RowSpec(listOf(digit("4"), digit("5"), digit("6"), side(KeySpec(KeyAction.Space, icon = KeyIcon.SPACE)))),
-                RowSpec(listOf(digit("7"), digit("8"), digit("9"), side(KeySpec(KeyAction.Backspace, icon = KeyIcon.BACKSPACE)))),
+                RowSpec(listOf(digit("7"), digit("8"), digit("9"), side(KeySpec(KeyAction.Backspace, icon = KeyIcon.BACKSPACE), tone = KeyTone.APRICOT))),
                 RowSpec(
                     listOf(
-                        KeySpec(KeyAction.Text(","), ",", KeyKind.FN, fill = 1f, labelDp = 22f),
+                        KeySpec(KeyAction.Text(","), ",", KeyKind.FN, fill = 1f, labelDp = 22f, tone = KeyTone.SAGE, corner = KeyCorner.BOTTOM_LEFT),
                         digit("0"),
                         KeySpec(KeyAction.Text("."), ".", KeyKind.FN, fill = 1f, labelDp = 22f),
-                        enter(enter, fill = 0.75f),
+                        enter(enter, fill = 0.75f, corner = KeyCorner.BOTTOM_RIGHT),
                     ),
                 ),
             ),
@@ -457,21 +475,52 @@ object Layouts {
     }
 
     fun edit(selecting: Boolean, enter: EnterSpec): KeyboardLayout {
-        fun op(label: String?, op: EditOp, icon: KeyIcon? = null, kind: KeyKind = KeyKind.FN) =
-            KeySpec(KeyAction.Edit(op), label, kind, fill = 1f, icon = icon, labelDp = 15f)
+        fun op(
+            label: String?,
+            op: EditOp,
+            icon: KeyIcon? = null,
+            kind: KeyKind = KeyKind.FN,
+            tone: KeyTone = KeyTone.DEFAULT,
+            corner: KeyCorner = KeyCorner.NORMAL,
+        ) = KeySpec(KeyAction.Edit(op), label, kind, fill = 1f, icon = icon, labelDp = 15f, tone = tone, corner = corner)
         return KeyboardLayout(
             listOf(
-                RowSpec(listOf(op("行首", EditOp.HOME), op(null, EditOp.UP, KeyIcon.UP), op("行尾", EditOp.END), op("复制", EditOp.COPY))),
                 RowSpec(
                     listOf(
-                        op(null, EditOp.LEFT, KeyIcon.LEFT),
-                        op(if (selecting) "选择中" else "选择", EditOp.SELECT, kind = if (selecting) KeyKind.ACCENT else KeyKind.FN),
-                        op(null, EditOp.RIGHT, KeyIcon.RIGHT),
-                        op("剪切", EditOp.CUT),
+                        op("行首", EditOp.HOME, corner = KeyCorner.TOP_LEFT),
+                        op(null, EditOp.UP, KeyIcon.UP, kind = KeyKind.CHAR),
+                        op("行尾", EditOp.END),
+                        op("复制", EditOp.COPY, tone = KeyTone.SKY, corner = KeyCorner.TOP_RIGHT),
                     ),
                 ),
-                RowSpec(listOf(op("全选", EditOp.SELECT_ALL), op(null, EditOp.DOWN, KeyIcon.DOWN), backspace(), op("粘贴", EditOp.PASTE))),
-                RowSpec(listOf(fn("返回", KeyAction.ShowLetters, fill = 1f), space(null).copy(fill = 2f), enter(enter, fill = 1f))),
+                RowSpec(
+                    listOf(
+                        op(null, EditOp.LEFT, KeyIcon.LEFT, kind = KeyKind.CHAR),
+                        op(
+                            if (selecting) "选择中" else "选择",
+                            EditOp.SELECT,
+                            kind = if (selecting) KeyKind.ACCENT else KeyKind.FN,
+                            tone = if (selecting) KeyTone.CORAL else KeyTone.SKY,
+                        ),
+                        op(null, EditOp.RIGHT, KeyIcon.RIGHT, kind = KeyKind.CHAR),
+                        op("剪切", EditOp.CUT, tone = KeyTone.SKY),
+                    ),
+                ),
+                RowSpec(
+                    listOf(
+                        op("全选", EditOp.SELECT_ALL),
+                        op(null, EditOp.DOWN, KeyIcon.DOWN, kind = KeyKind.CHAR),
+                        backspace(corner = KeyCorner.NORMAL),
+                        op("粘贴", EditOp.PASTE, tone = KeyTone.SKY),
+                    ),
+                ),
+                RowSpec(
+                    listOf(
+                        fn("返回", KeyAction.ShowLetters, fill = 1f, tone = KeyTone.SAGE, corner = KeyCorner.BOTTOM_LEFT),
+                        space(null).copy(fill = 2f),
+                        enter(enter, fill = 1f, corner = KeyCorner.BOTTOM_RIGHT),
+                    ),
+                ),
             ),
         )
     }
@@ -484,8 +533,8 @@ object Layouts {
     private fun placeholder() = KeySpec(KeyAction.Text(""), null, KeyKind.SPACE, fill = 1f)
 
     private fun headerRow(title: String, extra: KeySpec?) = RowSpec(
-        listOfNotNull(KeySpec(KeyAction.Text(""), title, KeyKind.HEADER, fill = 1f, labelDp = 11f), extra),
-        heightDp = 18f,
+        listOfNotNull(KeySpec(KeyAction.Text(""), title, KeyKind.HEADER, fill = 1f, labelDp = 11.5f), extra),
+        heightDp = 22f,
         gapDp = CELL_GAP_DP,
     )
 
@@ -497,7 +546,7 @@ object Layouts {
     /** 返回 · 表情｜颜文字｜符号 · 删除, under every symbol panel. */
     private fun familyRow(family: SymbolFamily) = RowSpec(
         listOf(
-            fn("返回", KeyAction.ShowLetters, units = 1.5f),
+            fn("返回", KeyAction.ShowLetters, units = 1.5f, tone = KeyTone.SAGE, corner = KeyCorner.BOTTOM_LEFT),
             KeySpec(
                 KeyAction.Family(family),
                 kind = KeyKind.SEGMENTED,
@@ -506,7 +555,7 @@ object Layouts {
                 segments = SymbolFamily.entries.map { Segment(it.label, KeyAction.Family(it)) },
                 selected = family.ordinal,
             ),
-            backspace(fill = 0f).copy(units = 1.5f),
+            backspace(fill = 0f, corner = KeyCorner.BOTTOM_RIGHT).copy(units = 1.5f),
         ),
     )
 
@@ -615,7 +664,14 @@ object Layouts {
     /** 全部分类: every category as a key, the current one highlighted, over the family row. */
     fun symbolPicker(names: List<String>, current: Int, columns: Int): KeyboardLayout {
         val keys = names.mapIndexed { i, name ->
-            KeySpec(KeyAction.Category(i), name, if (i == current) KeyKind.ACCENT else KeyKind.FN, fill = 1f, labelDp = 15f)
+            KeySpec(
+                KeyAction.Category(i),
+                name,
+                if (i == current) KeyKind.ACCENT else KeyKind.CHAR,
+                fill = 1f,
+                labelDp = 14.5f,
+                tone = if (i == current) KeyTone.CORAL else KeyTone.DEFAULT,
+            )
         }
         val rows = keys.chunked(columns).map { chunk -> RowSpec(chunk + List(columns - chunk.size) { placeholder() }) }
         return KeyboardLayout(rows + familyRow(SymbolFamily.SYMBOL))
@@ -655,12 +711,12 @@ object Layouts {
             listOf(
                 RowSpec("1234AB".map { d(it) }),
                 RowSpec("5678CD".map { d(it) }),
-                RowSpec("90EF".map { d(it) } + backspace(fill = 2f)),
+                RowSpec("90EF".map { d(it) } + backspace(fill = 2f, corner = KeyCorner.NORMAL)),
                 RowSpec(
                     listOf(
-                        fn("返回", KeyAction.HexClose, fill = 1f),
-                        fn("清空", KeyAction.HexClear, fill = 1f),
-                        KeySpec(KeyAction.HexInsert, "插入", KeyKind.ACCENT, fill = 2f, labelDp = 15f),
+                        fn("返回", KeyAction.HexClose, fill = 1f, tone = KeyTone.SAGE, corner = KeyCorner.BOTTOM_LEFT),
+                        fn("清空", KeyAction.HexClear, fill = 1f, tone = KeyTone.SKY),
+                        KeySpec(KeyAction.HexInsert, "插入", KeyKind.ACCENT, fill = 2f, labelDp = 15f, tone = KeyTone.CORAL, corner = KeyCorner.BOTTOM_RIGHT),
                     ),
                 ),
             ),

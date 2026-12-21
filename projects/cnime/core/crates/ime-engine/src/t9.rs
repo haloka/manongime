@@ -303,6 +303,7 @@ pub fn rank_t9_and_format(req: T9EngineRequest<'_>) -> io::Result<Vec<(Candidate
             is_personal,
             has_whole_entry,
             chimera_penalized: false,
+            spoken_total_bonus: 0.0,
         });
     }
 
@@ -378,6 +379,7 @@ pub fn rank_t9_and_format(req: T9EngineRequest<'_>) -> io::Result<Vec<(Candidate
         association_scorer: None,
         explicit_literal_in_context: false,
         ephemeral_penalties: None,
+        spoken_collocations: None,
     };
     let top_idx = select_top_candidate(
         &dummy_req,

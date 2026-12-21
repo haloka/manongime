@@ -39,6 +39,10 @@ if [ -f "$CNIME_DIR/assets/lexicon/cnime-classics.bin" ] && [ ! -f "$APP_BUNDLE/
     mkdir -p "$APP_BUNDLE/Contents/Resources/Engine/model-runtime"
     cp -f "$CNIME_DIR/assets/lexicon/cnime-classics.bin" "$APP_BUNDLE/Contents/Resources/Engine/model-runtime/cnime-classics.bin"
 fi
+if [ -f "$CNIME_DIR/assets/lexicon/cnime-spoken-collocations.bin" ] && [ ! -f "$APP_BUNDLE/Contents/Resources/Engine/model-runtime/cnime-spoken-collocations.bin" ]; then
+    mkdir -p "$APP_BUNDLE/Contents/Resources/Engine/model-runtime"
+    cp -f "$CNIME_DIR/assets/lexicon/cnime-spoken-collocations.bin" "$APP_BUNDLE/Contents/Resources/Engine/model-runtime/cnime-spoken-collocations.bin"
+fi
 cp -R "$MACOS_DIR/build/assets/Licenses/." "$APP_BUNDLE/Contents/Resources/Licenses/"
 cp -R "$MACOS_DIR/build/assets/Frameworks/." "$APP_BUNDLE/Contents/Frameworks/"
 

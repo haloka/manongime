@@ -28,6 +28,7 @@ use crate::pipeline::{
 #[cfg(feature = "neural-ort")]
 use crate::pipeline::{PRIMARY_NEURAL, PRIMARY_NEURAL_FORCED};
 use crate::shift_tap::{HeldKeys, ShiftRelease, ShiftStroke, ShiftTapTracker};
+use crate::spoken_collocations;
 use crate::standalone_characters;
 #[cfg(feature = "neural-ort")]
 use crate::telemetry::spawn_primary_neural_benchmark;
@@ -165,6 +166,19 @@ impl DesktopRuntimeEngine {
             classics::initialize_from_path(&path)
                 .map_err(|e| format!("failed to load classics layer: {e}"))?;
         }
+        let spoken_path = model_dir.join("cnime-spoken-collocations.bin");
+        let fallback_spoken_path = bundle_dir.join("cnime-spoken-collocations.bin");
+        let resolved_spoken_path = if spoken_path.is_file() {
+            Some(spoken_path)
+        } else if fallback_spoken_path.is_file() {
+            Some(fallback_spoken_path)
+        } else {
+            None
+        };
+        if let Some(path) = resolved_spoken_path {
+            spoken_collocations::initialize_from_path(&path)
+                .map_err(|e| format!("failed to load spoken collocations layer: {e}"))?;
+        }
 
         let lattice_lm_path = model_dir.join("lattice-lm.bin");
         if lattice_lm_path.is_file() && LATTICE_LM.get().is_none() {
@@ -299,6 +313,7 @@ impl DesktopRuntimeEngine {
             ascii_adjacency::initialize_test_fixture();
             world_names::initialize_test_fixture();
             classics::initialize_test_fixture();
+            spoken_collocations::initialize_test_fixture();
         }
         Arc::new(Self {
             generation_id_bytes: [7_u8; 32],

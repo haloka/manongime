@@ -31,6 +31,7 @@ const REQUIRED_FILES: [&str; 7] = [
 const OPTIONAL_ABBREVIATION_LEXICON: &str = "abbreviation.lexicon";
 const OPTIONAL_LATTICE_LM: &str = "model-runtime/lattice-lm.bin";
 const OPTIONAL_CLASSICS: &str = "model-runtime/cnime-classics.bin";
+const OPTIONAL_SPOKEN_COLLOCATIONS: &str = "model-runtime/cnime-spoken-collocations.bin";
 const PRIMARY_NEURAL_FILES: [&str; 2] = [
     "model-runtime/primary-neural.onnx",
     "model-runtime/primary-neural-vocab.json",
@@ -48,6 +49,7 @@ pub(crate) struct ResolvedEngineGeneration {
     pub(crate) abbreviation_lexicon: Option<PathBuf>,
     pub(crate) lattice_lm: Option<PathBuf>,
     pub(crate) classics: Option<PathBuf>,
+    pub(crate) spoken_collocations: Option<PathBuf>,
     pub(crate) primary_neural: Option<ResolvedNeuralLanguage>,
     pub(crate) onnx_runtime: PathBuf,
 }
@@ -105,6 +107,7 @@ fn is_allowed_file_key(key: &str) -> bool {
         || key == OPTIONAL_ABBREVIATION_LEXICON
         || key == OPTIONAL_LATTICE_LM
         || key == OPTIONAL_CLASSICS
+        || key == OPTIONAL_SPOKEN_COLLOCATIONS
         || PRIMARY_NEURAL_FILES.contains(&key)
 }
 
@@ -137,6 +140,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
     let has_abbreviation_lexicon = manifest.files.contains_key(OPTIONAL_ABBREVIATION_LEXICON);
     let has_lattice_lm = manifest.files.contains_key(OPTIONAL_LATTICE_LM);
     let has_classics = manifest.files.contains_key(OPTIONAL_CLASSICS);
+    let has_spoken_collocations = manifest.files.contains_key(OPTIONAL_SPOKEN_COLLOCATIONS);
     let primary_neural_count = PRIMARY_NEURAL_FILES
         .iter()
         .filter(|path| manifest.files.contains_key(**path))
@@ -158,6 +162,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
         .chain(has_abbreviation_lexicon.then_some(OPTIONAL_ABBREVIATION_LEXICON))
         .chain(has_lattice_lm.then_some(OPTIONAL_LATTICE_LM))
         .chain(has_classics.then_some(OPTIONAL_CLASSICS))
+        .chain(has_spoken_collocations.then_some(OPTIONAL_SPOKEN_COLLOCATIONS))
     {
         let identity = manifest
             .files
@@ -222,6 +227,7 @@ pub(crate) fn load(path: &Path) -> Result<ResolvedEngineGeneration, Box<dyn Erro
         abbreviation_lexicon: resolved.remove(OPTIONAL_ABBREVIATION_LEXICON),
         lattice_lm: resolved.remove(OPTIONAL_LATTICE_LM),
         classics: resolved.remove(OPTIONAL_CLASSICS),
+        spoken_collocations: resolved.remove(OPTIONAL_SPOKEN_COLLOCATIONS),
         primary_neural,
         onnx_runtime,
     })
@@ -442,6 +448,21 @@ mod tests {
         assert!(resolved.abbreviation_lexicon.is_some());
         assert!(resolved.lattice_lm.is_some());
         assert!(resolved.primary_neural.is_some());
+        assert!(resolved.spoken_collocations.is_none());
+
+        manifest.files.insert(
+            OPTIONAL_SPOKEN_COLLOCATIONS.to_owned(),
+            write_entry(
+                &root,
+                &generation,
+                OPTIONAL_SPOKEN_COLLOCATIONS,
+                b"CNIMESC1",
+            ),
+        );
+        let manifest_with_spoken = write_manifest(&root, &manifest);
+        let resolved_with_spoken =
+            load(&manifest_with_spoken).expect("manifest with optional spoken collocations loads");
+        assert!(resolved_with_spoken.spoken_collocations.is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 

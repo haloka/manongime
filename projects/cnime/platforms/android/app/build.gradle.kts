@@ -1,6 +1,7 @@
 import groovy.json.JsonSlurper
 import java.io.File
 import java.security.MessageDigest
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
@@ -12,10 +13,17 @@ android {
     namespace = "link.socie.ime"
     compileSdk = 35
     val existingNdkHome = System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() }
+    val sdkNdkDir = File(sdkDirectory, "ndk")
     if (existingNdkHome != null && File(existingNdkHome).isDirectory) {
-        ndkPath = File(existingNdkHome).absolutePath
+        val ndkFile = File(existingNdkHome).canonicalFile
+        val sdkNdkCanonical = runCatching { sdkNdkDir.canonicalFile }.getOrNull()
+        if (sdkNdkCanonical != null && ndkFile.parentFile == sdkNdkCanonical) {
+            ndkVersion = ndkFile.name
+        } else {
+            ndkPath = ndkFile.absolutePath
+        }
     } else {
-        val detectedNdkName = File(sdkDirectory, "ndk")
+        val detectedNdkName = sdkNdkDir
             .listFiles()
             ?.filter { it.isDirectory }
             ?.maxWithOrNull(
@@ -32,26 +40,81 @@ android {
         }
     }
 
+    val requestedAbis = System.getenv("CNIME_ANDROID_ABIS")
+        ?.split(',')
+        ?.map { it.trim() }
+        ?.filter { it == "arm64-v8a" || it == "x86_64" }
+        ?.takeIf { it.isNotEmpty() }
+        ?: listOf("arm64-v8a", "x86_64")
+    val appVersionCode = System.getenv("CNIME_VERSION_CODE")?.trim()?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+    val appVersionName = System.getenv("CNIME_VERSION_NAME")?.trim()?.takeIf { it.isNotEmpty() } ?: "0.1.0"
+
     defaultConfig {
         applicationId = "link.socie.ime"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            abiFilters += requestedAbis
+        }
+    }
+
+    val keystorePropsFile = rootProject.file("keystore.properties")
+    val keystoreProps = Properties().apply {
+        if (keystorePropsFile.isFile) {
+            keystorePropsFile.inputStream().use { load(it) }
+        }
+    }
+    val releaseStorePath = System.getenv("CNIME_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("storeFile")?.takeIf { it.isNotBlank() }
+    val releaseStorePass = System.getenv("CNIME_KEYSTORE_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("storePassword")?.takeIf { it.isNotBlank() }
+    val releaseKeyAlias = System.getenv("CNIME_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("keyAlias")?.takeIf { it.isNotBlank() }
+    val releaseKeyPass = System.getenv("CNIME_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("keyPassword")?.takeIf { it.isNotBlank() }
+    val hasReleaseSigning = releaseStorePath != null &&
+        File(releaseStorePath).isFile &&
+        releaseStorePass != null &&
+        releaseKeyAlias != null &&
+        releaseKeyPass != null
+
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = File(releaseStorePath!!)
+                storePassword = releaseStorePass
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPass
+            }
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
         }
+    }
+
+    packaging {
+        jniLibs {
+            // Keep .so uncompressed and 16 KB page-aligned for Android 15+ devices.
+            useLegacyPackaging = false
+        }
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     compileOptions {
@@ -121,15 +184,16 @@ val buildRustJniLibs by tasks.registering(Exec::class) {
     rustFlags.add("--remap-path-prefix=$cargoHome=/cargo")
     rustFlags.add("--remap-path-prefix=$rustupHome=/rustup")
     rustFlags.add("--remap-path-prefix=$repoRoot=/src")
+    // Android 15+ 16 KB ELF page-size alignment for arm64-v8a / x86_64 shared libraries.
+    rustFlags.add("-C")
+    rustFlags.add("link-arg=-Wl,-z,max-page-size=16384")
     environment.remove("RUSTFLAGS")
     environment("CARGO_ENCODED_RUSTFLAGS", rustFlags.joinToString("\u001f"))
-    commandLine(
-        "cargo",
-        "ndk",
-        "-t",
-        "arm64-v8a",
-        "-t",
-        "x86_64",
+    val ndkArgs = mutableListOf("cargo", "ndk")
+    for (abi in android.defaultConfig.ndk.abiFilters) {
+        ndkArgs += listOf("-t", abi)
+    }
+    ndkArgs += listOf(
         "-o",
         file("src/main/jniLibs").absolutePath,
         "build",
@@ -137,11 +201,30 @@ val buildRustJniLibs by tasks.registering(Exec::class) {
         "-p",
         "ime-ffi",
     )
+    commandLine(ndkArgs)
+}
+
+val hostOsName = System.getProperty("os.name").lowercase()
+val hostFfiLibFile = File(
+    rustWorkspaceDir,
+    when {
+        hostOsName.contains("win") -> "target/debug/cnime_ffi.dll"
+        hostOsName.contains("mac") -> "target/debug/libcnime_ffi.dylib"
+        else -> "target/debug/libcnime_ffi.so"
+    },
+)
+
+val buildHostFfiForBindgen by tasks.registering(Exec::class) {
+    // Workspace release profile sets `strip = "symbols"`, which strips .symtab from Android release
+    // .so files. Build the unstripped host debug cdylib so uniffi-bindgen always has full metadata.
+    onlyIf { System.getenv("CNIME_SKIP_RUST_BUILD") == null }
+    workingDir = rustWorkspaceDir
+    commandLine("cargo", "build", "-p", "ime-ffi", "--lib")
 }
 
 val generateUniFfiBindings by tasks.registering(Exec::class) {
     onlyIf { System.getenv("CNIME_SKIP_RUST_BUILD") == null }
-    dependsOn(buildRustJniLibs)
+    dependsOn(buildRustJniLibs, buildHostFfiForBindgen)
     workingDir = rustWorkspaceDir
     commandLine(
         "cargo",
@@ -154,7 +237,7 @@ val generateUniFfiBindings by tasks.registering(Exec::class) {
         "uniffi-bindgen",
         "--",
         "--library",
-        file("src/main/jniLibs/arm64-v8a/libcnime_ffi.so").absolutePath,
+        hostFfiLibFile.absolutePath,
         "--out-dir",
         uniffiOutDir.get().asFile.absolutePath,
     )
@@ -198,6 +281,7 @@ val fetchBuildAssets by tasks.registering(Exec::class) {
     description = "Downloads and verifies the locked data bundle when it is not cached yet."
     workingDir = rustWorkspaceDir
     onlyIf {
+        if (System.getenv("CNIME_SKIP_LEXICON_ASSETS") != null) return@onlyIf false
         val dir = lockedDataDir(readBuildAssetsLock())
         bundledDataFiles.keys.any { !File(dir, it).isFile }
     }
@@ -207,6 +291,7 @@ val fetchBuildAssets by tasks.registering(Exec::class) {
 val prepareLexiconAssets by tasks.registering {
     description = "Copies the locked lexicon and language model into the APK assets after checking SHA-256."
     dependsOn(fetchBuildAssets)
+    onlyIf { System.getenv("CNIME_SKIP_LEXICON_ASSETS") == null }
     inputs.file(buildAssetsLock)
     inputs.property("dataDirOverride", System.getenv("CNIME_DATA_DIR") ?: "")
     outputs.dir(lexiconAssetsDir)
@@ -262,4 +347,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("net.java.dev.jna:jna:5.15.0@aar")
     implementation("org.rustls:rustls-platform-verifier:$rustlsVerifierVersion")
+    testImplementation("junit:junit:4.13.2")
 }

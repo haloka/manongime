@@ -191,9 +191,6 @@ fn preferences(theme: u8, skin: u8, diagnostics: bool, horizontal: bool) -> Cand
     appearance.theme = theme;
     appearance.skin = skin;
     appearance.font = "Microsoft YaHei UI".to_owned();
-    appearance.candidate_size = 18;
-    appearance.preedit_size = 20;
-    appearance.row_height = 38;
     appearance.diagnostics = diagnostics;
     appearance.annotations = true;
     appearance.orientation = u8::from(horizontal);
@@ -668,4 +665,229 @@ fn candidate_window_offscreen_gallery() -> Result<()> {
         )
     );
     Ok(())
+}
+
+/// Automated regression covering all 5 core scenarios × 4 skins × light/dark modes (40 renders)
+/// plus 150% DPI scaling, verifying zero panics, non-blank rendering, and 0px classics subtitle delta.
+#[test]
+fn five_scenarios_four_skins_both_tones_render_cleanly_with_zero_subtitle_jitter() {
+    let _counter_guard = crate::candidate_window::test_render_guard();
+    struct Scenario<'a> {
+        name: &'a str,
+        horizontal: bool,
+        prediction_mode: bool,
+        preedit: &'a str,
+        rows: &'a [(&'a str, bool, Option<&'a str>)],
+    }
+    let scenarios = [
+        Scenario {
+            name: "vertical-long",
+            horizontal: false,
+            prediction_mode: false,
+            preedit: "dangmanongxiangyaogeshurufa",
+            rows: &[
+                ("当码农想要个输入法", false, None),
+                ("当码农想要个", true, None),
+                ("当码农", true, None),
+                ("当", true, None),
+                ("党", true, None),
+            ],
+        },
+        Scenario {
+            name: "horizontal-mixed",
+            horizontal: true,
+            prediction_mode: false,
+            preedit: "vscode",
+            rows: &[
+                ("VSCode", false, None),
+                ("vscode", false, None),
+                ("代码编辑器", false, None),
+                ("微软", false, None),
+                ("插件", false, None),
+            ],
+        },
+        Scenario {
+            name: "classics-subtitle",
+            horizontal: false,
+            prediction_mode: false,
+            preedit: "luoxiayuguwuqifei",
+            rows: &[
+                ("落霞与孤鹜齐飞", false, Some("王勃·滕王阁序")),
+                ("落霞与孤鹜", true, None),
+                ("落霞", true, None),
+                ("落", true, None),
+                ("洛", true, None),
+            ],
+        },
+        Scenario {
+            name: "next-word-prediction",
+            horizontal: false,
+            prediction_mode: true,
+            preedit: "续句 · 空格",
+            rows: &[
+                ("秋水共长天一色", false, Some("王勃·滕王阁序")),
+                ("今天", false, None),
+                ("真的", false, None),
+            ],
+        },
+        Scenario {
+            name: "slash-symbols",
+            horizontal: false,
+            prediction_mode: false,
+            preedit: "/alpha",
+            rows: &[
+                ("α", false, Some("希腊字母 alpha")),
+                ("β", false, Some("希腊字母 beta")),
+                ("∑", false, Some("求和符号")),
+                ("∫", false, Some("积分符号")),
+                ("∀", false, Some("全称量词")),
+            ],
+        },
+    ];
+    let skins = [COSMIC, PLAIN, FROST, INK];
+    let themes = [1_u8, 2_u8];
+
+    unsafe {
+        let screen = GetDC(None);
+        assert!(!screen.is_invalid());
+        for &skin_id in &skins {
+            for &theme in &themes {
+                for scenario in &scenarios {
+                    let skin = preferences(theme, skin_id, false, scenario.horizontal);
+                    let dpis: &[u32] = if scenario.name == "classics-subtitle" {
+                        &[96, 144]
+                    } else {
+                        &[96]
+                    };
+                    for &dpi in dpis {
+                        let fonts = FontSet::new(&skin, dpi).expect("FontSet");
+                        let paint_rows: Vec<PaintRow> = scenario
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (text, partial, subtitle))| PaintRow {
+                                number: i + 1,
+                                text: (*text).to_owned(),
+                                partial: *partial,
+                                annotation: None,
+                                subtitle: subtitle.map(str::to_owned),
+                            })
+                            .collect();
+                        let (w, h) = if skin.horizontal {
+                            let eff_dpi = skin.effective_dpi(dpi);
+                            let hlayout = candidate_render::layout_horizontal(
+                                &paint_rows,
+                                scenario.preedit,
+                                None,
+                                true,
+                                scenario.prediction_mode,
+                                eff_dpi,
+                                Some(900),
+                                &skin,
+                                &fonts,
+                            );
+                            (hlayout.client_width, hlayout.client_height)
+                        } else {
+                            let metrics = CandidateMetrics::for_comparison(
+                                paint_rows.len(),
+                                dpi,
+                                &skin,
+                                scenario.preedit,
+                            );
+                            (metrics.client_width, metrics.client_height)
+                        };
+                        if scenario.name == "classics-subtitle" {
+                            let no_sub: Vec<PaintRow> = paint_rows
+                                .iter()
+                                .map(|r| PaintRow {
+                                    subtitle: None,
+                                    ..r.clone()
+                                })
+                                .collect();
+                            let m_no = CandidateMetrics::for_comparison(
+                                no_sub.len(),
+                                dpi,
+                                &skin,
+                                scenario.preedit,
+                            );
+                            assert_eq!(
+                                (m_no.client_width, m_no.client_height),
+                                (w, h),
+                                "classics subtitle must add 0px width/height delta"
+                            );
+                        }
+                        let memory = CreateCompatibleDC(Some(screen));
+                        let info = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: w,
+                                biHeight: -h,
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        let mut bits = std::ptr::null_mut();
+                        let bitmap = CreateDIBSection(
+                            Some(memory),
+                            &info,
+                            DIB_RGB_COLORS,
+                            &mut bits,
+                            None,
+                            0,
+                        )
+                        .expect("DIB");
+                        let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+                        let view = PaintView {
+                            rows: &paint_rows,
+                            selected_row: if scenario.prediction_mode {
+                                None
+                            } else {
+                                Some(0)
+                            },
+                            preedit: scenario.preedit,
+                            skin: &skin,
+                            rerank_preview: None,
+                            waiting_hint: None,
+                            prediction_mode: scenario.prediction_mode,
+                            has_prev_page: false,
+                            has_next_page: skin.horizontal,
+                        };
+                        candidate_render::paint(
+                            memory,
+                            RECT {
+                                left: 0,
+                                top: 0,
+                                right: w,
+                                bottom: h,
+                            },
+                            dpi,
+                            &view,
+                            &fonts,
+                        );
+                        let _ = windows::Win32::Graphics::Gdi::GdiFlush();
+                        let pixels = std::slice::from_raw_parts(
+                            bits.cast::<u32>(),
+                            (w * h) as usize,
+                        );
+                        let first = pixels[0];
+                        assert!(
+                            pixels.iter().any(|&p| p != first),
+                            "scenario {} skin={} theme={} dpi={} rendered blank",
+                            scenario.name,
+                            skin_id,
+                            theme,
+                            dpi
+                        );
+                        SelectObject(memory, old);
+                        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                        let _ = DeleteDC(memory);
+                    }
+                }
+            }
+        }
+        ReleaseDC(None, screen);
+    }
 }

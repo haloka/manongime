@@ -14,15 +14,17 @@
 
 按设计稿实现，尺寸按 411 dp 宽的手机 1:1 换算（顶栏 52 dp + 键区 224 dp，密码框多一排数字）。
 
-- `ui/KeyboardTheme.kt`：四套皮肤（奶油宇宙、素色、霜蓝、墨白），每套分浅色和深色，颜色与电脑版 `ime-preferences-windows/src/skins.rs` 一致。
+- `ui/KeyboardTheme.kt`：五套皮肤（奶油宇宙、素色、霜蓝、墨白、软糖手绘），每套分浅色和深色；前四套颜色与电脑版 `ime-preferences-windows/src/skins.rs` 一致，第五套「软糖手绘」面向移动端提供白底手绘描边、四角鹅卵石圆角与马卡龙功能键分色。
 - `ui/Layouts.kt`：中文 26 键、中文九宫格（T9，含左栏 `64dp` 可滚动标点/锁定音节列表）、英文、数字符号、符号与表情面板（见下节）、数字键盘、密码框（强制回退 26 键布局）、光标编辑等布局。
-- `ui/KeyboardView.kt`：键盘自己绘制，支持主副字号标注（T9 `2 abc` 等）与不滚动主区邻键容差滑动，处理以下手势：
+- `ui/KeyboardView.kt`：键盘自己绘制，支持键盘三档高度调节（紧凑 / 标准 / 舒适）、可选按键点击音效、主副字号标注（T9 `2 ABC` 等）与不滚动主区邻键容差滑动，处理以下手势：
   - 按下时放大预览，长按输入角标、弹出标点或带调字母，符号长按出菜单。
-  - 删除长按连删，左滑清空拼音。
+  - 删除长按连删，左滑清空拼音；选词误上屏后按单次退格支持一键撤回并恢复原拼音/T9 组合态（密码框停用）。
+  - 英文模式支持双击空格自动输入句号「`. `」（单次退格可还原）。
+  - 展开候选/符号/剪贴板/编辑面板时按系统返回键优先退回主键盘。
   - 空格左右滑动移动光标。
   - 符号面板的格子上下滚动（可甩动），分节标题，分区列表单独滚动。
 - `ui/TopBar.kt`：顶栏，有以下几种状态：
-  - 工具条（含「9键 / 26」中文布局一键切换与「，。」中英文标点开关）
+  - 工具条（含「简 / 繁」OpenCC 繁简一键切换、「9键 / 26」中文布局一键切换与「，。」中英文标点开关）
   - 拼音 + 协同状态胶囊（本机 / PC 协同 · 延迟 / 超时）+ 候选，电脑推荐的候选标 PC
   - 候选展开时的表头（含「注音」开关）
   - 密码框的“隐私本地 · 已物理断网”
@@ -31,13 +33,13 @@
   - 表情搜索：拼音 +「搜索表情」+ 找到的表情
 - `ui/CandidatePanel.kt`：候选展开；开「注音」时每个候选下面优先展示 Rust 解码器返回的词级带调拼音（`FfiCandidate.pinyin`，按字配对回退 `PinyinTones`），长按候选出菜单。
 - `ui/PopupOverlay.kt`：按键气泡、长按选项、长按菜单（滑到某项松手执行；不滑就松手，菜单留着等点）。默认处于 `LAYER_TYPE_NONE` 不常驻离屏位图，仅在气泡/菜单可见绘制阴影时临时开启 `LAYER_TYPE_SOFTWARE`。
-- `SettingsActivity`：桌面入口兼设置页。
-  - 可以启用和切换输入法，选皮肤、深浅色、中文键盘布局（26 键 / 9 宫格），开关震动、「打拼音出表情和符号」与「个人词频与自造词学习」（含清空确认）。
-  - **多端算力协同（后量子 P2P 与跨网穿透）**：
-    - 支持运行模式切换（自动推荐 / 智能协同 / 仅本机 / PC 极客）、**「扫码配对电脑」**（Camera2 + 纯 Rust `rqrr` 零 Google Play 依赖）、**「粘贴配对链接」**、6 位安全比对码（SAS）核对，以及基于系统 `NsdManager` + 15 分钟轮换 `HMAC-SHA384` `tag16` 的按需局域网地址刷新（`MdnsPeerDiscovery`）。
-    - 支持 **`imehub.socie.link` 跨网账号绑定与解绑**（基于 `org.rustls:rustls-platform-verifier:0.2.0` + `RustlsInit.nativeInit` 调用系统证书库验证，无内置根证书；设备码 + ML-DSA-87 PoP 证明 + `HTTP 202/200` 轮询）、**3 路 Happy Eyeballs 建连与 NAT 穿透**（200 ms 局域网先发 -> 并发 IPv6 直连与同端口 `P2pStunMuxSocket` UDP 打洞，全败后 60 秒静默冷却，网络切换经 `ConnectivityManager.NetworkCallback` 立即重置），以及 **「立即同步跨端词频（CRDT）」** 和 **Lua 扩展脚本非静默人工审核弹窗**。
-  - 显示打包的词库版本，以及表情、名称、读音数据的来源和许可。
-  - 上面的“试一试”有普通、多行、密码、数字、网址五种输入框，用来检查各种框对应的键盘；另有“横屏试打”按钮。
+- `SettingsActivity`：桌面入口兼设置页（按 Paper & Ink 浅色 / Graphite 深色双套令牌设计，支持「跟随系统 / 浅色 / 深色」即时切换、Android 15 边到边与横屏刘海延展安全避让、自适应熊猫桌面图标与 Android 13 单色主题图标）。
+  - **顶部固定导航**：熊猫图标品牌栏 + `>_ 试打` 底部抽屉入口 + 4 分段页签（`外观` | `输入` | `词库` | `协同`），彻底告别超长纵向表单。
+  - **外观**：可折叠就绪/两步引导状态条、5 套皮肤可视化色卡（软糖手绘/奶油宇宙大卡 + 素色/霜蓝/墨白紧凑三联卡）、中文布局（26 键 / 9 宫格）、三档键盘高度、深浅外观与震动/音效开关。
+  - **输入**：`OpenCC S2T` 繁体输出（学习与协同仍归并简体，顶栏「简/繁」胶囊随时快切）、输入框内联拼音预览（`setComposingText`）、打拼音出表情符号、桌面同源声/韵母模糊音（含动态开启组数徽标）、单次退格撤回与英文双击空格句号。
+  - **词库**：本地自定义快捷短语（`3 / 200`、圆角新增/编辑弹窗，密码框自动停用且绝不上传电脑重排）、`Keystore` 硬件加密个人词频与下一词联想（含清空确认）、以及系统 `SAF` 零权限 JSON 配置导出与导入（显式排除 P2P 私钥、剪贴板历史与加密学习库）。
+  - **协同**：已配对电脑实时遥测卡（延迟、神经重排耗时、供电状态、QUIC 0-RTT、一键 CRDT 同步与解绑）、扫码配对（Camera2 ~720p 灰度取景框 + 纯 Rust `rqrr` 零 Google Play 依赖，支持一键切回粘贴链接）、6 位安全比对码（SAS）核对、`imehub.socie.link` 跨网账号绑定与解绑（`rustls-platform-verifier` + ML-DSA-87 PoP + 3 路 Happy Eyeballs 建连与 NAT 打洞）、运行模式切换、默认关闭的跨端剪贴板同步、Lua 扩展脚本非静默人工审核弹窗，以及词库版本与开源许可说明。
+  - **键盘试打演练场（`>_ 试打` 底部抽屉）**：支持普通、多行、密码（自动展示绿色 `SAFE-001` 物理隐私保护横幅）、数字、网址 5 种输入框按需切换并自动唤起对应键盘；横屏时自动切为紧凑单行顶栏布局防止输入框被键盘遮挡，并提供「横屏试打 / 回到竖屏」一键切换。
 - 细节：
   - **中文九宫格（T9）与后台异步解码**：无论 26 键或 9 宫格，Rust 解码均在后台 `decodeExecutor` 按最新 `decodeInputSeq` 防抖执行，选词提交前通过 `ensureLatestDecodedSync()` 屏障同步等待最新解码完成；9 宫格模式下输入数字时左栏展示 Rust `T9SidebarItem` 候选音节列表供点选锁定（并可用顶键或退格回退），同时主区按键点击支持邻键防误触容差。
   - 中文模式下，第三排长按出全角标点，其中 v 是成对的引号；打开「,.」标点开关后改出半角。
@@ -101,29 +103,39 @@
   - 加载在后台线程进行，加载完成之前用 `ime-ffi` 内置的几十个词顶着；加载完成后会自动回主线程重解码当前在框拼音。
 - **开发覆盖**：在 `filesDir` 放入 `lexicon.v5`（可另放 `hybrid-lm.bin`）时，优先用这份，方便不重新打包就试新数据（完整 CRC 校验）。
 
-在 SH-51C（Android 14）上的基线实测：
-- **加载（Batch 1A 优化前基线）**：从 APK 映射加载约 440 ms（含全量 CRC）；Batch 1A 已改为按需分页，待新 APK 装机复测。
-- **解码耗时**：每次按键中位数 5.9 ms，90% 在 17.6 ms 以内，最长 26 ms（16 个字母以上的长串）。
+在 SH-51C（Android 14，外部应用 `am force-stop` 冷启动口径）上的实测：
+- **加载耗时**：从 APK 映射加载词库 + 语言模型 **`264 ms`**（较 Batch 1A 前基线 `440 ms` 下降 **40%**）。
+- **解码耗时**：常规拼音按键 `3.5–10.9 ms`（含全量 55 MB 词库与模糊音/简繁转换）。
 - **内存与测量口径**：
-  - 设置页（`SettingsActivity`）和输入法服务特意共享同一个进程（确保设置切换即时通知输入法且无跨进程文件锁冲突）。因此测量纯输入法内存时，需先 `adb shell am force-stop link.socie.ime`，再到外部应用（如系统设置搜索框或备忘录）调出键盘并执行 `dumpsys meminfo -d link.socie.ime`，同时记录 `TOTAL PSS` 与 `TOTAL RSS`。
-  - Batch 1A 前 SH-51C 基线：未打开表情面板时 `TOTAL PSS 90,908 KB`（`TOTAL RSS 78,128 KB`、`Native Heap Alloc 43,507 KB`，其中实测 Rust 词库+模型堆为 `15.6 MiB`）；滑完表情面板且常驻旧版软件图层后 `PSS 192 MB` / `RSS 273 MB`。Batch 1A 上述瘦身改造已完成编译，待装机后按外部应用口径复测新值。
-- **APK 大小**（2026-12-07 构建）：Debug APK 约 `86.5 MB`，未签名 Release APK（含 R8 混淆与 `ndkVersion` 自动符号剥离）约 `68.9 MB`。
+  - 设置页（`SettingsActivity`）和输入法服务共享同一进程（确保设置切换即时通知输入法且无跨进程文件锁冲突）。测量纯输入法内存时，先 `adb shell am force-stop link.socie.ime`，再到外部应用调出键盘并执行 `dumpsys meminfo -d link.socie.ime`。
+  - 外部应用实测 `Native Heap Alloc 29.9 MB`（较 Batch 1A 前 `43.5 MB` 下降 **31%**）。
+- **APK 大小与 16 KB 对齐**（2026-12-21，`data-2026.12.21` 含未压缩 `system.lexicon` 37.0 MB + `lattice-lm.bin` 40.7 MB）：
+  - 双 ABI（`arm64-v8a` + `x86_64`）未签名 Release APK 约 `103.0 MB`（其中 `classes.dex` 仅 `0.73 MB`）；设置 `CNIME_ANDROID_ABIS=arm64-v8a` 仅打真机包约 `90.1 MB`。
+  - `arm64-v8a` 与 `x86_64` 全部 ELF `LOAD` 段已验证 `0x4000`（16 KB）对齐，且通过 `zipalign -c -P 16 4` 校验。
 
-## 一键构建 APK（已锁定 Gradle 8.12 Wrapper）
+## 一键构建与发布验收 APK（已锁定 Gradle 8.12 Wrapper）
 
-在 manongime 仓库根目录下：
+在 `manongime` 仓库根目录下：
 
 ```powershell
+# 一键执行 Rust FFI/P2P 单测 + Android JVM 单测 + lintVitalRelease + Release APK + 16 KB 对齐与隐私清查
+pwsh -NoProfile -File .\projects\cnime\scripts\build-android-release.ps1 -Abis arm64-v8a -VersionName 0.1.0 -OutputRoot .\out\android-release
+# 或仅通过 Gradle 本地构建 Debug / Release
 cd projects\cnime\platforms\android
 .\gradlew.bat assembleDebug
-# 或同时构建 Release（已内置 JNA R8 规则与自动 NDK strip）
 .\gradlew.bat assembleRelease
 ```
 
-`assembleDebug` / `assembleRelease` 会做这几件事，产物分别在 `app\build\outputs\apk\debug\app-debug.apk` 与 `app\build\outputs\apk\release\app-release-unsigned.apk`：
-- 用 `cargo-ndk` 为 `arm64-v8a` / `x86_64` 编译 `libcnime_ffi.so`，放进 `app/src/main/jniLibs`。
+`assembleDebug` / `assembleRelease` 产物位于 `app\build\outputs\apk\debug\app-debug.apk` 与 `app\build\outputs\apk\release\app-release-unsigned.apk`（在 `platforms/android/keystore.properties` 或环境变量 `CNIME_KEYSTORE_PATH` / `CNIME_KEYSTORE_PASSWORD` / `CNIME_KEY_ALIAS` / `CNIME_KEY_PASSWORD` 配置签名后自动输出已签名 `app-release.apk`；支持 `CNIME_ANDROID_ABIS=arm64-v8a`、`CNIME_VERSION_NAME`、`CNIME_VERSION_CODE` 覆盖）：
+
+### 电脑协同配对排查要点
+
+- 电脑端默认关闭 P2P 监听，首次配对前需在电脑设置中开启「手机协同 / 允许手机连接」。
+- 局域网直连要求手机与电脑处于同一可互通网段；跨网段或外网场景请在双端登录绑定 `imehub.socie.link` 跨网账号。
+- Windows 升级新版后 `MaNongImeHost.exe` 位于新版本哈希目录，首次开启监听时请允许 Windows 防火墙放行当前版本程序。
+- 用 `cargo-ndk` 为 `arm64-v8a` / `x86_64` 编译 16 KB 页对齐（Android 15+）的 `libcnime_ffi.so`，放进 `app/src/main/jniLibs`。
 - 用 `ime-ffi` 的 `bindgen` feature 生成 `uniffi.ime_ffi` Kotlin 绑定。
-- 核对并复制词库（见「词库」）。
+- 核对并复制词库（见「词库」）；执行 `.\gradlew.bat :app:testDebugUnitTest` 可离线运行 JVM 单元测试。
 
 需要的环境：
 - Android SDK（compileSdk 35）和 NDK。没设 `ANDROID_NDK_HOME` 时，取 SDK 的 `ndk/` 下版本号最大的那个。

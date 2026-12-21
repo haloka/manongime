@@ -7,6 +7,7 @@ public struct PhrasesTabView: View {
     @ObservedObject public var store: SettingsStore
     @State private var newCode = ""
     @State private var newText = ""
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(store: SettingsStore) {
         self.store = store
@@ -42,15 +43,21 @@ public struct PhrasesTabView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("词库与短语")
-                .font(.title2.bold())
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("词库与短语")
+                    .font(.title2.bold())
+                    .foregroundColor(SettingsPalette.textPrimary(for: colorScheme))
+                Text("支持全拼输入码及 /斜杠自定义码（最多 1000 条）")
+                    .font(.caption)
+                    .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
+            }
 
-            GroupBox("添加自定义短语") {
+            SettingsCard("添加自定义短语") {
                 HStack(spacing: 10) {
                     TextField("输入码（如 cnpm 或 /myeq）", text: $newCode)
                         .textFieldStyle(.roundedBorder)
-                        .frame(width: 185)
+                        .frame(width: 195)
                     TextField("上屏词句", text: $newText)
                         .textFieldStyle(.roundedBorder)
                     Button("添加") {
@@ -80,23 +87,25 @@ public struct PhrasesTabView: View {
                     }
                     .buttonStyle(.borderedProminent)
                 }
-                .padding(8)
             }
 
-            GroupBox("已配置的短语（\(store.config.preferences.phrases.count) 条）") {
-                VStack(alignment: .leading, spacing: 8) {
+            SettingsCard("已配置的短语（\(store.config.preferences.phrases.count) 条）") {
+                VStack(alignment: .leading, spacing: 10) {
                     if store.config.preferences.phrases.isEmpty {
-                        Text("暂无自定义短语。")
-                            .foregroundColor(.secondary)
+                        Text("暂无自定义短语。可在上方添加常用地址、代码片段或 /斜杠符号。")
+                            .font(.callout)
+                            .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
                             .padding(.vertical, 12)
                     } else {
                         List {
-                            ForEach(Array(store.config.preferences.phrases.enumerated()), id: \.offset) { idx, phrase in
+                            ForEach(Array(store.config.preferences.phrases.enumerated()), id: \.offset) { _, phrase in
                                 HStack {
                                     Text(phrase.code)
                                         .font(.system(.body, design: .monospaced))
+                                        .foregroundColor(SettingsPalette.accent(for: colorScheme))
                                         .frame(width: 140, alignment: .leading)
                                     Text(phrase.text)
+                                        .foregroundColor(SettingsPalette.textPrimary(for: colorScheme))
                                     Spacer()
                                     Button("删除", role: .destructive) {
                                         guard let liveIdx = store.config.preferences.phrases.firstIndex(of: phrase) else {
@@ -113,10 +122,11 @@ public struct PhrasesTabView: View {
                                 }
                             }
                         }
-                        .frame(minHeight: 220)
+                        .frame(minHeight: 240)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
 
-                    HStack {
+                    HStack(spacing: 10) {
                         Button("从 JSON 导入短语...") {
                             importPhrasesFromJson()
                         }
@@ -124,9 +134,8 @@ public struct PhrasesTabView: View {
                             exportPhrasesToJson()
                         }
                     }
-                    .padding(.top, 4)
+                    .padding(.top, 2)
                 }
-                .padding(8)
             }
         }
     }

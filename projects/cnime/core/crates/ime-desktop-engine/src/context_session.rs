@@ -254,8 +254,17 @@ impl ContextSessionStore {
             }
         }
         let mut topic_sketch = BTreeMap::new();
-        add_topic_features(&mut topic_sketch, &snapshot.text);
-        prune_topic_sketch(&mut topic_sketch);
+        let (recent_text, immediate_suffix) =
+            if snapshot.source == ContextSnapshotSource::SensitiveBaseOnly {
+                (String::new(), String::new())
+            } else {
+                add_topic_features(&mut topic_sketch, &snapshot.text);
+                prune_topic_sketch(&mut topic_sketch);
+                (
+                    tail_chars(&snapshot.text, MAX_CONTEXT_SNAPSHOT_CHARS),
+                    tail_chars(&snapshot.text, IMMEDIATE_CONTEXT_CHARS),
+                )
+            };
         self.sessions.insert(
             context_id,
             ContextSession {
@@ -263,8 +272,8 @@ impl ContextSessionStore {
                 content_epoch: snapshot.context_epoch,
                 revision: snapshot.revision,
                 source: snapshot.source,
-                recent_text: tail_chars(&snapshot.text, MAX_CONTEXT_SNAPSHOT_CHARS),
-                immediate_suffix: tail_chars(&snapshot.text, IMMEDIATE_CONTEXT_CHARS),
+                recent_text,
+                immediate_suffix,
                 topic_sketch,
                 reset_count: 0,
                 last_access_tick: access_tick,

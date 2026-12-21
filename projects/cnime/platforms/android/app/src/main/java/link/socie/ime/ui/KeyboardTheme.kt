@@ -1,8 +1,28 @@
 package link.socie.ime.ui
 
 /**
+ * Optional macaron role colours used by the hand-drawn pastel skin (`Skins.PASTEL`).
+ * Null on the four classic desktop-matched skins so their behaviour stays unchanged.
+ */
+data class PastelPalette(
+    val skyBg: Int,
+    val skyFg: Int,
+    val skyPressed: Int,
+    val apricotBg: Int,
+    val apricotFg: Int,
+    val apricotPressed: Int,
+    val sageBg: Int,
+    val sageFg: Int,
+    val sagePressed: Int,
+    val coralBg: Int,
+    val coralFg: Int,
+    val coralPressed: Int,
+)
+
+/**
  * One skin in one light/dark tone. Colours come from the desktop skins
- * (`ime-preferences-windows/src/skins.rs`) so the phone keyboard and the PC candidate window match.
+ * (`ime-preferences-windows/src/skins.rs`) so the phone keyboard and the PC candidate window match,
+ * plus mobile-first skins such as `软糖手绘`.
  */
 data class KeyboardTheme(
     val board: Int,
@@ -18,7 +38,7 @@ data class KeyboardTheme(
     val keyShadow: Int?,
     /** Colour of a 1 dp highlight along the top of each key, or null for none. */
     val keyHighlight: Int?,
-    /** Colour of a 1 dp key outline, or null for none. */
+    /** Colour of a key outline, or null for none. */
     val keyBorder: Int?,
     val radiusDp: Float,
     val pillRadiusDp: Float,
@@ -33,6 +53,22 @@ data class KeyboardTheme(
     val popupShadow: Int,
     val popupBorder: Int,
     val dark: Boolean,
+    /** Stroke width for [keyBorder] (dp). */
+    val keyBorderWidthDp: Float = 1f,
+    /** Draw [keyBorder] around accent/role keys, toolbar pills and candidate chips as well. */
+    val borderAllKeys: Boolean = false,
+    /** Larger outer corner radius (dp) for the four organic corner pebble keys, or null for uniform. */
+    val cornerBoostRadiusDp: Float? = null,
+    /** Subtle bottom shadow (2 dp) drawn only on organic corner pebble keys, or null for none. */
+    val cornerKeyShadow: Int? = null,
+    /** Centre top sub-hints above letter labels (and digits above T9 letter groups). */
+    val centeredTopHints: Boolean = false,
+    /** Draw a centred capsule pill inside the spacebar instead of text when non-null. */
+    val spacePillColor: Int? = null,
+    /** Wrap the T9 left scrolling rail inside a single bordered card when non-null. */
+    val t9RailCardBg: Int? = null,
+    /** Per-role macaron pastel fills for `Skins.PASTEL`, or null for standard fn/accent colours. */
+    val pastel: PastelPalette? = null,
 )
 
 object Skins {
@@ -40,12 +76,14 @@ object Skins {
     const val PLAIN = 1
     const val FROST = 2
     const val INK = 3
-    val NAMES = listOf("奶油宇宙", "素色", "霜蓝", "墨白")
+    const val PASTEL = 4
+    val NAMES = listOf("奶油宇宙", "素色", "霜蓝", "墨白", "软糖手绘")
 
     fun of(skin: Int, dark: Boolean): KeyboardTheme = when (skin) {
         PLAIN -> if (dark) PLAIN_DARK else PLAIN_LIGHT
         FROST -> if (dark) FROST_DARK else FROST_LIGHT
         INK -> if (dark) INK_DARK else INK_LIGHT
+        PASTEL -> if (dark) PASTEL_DARK else PASTEL_LIGHT
         else -> if (dark) COSMIC_DARK else COSMIC_LIGHT
     }
 
@@ -123,5 +161,49 @@ object Skins {
         accent = c(0xECE9E1), accentText = c(0x1A1917),
         ok = c(0xECE9E1), warn = c(0xFF7A4D), off = c(0x5A574F),
         popupShadow = a(0x80000000), popupBorder = c(0x5A574F), dark = true,
+    )
+    private val PASTEL_LIGHT = KeyboardTheme(
+        board = c(0xECEAED), key = c(0xFFFFFF), fn = c(0xF5F4F7), pressed = c(0xE3E1E7),
+        text = c(0x1E1E22), icon = c(0x232226), muted = c(0x7B7A82), preedit = c(0x3D5E7A), sep = c(0xD9D6DD),
+        keyShadow = null, keyHighlight = null, keyBorder = c(0x232226),
+        radiusDp = 12f, pillRadiusDp = 9f, pillBg = c(0xF28E8E), pillText = c(0x2B1010),
+        accent = c(0xF28E8E), accentText = c(0x4F1515),
+        ok = c(0x265C3A), warn = c(0x9A5B00), off = c(0x7B7A82),
+        popupShadow = a(0x29232226), popupBorder = c(0x232226), dark = false,
+        keyBorderWidthDp = 1.5f,
+        borderAllKeys = true,
+        cornerBoostRadiusDp = 22f,
+        cornerKeyShadow = a(0x26232226),
+        centeredTopHints = true,
+        spacePillColor = c(0xE4E4E4),
+        t9RailCardBg = c(0xFFFFFF),
+        pastel = PastelPalette(
+            skyBg = c(0xA6CFED), skyFg = c(0x1E3F57), skyPressed = c(0x8EC0E5),
+            apricotBg = c(0xFAD9A4), apricotFg = c(0x7D4F1D), apricotPressed = c(0xF0C580),
+            sageBg = c(0xC1D3A9), sageFg = c(0x1E2618), sagePressed = c(0xAFC492),
+            coralBg = c(0xF28E8E), coralFg = c(0x4F1515), coralPressed = c(0xE67575),
+        ),
+    )
+    private val PASTEL_DARK = KeyboardTheme(
+        board = c(0x1B1A1F), key = c(0x2A2931), fn = c(0x232229), pressed = c(0x3A3844),
+        text = c(0xF3F1F6), icon = c(0xE5E2EC), muted = c(0xA3A0AE), preedit = c(0x9BC7E8), sep = c(0x383642),
+        keyShadow = null, keyHighlight = null, keyBorder = c(0x0E0D12),
+        radiusDp = 12f, pillRadiusDp = 9f, pillBg = c(0x8A4244), pillText = c(0xFFE4E4),
+        accent = c(0x8A4244), accentText = c(0xFFE4E4),
+        ok = c(0x5CC08A), warn = c(0xE8A23A), off = c(0x6E6C7A),
+        popupShadow = a(0x80000000), popupBorder = c(0x4B4958), dark = true,
+        keyBorderWidthDp = 1.5f,
+        borderAllKeys = true,
+        cornerBoostRadiusDp = 22f,
+        cornerKeyShadow = a(0x55000000),
+        centeredTopHints = true,
+        spacePillColor = c(0x474552),
+        t9RailCardBg = c(0x2A2931),
+        pastel = PastelPalette(
+            skyBg = c(0x3A5E7A), skyFg = c(0xDDF0FF), skyPressed = c(0x4A7394),
+            apricotBg = c(0x7A5C35), apricotFg = c(0xFFEBCC), apricotPressed = c(0x916E41),
+            sageBg = c(0x485E3B), sageFg = c(0xE3F2D6), sagePressed = c(0x587349),
+            coralBg = c(0x8A4244), coralFg = c(0xFFE4E4), coralPressed = c(0xA14F52),
+        ),
     )
 }

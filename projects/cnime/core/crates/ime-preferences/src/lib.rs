@@ -23,6 +23,15 @@ pub const SOURCE_HAN_SANS_FONT_FAMILY: &str = "Source Han Sans SC";
 pub const LEGACY_DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
 pub const MACOS_FALLBACK_FONT_FAMILY: &str = "PingFang SC";
 pub const CURRENT_FONT_GENERATION: u8 = 1;
+pub const CURRENT_LAYOUT_GENERATION: u8 = 1;
+pub const LEGACY_DEFAULT_CANDIDATE_SIZE: u8 = 18;
+pub const LEGACY_DEFAULT_PREEDIT_SIZE: u8 = 20;
+pub const LEGACY_DEFAULT_HEADER_HEIGHT: u8 = 48;
+pub const LEGACY_DEFAULT_ROW_HEIGHT: u8 = 38;
+pub const DEFAULT_CANDIDATE_SIZE: u8 = 16;
+pub const DEFAULT_PREEDIT_SIZE: u8 = 15;
+pub const DEFAULT_HEADER_HEIGHT: u8 = 34;
+pub const DEFAULT_ROW_HEIGHT: u8 = 34;
 
 /// Platform-appropriate fallback CJK UI font family when `LXGW WenKai` is unavailable.
 pub const fn default_fallback_font_family() -> &'static str {
@@ -135,9 +144,10 @@ pub struct Appearance {
     pub high_dpi_ui_scale: u8,
     pub font: String,
     pub font_generation: u8,
+    pub layout_generation: u8,
     pub candidate_size: u8,
     pub preedit_size: u8,
-    /// Logical preedit input header height in 96-DPI pixels (24..=64, default 48).
+    /// Logical preedit input header height in 96-DPI pixels (24..=64, default 34).
     pub header_height: u8,
     pub row_height: u8,
     pub page_size: u8,
@@ -163,6 +173,7 @@ struct StoredAppearance {
     high_dpi_ui_scale: u8,
     font: String,
     font_generation: u8,
+    layout_generation: u8,
     candidate_size: u8,
     preedit_size: u8,
     header_height: u8,
@@ -187,6 +198,7 @@ impl Default for StoredAppearance {
             high_dpi_ui_scale: known.high_dpi_ui_scale,
             font: known.font,
             font_generation: 0,
+            layout_generation: 0,
             candidate_size: known.candidate_size,
             preedit_size: known.preedit_size,
             header_height: known.header_height,
@@ -208,6 +220,26 @@ impl From<StoredAppearance> for Appearance {
         } else {
             stored.font
         };
+        let migrate_layout = stored.layout_generation == 0
+            && stored.candidate_size == LEGACY_DEFAULT_CANDIDATE_SIZE
+            && stored.preedit_size == LEGACY_DEFAULT_PREEDIT_SIZE
+            && stored.header_height == LEGACY_DEFAULT_HEADER_HEIGHT
+            && stored.row_height == LEGACY_DEFAULT_ROW_HEIGHT;
+        let (candidate_size, preedit_size, header_height, row_height) = if migrate_layout {
+            (
+                DEFAULT_CANDIDATE_SIZE,
+                DEFAULT_PREEDIT_SIZE,
+                DEFAULT_HEADER_HEIGHT,
+                DEFAULT_ROW_HEIGHT,
+            )
+        } else {
+            (
+                stored.candidate_size,
+                stored.preedit_size,
+                stored.header_height,
+                stored.row_height,
+            )
+        };
         Self {
             theme: stored.theme,
             skin: stored.skin.unwrap_or(if stored.unified_theme {
@@ -220,10 +252,11 @@ impl From<StoredAppearance> for Appearance {
             high_dpi_ui_scale: stored.high_dpi_ui_scale,
             font,
             font_generation: CURRENT_FONT_GENERATION,
-            candidate_size: stored.candidate_size,
-            preedit_size: stored.preedit_size,
-            header_height: stored.header_height,
-            row_height: stored.row_height,
+            layout_generation: CURRENT_LAYOUT_GENERATION,
+            candidate_size,
+            preedit_size,
+            header_height,
+            row_height,
             page_size: stored.page_size,
             diagnostics: stored.diagnostics,
             annotations: stored.annotations,
@@ -502,10 +535,11 @@ impl Default for Appearance {
             high_dpi_ui_scale: 0,
             font: DEFAULT_FONT_FAMILY.into(),
             font_generation: CURRENT_FONT_GENERATION,
-            candidate_size: 18,
-            preedit_size: 20,
-            header_height: 48,
-            row_height: 38,
+            layout_generation: CURRENT_LAYOUT_GENERATION,
+            candidate_size: DEFAULT_CANDIDATE_SIZE,
+            preedit_size: DEFAULT_PREEDIT_SIZE,
+            header_height: DEFAULT_HEADER_HEIGHT,
+            row_height: DEFAULT_ROW_HEIGHT,
             page_size: 5,
             // 日常 (daily) mode; 调试对照 adds the rerank comparison column and annotations.
             diagnostics: false,
@@ -612,6 +646,7 @@ impl Configuration {
             || p.appearance.font.encode_utf16().count() > 128
             || p.appearance.font.chars().any(char::is_control)
             || p.appearance.font_generation != CURRENT_FONT_GENERATION
+            || p.appearance.layout_generation != CURRENT_LAYOUT_GENERATION
             || !(11..=32).contains(&p.appearance.candidate_size)
             || !(11..=32).contains(&p.appearance.preedit_size)
             || !(24..=64).contains(&p.appearance.header_height)
@@ -1158,7 +1193,7 @@ mod tests {
         loaded.validate().unwrap();
         assert_eq!(loaded.preferences.appearance.orientation, 0);
         assert_eq!(loaded.preferences.appearance.ui_scale, 100);
-        assert_eq!(loaded.preferences.appearance.header_height, 48);
+        assert_eq!(loaded.preferences.appearance.header_height, DEFAULT_HEADER_HEIGHT);
 
         let compact = loaded
             .changed("preferences.appearance.orientation", 1.into())
@@ -1229,6 +1264,111 @@ mod tests {
             reloaded.preferences.appearance.font_generation,
             CURRENT_FONT_GENERATION
         );
+    }
+
+    #[test]
+    fn default_layout_is_compact_and_legacy_default_migrates_once() {
+        let default = Configuration::default();
+        assert_eq!(
+            default.preferences.appearance.layout_generation,
+            CURRENT_LAYOUT_GENERATION
+        );
+        assert_eq!(
+            (
+                default.preferences.appearance.header_height,
+                default.preferences.appearance.row_height,
+                default.preferences.appearance.preedit_size,
+                default.preferences.appearance.candidate_size,
+            ),
+            (
+                DEFAULT_HEADER_HEIGHT,
+                DEFAULT_ROW_HEIGHT,
+                DEFAULT_PREEDIT_SIZE,
+                DEFAULT_CANDIDATE_SIZE,
+            )
+        );
+
+        // Legacy config with all four old factory defaults migrates smoothly to (34, 34, 15, 16).
+        let legacy_factory = r#"{"schema_version":1,"revision":3,"chinese_mode":true,"full_width_punctuation":true,"shift_toggle":true,"preferences":{"appearance":{"candidate_size":18,"preedit_size":20,"header_height":48,"row_height":38}}}"#;
+        let migrated: Configuration = serde_json::from_str(legacy_factory).unwrap();
+        migrated.validate().unwrap();
+        assert_eq!(
+            migrated.preferences.appearance.layout_generation,
+            CURRENT_LAYOUT_GENERATION
+        );
+        assert_eq!(
+            (
+                migrated.preferences.appearance.header_height,
+                migrated.preferences.appearance.row_height,
+                migrated.preferences.appearance.preedit_size,
+                migrated.preferences.appearance.candidate_size,
+            ),
+            (34, 34, 15, 16)
+        );
+        let serialized = serde_json::to_value(&migrated).unwrap();
+        assert_eq!(
+            serialized["preferences"]["appearance"]["layout_generation"],
+            CURRENT_LAYOUT_GENERATION
+        );
+
+        // Legacy config where user customized candidate_size keeps all 4 values intact.
+        let legacy_large = r#"{"schema_version":1,"revision":3,"chinese_mode":true,"full_width_punctuation":true,"shift_toggle":true,"preferences":{"appearance":{"candidate_size":24,"preedit_size":20,"header_height":48,"row_height":38}}}"#;
+        let kept_large: Configuration = serde_json::from_str(legacy_large).unwrap();
+        kept_large.validate().unwrap();
+        assert_eq!(
+            (
+                kept_large.preferences.appearance.header_height,
+                kept_large.preferences.appearance.row_height,
+                kept_large.preferences.appearance.preedit_size,
+                kept_large.preferences.appearance.candidate_size,
+                kept_large.preferences.appearance.layout_generation,
+            ),
+            (48, 38, 20, 24, CURRENT_LAYOUT_GENERATION)
+        );
+
+        // Legacy config where user customized header_height keeps all 4 values intact.
+        let legacy_compact = r#"{"schema_version":1,"revision":3,"chinese_mode":true,"full_width_punctuation":true,"shift_toggle":true,"preferences":{"appearance":{"candidate_size":18,"preedit_size":20,"header_height":28,"row_height":38}}}"#;
+        let kept_compact: Configuration = serde_json::from_str(legacy_compact).unwrap();
+        kept_compact.validate().unwrap();
+        assert_eq!(
+            (
+                kept_compact.preferences.appearance.header_height,
+                kept_compact.preferences.appearance.row_height,
+                kept_compact.preferences.appearance.preedit_size,
+                kept_compact.preferences.appearance.candidate_size,
+                kept_compact.preferences.appearance.layout_generation,
+            ),
+            (28, 38, 20, 18, CURRENT_LAYOUT_GENERATION)
+        );
+
+        // Once migrated (layout_generation == 1), choosing (48, 38, 20, 18) again is never overwritten.
+        let restored_legacy = migrated
+            .changed("preferences.appearance.header_height", 48.into())
+            .unwrap()
+            .changed("preferences.appearance.row_height", 38.into())
+            .unwrap()
+            .changed("preferences.appearance.preedit_size", 20.into())
+            .unwrap()
+            .changed("preferences.appearance.candidate_size", 18.into())
+            .unwrap();
+        let json = serde_json::to_string(&restored_legacy).unwrap();
+        let reloaded: Configuration = serde_json::from_str(&json).unwrap();
+        reloaded.validate().unwrap();
+        assert_eq!(
+            (
+                reloaded.preferences.appearance.header_height,
+                reloaded.preferences.appearance.row_height,
+                reloaded.preferences.appearance.preedit_size,
+                reloaded.preferences.appearance.candidate_size,
+                reloaded.preferences.appearance.layout_generation,
+            ),
+            (48, 38, 20, 18, CURRENT_LAYOUT_GENERATION)
+        );
+
+        // validate() rejects stale layout_generation.
+        let mut stale = Configuration::default();
+        stale.preferences.appearance.layout_generation = 0;
+        assert!(stale.validate().is_err());
     }
 
     #[test]

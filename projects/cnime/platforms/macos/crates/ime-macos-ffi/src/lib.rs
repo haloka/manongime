@@ -152,6 +152,14 @@ pub struct MacSkinTokens {
     pub selected_start: MacRgb,
     pub selected_end: MacRgb,
     pub selected_text: MacRgb,
+    pub selection_indicator: MacRgb,
+    pub selection_index: MacRgb,
+    pub selection_bar_width_pt: f64,
+    pub selection_bar_height_pt: f64,
+    pub toolbar_badge_fill: MacRgb,
+    pub toolbar_badge_text: MacRgb,
+    pub toolbar_badge_en_fill: MacRgb,
+    pub toolbar_badge_en_text: MacRgb,
     pub decoration_color: MacRgb,
     pub planet: MacRgb,
     pub planet_shadow: MacRgb,
@@ -282,6 +290,10 @@ pub struct MacStatusBarSnapshot {
     pub today_best_cpm: u32,
     pub speed_is_matrix: bool,
     pub speed_off: bool,
+    pub horizontal_candidates: bool,
+    pub today_active_ms: u64,
+    pub all_time_best_cpm: u32,
+    pub recent_cpm_samples: Vec<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -437,6 +449,8 @@ fn load_configuration_or_default(path: &Path) -> Configuration {
                         cfg.preferences.appearance.row_height.clamp(22, 64);
                     cfg.preferences.appearance.font_generation =
                         ime_preferences::CURRENT_FONT_GENERATION;
+                    cfg.preferences.appearance.layout_generation =
+                        ime_preferences::CURRENT_LAYOUT_GENERATION;
                     cfg.preferences.privacy.observation_limit_mb =
                         cfg.preferences.privacy.observation_limit_mb.clamp(10, 500);
                     let mut seen_phrases = BTreeSet::new();
@@ -909,11 +923,18 @@ impl MacImeEngine {
                 ime_preferences::UI_SCALE_MAX,
             )) / 100.0);
         let window_corner = resolved.window_corner;
-        let corner_radius_pt = match window_corner {
-            ime_preferences::skins::WindowCorner::Round => (resolved.corner_radius as f64) * scale,
-            ime_preferences::skins::WindowCorner::RoundSmall => 5.0 * scale,
-            ime_preferences::skins::WindowCorner::Square => 0.0,
-        };
+        let corner_radius_pt = (resolved.corner_radius as f64) * scale;
+        let tone = ime_preferences::skins::skin(cfg.preferences.appearance.skin).tone(dark);
+        let (toolbar_badge_fill, toolbar_badge_text) = tone
+            .toolbar
+            .badge
+            .unwrap_or((resolved.selected_start, resolved.selected_text));
+        let (toolbar_badge_en_fill, toolbar_badge_en_text) =
+            tone.toolbar.badge_en.unwrap_or(if dark {
+                ([0xCB, 0xD5, 0xE1], [0x11, 0x18, 0x27])
+            } else {
+                ([0x3F, 0x3F, 0x46], [0xFF, 0xFF, 0xFF])
+            });
         let font_family = if resolved.font_family.trim().is_empty()
             || resolved.font_family == ime_preferences::LEGACY_DEFAULT_FONT_FAMILY
         {
@@ -936,7 +957,7 @@ impl MacImeEngine {
             separator_width_pt: (resolved.separator_width as f64) * K_MAC_PT_SCALE,
             header_height_pt: (resolved.logical_header_height() as f64) * scale,
             row_height_pt: (resolved.logical_row_height() as f64) * scale,
-            text_left_pt: (resolved.text_left() as f64) * scale,
+            text_left_pt: (resolved.header_text_left() as f64) * scale,
             width_pt: (resolved.width as f64) * scale,
             max_width_pt: (resolved.max_width as f64) * scale,
             font_family,
@@ -970,6 +991,14 @@ impl MacImeEngine {
             selected_start: resolved.selected_start.into(),
             selected_end: resolved.selected_end.into(),
             selected_text: resolved.selected_text.into(),
+            selection_indicator: resolved.selection_indicator.into(),
+            selection_index: resolved.selection_index.into(),
+            selection_bar_width_pt: (resolved.selection_bar_width as f64) * scale,
+            selection_bar_height_pt: (resolved.selection_bar_height as f64) * scale,
+            toolbar_badge_fill: toolbar_badge_fill.into(),
+            toolbar_badge_text: toolbar_badge_text.into(),
+            toolbar_badge_en_fill: toolbar_badge_en_fill.into(),
+            toolbar_badge_en_text: toolbar_badge_en_text.into(),
             decoration_color: resolved.decoration_color.into(),
             planet: resolved.planet.into(),
             planet_shadow: resolved.planet_shadow.into(),
@@ -1299,6 +1328,7 @@ impl MacImeEngine {
             PanelLook::Matrix
         );
         let reading = self.typing_speed.reading();
+        let summary = self.typing_speed.summary();
         let speed_off = reading.phase == SpeedPhase::Off || !is_speed_recording_enabled(&cfg);
         let pos = cfg.preferences.toolbar.position.unwrap_or([0, 0]);
         let work = cfg.preferences.toolbar.position_work_area.unwrap_or([0, 0, 0, 0]);
@@ -1330,6 +1360,11 @@ impl MacImeEngine {
             today_best_cpm: reading.today_best,
             speed_is_matrix,
             speed_off,
+            horizontal_candidates: cfg.preferences.appearance.orientation == 1
+                && !cfg.preferences.appearance.diagnostics,
+            today_active_ms: summary.today.active_ms,
+            all_time_best_cpm: summary.best_cpm,
+            recent_cpm_samples: reading.history.to_vec(),
         }
     }
 
@@ -1383,6 +1418,13 @@ impl MacImeEngine {
                 }
                 "toolbar_collapsed" => {
                     cfg.preferences.toolbar.collapsed = value;
+                }
+                "orientation" => {
+                    let horiz = int_value.map_or(value, |v| v != 0);
+                    cfg.preferences.appearance.orientation = u8::from(horiz);
+                    if horiz {
+                        cfg.preferences.appearance.diagnostics = false;
+                    }
                 }
                 _ => return Ok(false),
             }
@@ -2322,7 +2364,65 @@ mod tests {
             let light = engine.skin_tokens_for(skin, 1, 0, 100, false, false);
             let dark_horiz = engine.skin_tokens_for(skin, 2, 1, 100, false, true);
             let dark_diag = engine.skin_tokens_for(skin, 2, 1, 100, true, true);
-            assert!((light.candidate_font_pt - 18.0 * K_MAC_PT_SCALE).abs() < 0.5);
+            assert!(
+                (light.candidate_font_pt
+                    - f64::from(ime_preferences::DEFAULT_CANDIDATE_SIZE) * K_MAC_PT_SCALE)
+                    .abs()
+                    < 0.5
+            );
+            assert!((light.text_left_pt - 14.0 * K_MAC_PT_SCALE).abs() < 0.01);
+            assert!((light.selection_bar_width_pt - 3.0 * K_MAC_PT_SCALE).abs() < 0.01);
+            assert!((light.selection_bar_height_pt - 16.0 * K_MAC_PT_SCALE).abs() < 0.01);
+            let tone_light = ime_preferences::skins::skin(skin).tone(false);
+            let cand_light = tone_light.candidate.expect("candidate colors");
+            assert_eq!(
+                (
+                    light.selection_indicator.r,
+                    light.selection_indicator.g,
+                    light.selection_indicator.b,
+                ),
+                (
+                    cand_light.selection_indicator[0],
+                    cand_light.selection_indicator[1],
+                    cand_light.selection_indicator[2],
+                )
+            );
+            assert_eq!(
+                (
+                    light.selection_index.r,
+                    light.selection_index.g,
+                    light.selection_index.b,
+                ),
+                (
+                    cand_light.selection_index[0],
+                    cand_light.selection_index[1],
+                    cand_light.selection_index[2],
+                )
+            );
+            let (bf, bt) = tone_light.toolbar.badge.expect("badge");
+            assert_eq!(
+                (light.toolbar_badge_fill.r, light.toolbar_badge_fill.g, light.toolbar_badge_fill.b),
+                (bf[0], bf[1], bf[2])
+            );
+            assert_eq!(
+                (light.toolbar_badge_text.r, light.toolbar_badge_text.g, light.toolbar_badge_text.b),
+                (bt[0], bt[1], bt[2])
+            );
+            let (ef, et) = tone_light.toolbar.badge_en.expect("badge_en");
+            assert_eq!(
+                (light.toolbar_badge_en_fill.r, light.toolbar_badge_en_fill.g, light.toolbar_badge_en_fill.b),
+                (ef[0], ef[1], ef[2])
+            );
+            assert_eq!(
+                (light.toolbar_badge_en_text.r, light.toolbar_badge_en_text.g, light.toolbar_badge_en_text.b),
+                (et[0], et[1], et[2])
+            );
+            if skin == ime_preferences::SKIN_COSMIC {
+                assert_eq!(light.decoration, "cosmic");
+                assert_eq!(dark_horiz.decoration, "cosmic");
+            } else {
+                assert_eq!(light.decoration, "none");
+            }
             assert_eq!(light.orientation, 0);
             assert_eq!(dark_horiz.orientation, 1);
             assert_eq!(dark_diag.orientation, 0);
@@ -2786,6 +2886,64 @@ mod tests {
         assert!(
             !key_ignored.handled,
             "reconvert_shortcut=false must let Ctrl+Shift+R pass through"
+        );
+
+        engine.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_field_orientation_and_snapshot_speed_metrics_sync() {
+        let dir = temp_test_dir("orientation-speed");
+        let engine =
+            MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+
+        // Enable diagnostics first, then verify setting orientation=horizontal clears diagnostics.
+        let mut cfg_json: serde_json::Value = serde_json::from_str(&engine.config_json()).unwrap();
+        cfg_json["preferences"]["appearance"]["diagnostics"] = serde_json::json!(true);
+        engine.update_config_json(cfg_json.to_string()).unwrap();
+        assert!(!engine.status_bar_snapshot(false).horizontal_candidates);
+
+        engine
+            .set_status_field("orientation".to_owned(), true, Some(1))
+            .unwrap();
+        let snap_horiz = engine.status_bar_snapshot(false);
+        assert!(snap_horiz.horizontal_candidates);
+        assert_eq!(
+            snap_horiz.recent_cpm_samples.len(),
+            ime_ui_shared::typing_speed::HISTORY_COLUMNS
+        );
+        let parsed: Configuration = serde_json::from_str(&engine.config_json()).unwrap();
+        assert_eq!(parsed.preferences.appearance.orientation, 1);
+        assert!(!parsed.preferences.appearance.diagnostics);
+
+        // Toggle back to vertical via bool value with int_value = None.
+        engine
+            .set_status_field("orientation".to_owned(), false, None)
+            .unwrap();
+        assert!(!engine.status_bar_snapshot(false).horizontal_candidates);
+
+        // Typing units update today_active_ms and keep recent_cpm_samples at 15 entries.
+        engine.add_typing_units(5, 1200);
+        let snap_after = engine.status_bar_snapshot(false);
+        assert!(snap_after.today_active_ms > 0);
+        assert_eq!(snap_after.all_time_best_cpm, engine.typing_speed.summary().best_cpm);
+        assert_eq!(snap_after.recent_cpm_samples.len(), 15);
+
+        // Verify load_configuration_or_default restores layout_generation on degraded sanitization.
+        let dirty_path = dir.join("dirty-layout.json");
+        let mut dirty_cfg = Configuration::default();
+        dirty_cfg.preferences.appearance.layout_generation = 0;
+        dirty_cfg.preferences.phrases.push(Phrase {
+            code: "123".to_owned(),
+            text: "坏词".to_owned(),
+        });
+        save_configuration_atomic(&dirty_path, &dirty_cfg).unwrap();
+        let cleaned = load_configuration_or_default(&dirty_path);
+        cleaned.validate().unwrap();
+        assert_eq!(
+            cleaned.preferences.appearance.layout_generation,
+            ime_preferences::CURRENT_LAYOUT_GENERATION
         );
 
         engine.shutdown();

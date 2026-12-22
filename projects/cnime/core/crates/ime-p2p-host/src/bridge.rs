@@ -4455,9 +4455,79 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn read_mock_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut raw = Vec::with_capacity(4096);
+        let mut chunk = [0_u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        let mut chunked_body_start: Option<usize> = None;
+        loop {
+            if let Some(target) = expected_total {
+                if raw.len() >= target {
+                    break;
+                }
+            }
+            if let Some(start) = chunked_body_start {
+                if raw[start..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                    break;
+                }
+            }
+            if raw.len() >= 128 * 1024 {
+                break;
+            }
+            let Ok(n) = stream.read(&mut chunk) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if expected_total.is_none() && chunked_body_start.is_none() {
+                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+                    let is_chunked = hdr_text.lines().any(|l| {
+                        l.split_once(':').is_some_and(|(k, v)| {
+                            k.trim().eq_ignore_ascii_case("Transfer-Encoding")
+                                && v.to_ascii_lowercase().contains("chunked")
+                        })
+                    });
+                    if is_chunked {
+                        chunked_body_start = Some(hdr_end + 4);
+                    } else {
+                        let content_len = hdr_text
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.trim()
+                                    .eq_ignore_ascii_case("Content-Length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(hdr_end + 4 + content_len);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    fn write_mock_http_response(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+        use std::io::Read;
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        let mut drain = [0_u8; 64];
+        while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
+    }
+
     #[test]
     fn hub_401_unauthorized_clears_token_and_hub_only_peers() {
-        use std::io::Read;
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4471,14 +4541,9 @@ mod tests {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let mut buf = [0_u8; 4096];
-                        let _ = stream.read(&mut buf);
+                        let _ = read_mock_http_request(&mut stream);
                         let body = r#"{"error":{"code":"unauthorized","message":"revoked"}}"#;
-                        let resp = format!(
-                            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
+                        write_mock_http_response(&mut stream, "401 Unauthorized", body);
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
@@ -4599,7 +4664,6 @@ mod tests {
 
     #[test]
     fn hub_punch_wait_enforces_cooldown_on_empty_200_responses() {
-        use std::io::Read;
         use std::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4616,9 +4680,7 @@ mod tests {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let mut buf = [0_u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let req = read_mock_http_request(&mut stream);
                         let body = if req.contains("/api/v1/ime/punch/wait") {
                             wait_hits_srv.fetch_add(1, Ordering::Relaxed);
                             r#"{"punch_signals":[]}"#.to_owned()
@@ -4627,11 +4689,7 @@ mod tests {
                         } else {
                             r#"{"punch_signals":[]}"#.to_owned()
                         };
-                        let resp = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = stream.write_all(resp.as_bytes());
+                        write_mock_http_response(&mut stream, "200 OK", &body);
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));

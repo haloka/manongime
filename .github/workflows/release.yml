@@ -252,7 +252,7 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -287,7 +287,8 @@ jobs:
           tar -xzf "$ARCHIVE" -C "$BIN_DIR" --strip-components=1
           rm -f "$ARCHIVE"
           echo "$BIN_DIR" >> "$GITHUB_PATH"
-          "$BIN_DIR/cargo-ndk" --version
+          # cargo-ndk exits 1 unless cargo launches it, and GITHUB_PATH only applies to later steps.
+          PATH="$BIN_DIR:$PATH" cargo ndk --version
 
       - name: Ensure Android SDK 35, NDK, and 7-Zip are available
         id: android-env
@@ -475,7 +476,7 @@ jobs:
           path: ${{ runner.temp }}/release-out-android
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.release_tag }}
           prerelease: ${{ inputs.prerelease == true || contains(needs.prepare.outputs.release_tag, '-') }}

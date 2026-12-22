@@ -138,7 +138,7 @@ impl QrPairingTicket {
     }
 }
 
-fn is_disallowed_name_char(ch: char) -> bool {
+pub(crate) fn is_disallowed_name_char(ch: char) -> bool {
     ch.is_control()
         || matches!(
             ch,
@@ -150,6 +150,15 @@ fn is_disallowed_name_char(ch: char) -> bool {
                 | '\u{2060}'..='\u{206F}'
                 | '\u{FEFF}'
         )
+}
+
+pub(crate) fn strip_disallowed_and_truncate(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|ch| !is_disallowed_name_char(*ch))
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// Strips Unicode control, BiDi, zero-width/format, and outer whitespace chars,

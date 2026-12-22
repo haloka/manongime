@@ -18,6 +18,7 @@ pub const MLDSA87_SIG_BYTES: usize = 4627;
 pub const SHA384_BYTES: usize = 48;
 pub const DEVICE_TOKEN_BYTES: usize = 32;
 pub const MDNS_SECRET_BYTES: usize = 32;
+pub const MAX_REVOKED_ENTRIES: usize = 1024;
 pub const POP_DOMAIN_PREFIX: &[u8] = b"cnime-link-pop-v1";
 pub const DEFAULT_HUB_BASE_URL: &str = "https://imehub.socie.link";
 
@@ -242,12 +243,28 @@ pub fn verify_link_pop(
 pub fn extract_mldsa87_pubkey_from_cert(
     cert_der: &[u8],
 ) -> Result<[u8; MLDSA87_PUBKEY_BYTES], CryptoError> {
-    let (cert_body, _) = der_read_tlv(cert_der, 0x30)
+    let (cert_body, outer_rest) = der_read_tlv(cert_der, 0x30)
         .map_err(|_| CryptoError::CertificateEncoding("outer cert".to_owned()))?;
-    let (tbs_tlv, _) = der_read_tlv_with_outer(cert_body, 0x30)
+    if !outer_rest.is_empty() {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+    let (tbs_tlv, after_tbs) = der_read_tlv_with_outer(cert_body, 0x30)
         .map_err(|_| CryptoError::CertificateEncoding("tbs outer".to_owned()))?;
-    let (mut tbs, _) = der_read_tlv(tbs_tlv, 0x30)
+    // Verify trailing Certificate fields (`signatureAlgorithm` SEQUENCE + `signatureValue` BIT STRING)
+    // with no trailing garbage bytes.
+    let (_, after_outer_sig_alg) = der_read_tlv_with_outer(after_tbs, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("outer sig_alg".to_owned()))?;
+    let (_, cert_rest) = der_read_tlv_with_outer(after_outer_sig_alg, 0x03)
+        .map_err(|_| CryptoError::CertificateEncoding("outer sig_val".to_owned()))?;
+    if !cert_rest.is_empty() {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+
+    let (mut tbs, tbs_outer_rest) = der_read_tlv(tbs_tlv, 0x30)
         .map_err(|_| CryptoError::CertificateEncoding("tbs body".to_owned()))?;
+    if !tbs_outer_rest.is_empty() {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
 
     // Optional explicit [0] version
     if tbs.first().copied() == Some(0xA0) {
@@ -273,20 +290,26 @@ pub fn extract_mldsa87_pubkey_from_cert(
     // subjectPublicKeyInfo (SEQUENCE)
     let (spki_tlv, _) = der_read_tlv_with_outer(rest, 0x30)
         .map_err(|_| CryptoError::CertificateEncoding("spki".to_owned()))?;
-    let (spki_body, _) = der_read_tlv(spki_tlv, 0x30)
+    let (spki_body, spki_outer_rest) = der_read_tlv(spki_tlv, 0x30)
         .map_err(|_| CryptoError::CertificateEncoding("spki body".to_owned()))?;
-
-    let (alg_tlv, after_alg) = der_read_tlv_with_outer(spki_body, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("spki alg".to_owned()))?;
-    let (alg_seq_body, _) = der_read_tlv(alg_tlv, 0x30)
-        .map_err(|_| CryptoError::CertificateEncoding("spki alg body".to_owned()))?;
-    if !alg_seq_body.starts_with(MLDSA87_OID_TLV) {
+    if !spki_outer_rest.is_empty() {
         return Err(CryptoError::UnsupportedCertificateKey);
     }
 
-    let (bit_str_body, _) = der_read_tlv(after_alg, 0x03)
+    let (alg_tlv, after_alg) = der_read_tlv_with_outer(spki_body, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("spki alg".to_owned()))?;
+    let (alg_seq_body, alg_outer_rest) = der_read_tlv(alg_tlv, 0x30)
+        .map_err(|_| CryptoError::CertificateEncoding("spki alg body".to_owned()))?;
+    if !alg_outer_rest.is_empty() || alg_seq_body != MLDSA87_OID_TLV {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
+
+    let (bit_str_body, spki_rest) = der_read_tlv(after_alg, 0x03)
         .map_err(|_| CryptoError::CertificateEncoding("spki bitstring".to_owned()))?;
-    if bit_str_body.len() != 1 + MLDSA87_PUBKEY_BYTES || bit_str_body[0] != 0x00 {
+    if !spki_rest.is_empty()
+        || bit_str_body.len() != 1 + MLDSA87_PUBKEY_BYTES
+        || bit_str_body[0] != 0x00
+    {
         return Err(CryptoError::UnsupportedCertificateKey);
     }
     let pk: [u8; MLDSA87_PUBKEY_BYTES] = bit_str_body[1..]
@@ -334,9 +357,16 @@ fn der_read_len(input: &[u8]) -> Result<(usize, usize), CryptoError> {
     if num_bytes == 0 || num_bytes > std::mem::size_of::<usize>() || input.len() < 1 + num_bytes {
         return Err(CryptoError::UnsupportedCertificateKey);
     }
+    // Enforce minimal DER length encoding: no leading 0x00 byte, and long form only for >= 128.
+    if input[1] == 0 {
+        return Err(CryptoError::UnsupportedCertificateKey);
+    }
     let mut len = 0usize;
     for &b in &input[1..1 + num_bytes] {
         len = (len << 8) | usize::from(b);
+    }
+    if len < 128 {
+        return Err(CryptoError::UnsupportedCertificateKey);
     }
     Ok((len, 1 + num_bytes))
 }
@@ -421,6 +451,8 @@ pub struct DeviceCredentialsBlob {
     pub mdns_secret: Option<[u8; MDNS_SECRET_BYTES]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_peer_ids: Vec<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_pubkey_sha384: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for DeviceCredentialsBlob {
@@ -438,6 +470,11 @@ impl fmt::Debug for DeviceCredentialsBlob {
             .field(
                 "mdns_secret",
                 &self.mdns_secret.as_ref().map(|_| "<redacted>"),
+            )
+            .field("revoked_peer_ids_len", &self.revoked_peer_ids.len())
+            .field(
+                "revoked_pubkey_sha384_len",
+                &self.revoked_pubkey_sha384.len(),
             )
             .finish()
     }
@@ -466,7 +503,46 @@ impl DeviceCredentialsBlob {
             trusted_peers: Vec::new(),
             mdns_secret: generate_mdns_secret().ok(),
             revoked_peer_ids: Vec::new(),
+            revoked_pubkey_sha384: Vec::new(),
         }
+    }
+
+    /// Records both `device_id` and `pubkey_sha384` in the bounded revocation lists.
+    pub fn record_revoked_peer(&mut self, device_id: [u8; 16], pubkey_sha384: &[u8]) {
+        if !self.revoked_peer_ids.contains(&device_id) {
+            if self.revoked_peer_ids.len() >= MAX_REVOKED_ENTRIES {
+                self.revoked_peer_ids.remove(0);
+            }
+            self.revoked_peer_ids.push(device_id);
+        }
+        if pubkey_sha384.len() == SHA384_BYTES
+            && !self
+                .revoked_pubkey_sha384
+                .iter()
+                .any(|h| h.as_slice() == pubkey_sha384)
+        {
+            if self.revoked_pubkey_sha384.len() >= MAX_REVOKED_ENTRIES {
+                self.revoked_pubkey_sha384.remove(0);
+            }
+            self.revoked_pubkey_sha384.push(pubkey_sha384.to_vec());
+        }
+    }
+
+    /// Returns `true` if either the `device_id` or the `pubkey_sha384` digest is revoked.
+    #[must_use]
+    pub fn is_peer_revoked(&self, device_id: &[u8; 16], pubkey_sha384: &[u8]) -> bool {
+        self.revoked_peer_ids.contains(device_id)
+            || self
+                .revoked_pubkey_sha384
+                .iter()
+                .any(|h| h.as_slice() == pubkey_sha384)
+    }
+
+    /// Clears revocation entries after an explicit in-person QR + SAS re-pairing.
+    pub fn unrevoke_peer(&mut self, device_id: &[u8; 16], pubkey_sha384: &[u8]) {
+        self.revoked_peer_ids.retain(|id| id != device_id);
+        self.revoked_pubkey_sha384
+            .retain(|h| h.as_slice() != pubkey_sha384);
     }
 
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {

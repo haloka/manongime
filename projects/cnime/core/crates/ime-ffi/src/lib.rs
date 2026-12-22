@@ -27,7 +27,7 @@ use ime_lexicon::{
 };
 use ime_lua::{
     LuaCandidate, LuaInputContext, LuaRuleEngine, set_local_utc_offset_minutes,
-    validate_syntax as validate_lua_syntax,
+    validate_proposal_script as validate_lua_proposal,
 };
 use ime_p2p_quic::selection::{FAST_LAN_SHORTCIRCUIT_MS, FusionTier, fuse_remote_candidates};
 use ime_p2p_quic::{
@@ -48,7 +48,7 @@ use ime_p2p_quic::{
 };
 use ime_user_data::{LearningOutcome, TermOrigin, UserData};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 uniffi::setup_scaffolding!();
 
@@ -281,27 +281,53 @@ impl HubLinkPendingSession {
                     if entry.device_id == final_self_id {
                         continue;
                     }
-                        if entry.trusted_peer.validate().is_ok()
-                            && !blob.revoked_peer_ids.contains(&entry.device_id)
-                        {
-                            let existing_local = blob.trusted_peers.iter().find(|existing| {
-                                existing.device_id == entry.trusted_peer.device_id
-                                    || existing.mldsa87_pubkey == entry.trusted_peer.mldsa87_pubkey
-                            });
-                            let existing_secret = existing_local.and_then(|p| p.mdns_secret);
-                            let keep_local = existing_local.is_some_and(|p| !p.hub_only);
-                            let mut peer = entry.trusted_peer;
-                            if peer.mdns_secret.is_none() {
-                                peer.mdns_secret = existing_secret;
-                            }
-                            peer.hub_only = !keep_local;
-                            blob.trusted_peers.retain(|existing| {
-                                existing.device_id != peer.device_id
-                                    && existing.mldsa87_pubkey != peer.mldsa87_pubkey
-                            });
-                            blob.trusted_peers.push(peer);
-                            merged_count = merged_count.saturating_add(1);
-                        }
+                    if entry.trusted_peer.validate().is_err()
+                        || blob.is_peer_revoked(&entry.device_id, &entry.trusted_peer.pubkey_sha384)
+                    {
+                        continue;
+                    }
+                    // Never allow Hub to overwrite a QR-paired (`!hub_only`) peer's pubkey or device_id.
+                    let qr_conflict = blob.trusted_peers.iter().any(|existing| {
+                        !existing.hub_only
+                            && ((existing.device_id == entry.trusted_peer.device_id
+                                && existing.pubkey_sha384 != entry.trusted_peer.pubkey_sha384)
+                                || (existing.pubkey_sha384 == entry.trusted_peer.pubkey_sha384
+                                    && existing.device_id != entry.trusted_peer.device_id))
+                    });
+                    if qr_conflict {
+                        continue;
+                    }
+                    if let Some(local_qr) = blob.trusted_peers.iter_mut().find(|existing| {
+                        !existing.hub_only
+                            && existing.device_id == entry.trusted_peer.device_id
+                            && existing.pubkey_sha384 == entry.trusted_peer.pubkey_sha384
+                    }) {
+                        local_qr.device_name = entry.trusted_peer.device_name.clone();
+                        local_qr.can_serve_compute = entry.trusted_peer.can_serve_compute;
+                        merged_count = merged_count.saturating_add(1);
+                        continue;
+                    }
+                    let existing_secret = blob
+                        .trusted_peers
+                        .iter()
+                        .find(|existing| {
+                            existing.hub_only
+                                && existing.device_id == entry.trusted_peer.device_id
+                                && existing.pubkey_sha384 == entry.trusted_peer.pubkey_sha384
+                        })
+                        .and_then(|p| p.mdns_secret);
+                    let mut peer = entry.trusted_peer;
+                    if peer.mdns_secret.is_none() {
+                        peer.mdns_secret = existing_secret;
+                    }
+                    peer.hub_only = true;
+                    blob.trusted_peers.retain(|existing| {
+                        !(existing.hub_only
+                            && (existing.device_id == peer.device_id
+                                || existing.pubkey_sha384 == peer.pubkey_sha384))
+                    });
+                    blob.trusted_peers.push(peer);
+                    merged_count = merged_count.saturating_add(1);
                 }
                 let updated_credentials_json = blob
                     .to_json_bytes()
@@ -325,16 +351,61 @@ pub fn is_hub_account_linked(mut credentials_json: Vec<u8>) -> bool {
     linked
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[uniffi::export]
 pub fn unlink_hub_account(mut credentials_json: Vec<u8>) -> Result<Vec<u8>, FfiError> {
     let blob_res = DeviceCredentialsBlob::from_json_bytes(&credentials_json);
     credentials_json.zeroize();
     let mut blob =
         blob_res.map_err(|e| FfiError::Engine(format!("invalid credentials json: {e}")))?;
+    if let Some(ref mut tok) = blob.device_token {
+        tok.zeroize();
+    }
     blob.device_token = None;
     blob.trusted_peers.retain(|p| !p.hub_only);
     blob.to_json_bytes()
         .map_err(|e| FfiError::Engine(e.to_string()))
+}
+
+/// Unlinks the Hub account and strips `hub_only` peers ONLY if the persisted `device_token`
+/// matches `expected_token_sha384_hex` (constant-time), preventing a delayed HTTP 401 event from
+/// wiping a freshly rebound Hub account.
+#[uniffi::export]
+pub fn unlink_hub_account_if_token_sha384_matches(
+    mut credentials_json: Vec<u8>,
+    expected_token_sha384_hex: String,
+) -> Result<Option<Vec<u8>>, FfiError> {
+    let blob_res = DeviceCredentialsBlob::from_json_bytes(&credentials_json);
+    credentials_json.zeroize();
+    let mut blob =
+        blob_res.map_err(|e| FfiError::Engine(format!("invalid credentials json: {e}")))?;
+    let expected_hex = expected_token_sha384_hex.trim().to_ascii_lowercase();
+    let matches = blob.device_token.as_ref().is_some_and(|tok| {
+        let actual_hex = encode_hex(&sha384_bytes(tok));
+        constant_time_eq(actual_hex.as_bytes(), expected_hex.as_bytes())
+    });
+    if !matches {
+        return Ok(None);
+    }
+    if let Some(ref mut tok) = blob.device_token {
+        tok.zeroize();
+    }
+    blob.device_token = None;
+    blob.trusted_peers.retain(|p| !p.hub_only);
+    let updated = blob
+        .to_json_bytes()
+        .map_err(|e| FfiError::Engine(e.to_string()))?;
+    Ok(Some(updated))
 }
 
 struct PendingPairingInner {
@@ -442,21 +513,23 @@ pub fn remove_trusted_peer(
     credentials_json.zeroize();
     let mut blob =
         blob_res.map_err(|e| FfiError::Engine(format!("invalid credentials json: {e}")))?;
-    let mut removed_ids = Vec::new();
+    let mut removed_entries = Vec::new();
     blob.trusted_peers.retain(|p| {
         let matches = encode_hex(&p.device_id).eq_ignore_ascii_case(&device_id_hex);
         if matches {
-            removed_ids.push(p.device_id);
+            let sha = if p.pubkey_sha384.len() == SHA384_BYTES {
+                p.pubkey_sha384.clone()
+            } else if p.mldsa87_pubkey.len() == MLDSA87_PUBKEY_BYTES {
+                sha384_bytes(&p.mldsa87_pubkey).to_vec()
+            } else {
+                p.pubkey_sha384.clone()
+            };
+            removed_entries.push((p.device_id, sha));
         }
         !matches
     });
-    for id in removed_ids {
-        if !blob.revoked_peer_ids.contains(&id) {
-            if blob.revoked_peer_ids.len() >= 256 {
-                blob.revoked_peer_ids.remove(0);
-            }
-            blob.revoked_peer_ids.push(id);
-        }
+    for (id, sha) in removed_entries {
+        blob.record_revoked_peer(id, &sha);
     }
     blob.to_json_bytes()
         .map_err(|e| FfiError::Engine(e.to_string()))
@@ -706,7 +779,7 @@ impl PairingPendingSession {
                 mdns_secret,
                 hub_only: false,
             };
-            inner.blob.revoked_peer_ids.retain(|id| id != &pc_id);
+            inner.blob.unrevoke_peer(&pc_id, &inner.pc_fp48);
             inner
                 .blob
                 .trusted_peers
@@ -1231,18 +1304,32 @@ fn spawn_incoming_bi_listener(
 ) -> tokio::task::JoinHandle<()> {
     runtime.spawn(async move {
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-            let Ok(env) = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await else {
+            let Ok(Ok(mut env)) = tokio::time::timeout(
+                Duration::from_secs(15),
+                read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES),
+            )
+            .await
+            else {
                 continue;
             };
             match env.kind.as_str() {
                 "sync.lua.propose.v1" => {
-                    let valid_req = serde_json::from_str::<LuaProposeReq>(&env.body)
-                        .ok()
-                        .filter(|r| {
-                            !r.script.trim().is_empty()
-                                && r.script.len() <= MAX_LUA_PROPOSAL_BYTES
-                                && validate_lua_syntax(&r.script).is_ok()
-                        });
+                    let parsed = serde_json::from_str::<LuaProposeReq>(&env.body).ok();
+                    let valid_req = match parsed {
+                        Some(r)
+                            if !r.script.trim().is_empty()
+                                && r.script.len() <= MAX_LUA_PROPOSAL_BYTES =>
+                        {
+                            let script_check = r.script.clone();
+                            let ok = tokio::task::spawn_blocking(move || {
+                                validate_lua_proposal(&script_check).is_ok()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            ok.then_some(r)
+                        }
+                        _ => None,
+                    };
                     let resp_env = if let Some(req) = valid_req {
                         let from_name = sanitize_device_name(&req.from_device_name)
                             .unwrap_or_else(|_| "电脑".to_owned());
@@ -1272,24 +1359,26 @@ fn spawn_incoming_bi_listener(
                 }
                 CLIPBOARD_SYNC_KIND => {
                     let resp_env = if !clipboard_sync_enabled.load(Ordering::Acquire) {
+                        env.body.zeroize();
                         SyncEnvelope {
                             kind: CLIPBOARD_DISABLED_KIND.to_owned(),
                             revision: 1,
                             body: r#"{"accepted":false}"#.to_owned(),
                         }
-                    } else if let Some(item) = serde_json::from_str::<ClipboardSyncItemV1>(&env.body)
+                    } else if let Some(mut item) = serde_json::from_str::<ClipboardSyncItemV1>(&env.body)
                         .ok()
                         .filter(|i| i.validate().is_ok())
                     {
+                        env.body.zeroize();
                         let origin_name = sanitize_device_name(&item.origin_device_name)
                             .unwrap_or_else(|_| "PC".to_owned());
                         let ffi_item = ClipboardSyncItemFfi {
-                            item_id: item.item_id,
-                            origin_device_id_hex: item.origin_device_id_hex,
+                            item_id: std::mem::take(&mut item.item_id),
+                            origin_device_id_hex: std::mem::take(&mut item.origin_device_id_hex),
                             origin_device_name: origin_name,
                             created_unix_ms: item.created_unix_ms,
-                            sha384_hex: item.sha384_hex,
-                            text: item.text,
+                            sha384_hex: std::mem::take(&mut item.sha384_hex),
+                            text: std::mem::take(&mut item.text),
                         };
                         if let Ok(mut queue) = incoming_clipboard.lock() {
                             queue.retain(|q| !q.sha384_hex.eq_ignore_ascii_case(&ffi_item.sha384_hex));
@@ -1305,6 +1394,7 @@ fn spawn_incoming_bi_listener(
                             body: r#"{"accepted":true}"#.to_owned(),
                         }
                     } else {
+                        env.body.zeroize();
                         SyncEnvelope {
                             kind: "sync.error.v1".to_owned(),
                             revision: 1,
@@ -1325,10 +1415,58 @@ fn spawn_incoming_bi_listener(
 }
 
 const MAX_CONCURRENT_PROBE_PEERS: usize = 3;
+const HUB_CLIENT_SHORT_TIMEOUT: Duration = Duration::from_secs(3);
 const MULTI_PEER_GRACE_WINDOW_MS: u64 = 150;
 const PROBE_PING_TIMEOUT_MS: u64 = 300;
 const DRIFT_TIMEOUT_THRESHOLD: u32 = 3;
 const DRIFT_REELECT_COOLDOWN_SECS: u64 = 30;
+
+fn is_punch_candidate_ip_allowed(ip: IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => !v4.is_link_local() && !v4.is_broadcast(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) != 0xfe80,
+    }
+}
+
+fn collect_local_punch_addrs(v4_port: u16, v6_port: Option<u16>) -> (Vec<String>, Vec<String>) {
+    let mut lan = Vec::new();
+    let mut ipv6 = Vec::new();
+    if v4_port != 0 {
+        if let Ok(sock) = std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))) {
+            if sock
+                .connect(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 80)))
+                .is_ok()
+            {
+                if let Ok(local) = sock.local_addr() {
+                    if is_punch_candidate_ip_allowed(local.ip()) {
+                        lan.push(SocketAddr::new(local.ip(), v4_port).to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(port) = v6_port.filter(|&p| p != 0) {
+        if let Ok(sock) = std::net::UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))) {
+            if sock
+                .connect(SocketAddr::from((
+                    Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
+                    80,
+                )))
+                .is_ok()
+            {
+                if let Ok(local) = sock.local_addr() {
+                    if is_punch_candidate_ip_allowed(local.ip()) {
+                        ipv6.push(SocketAddr::new(local.ip(), port).to_string());
+                    }
+                }
+            }
+        }
+    }
+    (lan, ipv6)
+}
 
 #[derive(Clone)]
 struct DialTarget {
@@ -1366,6 +1504,8 @@ async fn dial_single_target(
     hub_client: Option<HubClient>,
     device_token: Option<[u8; DEVICE_TOKEN_BYTES]>,
     trusted_meta: Arc<Vec<([u8; SHA384_BYTES], [u8; 16], String)>>,
+    hub_unauthorized_flag: Arc<AtomicBool>,
+    stun_probe_override: Option<SocketAddr>,
 ) -> Option<ProbedCandidate> {
     let has_lan = !target.lan_addrs.is_empty();
     let lan_addrs = target.lan_addrs.clone();
@@ -1404,19 +1544,40 @@ async fn dial_single_target(
         let punch_fut = async move {
             let (target_id, pc_v4) = stun_v4?;
             let hub = hub_client?;
-            let token = device_token?;
-            let stun_probe_addr = resolve_stun_probe_addr().await?;
+            let token = Zeroizing::new(device_token?);
+            let stun_probe_addr = match stun_probe_override {
+                Some(addr) => addr,
+                None => resolve_stun_probe_addr().await?,
+            };
             let public_v4 = c4_wan
                 .stun_mux()
                 .probe_public_addr(stun_probe_addr, Duration::from_millis(600))
                 .await
                 .ok()?;
             let pub_str = public_v4.to_string();
+            let v4_port = c4_wan.stun_mux().local_addr().ok().map(|a| a.port()).unwrap_or(0);
+            let v6_port = c6_wan
+                .as_ref()
+                .and_then(|c6| c6.stun_mux().local_addr().ok().map(|a| a.port()));
+            let (my_lan, my_v6) = collect_local_punch_addrs(v4_port, v6_port);
             let hub_for_punch = hub.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                hub_for_punch.request_punch(&token, &target_id, &[], &[], Some(pub_str.as_str()))
+            let punch_res = tokio::task::spawn_blocking(move || {
+                hub_for_punch.request_punch(
+                    &token,
+                    &target_id,
+                    &my_lan,
+                    &my_v6,
+                    Some(pub_str.as_str()),
+                )
             })
-            .await;
+            .await
+            .ok()?;
+            if let Err(err) = punch_res {
+                if err.is_unauthorized() {
+                    hub_unauthorized_flag.store(true, Ordering::Release);
+                }
+                return None;
+            }
             let targets = [pc_v4];
             let burst = c4_wan.stun_mux().send_punch_burst(&targets);
             let dial = async {
@@ -1574,10 +1735,190 @@ fn select_probed_winner(mut results: Vec<ProbedCandidate>) -> Option<ProbedCandi
     Some(winner)
 }
 
+struct ReconciledHubState {
+    active_hub_peers: Vec<HubPeerEntry>,
+    pinned_pubkeys: Vec<[u8; MLDSA87_PUBKEY_BYTES]>,
+    trusted_meta: Vec<([u8; SHA384_BYTES], [u8; 16], String)>,
+}
+
+/// Rebuilds `pinned_pubkeys` and `trusted_meta` strictly as `local_pinned ∪ active_hub_peers`,
+/// skipping revoked device IDs/pubkeys and rejecting collisions against local QR-paired devices.
+fn reconcile_hub_peers(
+    self_device_id: [u8; 16],
+    snapshot_peers: &[HubPeerEntry],
+    revoked_peer_ids: &HashSet<[u8; 16]>,
+    revoked_pubkey_sha384: &HashSet<[u8; SHA384_BYTES]>,
+    local_pinned_pubkeys: &[[u8; MLDSA87_PUBKEY_BYTES]],
+    local_trusted_meta: &[([u8; SHA384_BYTES], [u8; 16], String)],
+) -> ReconciledHubState {
+    let mut active_hub_peers = Vec::new();
+    let mut pinned_pubkeys = local_pinned_pubkeys.to_vec();
+    let mut trusted_meta = local_trusted_meta.to_vec();
+
+    for p in snapshot_peers {
+        if self_device_id != [0_u8; 16] && p.device_id == self_device_id {
+            continue;
+        }
+        if p.trusted_peer.validate().is_err() {
+            continue;
+        }
+        let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(p.trusted_peer.mldsa87_pubkey.as_slice())
+        else {
+            continue;
+        };
+        let fp = sha384_bytes(&pk);
+        if revoked_peer_ids.contains(&p.device_id) || revoked_pubkey_sha384.contains(&fp) {
+            continue;
+        }
+        let qr_conflict = local_trusted_meta
+            .iter()
+            .any(|(mfp, mid, _)| (*mid == p.device_id && *mfp != fp) || (*mfp == fp && *mid != p.device_id));
+        if qr_conflict {
+            continue;
+        }
+        active_hub_peers.push(p.clone());
+        if !pinned_pubkeys.iter().any(|k| k == &pk) {
+            pinned_pubkeys.push(pk);
+        }
+        if let Some((_, _, name_slot)) = trusted_meta
+            .iter_mut()
+            .find(|(mfp, mid, _)| *mfp == fp && *mid == p.device_id)
+        {
+            if !p.device_name.is_empty() {
+                *name_slot = p.device_name.clone();
+            }
+        } else {
+            trusted_meta.push((fp, p.device_id, p.device_name.clone()));
+        }
+    }
+
+    ReconciledHubState {
+        active_hub_peers,
+        pinned_pubkeys,
+        trusted_meta,
+    }
+}
+
+/// Builds up to `MAX_CONCURRENT_PROBE_PEERS` (3) dial targets so stale `primary_lan` / `extra_lan`
+/// addresses can never starve online Hub compute nodes.
+fn build_dial_targets(
+    primary_lan: Option<SocketAddr>,
+    extra_lan: &[SocketAddr],
+    hub_peers: Option<&[HubPeerEntry]>,
+) -> Vec<DialTarget> {
+    let mut targets: Vec<DialTarget> = Vec::new();
+    let mut seen_lan: HashSet<SocketAddr> = HashSet::new();
+    let mut primary_added = primary_lan.is_none();
+
+    let ranked = hub_peers.map(rank_hub_compute_candidates).unwrap_or_default();
+    let mut hub_targets: Vec<DialTarget> = Vec::with_capacity(ranked.len());
+    for entry in ranked {
+        let lan: Vec<SocketAddr> = entry
+            .lan_addrs
+            .iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok())
+            .filter(|a| a.port() != 0)
+            .collect();
+        let v6: Vec<SocketAddr> = entry
+            .ipv6_addrs
+            .iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok())
+            .filter(SocketAddr::is_ipv6)
+            .collect();
+        let stun = entry
+            .stun_ipv4
+            .as_deref()
+            .and_then(|s| s.trim().parse::<SocketAddr>().ok())
+            .filter(SocketAddr::is_ipv4)
+            .map(|a| (entry.device_id, a));
+        if lan.is_empty() && v6.is_empty() && stun.is_none() {
+            continue;
+        }
+        hub_targets.push(DialTarget {
+            device_id: Some(entry.device_id),
+            fallback_name: if entry.device_name.is_empty() {
+                "PC".to_owned()
+            } else {
+                entry.device_name.clone()
+            },
+            lan_addrs: lan,
+            ipv6_addrs: v6,
+            stun_v4: stun,
+            fallback_infer_ms: u32::try_from(entry.infer_benchmark_ms.max(1)).unwrap_or(4),
+            fallback_on_ac: entry.on_ac_power,
+        });
+    }
+
+    // 1. If `primary_lan` matches an online Hub peer, merge and prioritize it first.
+    if let Some(p_addr) = primary_lan {
+        if let Some(pos) = hub_targets
+            .iter()
+            .position(|t| t.lan_addrs.contains(&p_addr))
+        {
+            let matched = hub_targets.remove(pos);
+            for a in &matched.lan_addrs {
+                seen_lan.insert(*a);
+            }
+            targets.push(matched);
+            primary_added = true;
+        }
+    }
+
+    // 2. Give online Hub peers guaranteed slots (reserving at most 1 slot for unmatched primary_lan).
+    let reserved_for_primary = usize::from(!primary_added);
+    for t in hub_targets {
+        if targets.len() + reserved_for_primary >= MAX_CONCURRENT_PROBE_PEERS {
+            break;
+        }
+        for a in &t.lan_addrs {
+            seen_lan.insert(*a);
+        }
+        targets.push(t);
+    }
+
+    // 3. Add unmatched `primary_lan` (supports offline QR-paired PCs).
+    if let Some(p_addr) = primary_lan {
+        if !primary_added && targets.len() < MAX_CONCURRENT_PROBE_PEERS && seen_lan.insert(p_addr) {
+            targets.push(DialTarget {
+                device_id: None,
+                fallback_name: "PC".to_owned(),
+                lan_addrs: vec![p_addr],
+                ipv6_addrs: Vec::new(),
+                stun_v4: None,
+                fallback_infer_ms: 4,
+                fallback_on_ac: true,
+            });
+        }
+    }
+
+    // 4. Fill any remaining slots with deduplicated `extra_lan` candidates.
+    for &addr in extra_lan {
+        if targets.len() >= MAX_CONCURRENT_PROBE_PEERS {
+            break;
+        }
+        if seen_lan.insert(addr) {
+            targets.push(DialTarget {
+                device_id: None,
+                fallback_name: "PC".to_owned(),
+                lan_addrs: vec![addr],
+                ipv6_addrs: Vec::new(),
+                stun_v4: None,
+                fallback_infer_ms: 4,
+                fallback_on_ac: true,
+            });
+        }
+    }
+    targets
+}
+
 struct MobileP2pState {
     runtime: Option<tokio::runtime::Runtime>,
     local_device_id_hex: String,
     identity_seed: [u8; MLDSA87_SEED_BYTES],
+    revoked_peer_ids: HashSet<[u8; 16]>,
+    revoked_pubkey_sha384: HashSet<[u8; SHA384_BYTES]>,
+    local_pinned_pubkeys: Vec<[u8; MLDSA87_PUBKEY_BYTES]>,
+    local_trusted_meta: Vec<([u8; SHA384_BYTES], [u8; 16], String)>,
     trust_state: Arc<Mutex<ServerTrustState>>,
     trusted_meta: Arc<Vec<([u8; SHA384_BYTES], [u8; 16], String)>>,
     client_v4: Arc<P2pClient>,
@@ -1593,6 +1934,7 @@ struct MobileP2pState {
     last_election_at: Option<Instant>,
     cooldown_until: Option<Instant>,
     cached_hub_peers: Option<(Instant, Vec<HubPeerEntry>)>,
+    hub_unauthorized_token_sha384: Arc<Mutex<Option<String>>>,
     pending_lua: Arc<Mutex<Option<PendingLuaProposalFfi>>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
     incoming_clipboard: Arc<Mutex<Vec<ClipboardSyncItemFfi>>>,
@@ -1657,7 +1999,52 @@ impl MobileP2pState {
         self.elect_and_connect(bypass_cooldown)
     }
 
+    fn handle_hub_unauthorized(&mut self, failed_token: &[u8; DEVICE_TOKEN_BYTES]) {
+        let matches = self
+            .device_token
+            .as_ref()
+            .is_some_and(|cur| constant_time_eq(cur, failed_token));
+        if !matches {
+            return;
+        }
+        let sha_hex = encode_hex(&sha384_bytes(failed_token));
+        if let Ok(mut slot) = self.hub_unauthorized_token_sha384.lock() {
+            *slot = Some(sha_hex);
+        }
+        if let Some(ref mut tok) = self.device_token {
+            tok.zeroize();
+        }
+        self.device_token = None;
+        self.hub_client = None;
+        self.cached_hub_peers = None;
+
+        let local_pinned = self.local_pinned_pubkeys.clone();
+        let local_meta = self.local_trusted_meta.clone();
+        let active_conn_revoked = if let Ok(mut guard) = self.trust_state.lock() {
+            guard.pinned_pubkeys = local_pinned;
+            self.conn.as_ref().is_some_and(|c| {
+                extract_peer_mldsa87_pubkey(c)
+                    .map(|pk| !guard.pinned_pubkeys.iter().any(|k| k == &pk))
+                    .unwrap_or(true)
+            })
+        } else {
+            true
+        };
+        self.trusted_meta = Arc::new(local_meta);
+        if active_conn_revoked {
+            self.close_active_conn(b"hub-revoked");
+        }
+    }
+
     fn elect_and_connect(&mut self, bypass_cooldown: bool) -> Result<P2pConnection, FfiError> {
+        self.elect_and_connect_with_stun(bypass_cooldown, None)
+    }
+
+    fn elect_and_connect_with_stun(
+        &mut self,
+        bypass_cooldown: bool,
+        stun_probe_override: Option<SocketAddr>,
+    ) -> Result<P2pConnection, FfiError> {
         if !bypass_cooldown && self.cooldown_until.is_some_and(|until| Instant::now() < until) {
             return Err(FfiError::Engine("P2P reconnect cooldown active".to_owned()));
         }
@@ -1674,241 +2061,206 @@ impl MobileP2pState {
         let extra_lan = self.extra_lan_addrs.clone();
         let hub_base_url = self.hub_base_url.clone();
         if self.hub_client.is_none() && self.device_token.is_some() {
-            self.hub_client = HubClient::new(&hub_base_url).ok();
+            self.hub_client = HubClient::new_with_timeout(&hub_base_url, HUB_CLIENT_SHORT_TIMEOUT).ok();
         }
-        let hub_client = self.hub_client.clone();
-        let device_token = self.device_token;
+        let hub_client_for_peers = self.hub_client.clone();
+        let device_token_for_peers = self.device_token;
         let cached_peers = self
             .cached_hub_peers
             .as_ref()
             .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(HUB_PEERS_CACHE_SECS))
             .map(|(_, peers)| peers.clone());
-        let trust_state = Arc::clone(&self.trust_state);
-        let trusted_meta = Arc::clone(&self.trusted_meta);
-        let client_v4 = Arc::clone(&self.client_v4);
-        let client_v6 = self.client_v6.clone();
-
-        let fetched_peers_slot: Arc<Mutex<Option<Vec<HubPeerEntry>>>> = Arc::new(Mutex::new(None));
-        let fetched_peers_inner = Arc::clone(&fetched_peers_slot);
-        let race_budget_ms = if device_token.is_some() {
+        let race_budget_ms = if device_token_for_peers.is_some() {
             P2P_WAN_RACE_BUDGET_MS
         } else {
             P2P_LAN_RACE_BUDGET_MS
         };
-        let rt = self.rt()?;
+        let overall_deadline = Instant::now() + Duration::from_millis(race_budget_ms);
 
-        let winner = rt.block_on(async move {
-            let overall_deadline = Instant::now() + Duration::from_millis(race_budget_ms);
-
-            // Step 1: Assemble up to MAX_CONCURRENT_PROBE_PEERS (3) deduplicated targets.
-            let mut targets: Vec<DialTarget> = Vec::new();
-            let mut seen_lan: HashSet<SocketAddr> = HashSet::new();
-
-            if let Some(addr) = primary_lan {
-                seen_lan.insert(addr);
-                targets.push(DialTarget {
-                    device_id: None,
-                    fallback_name: "PC".to_owned(),
-                    lan_addrs: vec![addr],
-                    ipv6_addrs: Vec::new(),
-                    stun_v4: None,
-                    fallback_infer_ms: 4,
-                    fallback_on_ac: true,
-                });
-            }
-            for addr in extra_lan {
-                if targets.len() >= MAX_CONCURRENT_PROBE_PEERS {
-                    break;
-                }
-                if seen_lan.insert(addr) {
-                    targets.push(DialTarget {
-                        device_id: None,
-                        fallback_name: "PC".to_owned(),
-                        lan_addrs: vec![addr],
-                        ipv6_addrs: Vec::new(),
-                        stun_v4: None,
-                        fallback_infer_ms: 4,
-                        fallback_on_ac: true,
-                    });
-                }
-            }
-
-            if let (Some(token), Some(hub)) = (device_token, hub_client.clone()) {
-                let hub_peers = if let Some(cached) = cached_peers {
-                    Some(cached)
-                } else {
-                    let hub_for_peers = hub.clone();
-                    let remaining = overall_deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(1200));
+        // Step 1: Refresh Hub peers first so `trust_state.pinned_pubkeys`, `trusted_meta`, and any
+        // currently active connection reflect remote revocations BEFORE dialing targets.
+        let hub_peers: Option<Vec<HubPeerEntry>> = if let (Some(token), Some(hub)) =
+            (device_token_for_peers, hub_client_for_peers)
+        {
+            if let Some(cached) = cached_peers {
+                Some(cached)
+            } else {
+                let remaining = overall_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(1200));
+                let hub_for_peers = hub.clone();
+                let req_token = Zeroizing::new(token);
+                let rt = self.rt()?;
+                let fetched = rt.block_on(async move {
                     tokio::time::timeout(
                         remaining,
-                        tokio::task::spawn_blocking(move || hub_for_peers.get_peers(&token)),
+                        tokio::task::spawn_blocking(move || hub_for_peers.get_peers(&req_token)),
                     )
                     .await
-                    .ok()
-                    .and_then(|r| r.ok())
-                    .and_then(|r| r.ok())
-                    .map(|snapshot| {
-                        if let Ok(mut guard) = trust_state.lock() {
-                            for p in &snapshot.peers {
-                                if p.device_id != snapshot.self_device_id
-                                    && p.trusted_peer.validate().is_ok()
-                                {
-                                    if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(
-                                        p.trusted_peer.mldsa87_pubkey.as_slice(),
-                                    ) {
-                                        if !guard.pinned_pubkeys.iter().any(|k| k == &pk) {
-                                            guard.pinned_pubkeys.push(pk);
-                                        }
-                                    }
-                                }
-                            }
+                });
+                match fetched {
+                    Ok(Ok(Ok(snapshot))) => {
+                        let reconciled = reconcile_hub_peers(
+                            snapshot.self_device_id,
+                            &snapshot.peers,
+                            &self.revoked_peer_ids,
+                            &self.revoked_pubkey_sha384,
+                            &self.local_pinned_pubkeys,
+                            &self.local_trusted_meta,
+                        );
+                        let active_conn_revoked = if let Ok(mut guard) = self.trust_state.lock() {
+                            guard.pinned_pubkeys = reconciled.pinned_pubkeys;
+                            self.conn.as_ref().is_some_and(|c| {
+                                extract_peer_mldsa87_pubkey(c)
+                                    .map(|pk| !guard.pinned_pubkeys.iter().any(|k| k == &pk))
+                                    .unwrap_or(true)
+                            })
+                        } else {
+                            false
+                        };
+                        if active_conn_revoked {
+                            self.close_active_conn(b"peer-revoked");
                         }
-                        if let Ok(mut out) = fetched_peers_inner.lock() {
-                            *out = Some(snapshot.peers.clone());
-                        }
-                        snapshot.peers
-                    })
-                };
+                        self.trusted_meta = Arc::new(reconciled.trusted_meta);
+                        self.cached_hub_peers =
+                            Some((Instant::now(), reconciled.active_hub_peers.clone()));
+                        Some(reconciled.active_hub_peers)
+                    }
+                    Ok(Ok(Err(err))) if err.is_unauthorized() => {
+                        let failed = Zeroizing::new(token);
+                        self.handle_hub_unauthorized(&failed);
+                        None
+                    }
+                    _ => None,
+                }
+            }
+        } else {
+            None
+        };
 
-                if let Some(peers) = hub_peers {
-                    let ranked = rank_hub_compute_candidates(&peers);
-                    for entry in ranked {
-                        let lan: Vec<SocketAddr> = entry
-                            .lan_addrs
-                            .iter()
-                            .filter_map(|s| s.parse::<SocketAddr>().ok())
-                            .filter(|a| a.port() != 0)
-                            .collect();
-                        let v6: Vec<SocketAddr> = entry
-                            .ipv6_addrs
-                            .iter()
-                            .filter_map(|s| s.parse::<SocketAddr>().ok())
-                            .filter(SocketAddr::is_ipv6)
-                            .collect();
-                        let stun = entry
-                            .stun_ipv4
-                            .as_deref()
-                            .and_then(|s| s.trim().parse::<SocketAddr>().ok())
-                            .filter(SocketAddr::is_ipv4)
-                            .map(|a| (entry.device_id, a));
+        // Re-read after `get_peers` so a 401 never dials with a revoked token.
+        let hub_client = self.hub_client.clone();
+        let device_token = self.device_token;
+        let hub_unauthorized_flag = Arc::new(AtomicBool::new(false));
+        let targets = build_dial_targets(primary_lan, &extra_lan, hub_peers.as_deref());
+        let trusted_meta = Arc::clone(&self.trusted_meta);
+        let client_v4 = Arc::clone(&self.client_v4);
+        let client_v6 = self.client_v6.clone();
+        let rt = self.rt()?;
 
-                        // Merge into existing LAN target if it shares a LAN address.
-                        if let Some(existing) = targets
-                            .iter_mut()
-                            .find(|t| t.lan_addrs.iter().any(|a| lan.contains(a)))
-                        {
-                            existing.device_id = Some(entry.device_id);
-                            if !entry.device_name.is_empty() {
-                                existing.fallback_name = entry.device_name.clone();
+        let winner = rt.block_on({
+            let hub_unauthorized_flag = Arc::clone(&hub_unauthorized_flag);
+            async move {
+                if targets.is_empty() {
+                    return None;
+                }
+                let total_targets = targets.len();
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<ProbedCandidate>>(total_targets);
+                let mut handles = Vec::with_capacity(total_targets);
+                for target in targets {
+                    let tx_i = tx.clone();
+                    let c4 = Arc::clone(&client_v4);
+                    let c6 = client_v6.clone();
+                    let hc = hub_client.clone();
+                    let tm = Arc::clone(&trusted_meta);
+                    let unauth_i = Arc::clone(&hub_unauthorized_flag);
+                    handles.push(tokio::spawn(async move {
+                        let res = dial_single_target(
+                            target,
+                            c4,
+                            c6,
+                            hc,
+                            device_token,
+                            tm,
+                            unauth_i,
+                            stun_probe_override,
+                        )
+                        .await;
+                        let _ = tx_i.send(res).await;
+                    }));
+                }
+                drop(tx);
+
+                let mut collected: Vec<ProbedCandidate> = Vec::new();
+                let mut finished = 0_usize;
+                let mut grace_deadline: Option<Instant> = None;
+
+                while finished < total_targets {
+                    let now = Instant::now();
+                    let next_deadline = match grace_deadline {
+                        Some(g) => g.min(overall_deadline),
+                        None => overall_deadline,
+                    };
+                    if now >= next_deadline {
+                        break;
+                    }
+                    let wait = next_deadline.saturating_duration_since(now);
+                    match tokio::time::timeout(wait, rx.recv()).await {
+                        Ok(Some(Some(cand))) => {
+                            finished += 1;
+                            let is_fast_lan_winner = cand.info.is_lan
+                                && cand.probe.on_ac_power
+                                && cand.probe.has_neural
+                                && cand.probe.effective_ms() <= FAST_LAN_SHORTCIRCUIT_MS;
+                            collected.push(cand);
+                            if total_targets <= 1 || is_fast_lan_winner {
+                                break;
                             }
-                            for a in lan {
-                                if !existing.lan_addrs.contains(&a) {
-                                    existing.lan_addrs.push(a);
-                                }
+                            if grace_deadline.is_none() {
+                                grace_deadline = Some(
+                                    Instant::now() + Duration::from_millis(MULTI_PEER_GRACE_WINDOW_MS),
+                                );
                             }
-                            existing.ipv6_addrs = v6;
-                            existing.stun_v4 = stun;
-                            existing.fallback_infer_ms =
-                                u32::try_from(entry.infer_benchmark_ms.max(1)).unwrap_or(4);
-                            existing.fallback_on_ac = entry.on_ac_power;
-                        } else if targets.len() < MAX_CONCURRENT_PROBE_PEERS
-                            && (!lan.is_empty() || !v6.is_empty() || stun.is_some())
-                        {
-                            targets.push(DialTarget {
-                                device_id: Some(entry.device_id),
-                                fallback_name: if entry.device_name.is_empty() {
-                                    "PC".to_owned()
-                                } else {
-                                    entry.device_name.clone()
-                                },
-                                lan_addrs: lan,
-                                ipv6_addrs: v6,
-                                stun_v4: stun,
-                                fallback_infer_ms: u32::try_from(entry.infer_benchmark_ms.max(1))
-                                    .unwrap_or(4),
-                                fallback_on_ac: entry.on_ac_power,
-                            });
                         }
+                        Ok(Some(None)) => {
+                            finished += 1;
+                        }
+                        Ok(None) | Err(_) => break,
                     }
                 }
-            }
 
-            if targets.is_empty() {
-                return None;
-            }
-            let total_targets = targets.len();
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<ProbedCandidate>>(total_targets);
-            let mut handles = Vec::with_capacity(total_targets);
-            for target in targets {
-                let tx_i = tx.clone();
-                let c4 = Arc::clone(&client_v4);
-                let c6 = client_v6.clone();
-                let hc = hub_client.clone();
-                let tm = Arc::clone(&trusted_meta);
-                handles.push(tokio::spawn(async move {
-                    let res = dial_single_target(target, c4, c6, hc, device_token, tm).await;
-                    let _ = tx_i.send(res).await;
-                }));
-            }
-            drop(tx);
-
-            let mut collected: Vec<ProbedCandidate> = Vec::new();
-            let mut finished = 0_usize;
-            let mut grace_deadline: Option<Instant> = None;
-
-            while finished < total_targets {
-                let now = Instant::now();
-                let next_deadline = match grace_deadline {
-                    Some(g) => g.min(overall_deadline),
-                    None => overall_deadline,
-                };
-                if now >= next_deadline {
-                    break;
+                for h in handles {
+                    h.abort();
                 }
-                let wait = next_deadline.saturating_duration_since(now);
-                match tokio::time::timeout(wait, rx.recv()).await {
-                    Ok(Some(Some(cand))) => {
-                        finished += 1;
-                        let is_fast_lan_winner = cand.info.is_lan
-                            && cand.probe.on_ac_power
-                            && cand.probe.has_neural
-                            && cand.probe.effective_ms() <= FAST_LAN_SHORTCIRCUIT_MS;
+                // Drain any already-sent results so unselected connections are closed immediately.
+                while let Ok(item) = rx.try_recv() {
+                    if let Some(cand) = item {
                         collected.push(cand);
-                        if total_targets <= 1 || is_fast_lan_winner {
-                            break;
-                        }
-                        if grace_deadline.is_none() {
-                            grace_deadline =
-                                Some(Instant::now() + Duration::from_millis(MULTI_PEER_GRACE_WINDOW_MS));
-                        }
                     }
-                    Ok(Some(None)) => {
-                        finished += 1;
-                    }
-                    Ok(None) | Err(_) => break,
                 }
+                select_probed_winner(collected)
             }
-
-            for h in handles {
-                h.abort();
-            }
-            // Drain any already-sent results so unselected connections are closed immediately.
-            while let Ok(item) = rx.try_recv() {
-                if let Some(cand) = item {
-                    collected.push(cand);
-                }
-            }
-            select_probed_winner(collected)
         });
 
-        if let Ok(mut guard) = fetched_peers_slot.lock() {
-            if let Some(peers) = guard.take() {
-                self.cached_hub_peers = Some((Instant::now(), peers));
-            }
-        }
         self.last_election_at = Some(Instant::now());
+
+        let winner = if hub_unauthorized_flag.load(Ordering::Acquire) {
+            if let Some(raw_token) = device_token {
+                let failed = Zeroizing::new(raw_token);
+                self.handle_hub_unauthorized(&failed);
+            }
+            match winner {
+                Some(probed) => {
+                    let still_pinned = self
+                        .trust_state
+                        .lock()
+                        .ok()
+                        .is_some_and(|guard| {
+                            extract_peer_mldsa87_pubkey(&probed.conn)
+                                .is_ok_and(|pk| guard.pinned_pubkeys.iter().any(|k| k == &pk))
+                        });
+                    if still_pinned {
+                        Some(probed)
+                    } else {
+                        probed.conn.close(0u32.into(), b"hub-revoked");
+                        None
+                    }
+                }
+                None => None,
+            }
+        } else {
+            winner
+        };
 
         match winner {
             Some(probed) => {
@@ -1966,6 +2318,7 @@ pub struct MobileImeSession {
     fuzzy_finals: AtomicBool,
     pending_lua: Arc<Mutex<Option<PendingLuaProposalFfi>>>,
     accepted_lua_script: Arc<Mutex<Option<String>>>,
+    hub_unauthorized_token_sha384: Arc<Mutex<Option<String>>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
     incoming_clipboard: Arc<Mutex<Vec<ClipboardSyncItemFfi>>>,
     lua: Mutex<LuaRuleEngine>,
@@ -2003,6 +2356,7 @@ impl MobileImeSession {
             fuzzy_finals: AtomicBool::new(false),
             pending_lua: Arc::new(Mutex::new(None)),
             accepted_lua_script: Arc::new(Mutex::new(None)),
+            hub_unauthorized_token_sha384: Arc::new(Mutex::new(None)),
             clipboard_sync_enabled: Arc::new(AtomicBool::new(false)),
             incoming_clipboard: Arc::new(Mutex::new(Vec::new())),
             lua: Mutex::new(lua),
@@ -2083,27 +2437,25 @@ impl MobileImeSession {
     ) -> Result<(), FfiError> {
         #[cfg(unix)]
         {
-            use std::os::fd::{BorrowedFd, RawFd};
+            use std::os::fd::{FromRawFd, RawFd};
             if lexicon_fd <= 2 || lm_fd <= 2 || lexicon_fd == lm_fd {
                 return Err(FfiError::Engine("invalid lexicon descriptors".to_owned()));
             }
-            // SAFETY: duplicate the caller-provided descriptors with F_DUPFD_CLOEXEC so we never
-            // close the caller's AssetFileDescriptor handles out from under Java/Swift, and
-            // verify both point to regular files before memory-mapping.
-            let dup_regular_file = |raw_fd: i32, label: &str| -> Result<std::fs::File, FfiError> {
-                let borrowed = unsafe { BorrowedFd::borrow_raw(raw_fd as RawFd) };
-                let owned = borrowed
-                    .try_clone_to_owned()
-                    .map_err(|e| FfiError::Engine(format!("dup {label} fd: {e}")))?;
-                let file = std::fs::File::from(owned);
-                let is_regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
-                if !is_regular {
-                    return Err(FfiError::Engine(format!("{label} descriptor is not a regular file")));
-                }
-                Ok(file)
-            };
-            let lexicon_file = dup_regular_file(lexicon_fd, "lexicon")?;
-            let lm_file = dup_regular_file(lm_fd, "lm")?;
+            // SAFETY: caller transfers ownership of two distinct open descriptors (`> 2`).
+            // Wrap both immediately in `File` before any fallible check so both are guaranteed to
+            // close on every success or error path without leaking the original descriptors.
+            let lexicon_file = unsafe { std::fs::File::from_raw_fd(lexicon_fd as RawFd) };
+            let lm_file = unsafe { std::fs::File::from_raw_fd(lm_fd as RawFd) };
+            if !lexicon_file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                return Err(FfiError::Engine(
+                    "lexicon descriptor is not a regular file".to_owned(),
+                ));
+            }
+            if !lm_file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+                return Err(FfiError::Engine(
+                    "lm descriptor is not a regular file".to_owned(),
+                ));
+            }
             let mut lexicon = unsafe {
                 Lexicon::open_file_range_trusted(lexicon_file, lexicon_offset, lexicon_len)
             }
@@ -2145,8 +2497,16 @@ impl MobileImeSession {
         let blob = blob_res.map_err(|e| FfiError::Engine(format!("invalid credentials json: {e}")))?;
         let identity = MlDsa87Identity::from_seed(blob.mldsa87_seed)
             .map_err(|e| FfiError::Engine(e.to_string()))?;
+        let revoked_peer_ids: HashSet<[u8; 16]> = blob.revoked_peer_ids.iter().copied().collect();
+        let revoked_pubkey_sha384: HashSet<[u8; SHA384_BYTES]> = blob
+            .revoked_pubkey_sha384
+            .iter()
+            .filter_map(|v| <[u8; SHA384_BYTES]>::try_from(v.as_slice()).ok())
+            .collect();
         let mut trusted_keys = Vec::with_capacity(blob.trusted_peers.len());
         let mut trusted_meta = Vec::with_capacity(blob.trusted_peers.len());
+        let mut local_pinned_pubkeys = Vec::new();
+        let mut local_trusted_meta = Vec::new();
         for peer in &blob.trusted_peers {
             peer.validate().map_err(|e| FfiError::Engine(e.to_string()))?;
             let pk: [u8; MLDSA87_PUBKEY_BYTES] = peer
@@ -2159,8 +2519,15 @@ impl MobileImeSession {
                 .as_slice()
                 .try_into()
                 .map_err(|_| FfiError::Engine("invalid peer SHA-384 fingerprint size".to_owned()))?;
+            if revoked_peer_ids.contains(&peer.device_id) || revoked_pubkey_sha384.contains(&fp) {
+                continue;
+            }
             trusted_meta.push((fp, peer.device_id, peer.device_name.clone()));
             trusted_keys.push(pk);
+            if !peer.hub_only {
+                local_pinned_pubkeys.push(pk);
+                local_trusted_meta.push((fp, peer.device_id, peer.device_name.clone()));
+            }
         }
         if trusted_keys.is_empty() && blob.device_token.is_none() {
             return Err(FfiError::Engine(
@@ -2224,7 +2591,7 @@ impl MobileImeSession {
         };
         let hub_client = blob
             .device_token
-            .and_then(|_| HubClient::new(&hub_base_url).ok());
+            .and_then(|_| HubClient::new_with_timeout(&hub_base_url, HUB_CLIENT_SHORT_TIMEOUT).ok());
 
         let mut slot = self
             .p2p
@@ -2234,6 +2601,10 @@ impl MobileImeSession {
             runtime: Some(runtime),
             local_device_id_hex: encode_hex(&blob.device_id),
             identity_seed: blob.mldsa87_seed,
+            revoked_peer_ids,
+            revoked_pubkey_sha384,
+            local_pinned_pubkeys,
+            local_trusted_meta,
             trust_state,
             trusted_meta: Arc::new(trusted_meta),
             client_v4: Arc::new(client_v4),
@@ -2249,6 +2620,7 @@ impl MobileImeSession {
             last_election_at: None,
             cooldown_until: None,
             cached_hub_peers: None,
+            hub_unauthorized_token_sha384: Arc::clone(&self.hub_unauthorized_token_sha384),
             pending_lua: Arc::clone(&self.pending_lua),
             clipboard_sync_enabled: Arc::clone(&self.clipboard_sync_enabled),
             incoming_clipboard: Arc::clone(&self.incoming_clipboard),
@@ -2516,8 +2888,8 @@ impl MobileImeSession {
                 "Lua script must be non-empty and <= 64 KiB".to_owned(),
             ));
         }
-        validate_lua_syntax(&script)
-            .map_err(|e| FfiError::Engine(format!("Lua syntax error: {e}")))?;
+        validate_lua_proposal(&script)
+            .map_err(|e| FfiError::Engine(format!("Lua script rejected: {e}")))?;
         let clean_name =
             sanitize_device_name(&from_device_name).unwrap_or_else(|_| "Android".to_owned());
         let body = serde_json::to_string(&LuaProposeReq {
@@ -2573,6 +2945,13 @@ impl MobileImeSession {
         Ok(())
     }
 
+    pub fn take_hub_unauthorized_token_sha384(&self) -> Option<String> {
+        self.hub_unauthorized_token_sha384
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
     pub fn peek_pending_lua_proposal(&self) -> Option<PendingLuaProposalFfi> {
         self.pending_lua.lock().ok().and_then(|g| g.clone())
     }
@@ -2589,10 +2968,29 @@ impl MobileImeSession {
         if !matches {
             return None;
         }
-        let proposal = slot.take()?;
         if !accept {
+            let _ = slot.take();
             return None;
         }
+        let script = {
+            let p = slot.as_ref()?;
+            if p.script.trim().is_empty()
+                || p.script.len() > MAX_LUA_PROPOSAL_BYTES
+                || validate_lua_proposal(&p.script).is_err()
+            {
+                return None;
+            }
+            p.script.clone()
+        };
+        // Hold `pending_lua` and `lua` together so loading is atomic with consuming the slot.
+        // If `reload_script` fails, keep the proposal slot intact and preserve existing Lua rules.
+        {
+            let mut lua_guard = self.lua.lock().ok()?;
+            if lua_guard.reload_script(&script).is_err() {
+                return None;
+            }
+        }
+        let proposal = slot.take()?;
         if let Ok(mut acc) = self.accepted_lua_script.lock() {
             *acc = Some(proposal.script.clone());
         }
@@ -2764,7 +3162,7 @@ impl MobileImeSession {
         if resp.kind != CLIPBOARD_SYNC_KIND {
             return Ok(None);
         }
-        let Ok(item) = serde_json::from_str::<ClipboardSyncItemV1>(&resp.body) else {
+        let Ok(mut item) = serde_json::from_str::<ClipboardSyncItemV1>(&resp.body) else {
             return Ok(None);
         };
         if item.validate().is_err() {
@@ -2773,12 +3171,12 @@ impl MobileImeSession {
         let origin_name = sanitize_device_name(&item.origin_device_name)
             .unwrap_or_else(|_| "PC".to_owned());
         Ok(Some(ClipboardSyncItemFfi {
-            item_id: item.item_id,
-            origin_device_id_hex: item.origin_device_id_hex,
+            item_id: std::mem::take(&mut item.item_id),
+            origin_device_id_hex: std::mem::take(&mut item.origin_device_id_hex),
             origin_device_name: origin_name,
             created_unix_ms: item.created_unix_ms,
-            sha384_hex: item.sha384_hex,
-            text: item.text,
+            sha384_hex: std::mem::take(&mut item.sha384_hex),
+            text: std::mem::take(&mut item.text),
         }))
     }
 
@@ -2822,6 +3220,9 @@ impl MobileImeSession {
     }
 
     pub fn reload_lua_script(&self, script: String) -> Result<(), FfiError> {
+        if !script.trim().is_empty() {
+            validate_lua_proposal(&script).map_err(|e| FfiError::Engine(e.to_string()))?;
+        }
         let mut guard = self
             .lua
             .lock()
@@ -5480,6 +5881,7 @@ mod tests {
             device_token: None,
             mdns_secret: None,
             revoked_peer_ids: Vec::new(),
+            revoked_pubkey_sha384: Vec::new(),
             trusted_peers: vec![
                 make_trusted(&laptop_id, 0x11, "Battery-Laptop"),
                 make_trusted(&desktop_id, 0x22, "AC-Desktop"),
@@ -5693,6 +6095,7 @@ mod tests {
             device_token: None,
             mdns_secret: None,
             revoked_peer_ids: Vec::new(),
+            revoked_pubkey_sha384: Vec::new(),
             trusted_peers: vec![TrustedPeer {
                 device_id: [0x66; 16],
                 device_name: "NextWord-PC".to_owned(),
@@ -5872,7 +6275,7 @@ mod tests {
                                 let item: ClipboardSyncItemV1 =
                                     serde_json::from_str(&env.body).unwrap();
                                 assert!(item.validate().is_ok());
-                                recv_srv.lock().unwrap().push(item.text);
+                                recv_srv.lock().unwrap().push(item.text.clone());
                                 let _ = write_envelope_frame_with_limit(
                                     &mut send,
                                     &SyncEnvelope {
@@ -5928,6 +6331,7 @@ mod tests {
             device_token: None,
             mdns_secret: None,
             revoked_peer_ids: Vec::new(),
+            revoked_pubkey_sha384: Vec::new(),
             trusted_peers: vec![TrustedPeer {
                 device_id: [0x88; 16],
                 device_name: "Win11-Workstation".to_owned(),
@@ -6195,5 +6599,515 @@ mod tests {
             "exact 宗文 should remain reachable: {:?}",
             fuzzy_zw.candidates
         );
+    }
+
+    #[test]
+    fn mobile_revocation_hub_eviction_and_active_conn_cutoff() {
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let qr_pc = MlDsa87Identity::generate().unwrap();
+        let hub_pc = MlDsa87Identity::generate().unwrap();
+        let evil_pc = MlDsa87Identity::generate().unwrap();
+        let rev_pc = MlDsa87Identity::generate().unwrap();
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        let qr_uuid = [0x11; 16];
+        let hub_uuid = [0x22; 16];
+        let rev_uuid = [0x33; 16];
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: qr_uuid,
+            device_name: "QR-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: qr_pc.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: qr_pc.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        });
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: hub_uuid,
+            device_name: "Hub-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: hub_pc.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: hub_pc.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: true,
+        });
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: rev_uuid,
+            device_name: "Rev-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: rev_pc.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: rev_pc.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        });
+
+        // Removing rev_pc records both device_id AND pubkey_sha384.
+        let updated_json = remove_trusted_peer(blob.to_json_bytes().unwrap(), encode_hex(&rev_uuid)).unwrap();
+        let updated = DeviceCredentialsBlob::from_json_bytes(&updated_json).unwrap();
+        assert!(updated.is_peer_revoked(&rev_uuid, &[0; SHA384_BYTES]));
+        assert!(updated.is_peer_revoked(&[0; 16], &rev_pc.fingerprint_sha384()));
+
+        // Reconcile against Hub returning:
+        // - revoked pubkey under a fresh device_id -> skipped!
+        // - attacker key colliding with QR-PC device_id -> skipped!
+        // - hub_pc omitted -> evicted!
+        let make_entry = |id: [u8; 16], name: &str, kp: &MlDsa87Identity| HubPeerEntry {
+            device_id: id,
+            device_name: name.to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            online: true,
+            lan_addrs: Vec::new(),
+            ipv6_addrs: Vec::new(),
+            stun_ipv4: None,
+            infer_benchmark_ms: 4,
+            on_ac_power: true,
+            trusted_peer: TrustedPeer {
+                device_id: id,
+                device_name: name.to_owned(),
+                platform: PlatformKind::Windows,
+                can_serve_compute: true,
+                pubkey_sha384: kp.fingerprint_sha384().to_vec(),
+                mldsa87_pubkey: kp.public_key_bytes().to_vec(),
+                mdns_secret: None,
+                hub_only: true,
+            },
+        };
+        let rev_ids: HashSet<[u8; 16]> = updated.revoked_peer_ids.iter().copied().collect();
+        let rev_shas: HashSet<[u8; SHA384_BYTES]> = updated
+            .revoked_pubkey_sha384
+            .iter()
+            .filter_map(|v| <[u8; SHA384_BYTES]>::try_from(v.as_slice()).ok())
+            .collect();
+        let local_pinned = vec![qr_pc.public_key_array()];
+        let local_meta = vec![(qr_pc.fingerprint_sha384(), qr_uuid, "QR-PC".to_owned())];
+
+        let rec = reconcile_hub_peers(
+            [0x99; 16],
+            &[
+                make_entry([0x44; 16], "Rev-Reborn", &rev_pc),
+                make_entry(qr_uuid, "Evil-QR-Overwrite", &evil_pc),
+            ],
+            &rev_ids,
+            &rev_shas,
+            &local_pinned,
+            &local_meta,
+        );
+        assert!(rec.active_hub_peers.is_empty());
+        assert_eq!(rec.pinned_pubkeys, vec![qr_pc.public_key_array()]);
+
+        // Stale primary_lan + extra_lan must NOT starve online Hub peers.
+        let stale_p = "10.0.0.1:41890".parse().unwrap();
+        let stale_e = vec![
+            "10.0.0.2:41890".parse().unwrap(),
+            "10.0.0.3:41890".parse().unwrap(),
+        ];
+        let mut online1 = make_entry([0x51; 16], "Hub1", &hub_pc);
+        online1.lan_addrs = vec!["192.168.1.10:41890".to_owned()];
+        let mut online2 = make_entry([0x52; 16], "Hub2", &evil_pc);
+        online2.lan_addrs = vec!["192.168.1.20:41890".to_owned()];
+        let targets = build_dial_targets(Some(stale_p), &stale_e, Some(&[online1, online2]));
+        assert_eq!(targets.len(), 3);
+        assert!(targets.iter().any(|t| t.device_id == Some([0x51; 16])));
+        assert!(targets.iter().any(|t| t.device_id == Some([0x52; 16])));
+
+        // Live `elect_and_connect` against a loopback Hub that omits `hub_pc` must close the
+        // currently active connection to `hub_pc` with `peer-revoked`.
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let hub_srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"self_device_id":"99999999-9999-9999-9999-999999999999","peers":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &hub_pc,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let srv_addr = server.local_addr().unwrap();
+
+        let mut cfg_blob = updated;
+        cfg_blob.hub_base_url = hub_url;
+        cfg_blob.device_token = Some([0x55; DEVICE_TOKEN_BYTES]);
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(cfg_blob.to_json_bytes().unwrap(), srv_addr.to_string())
+            .unwrap();
+        let conn = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            // Pretend we connected while Hub still listed hub_pc (populate cache to connect first).
+            let cached_entry = make_entry(hub_uuid, "Hub-PC", &hub_pc);
+            st.cached_hub_peers = Some((Instant::now(), vec![cached_entry]));
+            st.elect_and_connect(true).unwrap()
+        };
+        assert!(conn.close_reason().is_none());
+        // Invalidate cache so next `elect_and_connect` fetches empty Hub peer list -> evicts hub_pc!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = None;
+            let _ = st.elect_and_connect(true);
+            assert!(st.conn.is_none());
+            assert!(
+                !st.trust_state
+                    .lock()
+                    .unwrap()
+                    .pinned_pubkeys
+                    .contains(&hub_pc.public_key_array())
+            );
+        }
+        assert!(conn.close_reason().is_some());
+        server.close();
+        drop(rt);
+        let _ = hub_srv.join();
+    }
+
+    #[test]
+    fn respond_pending_lua_proposal_keeps_slot_when_invalid_and_rejects_bidi() {
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let bad_bidi = "function on_candidates(ctx, list) return list end -- \u{202E}x";
+        let sha = encode_hex(&sha384_bytes(bad_bidi.as_bytes()));
+        *session.pending_lua.lock().unwrap() = Some(PendingLuaProposalFfi {
+            from_device_name: "PC".to_owned(),
+            sha384_hex: sha.clone(),
+            script: bad_bidi.to_owned(),
+        });
+        assert!(session.respond_pending_lua_proposal(true, sha.clone()).is_none());
+        // Slot must remain intact when validation fails before removal.
+        assert!(session.peek_pending_lua_proposal().is_some());
+        // Rejecting explicitly clears the slot.
+        assert!(session.respond_pending_lua_proposal(false, sha).is_none());
+        assert!(session.peek_pending_lua_proposal().is_none());
+
+        assert!(!is_punch_candidate_ip_allowed("127.0.0.1".parse().unwrap()));
+        assert!(!is_punch_candidate_ip_allowed("169.254.1.2".parse().unwrap()));
+        assert!(!is_punch_candidate_ip_allowed("fe80::1".parse().unwrap()));
+        assert!(is_punch_candidate_ip_allowed("192.168.1.50".parse().unwrap()));
+        assert!(is_punch_candidate_ip_allowed("2001:db8::5".parse().unwrap()));
+    }
+
+    #[test]
+    fn hub_401_unauthorized_in_get_peers_and_request_punch_evicts_hub_only_preserves_qr_and_emits_token_sha384() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, UdpSocket};
+
+        let make_peer = |id: [u8; 16], name: &str, kp: &MlDsa87Identity, hub_only: bool| TrustedPeer {
+            device_id: id,
+            device_name: name.to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: kp.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: kp.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only,
+        };
+        let make_entry = |id: [u8; 16], name: &str, kp: &MlDsa87Identity, lan: Vec<String>, stun: Option<String>| {
+            HubPeerEntry {
+                device_id: id,
+                device_name: name.to_owned(),
+                platform: PlatformKind::Windows,
+                can_serve_compute: true,
+                online: true,
+                lan_addrs: lan,
+                ipv6_addrs: Vec::new(),
+                stun_ipv4: stun,
+                infer_benchmark_ms: 4,
+                on_ac_power: true,
+                trusted_peer: make_peer(id, name, kp, true),
+            }
+        };
+
+        let spawn_401_hub = |expected_path: &'static str| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit_srv = Arc::clone(&hit);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_srv = Arc::clone(&done);
+            let handle = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = [0_u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            if req.contains(expected_path) {
+                                hit_srv.store(true, Ordering::Release);
+                            }
+                            let body = r#"{"error":{"code":"unauthorized","message":"token revoked"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (base_url, hit, done, handle)
+        };
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let qr_pc = MlDsa87Identity::generate().unwrap();
+        let hub_pc = MlDsa87Identity::generate().unwrap();
+        let qr_uuid = [0x11; 16];
+        let hub_uuid = [0x22; 16];
+        let token = [0x7A; DEVICE_TOKEN_BYTES];
+        let other_token = [0x9B; DEVICE_TOKEN_BYTES];
+        let expected_sha_hex = encode_hex(&sha384_bytes(&token));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &hub_pc,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let srv_addr = server.local_addr().unwrap();
+
+        // Case A: HTTP 401 from `get_peers`.
+        let (hub_url_peers, hit_peers, done_peers, srv_peers) = spawn_401_hub("/api/v1/ime/peers");
+        let mut blob_a = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob_a.hub_base_url = hub_url_peers;
+        blob_a.device_token = Some(token);
+        blob_a.trusted_peers.push(make_peer(qr_uuid, "QR-PC", &qr_pc, false));
+        blob_a.trusted_peers.push(make_peer(hub_uuid, "Hub-PC", &hub_pc, true));
+        let creds_a_json = blob_a.to_json_bytes().unwrap();
+
+        let session_a = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session_a
+            .configure_p2p_peer(creds_a_json.clone(), String::new())
+            .unwrap();
+        let active_conn_a = {
+            let mut slot = session_a.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_entry(hub_uuid, "Hub-PC", &hub_pc, vec![srv_addr.to_string()], None)],
+            ));
+            st.elect_and_connect(true).unwrap()
+        };
+        assert!(active_conn_a.close_reason().is_none());
+        {
+            let mut slot = session_a.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = None;
+            assert!(st.elect_and_connect(true).is_err());
+            assert!(st.device_token.is_none());
+            assert!(st.hub_client.is_none());
+            assert!(st.cached_hub_peers.is_none());
+            assert!(st.conn.is_none());
+            let pinned = st.trust_state.lock().unwrap().pinned_pubkeys.clone();
+            assert_eq!(pinned, vec![qr_pc.public_key_array()]);
+            assert_eq!(st.trusted_meta.len(), 1);
+            assert_eq!(st.trusted_meta[0].1, qr_uuid);
+        }
+        assert!(hit_peers.load(Ordering::Acquire));
+        assert!(active_conn_a.close_reason().is_some());
+        assert_eq!(
+            session_a.take_hub_unauthorized_token_sha384(),
+            Some(expected_sha_hex.clone())
+        );
+        assert!(session_a.take_hub_unauthorized_token_sha384().is_none());
+        done_peers.store(true, Ordering::Release);
+        let _ = srv_peers.join();
+
+        // Verify `unlink_hub_account_if_token_sha384_matches` protects rebound tokens and clears matches.
+        let mut rebound_blob = blob_a.clone();
+        rebound_blob.device_token = Some(other_token);
+        let rebound_json = rebound_blob.to_json_bytes().unwrap();
+        assert!(
+            unlink_hub_account_if_token_sha384_matches(rebound_json, expected_sha_hex.clone())
+                .unwrap()
+                .is_none()
+        );
+        let unlinked_json = unlink_hub_account_if_token_sha384_matches(
+            creds_a_json,
+            expected_sha_hex.to_ascii_uppercase(),
+        )
+        .unwrap()
+        .expect("matching token digest must unlink");
+        let unlinked_blob = DeviceCredentialsBlob::from_json_bytes(&unlinked_json).unwrap();
+        assert!(unlinked_blob.device_token.is_none());
+        assert_eq!(unlinked_blob.trusted_peers.len(), 1);
+        assert_eq!(unlinked_blob.trusted_peers[0].device_id, qr_uuid);
+
+        // Case B: HTTP 401 from `request_punch`.
+        let stun_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stun_addr = stun_sock.local_addr().unwrap();
+        let stun_done = Arc::new(AtomicBool::new(false));
+        let stun_done_srv = Arc::clone(&stun_done);
+        let stun_srv = std::thread::spawn(move || {
+            stun_sock.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut pkt = [0_u8; 128];
+            while !stun_done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match stun_sock.recv_from(&mut pkt) {
+                    Ok((n, from)) if n == ime_p2p_quic::STUN_REQ_BYTES => {
+                        let mut tx_id = [0_u8; 16];
+                        tx_id.copy_from_slice(&pkt[8..24]);
+                        let resp = ime_p2p_quic::encode_probe_response(from, tx_id);
+                        let _ = stun_sock.send_to(&resp, from);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let dead_udp = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (hub_url_punch, hit_punch, done_punch, srv_punch) = spawn_401_hub("/api/v1/ime/punch");
+        let mut blob_b = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob_b.hub_base_url = hub_url_punch;
+        blob_b.device_token = Some(token);
+        blob_b.trusted_peers.push(make_peer(qr_uuid, "QR-PC", &qr_pc, false));
+        blob_b.trusted_peers.push(make_peer(hub_uuid, "Hub-PC", &hub_pc, true));
+        let session_b = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session_b
+            .configure_p2p_peer(blob_b.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        let active_conn_b = {
+            let mut slot = session_b.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_entry(hub_uuid, "Hub-PC", &hub_pc, vec![srv_addr.to_string()], None)],
+            ));
+            st.elect_and_connect(true).unwrap()
+        };
+        assert!(active_conn_b.close_reason().is_none());
+        {
+            let mut slot = session_b.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            // Switch cached entry to STUN-only so `dial_single_target` calls `request_punch`.
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_entry(
+                    hub_uuid,
+                    "Hub-PC",
+                    &hub_pc,
+                    Vec::new(),
+                    Some(dead_udp.to_string()),
+                )],
+            ));
+            assert!(st.elect_and_connect_with_stun(true, Some(stun_addr)).is_err());
+            assert!(st.device_token.is_none());
+            assert!(st.hub_client.is_none());
+            assert!(st.cached_hub_peers.is_none());
+            assert!(st.conn.is_none());
+            let pinned = st.trust_state.lock().unwrap().pinned_pubkeys.clone();
+            assert_eq!(pinned, vec![qr_pc.public_key_array()]);
+            assert_eq!(st.trusted_meta.len(), 1);
+            assert_eq!(st.trusted_meta[0].1, qr_uuid);
+        }
+        assert!(hit_punch.load(Ordering::Acquire));
+        assert!(active_conn_b.close_reason().is_some());
+        assert_eq!(
+            session_b.take_hub_unauthorized_token_sha384(),
+            Some(expected_sha_hex)
+        );
+        done_punch.store(true, Ordering::Release);
+        stun_done.store(true, Ordering::Release);
+        let _ = srv_punch.join();
+        let _ = stun_srv.join();
+
+        server.close();
+        drop(rt);
+    }
+
+    #[test]
+    fn respond_pending_lua_proposal_atomically_loads_vm_and_preserves_defaults_on_error() {
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let default_res = session
+            .apply_local_rules("rq".to_owned(), String::new(), vec!["日期".to_owned()])
+            .unwrap();
+        assert_eq!(default_res[0].tag, "lua");
+
+        // Syntactically valid script that fails at runtime (`error(...)`):
+        // must keep proposal slot intact AND preserve built-in default `on_candidates`.
+        let runtime_fail = "error('boom')";
+        let fail_sha = encode_hex(&sha384_bytes(runtime_fail.as_bytes()));
+        *session.pending_lua.lock().unwrap() = Some(PendingLuaProposalFfi {
+            from_device_name: "PC".to_owned(),
+            sha384_hex: fail_sha.clone(),
+            script: runtime_fail.to_owned(),
+        });
+        assert!(session.respond_pending_lua_proposal(true, fail_sha).is_none());
+        assert!(session.peek_pending_lua_proposal().is_some());
+        assert!(session.accepted_lua_script.lock().unwrap().is_none());
+        let still_default = session
+            .apply_local_rules("rq".to_owned(), String::new(), vec!["日期".to_owned()])
+            .unwrap();
+        assert_eq!(still_default[0].tag, "lua");
+
+        // `reload_lua_script` must also reject BiDi/control characters without disturbing defaults.
+        let bidi = "function on_candidates(ctx, list) return list end -- \u{202E}evil";
+        assert!(session.reload_lua_script(bidi.to_owned()).is_err());
+        let still_default_2 = session
+            .apply_local_rules("rq".to_owned(), String::new(), vec!["日期".to_owned()])
+            .unwrap();
+        assert_eq!(still_default_2[0].tag, "lua");
+
+        // Valid script atomically reloads VM, consumes proposal slot, and updates accepted script.
+        let good = "function on_candidates(ctx, list) return {{text='ATOMIC', tag='custom', pin=true}} end";
+        let good_sha = encode_hex(&sha384_bytes(good.as_bytes()));
+        *session.pending_lua.lock().unwrap() = Some(PendingLuaProposalFfi {
+            from_device_name: "PC".to_owned(),
+            sha384_hex: good_sha.clone(),
+            script: good.to_owned(),
+        });
+        assert_eq!(
+            session.respond_pending_lua_proposal(true, good_sha),
+            Some(good.to_owned())
+        );
+        assert!(session.peek_pending_lua_proposal().is_none());
+        assert_eq!(
+            session.accepted_lua_script.lock().unwrap().as_deref(),
+            Some(good)
+        );
+        let applied = session
+            .apply_local_rules("rq".to_owned(), String::new(), vec!["日期".to_owned()])
+            .unwrap();
+        assert_eq!(applied[0].text, "ATOMIC");
+        assert_eq!(applied[0].tag, "custom");
     }
 }

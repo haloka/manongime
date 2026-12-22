@@ -5,12 +5,15 @@ import android.view.inputmethod.EditorInfo
 import uniffi.ime_ffi.InputFieldClass
 
 /**
- * Classifies host EditorInfo into local-only physical cutoff vs normal collaborative input.
+ * Classifies host EditorInfo into password/PIN input vs regular text input.
  *
- * ADR-01:
- * - Password / PIN input types trigger physical network cutoff ([InputFieldClass.PASSWORD]).
- * - Browser incognito mode (IME_FLAG_NO_PERSONALIZED_LEARNING) is treated identically to
- *   normal text fields ([InputFieldClass.NORMAL]) with no special branch.
+ * Privacy boundaries:
+ * - Password / PIN input types classify as [InputFieldClass.PASSWORD] (ASCII password layout,
+ *   privacy banner, and physical network cutoff).
+ * - Browser incognito mode (`IME_FLAG_NO_PERSONALIZED_LEARNING`) stays [InputFieldClass.NORMAL]
+ *   here so local Chinese typing remains available, while [InputPrivacyGuard] (`isSensitiveContext` /
+ *   `isSensitiveInput`) enforces full-pipeline privacy isolation: cutting off P2P/mDNS, disabling
+ *   personal learning and recent-symbol recording, and blocking clipboard capture/sync.
  */
 object InputPrivacyClassifier {
     fun classify(info: EditorInfo?): InputFieldClass {

@@ -2,7 +2,7 @@ pub mod keychain_store;
 pub mod system_probe;
 pub mod uds_server;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -31,9 +31,10 @@ use ime_ui_shared::speed_readout::{
 use ime_ui_shared::typing_speed::{SessionKey, SpeedPhase, TypingSpeed, utc_offset_day};
 use ime_user_data::UserData;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::keychain_store::{
-    KeychainCredentialsStore, KeychainUserDataStore, MasterKeyProvider,
+    DisabledCredentialsStore, KeychainCredentialsStore, KeychainUserDataStore, MasterKeyProvider,
     default_master_key_provider,
 };
 use crate::system_probe::MacOsSystemProbe;
@@ -48,6 +49,7 @@ const USER_DATA_FILENAME: &str = "user-data.cnimemc2";
 const SPEED_STATS_FILENAME: &str = "typing-speed.json";
 const BACKUP_MAGIC: &str = "CNIMEBK1";
 const MAX_BACKUP_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PENDING_REMOTE_CLIPBOARD: usize = 16;
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static CONFIG_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -510,7 +512,7 @@ pub struct MacImeEngine {
     config_write_lock: Mutex<()>,
     typing_speed: Arc<TypingSpeed>,
     p2p_switch: Arc<P2pSwitch>,
-    pending_remote_clipboard: Arc<Mutex<Option<String>>>,
+    pending_remote_clipboard: Arc<Mutex<VecDeque<Zeroizing<String>>>>,
     uds_server: Mutex<Option<UdsControlServer>>,
     status_full_width: Mutex<bool>,
     live_session_mode: Mutex<(bool, bool, bool, bool)>,
@@ -623,18 +625,31 @@ impl MacImeEngine {
             is_speed_recording_enabled(&config),
         );
 
-        let pending_remote_clipboard: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let remote_slot = Arc::clone(&pending_remote_clipboard);
+        let pending_remote_clipboard: Arc<Mutex<VecDeque<Zeroizing<String>>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
+        let remote_queue = Arc::clone(&pending_remote_clipboard);
         let clipboard_adapter = Arc::new(CallbackClipboardAdapter::new(Arc::new(move |text| {
-            *remote_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(text.to_owned());
+            let mut q = remote_queue.lock().unwrap_or_else(PoisonError::into_inner);
+            while q.len() >= MAX_PENDING_REMOTE_CLIPBOARD {
+                q.pop_front();
+            }
+            q.push_back(Zeroizing::new(text.to_owned()));
             Ok(())
         })));
         ime_desktop_engine::dynamic_companions::set_local_utc_offset_minutes(
             MacOsSystemProbe.local_utc_offset_minutes(),
         );
+        let credentials_store: Arc<dyn ime_p2p_host::CredentialsStore> = match boot_mode {
+            BootMode::Production | BootMode::TestInMemory => {
+                Arc::new(KeychainCredentialsStore::new(Arc::clone(&key_provider)))
+            }
+            BootMode::DegradedFallback | BootMode::PreviewOnly => {
+                Arc::new(DisabledCredentialsStore)
+            }
+        };
         let p2p_env = P2pPlatformEnv {
             probe: Arc::new(MacOsSystemProbe),
-            credentials: Arc::new(KeychainCredentialsStore::new(Arc::clone(&key_provider))),
+            credentials: credentials_store,
             clipboard: clipboard_adapter,
         };
 
@@ -768,10 +783,22 @@ impl MacImeEngine {
     where
         F: FnOnce(&mut Configuration) -> Result<bool, MacFfiError>,
     {
-        self.mutate_config_with_persist(mutator, false)
+        self.mutate_config_checked(None, mutator, false)
     }
 
     fn mutate_config_with_persist<F>(&self, mutator: F, persist_async: bool) -> Result<(), MacFfiError>
+    where
+        F: FnOnce(&mut Configuration) -> Result<bool, MacFfiError>,
+    {
+        self.mutate_config_checked(None, mutator, persist_async)
+    }
+
+    fn mutate_config_checked<F>(
+        &self,
+        expected_revision: Option<u64>,
+        mutator: F,
+        persist_async: bool,
+    ) -> Result<(), MacFfiError>
     where
         F: FnOnce(&mut Configuration) -> Result<bool, MacFfiError>,
     {
@@ -784,6 +811,14 @@ impl MacImeEngine {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        if let Some(expected) = expected_revision {
+            if current.revision != expected {
+                return Err(MacFfiError::from(format!(
+                    "配置已被其他窗口更新（当前版本 {}，期望版本 {}），请刷新后重试",
+                    current.revision, expected
+                )));
+            }
+        }
         let mut next = current.clone();
         if !mutator(&mut next)? {
             return Ok(());
@@ -836,14 +871,54 @@ impl MacImeEngine {
                 next.preferences.collaboration.clipboard_sync,
             );
         }
+        if !next.preferences.collaboration.listen || !next.preferences.collaboration.clipboard_sync {
+            self.pending_remote_clipboard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clear();
+        }
         Ok(())
     }
 
     fn apply_config_internal(&self, next: Configuration) -> Result<(), MacFfiError> {
-        self.mutate_config(move |cfg| {
-            *cfg = next;
-            Ok(true)
-        })
+        self.apply_config_with_expected_revision(next, None)
+    }
+
+    fn apply_config_with_expected_revision(
+        &self,
+        next: Configuration,
+        expected_revision: Option<u64>,
+    ) -> Result<(), MacFfiError> {
+        self.mutate_config_checked(
+            expected_revision,
+            move |cfg| {
+                *cfg = next;
+                Ok(true)
+            },
+            false,
+        )
+    }
+
+    fn update_config_json_checked(
+        &self,
+        json: String,
+        expected_revision: Option<u64>,
+    ) -> Result<(), MacFfiError> {
+        let cfg: Configuration = serde_json::from_str(&json)
+            .map_err(|e| MacFfiError::from(format!("配置解析失败：{e}")))?;
+        self.apply_config_with_expected_revision(cfg, expected_revision)
+    }
+
+    fn ensure_collaboration_available(&self) -> Result<(), MacFfiError> {
+        match self.boot_mode {
+            BootMode::Production | BootMode::TestInMemory => Ok(()),
+            BootMode::DegradedFallback => Err(MacFfiError::from(
+                "系统钥匙串当前不可用（安全降级模式），已禁止写入协同凭据或发起 imehub 同步请求，请恢复钥匙串访问后重试。".to_owned(),
+            )),
+            BootMode::PreviewOnly => Err(MacFfiError::from(
+                "预览模式不支持多端协同与 imehub 同步。".to_owned(),
+            )),
+        }
     }
 
     fn record_app_mode(&self, bundle_id: &str, chinese: bool) -> bool {
@@ -1091,6 +1166,10 @@ impl MacImeEngine {
             let _ = join.join();
         }
         self.p2p_switch.apply_collaboration_config(false, false);
+        self.pending_remote_clipboard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let _ = self.personalization.flush();
         self.typing_speed.save(true);
     }
@@ -1302,9 +1381,7 @@ impl MacImeEngine {
     }
 
     pub fn update_config_json(&self, json: String) -> Result<(), MacFfiError> {
-        let cfg: Configuration = serde_json::from_str(&json)
-            .map_err(|e| MacFfiError::from(format!("配置解析失败：{e}")))?;
-        self.apply_config_internal(cfg)
+        self.update_config_json_checked(json, None)
     }
 
     pub fn status_bar_snapshot(&self, system_dark: bool) -> MacStatusBarSnapshot {
@@ -1476,10 +1553,12 @@ impl MacImeEngine {
         self.pending_remote_clipboard
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
+            .pop_front()
+            .map(|s| (*s).clone())
     }
 
     pub fn begin_pairing(&self, ttl_secs: u64, module_px: u32) -> Result<MacPairingQrFrame, MacFfiError> {
+        self.ensure_collaboration_available()?;
         let ticket = self
             .p2p_switch
             .begin_pairing_window(Duration::from_secs(ttl_secs.clamp(30, 300)))?;
@@ -1495,11 +1574,15 @@ impl MacImeEngine {
     }
 
     pub fn poll_pairing_json(&self) -> String {
+        if !matches!(self.boot_mode, BootMode::Production | BootMode::TestInMemory) {
+            return r#"{"state":"idle"}"#.to_owned();
+        }
         let view = self.p2p_switch.poll_pairing_state();
         serde_json::to_string(&view).unwrap_or_else(|_| r#"{"state":"idle"}"#.to_owned())
     }
 
     pub fn respond_pairing(&self, request_id: u64, accept: bool) -> Result<(), MacFfiError> {
+        self.ensure_collaboration_available()?;
         self.p2p_switch.respond_pairing(request_id, accept)?;
         Ok(())
     }
@@ -1509,33 +1592,82 @@ impl MacImeEngine {
     }
 
     pub fn p2p_state_json(&self) -> String {
-        let devices = self.p2p_switch.list_paired_phones().unwrap_or_default();
-        let hub = self.p2p_switch.hub_account_status().ok();
+        if matches!(self.boot_mode, BootMode::DegradedFallback) {
+            return serde_json::json!({
+                "status_line": "钥匙串不可用（安全降级模式）：已禁用多端协同与凭据写入。",
+                "listen_addr": serde_json::Value::Null,
+                "devices": [],
+                "hub": serde_json::Value::Null,
+                "degraded": true,
+            })
+            .to_string();
+        }
+        if matches!(self.boot_mode, BootMode::PreviewOnly) {
+            return serde_json::json!({
+                "status_line": "预览模式：多端协同未启用。",
+                "listen_addr": serde_json::Value::Null,
+                "devices": [],
+                "hub": serde_json::Value::Null,
+                "degraded": false,
+            })
+            .to_string();
+        }
+        let creds_path = self.data_dir.join("p2p-credentials.cnimemc2");
+        let creds_bak = self.data_dir.join("p2p-credentials.cnimemc2.bak");
+        let has_creds_or_listening =
+            self.p2p_switch.listen_addr().is_some() || creds_path.exists() || creds_bak.exists();
+        let devices = if has_creds_or_listening {
+            self.p2p_switch.list_paired_phones().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let hub = if has_creds_or_listening {
+            self.p2p_switch.hub_account_status().ok()
+        } else {
+            None
+        };
         let listen_addr = self.p2p_switch.listen_addr().map(|a| a.to_string());
         serde_json::json!({
             "status_line": self.p2p_switch.status_line(),
             "listen_addr": listen_addr,
             "devices": devices,
             "hub": hub,
+            "degraded": false,
         })
         .to_string()
     }
 
     pub fn unpair_phone(&self, device_id_hex: String) -> Result<bool, MacFfiError> {
+        self.ensure_collaboration_available()?;
         Ok(self.p2p_switch.unpair_phone(&device_id_hex)?)
     }
 
     pub fn hub_start_link(&self) -> Result<String, MacFfiError> {
+        self.ensure_collaboration_available()?;
+        let listening = self
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .preferences
+            .collaboration
+            .listen;
+        if !listening {
+            return Err(MacFfiError::from(
+                "请先开启「允许已配对的手机连接」（局域网协同监听）后再登录 imehub 账本同步。".to_owned(),
+            ));
+        }
         let view = self.p2p_switch.start_hub_account_link()?;
         Ok(serde_json::to_string(&view).unwrap_or_else(|_| "{}".to_owned()))
     }
 
     pub fn hub_poll_link(&self) -> Result<String, MacFfiError> {
+        self.ensure_collaboration_available()?;
         let view = self.p2p_switch.poll_hub_account_link()?;
         Ok(serde_json::to_string(&view).unwrap_or_else(|_| "{}".to_owned()))
     }
 
     pub fn hub_unlink(&self) -> Result<bool, MacFfiError> {
+        self.ensure_collaboration_available()?;
         Ok(self.p2p_switch.unlink_hub_account()?)
     }
 
@@ -1543,10 +1675,12 @@ impl MacImeEngine {
         &self,
         accept: bool,
         expected_sha384_hex: String,
-    ) -> Result<(), MacFfiError> {
-        self.p2p_switch
+    ) -> Result<bool, MacFfiError> {
+        self.ensure_collaboration_available()?;
+        let applied = self
+            .p2p_switch
             .respond_pending_lua(accept, &expected_sha384_hex)?;
-        Ok(())
+        Ok(applied)
     }
 
     pub fn speed_summary_json(&self) -> String {
@@ -1712,18 +1846,25 @@ impl MacImeEngine {
                 Ok(r#"{"status":"exported"}"#.to_owned())
             }
             DataActionPayload::ImportBackup { path } => {
+                use std::io::Read;
                 let target = Path::new(&path);
-                let meta = fs::metadata(target)?;
-                if meta.len() > MAX_BACKUP_BYTES {
+                let file = fs::File::open(target)?;
+                let mut bytes = Vec::new();
+                file.take(MAX_BACKUP_BYTES.saturating_add(1))
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_BACKUP_BYTES {
                     return Err(MacFfiError::from("备份文件过大（超过 32 MB 限制）".to_owned()));
                 }
-                let bytes = fs::read(target)?;
                 let env: BackupEnvelope = serde_json::from_slice(&bytes)
                     .map_err(|e| MacFfiError::from(format!("备份格式无效：{e}")))?;
                 if env.schema != BACKUP_MAGIC {
                     return Err(MacFfiError::from("不支持的备份文件版本".to_owned()));
                 }
-                env.configuration
+                // Never allow imported external backups to silently activate network listening or clipboard sync.
+                let mut imported_cfg = env.configuration;
+                imported_cfg.preferences.collaboration.listen = false;
+                imported_cfg.preferences.collaboration.clipboard_sync = false;
+                imported_cfg
                     .validate()
                     .map_err(|e| MacFfiError::from(format!("备份配置无效：{e}")))?;
                 let raw = decode_base64(&env.user_data_b64)?;
@@ -1733,7 +1874,7 @@ impl MacImeEngine {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner)
                     .clone();
-                self.apply_config_internal(env.configuration)?;
+                self.apply_config_internal(imported_cfg)?;
                 if let Err(err) = self.personalization.replace_snapshot(restored) {
                     let _ = self.apply_config_internal(previous_cfg);
                     return Err(err.into());
@@ -1760,7 +1901,10 @@ impl ControlDispatcher for MacImeEngine {
                 });
                 ControlResponse::success(snap.to_string())
             }
-            ControlRequest::SaveConfig { config_json } => match self.update_config_json(config_json) {
+            ControlRequest::SaveConfig {
+                config_json,
+                expected_revision,
+            } => match self.update_config_json_checked(config_json, expected_revision) {
                 Ok(()) => ControlResponse::success(self.config_json()),
                 Err(e) => ControlResponse::failure(e),
             },
@@ -1827,12 +1971,12 @@ impl ControlDispatcher for MacImeEngine {
                     Ok(P2pActionPayload::RespondLua {
                         accept,
                         expected_sha384_hex,
-                    }) => {
-                        match self.respond_pending_lua(accept, expected_sha384_hex) {
-                            Ok(()) => ControlResponse::success(r#"{"ok":true}"#.to_owned()),
-                            Err(e) => ControlResponse::failure(e),
-                        }
-                    }
+                    }) => match self.respond_pending_lua(accept, expected_sha384_hex) {
+                        Ok(applied) => ControlResponse::success(
+                            serde_json::json!({ "ok": true, "applied": applied }).to_string(),
+                        ),
+                        Err(e) => ControlResponse::failure(e),
+                    },
                     Err(e) => ControlResponse::failure(format!("无效的协同操作：{e}")),
                 }
             }
@@ -2945,6 +3089,248 @@ mod tests {
             cleaned.preferences.appearance.layout_generation,
             ime_preferences::CURRENT_LAYOUT_GENERATION
         );
+
+        engine.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uds_save_config_enforces_expected_revision() {
+        let dir = temp_test_dir("opt-rev");
+        let engine =
+            MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+        let initial: Configuration = serde_json::from_str(&engine.config_json()).unwrap();
+        let rev0 = initial.revision;
+
+        // Matching expected_revision succeeds and bumps revision.
+        let mut cfg1 = initial.clone();
+        cfg1.chinese_mode = false;
+        let req1 = serde_json::json!({
+            "op": "save_config",
+            "config_json": serde_json::to_string(&cfg1).unwrap(),
+            "expected_revision": rev0,
+        })
+        .to_string();
+        let resp1: ControlResponse =
+            serde_json::from_str(&dispatch_control_line(engine.as_ref(), &req1)).unwrap();
+        assert!(resp1.ok, "matching expected_revision must succeed");
+        let after1: Configuration = serde_json::from_str(&engine.config_json()).unwrap();
+        assert!(!after1.chinese_mode);
+        assert!(after1.revision > rev0);
+
+        // Stale expected_revision (rev0) must be rejected without clobbering latest config.
+        let mut stale_cfg = initial.clone();
+        stale_cfg.chinese_mode = true;
+        stale_cfg.preferences.collaboration.listen = true;
+        let stale_req = serde_json::json!({
+            "op": "save_config",
+            "config_json": serde_json::to_string(&stale_cfg).unwrap(),
+            "expected_revision": rev0,
+        })
+        .to_string();
+        let stale_resp: ControlResponse =
+            serde_json::from_str(&dispatch_control_line(engine.as_ref(), &stale_req)).unwrap();
+        assert!(!stale_resp.ok, "stale expected_revision must be rejected");
+        let after_stale: Configuration = serde_json::from_str(&engine.config_json()).unwrap();
+        assert!(!after_stale.chinese_mode);
+        assert!(!after_stale.preferences.collaboration.listen);
+        assert_eq!(after_stale.revision, after1.revision);
+
+        // Current expected_revision succeeds.
+        let mut cfg2 = after1.clone();
+        cfg2.traditional = true;
+        let req2 = serde_json::json!({
+            "op": "save_config",
+            "config_json": serde_json::to_string(&cfg2).unwrap(),
+            "expected_revision": after1.revision,
+        })
+        .to_string();
+        let resp2: ControlResponse =
+            serde_json::from_str(&dispatch_control_line(engine.as_ref(), &req2)).unwrap();
+        assert!(resp2.ok);
+        let after2: Configuration = serde_json::from_str(&engine.config_json()).unwrap();
+        assert!(after2.traditional);
+
+        engine.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn degraded_fallback_blocks_credentials_write_and_hub_link() {
+        let dir_empty = temp_test_dir("degraded-p2p-empty");
+        let creds_empty = dir_empty.join("p2p-credentials.cnimemc2");
+        let fallback_empty =
+            MacImeEngine::new_degraded_fallback(dir_empty.to_string_lossy().into_owned()).unwrap();
+
+        let state: serde_json::Value =
+            serde_json::from_str(&fallback_empty.p2p_state_json()).unwrap();
+        assert_eq!(state["degraded"], serde_json::json!(true));
+        assert!(state["hub"].is_null());
+        assert!(!creds_empty.exists(), "DegradedFallback must never initialize credentials");
+
+        let hub_err = fallback_empty.hub_start_link().unwrap_err();
+        assert!(
+            hub_err.to_string().contains("钥匙串"),
+            "hub_start_link in degraded mode must explain Keychain unavailability: {hub_err}"
+        );
+        assert!(fallback_empty.hub_poll_link().is_err());
+        assert!(fallback_empty.hub_unlink().is_err());
+        assert!(fallback_empty.begin_pairing(60, 4).is_err());
+        assert!(fallback_empty.unpair_phone("00".repeat(16)).is_err());
+        assert!(fallback_empty.respond_pending_lua(true, "00".repeat(48)).is_err());
+
+        let uds_hub = serde_json::json!({
+            "op": "p2p_action",
+            "action_json": r#"{"action":"start_hub_link"}"#
+        })
+        .to_string();
+        let uds_resp: ControlResponse =
+            serde_json::from_str(&dispatch_control_line(fallback_empty.as_ref(), &uds_hub))
+                .unwrap();
+        assert!(!uds_resp.ok);
+        assert!(
+            uds_resp.error.as_deref().unwrap_or("").contains("钥匙串"),
+            "UDS start_hub_link must fail with Keychain error in degraded mode"
+        );
+        assert!(!creds_empty.exists(), "credentials file must still not exist");
+        fallback_empty.shutdown();
+
+        // Also verify an existing encrypted credentials file is never touched or overwritten.
+        let dir_existing = temp_test_dir("degraded-p2p-existing");
+        let creds_existing = dir_existing.join("p2p-credentials.cnimemc2");
+        let sentinel = b"REAL-KEYCHAIN-SEALED-CREDENTIALS-DO-NOT-OVERWRITE";
+        fs::write(&creds_existing, sentinel).unwrap();
+        let fallback_existing =
+            MacImeEngine::new_degraded_fallback(dir_existing.to_string_lossy().into_owned())
+                .unwrap();
+        let _ = fallback_existing.p2p_state_json();
+        let _ = fallback_existing.hub_start_link();
+        fallback_existing.shutdown();
+        assert_eq!(fs::read(&creds_existing).unwrap(), sentinel);
+
+        let _ = fs::remove_dir_all(&dir_empty);
+        let _ = fs::remove_dir_all(&dir_existing);
+    }
+
+    #[test]
+    fn import_backup_resets_collaboration_listen_and_clipboard_sync() {
+        let dir1 = temp_test_dir("imp-collab-1");
+        let dir2 = temp_test_dir("imp-collab-2");
+        let bak = dir1.join("crafted.cnimebak");
+
+        let e1 =
+            MacImeEngine::new_in_memory_for_tests(dir1.to_string_lossy().into_owned()).unwrap();
+        let export = serde_json::json!({
+            "action": "export_backup",
+            "path": bak.to_string_lossy()
+        })
+        .to_string();
+        e1.apply_data_action_json(export).unwrap();
+
+        // Simulate an external backup file that attempts to silently enable P2P listening & clipboard sync.
+        let mut raw_env: serde_json::Value =
+            serde_json::from_slice(&fs::read(&bak).unwrap()).unwrap();
+        raw_env["configuration"]["preferences"]["collaboration"]["listen"] =
+            serde_json::json!(true);
+        raw_env["configuration"]["preferences"]["collaboration"]["clipboard_sync"] =
+            serde_json::json!(true);
+        fs::write(&bak, serde_json::to_vec_pretty(&raw_env).unwrap()).unwrap();
+
+        let e2 =
+            MacImeEngine::new_in_memory_for_tests(dir2.to_string_lossy().into_owned()).unwrap();
+        let import = serde_json::json!({
+            "action": "import_backup",
+            "path": bak.to_string_lossy()
+        })
+        .to_string();
+        e2.apply_data_action_json(import).unwrap();
+
+        let imported: Configuration = serde_json::from_str(&e2.config_json()).unwrap();
+        assert!(
+            !imported.preferences.collaboration.listen,
+            "import_backup must reset collaboration.listen to false"
+        );
+        assert!(
+            !imported.preferences.collaboration.clipboard_sync,
+            "import_backup must reset collaboration.clipboard_sync to false"
+        );
+        assert!(e2.p2p_switch.listen_addr().is_none());
+        assert!(!e2.clipboard_sync_active());
+
+        e1.shutdown();
+        e2.shutdown();
+        let _ = fs::remove_dir_all(&dir1);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn pending_remote_clipboard_is_bounded_fifo_and_cleared_on_shutdown() {
+        let dir = temp_test_dir("clip-queue");
+        let engine =
+            MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+
+        {
+            let mut q = engine
+                .pending_remote_clipboard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for i in 0..20 {
+                while q.len() >= MAX_PENDING_REMOTE_CLIPBOARD {
+                    q.pop_front();
+                }
+                q.push_back(Zeroizing::new(format!("clip-{i}")));
+            }
+            assert_eq!(q.len(), MAX_PENDING_REMOTE_CLIPBOARD);
+        }
+
+        // Oldest 4 items (0..4) dropped; items 4..20 drained in FIFO order.
+        for i in 4..20 {
+            assert_eq!(
+                engine.take_pending_remote_clipboard(),
+                Some(format!("clip-{i}"))
+            );
+        }
+        assert!(engine.take_pending_remote_clipboard().is_none());
+
+        // Residual queued items must be cleared on shutdown().
+        {
+            let mut q = engine
+                .pending_remote_clipboard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            q.push_back(Zeroizing::new("secret-pending".to_owned()));
+        }
+        engine.shutdown();
+        assert!(engine.take_pending_remote_clipboard().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn respond_pending_lua_returns_applied_bool_and_hub_link_requires_listen() {
+        let dir = temp_test_dir("lua-applied");
+        let engine =
+            MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+
+        // With collaboration.listen == false, hub_start_link must be refused cleanly.
+        let hub_err = engine.hub_start_link().unwrap_err();
+        assert!(hub_err.to_string().contains("允许已配对的手机连接"));
+
+        // With no pending proposal, respond_pending_lua returns Ok(false) over FFI and UDS.
+        assert!(!engine.respond_pending_lua(true, "00".repeat(48)).unwrap());
+        let uds_lua = serde_json::json!({
+            "op": "p2p_action",
+            "action_json": serde_json::json!({
+                "action": "respond_lua",
+                "accept": true,
+                "expected_sha384_hex": "00".repeat(48),
+            }).to_string()
+        })
+        .to_string();
+        let resp: ControlResponse =
+            serde_json::from_str(&dispatch_control_line(engine.as_ref(), &uds_lua)).unwrap();
+        assert!(resp.ok);
+        let payload: serde_json::Value = serde_json::from_str(&resp.payload_json).unwrap();
+        assert_eq!(payload["applied"], serde_json::json!(false));
 
         engine.shutdown();
         let _ = fs::remove_dir_all(&dir);

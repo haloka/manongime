@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -342,7 +342,23 @@ pub enum TrustPolicy {
     DynamicServer(Arc<Mutex<ServerTrustState>>),
 }
 
-type QuarantinePendingReservations = Arc<Mutex<Vec<([u8; SHA384_BYTES], Instant)>>>;
+static NEXT_QUARANTINE_TOKEN: AtomicU64 = AtomicU64::new(1);
+type QuarantinePendingReservations = Arc<Mutex<Vec<(u64, Instant)>>>;
+
+struct PendingQuarantineGuard {
+    pending: QuarantinePendingReservations,
+    token: u64,
+}
+
+impl Drop for PendingQuarantineGuard {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            if let Some(pos) = pending.iter().position(|(tok, _)| *tok == self.token) {
+                pending.swap_remove(pos);
+            }
+        }
+    }
+}
 
 fn extract_mldsa87_pubkey_from_session_value(value: &[u8]) -> Option<[u8; MLDSA87_PUBKEY_BYTES]> {
     let mut start = 0_usize;
@@ -450,8 +466,16 @@ impl StoresServerSessions for PinnedOnlySessionStorage {
                 let max_age = self.max_age;
                 map.retain(|_, ts| now.saturating_duration_since(*ts) < max_age);
             }
-            if map.len() >= 128 {
-                map.clear();
+            while map.len() >= 128 {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, ts)| **ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                } else {
+                    break;
+                }
             }
             map.insert(key.clone(), now);
         } else {
@@ -494,7 +518,7 @@ impl TrustPolicy {
     fn verify_peer_cert(
         &self,
         cert_der: &[u8],
-        quarantine_pending: Option<&QuarantinePendingReservations>,
+        quarantine_pending: Option<(&QuarantinePendingReservations, u64)>,
     ) -> Result<(), TlsError> {
         let pk = extract_mldsa87_pubkey_from_cert(cert_der)
             .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
@@ -542,19 +566,18 @@ impl TrustPolicy {
                         ));
                     }
                 };
-                if let Some(pending_lock) = quarantine_pending {
+                if let Some((pending_lock, token)) = quarantine_pending {
                     let mut pending = pending_lock.lock().map_err(|_| {
                         TlsError::InvalidCertificate(CertificateError::UnknownIssuer)
                     })?;
                     pending.retain(|(_, exp)| *exp > now);
-                    let fp = sha384_bytes(&pk);
-                    if !pending.iter().any(|(existing, _)| existing == &fp) {
+                    if !pending.iter().any(|(existing, _)| *existing == token) {
                         if active_q + pending.len() >= MAX_QUARANTINED_CONNECTIONS {
                             return Err(TlsError::InvalidCertificate(
                                 CertificateError::UnknownIssuer,
                             ));
                         }
-                        pending.push((fp, now + Duration::from_secs(2)));
+                        pending.push((token, now + HANDSHAKE_TIMEOUT));
                     }
                     Ok(())
                 } else if active_q < MAX_QUARANTINED_CONNECTIONS {
@@ -658,6 +681,7 @@ struct PinnedMlDsaClientVerifier {
     policy: TrustPolicy,
     hints: Vec<DistinguishedName>,
     quarantine_pending: QuarantinePendingReservations,
+    reservation_token: u64,
 }
 
 impl ClientCertVerifier for PinnedMlDsaClientVerifier {
@@ -679,8 +703,10 @@ impl ClientCertVerifier for PinnedMlDsaClientVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
-        self.policy
-            .verify_peer_cert(end_entity.as_ref(), Some(&self.quarantine_pending))?;
+        self.policy.verify_peer_cert(
+            end_entity.as_ref(),
+            Some((&self.quarantine_pending, self.reservation_token)),
+        )?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -731,17 +757,6 @@ impl Drop for OwnedInFlightGuard {
     }
 }
 
-fn release_pending_quarantine(
-    pending_lock: &QuarantinePendingReservations,
-    peer_fp: &[u8; SHA384_BYTES],
-) {
-    if let Ok(mut pending) = pending_lock.lock() {
-        if let Some(pos) = pending.iter().position(|(fp, _)| fp == peer_fp) {
-            pending.swap_remove(pos);
-        }
-    }
-}
-
 pub struct P2pServer {
     endpoint: Endpoint,
     stun_mux: P2pStunMuxHandle,
@@ -766,39 +781,56 @@ impl P2pServer {
             .generate_self_signed_cert("cnime-pc")
             .map_err(|e| TransportError::Crypto(e.to_string()))?;
         let policy_for_server = trust_policy.clone();
+        let is_dynamic_server = matches!(trust_policy, TrustPolicy::DynamicServer(_));
         let quarantine_pending: QuarantinePendingReservations = Arc::new(Mutex::new(Vec::new()));
-        let verifier = Arc::new(PinnedMlDsaClientVerifier {
-            policy: trust_policy.clone(),
-            hints: Vec::new(),
-            quarantine_pending: Arc::clone(&quarantine_pending),
-        });
         let provider = pqc_crypto_provider();
         let signing_key = provider
             .key_provider
             .load_private_key((*key).clone_key())
             .map_err(|e| TransportError::Crypto(e.to_string()))?;
-        let resolver = Arc::new(CnsaAes256CertResolver(Arc::new(CertifiedKey::new(
-            vec![cert],
-            signing_key,
-        ))));
-        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|e| TransportError::Crypto(e.to_string()))?
-            .with_client_cert_verifier(verifier)
-            .with_cert_resolver(resolver);
-        tls_cfg.ignore_client_order = true;
-        tls_cfg.alpn_protocols = vec![CNIME_P2P_ALPN.to_vec()];
-        tls_cfg.session_storage = match &trust_policy {
+        let resolver: Arc<dyn ResolvesServerCert> = Arc::new(CnsaAes256CertResolver(Arc::new(
+            CertifiedKey::new(vec![cert], signing_key),
+        )));
+        let session_storage: Arc<dyn StoresServerSessions> = match &trust_policy {
             TrustPolicy::DynamicServer(state) => {
                 PinnedOnlySessionStorage::new(Some(Arc::clone(state)))
             }
             _ => PinnedOnlySessionStorage::new(None),
         };
+        let initial_suite = quic_initial_suite()?;
+        let shared_transport_cfg = Arc::new(build_transport_config());
 
-        let quic_tls = QuicServerConfig::with_initial(Arc::new(tls_cfg), quic_initial_suite()?)
-            .map_err(|e| TransportError::Crypto(e.to_string()))?;
-        let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_tls));
-        server_cfg.transport_config(Arc::new(build_transport_config()));
+        let build_per_conn_server_cfg = {
+            let provider = Arc::clone(&provider);
+            let resolver = Arc::clone(&resolver);
+            let session_storage = Arc::clone(&session_storage);
+            let transport_cfg = Arc::clone(&shared_transport_cfg);
+            let policy = trust_policy.clone();
+            let pending = Arc::clone(&quarantine_pending);
+            move |token: u64| -> Result<ServerConfig, TransportError> {
+                let verifier = Arc::new(PinnedMlDsaClientVerifier {
+                    policy: policy.clone(),
+                    hints: Vec::new(),
+                    quarantine_pending: Arc::clone(&pending),
+                    reservation_token: token,
+                });
+                let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(|e| TransportError::Crypto(e.to_string()))?
+                    .with_client_cert_verifier(verifier)
+                    .with_cert_resolver(Arc::clone(&resolver));
+                tls_cfg.ignore_client_order = true;
+                tls_cfg.alpn_protocols = vec![CNIME_P2P_ALPN.to_vec()];
+                tls_cfg.session_storage = Arc::clone(&session_storage);
+                let quic_tls = QuicServerConfig::with_initial(Arc::new(tls_cfg), initial_suite)
+                    .map_err(|e| TransportError::Crypto(e.to_string()))?;
+                let mut cfg = ServerConfig::with_crypto(Arc::new(quic_tls));
+                cfg.transport_config(Arc::clone(&transport_cfg));
+                Ok(cfg)
+            }
+        };
+
+        let mut server_cfg = build_per_conn_server_cfg(0)?;
         server_cfg.max_incoming(64);
         server_cfg.incoming_buffer_size(256 * 1024);
         server_cfg.incoming_buffer_size_total(4 * 1024 * 1024);
@@ -849,10 +881,48 @@ impl P2pServer {
                 let pending_ref = Arc::clone(&quarantine_pending);
                 let tx = accepted_tx.clone();
 
+                let per_conn_cfg = if is_dynamic_server {
+                    let token = NEXT_QUARANTINE_TOKEN.fetch_add(1, Ordering::Relaxed);
+                    match build_per_conn_server_cfg(token) {
+                        Ok(cfg) => Some((token, Arc::new(cfg))),
+                        Err(e) => {
+                            let _ = accepted_tx.try_send(Err(e));
+                            incoming.refuse();
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+
                 tokio::spawn(async move {
                     let _sem = sem_permit;
                     let _in_flight = guard;
-                    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
+                    let (reservation_token, pending_guard, connecting) = match per_conn_cfg {
+                        Some((token, cfg)) => {
+                            // RAII guard guarantees the pending quarantine reservation is released
+                            // on handshake error, timeout, task abort, or early return.
+                            let pending_guard = PendingQuarantineGuard {
+                                pending: Arc::clone(&pending_ref),
+                                token,
+                            };
+                            match incoming.accept_with(cfg) {
+                                Ok(connecting) => (Some(token), Some(pending_guard), connecting),
+                                Err(e) => {
+                                    let _ = tx.try_send(Err(TransportError::Io(e.to_string())));
+                                    return;
+                                }
+                            }
+                        }
+                        None => match incoming.accept() {
+                            Ok(connecting) => (None, None, connecting),
+                            Err(e) => {
+                                let _ = tx.try_send(Err(TransportError::Io(e.to_string())));
+                                return;
+                            }
+                        },
+                    };
+                    let conn = match tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting).await {
                         Ok(Ok(conn)) => conn,
                         Ok(Err(e)) => {
                             let _ = tx.try_send(Err(TransportError::Io(e.to_string())));
@@ -878,7 +948,6 @@ impl P2pServer {
                             return;
                         }
                     };
-                    let peer_fp = sha384_bytes(&peer_pubkey);
 
                     let auth = match &policy {
                         TrustPolicy::DynamicServer(state) => {
@@ -889,9 +958,18 @@ impl P2pServer {
                                     return;
                                 }
                             };
+                            // Release our pending reservation atomically under `state` -> `pending`
+                            // lock order before evaluating/incrementing `active_quarantined`.
+                            if let Some(tok) = reservation_token {
+                                if let Ok(mut pending) = pending_ref.lock() {
+                                    if let Some(pos) = pending.iter().position(|(t, _)| *t == tok) {
+                                        pending.swap_remove(pos);
+                                    }
+                                }
+                            }
                             if guard.pinned_pubkeys.iter().any(|k| k == &peer_pubkey) {
                                 drop(guard);
-                                release_pending_quarantine(&pending_ref, &peer_fp);
+                                drop(pending_guard);
                                 PeerAuth::Pinned
                             } else {
                                 let now = Instant::now();
@@ -911,7 +989,7 @@ impl P2pServer {
                                     None => None,
                                 };
                                 drop(guard);
-                                release_pending_quarantine(&pending_ref, &peer_fp);
+                                drop(pending_guard);
                                 if let Some(nonce) = permit_nonce {
                                     PeerAuth::Quarantined {
                                         nonce,
@@ -1036,6 +1114,7 @@ impl P2pClient {
                 )),
                 false,
             ),
+            TrustPolicy::DynamicServer(_) => (None, false),
             _ => (None, true),
         };
         let verifier = Arc::new(PinnedMlDsaServerVerifier {
@@ -1339,6 +1418,20 @@ impl ClipboardSyncItemV1 {
         if self.origin_device_id_hex.len() > 64 {
             return Err(TransportError::Protocol("invalid clipboard origin_device_id_hex".to_owned()));
         }
+        let name_len = self.origin_device_name.chars().count();
+        if !(1..=64).contains(&name_len) {
+            return Err(TransportError::Protocol(
+                "invalid clipboard origin_device_name length".to_owned(),
+            ));
+        }
+        match sanitize_device_name(&self.origin_device_name) {
+            Ok(cleaned) if cleaned == self.origin_device_name => {}
+            _ => {
+                return Err(TransportError::Protocol(
+                    "invalid clipboard origin_device_name characters".to_owned(),
+                ));
+            }
+        }
         if self.text.is_empty() || self.text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Err(TransportError::Protocol(
                 "clipboard text exceeds 64 KiB or is empty".to_owned(),
@@ -1354,6 +1447,12 @@ impl ClipboardSyncItemV1 {
     pub fn zeroize_text(&mut self) {
         self.text.zeroize();
         self.sha384_hex.zeroize();
+    }
+}
+
+impl Drop for ClipboardSyncItemV1 {
+    fn drop(&mut self) {
+        self.zeroize_text();
     }
 }
 
@@ -1475,5 +1574,87 @@ mod tests {
         blob.extend_from_slice(MLDSA87_SPKI_BITSTR_HDR);
         blob.extend_from_slice(&[0x22_u8; MLDSA87_PUBKEY_BYTES]);
         assert_eq!(extract_mldsa87_pubkey_from_session_value(&blob), None);
+    }
+
+    #[test]
+    fn session_storage_evicts_oldest_instead_of_clearing_all() {
+        let store = PinnedOnlySessionStorage::with_max_age(None, Duration::from_secs(60));
+        assert!(store.put(b"oldest".to_vec(), b"v-oldest".to_vec()));
+        std::thread::sleep(Duration::from_millis(5));
+        for i in 1..128_u32 {
+            let k = format!("k-{i}").into_bytes();
+            let v = format!("v-{i}").into_bytes();
+            assert!(store.put(k, v));
+        }
+        assert_eq!(store.issued_at.lock().unwrap().len(), 128);
+        // Adding entry #129 must evict only `oldest`, preserving newer entries like `k-127`.
+        assert!(store.put(b"k-129".to_vec(), b"v-129".to_vec()));
+        let map = store.issued_at.lock().unwrap();
+        assert_eq!(map.len(), 128);
+        assert!(!map.contains_key(b"oldest".as_slice()));
+        assert!(map.contains_key(b"k-127".as_slice()));
+        assert!(map.contains_key(b"k-129".as_slice()));
+    }
+
+    #[test]
+    fn clipboard_validate_rejects_bidi_control_and_overlong_origin_device_name() {
+        let mut item = ClipboardSyncItemV1::new(
+            "id-name".to_owned(),
+            "01".to_owned(),
+            "ValidPC".to_owned(),
+            1,
+            "ok".to_owned(),
+        )
+        .unwrap();
+        item.origin_device_name = "PC\u{202E}evil".to_owned();
+        assert!(item.validate().is_err());
+        item.origin_device_name = "PC\x07bell".to_owned();
+        assert!(item.validate().is_err());
+        item.origin_device_name = "a".repeat(65);
+        assert!(item.validate().is_err());
+        item.origin_device_name = String::new();
+        assert!(item.validate().is_err());
+        item.origin_device_name = " PC ".to_owned();
+        assert!(item.validate().is_err());
+    }
+
+    #[test]
+    fn pending_quarantine_guard_blocks_duplicate_tokens_and_releases_on_drop() {
+        let state = Arc::new(Mutex::new(ServerTrustState {
+            pinned_pubkeys: Vec::new(),
+            active_pairing: Some(PairingWindow {
+                nonce: [0x33; PAIRING_NONCE_BYTES],
+                expires_at: Instant::now() + Duration::from_secs(30),
+                active_quarantined: 0,
+            }),
+        }));
+        let id = MlDsa87Identity::generate().unwrap();
+        let (cert, _) = id.generate_self_signed_cert("cnime-client").unwrap();
+        let policy = TrustPolicy::DynamicServer(state);
+        let pending: QuarantinePendingReservations = Arc::new(Mutex::new(Vec::new()));
+
+        // Two distinct connection tokens with the SAME cert fill MAX_QUARANTINED_CONNECTIONS (2).
+        let g1 = PendingQuarantineGuard {
+            pending: Arc::clone(&pending),
+            token: 1,
+        };
+        assert!(policy.verify_peer_cert(cert.as_ref(), Some((&pending, 1))).is_ok());
+        let g2 = PendingQuarantineGuard {
+            pending: Arc::clone(&pending),
+            token: 2,
+        };
+        assert!(policy.verify_peer_cert(cert.as_ref(), Some((&pending, 2))).is_ok());
+        // 3rd connection presenting the exact same certificate MUST be rejected!
+        assert!(policy.verify_peer_cert(cert.as_ref(), Some((&pending, 3))).is_err());
+        // Dropping one guard releases its slot so a new token can proceed.
+        drop(g1);
+        let g3 = PendingQuarantineGuard {
+            pending: Arc::clone(&pending),
+            token: 3,
+        };
+        assert!(policy.verify_peer_cert(cert.as_ref(), Some((&pending, 3))).is_ok());
+        drop(g2);
+        drop(g3);
+        assert!(pending.lock().unwrap().is_empty());
     }
 }

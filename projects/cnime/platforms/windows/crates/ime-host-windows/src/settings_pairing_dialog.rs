@@ -183,6 +183,8 @@ const IDC_HUB_OPEN_WEB: u16 = 3204;
 const IDC_HUB_REVIEW_LUA: u16 = 3205;
 const IDC_HUB_CLOSE: u16 = 3206;
 const IDT_HUB_POLL: usize = 4101;
+const HUB_LINK_POLL_INTERVAL_MS: u32 = 1000;
+const HUB_STATUS_POLL_INTERVAL_MS: u32 = 2000;
 
 const IDC_LUA_HEADER_LBL: u16 = 3301;
 const IDC_LUA_SCRIPT_EDIT: u16 = 3302;
@@ -213,8 +215,56 @@ fn alloc_clipboard_bytes(bytes: &[u8]) -> io::Result<HANDLE> {
     }
 }
 
-/// Copies the one-time pairing URI to the Windows clipboard while marking the transaction with
+fn set_clipboard_format_bytes(format: u32, bytes: &[u8], label: &str) -> io::Result<()> {
+    let h = alloc_clipboard_bytes(bytes)?;
+    if unsafe { SetClipboardData(format, Some(h)) }.is_err() {
+        let _ = unsafe { GlobalFree(Some(HGLOBAL(h.0))) };
+        return Err(io::Error::other(format!("SetClipboardData {label} failed")));
+    }
+    Ok(())
+}
+
+fn write_sensitive_clipboard_formats<FEmpty, FSet>(
+    fmt_exclude: u32,
+    fmt_history: u32,
+    fmt_cloud: u32,
+    utf16_bytes: &[u8],
+    mut empty: FEmpty,
+    mut set_format: FSet,
+) -> io::Result<()>
+where
+    FEmpty: FnMut() -> io::Result<()>,
+    FSet: FnMut(u32, &[u8], &str) -> io::Result<()>,
+{
+    if fmt_exclude == 0 || fmt_history == 0 || fmt_cloud == 0 {
+        return Err(io::Error::other(
+            "无法注册 Windows 剪贴板敏感排除格式，已取消复制配对链接",
+        ));
+    }
+    empty()?;
+    let zero_dword = 0_u32.to_le_bytes();
+    let write_res = (|| -> io::Result<()> {
+        set_format(
+            fmt_exclude,
+            &zero_dword,
+            "ExcludeClipboardContentFromMonitorProcessing",
+        )?;
+        set_format(fmt_history, &zero_dword, "CanIncludeInClipboardHistory")?;
+        set_format(fmt_cloud, &zero_dword, "CanUploadToCloudClipboard")?;
+        set_format(CF_UNICODETEXT_ID, utf16_bytes, "CF_UNICODETEXT")?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        // Never leave an unprotected pairing URI or partial sensitive formats on the clipboard.
+        let _ = empty();
+    }
+    write_res
+}
+
+/// Copies the one-time pairing URI to the Windows clipboard while strictly requiring all 3
 /// standard Win32 clipboard-history / cloud-clipboard / monitor-exclusion formats.
+/// If any exclusion format fails to register or write, the clipboard is immediately emptied
+/// and an error is returned.
 pub(crate) fn copy_pairing_uri_excluding_history(hwnd: HWND, uri: &str) -> io::Result<()> {
     let utf16: Vec<u16> = uri.encode_utf16().chain([0]).collect();
     let utf16_bytes: &[u8] =
@@ -224,39 +274,21 @@ pub(crate) fn copy_pairing_uri_excluding_history(hwnd: HWND, uri: &str) -> io::R
         unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
     let fmt_history = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
     let fmt_cloud = unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) };
+    if fmt_exclude == 0 || fmt_history == 0 || fmt_cloud == 0 {
+        return Err(io::Error::other(
+            "无法注册 Windows 剪贴板敏感排除格式，已取消复制配对链接",
+        ));
+    }
 
     unsafe { OpenClipboard(Some(hwnd)) }.map_err(io::Error::other)?;
-    let res = (|| -> io::Result<()> {
-        unsafe { EmptyClipboard() }.map_err(io::Error::other)?;
-        let h_text = alloc_clipboard_bytes(utf16_bytes)?;
-        if unsafe { SetClipboardData(CF_UNICODETEXT_ID, Some(h_text)) }.is_err() {
-            let _ = unsafe { GlobalFree(Some(HGLOBAL(h_text.0))) };
-            return Err(io::Error::other("SetClipboardData CF_UNICODETEXT failed"));
-        }
-        let zero_dword = 0_u32.to_le_bytes();
-        if fmt_exclude != 0 {
-            if let Ok(h) = alloc_clipboard_bytes(&[0_u8]) {
-                if unsafe { SetClipboardData(fmt_exclude, Some(h)) }.is_err() {
-                    let _ = unsafe { GlobalFree(Some(HGLOBAL(h.0))) };
-                }
-            }
-        }
-        if fmt_history != 0 {
-            if let Ok(h) = alloc_clipboard_bytes(&zero_dword) {
-                if unsafe { SetClipboardData(fmt_history, Some(h)) }.is_err() {
-                    let _ = unsafe { GlobalFree(Some(HGLOBAL(h.0))) };
-                }
-            }
-        }
-        if fmt_cloud != 0 {
-            if let Ok(h) = alloc_clipboard_bytes(&zero_dword) {
-                if unsafe { SetClipboardData(fmt_cloud, Some(h)) }.is_err() {
-                    let _ = unsafe { GlobalFree(Some(HGLOBAL(h.0))) };
-                }
-            }
-        }
-        Ok(())
-    })();
+    let res = write_sensitive_clipboard_formats(
+        fmt_exclude,
+        fmt_history,
+        fmt_cloud,
+        utf16_bytes,
+        || unsafe { EmptyClipboard() }.map_err(io::Error::other),
+        set_clipboard_format_bytes,
+    );
     let _ = unsafe { CloseClipboard() };
     res
 }
@@ -1663,8 +1695,21 @@ struct HubDialogMut {
     linked: bool,
     polling: bool,
     browser_opened: bool,
+    active_timer_ms: Option<u32>,
+    last_status_text: String,
+    last_peer_lines: Vec<String>,
     hub_base_url: String,
     pending_lua: Option<(String, String, String)>,
+}
+
+fn desired_hub_poll_interval_ms(closed: bool, polling_link: bool) -> Option<u32> {
+    if closed {
+        None
+    } else if polling_link {
+        Some(HUB_LINK_POLL_INTERVAL_MS)
+    } else {
+        Some(HUB_STATUS_POLL_INTERVAL_MS)
+    }
 }
 
 struct HubDialog {
@@ -1739,17 +1784,21 @@ impl HubDialog {
             })
             .unwrap_or_default();
 
-        let (status_hwnd, list_hwnd, link_btn_hwnd, lua_btn_hwnd, is_polling) = {
+        let (list_hwnd, link_btn_hwnd, lua_btn_hwnd, is_polling, peers_changed) = {
             let mut st = self.mut_state.borrow_mut();
             st.linked = linked;
             st.hub_base_url = hub_url.clone();
             st.pending_lua = pending_lua.clone();
+            let peers_changed = st.last_peer_lines != peer_lines;
+            if peers_changed {
+                st.last_peer_lines = peer_lines.clone();
+            }
             (
-                st.status_hwnd,
                 st.list_hwnd,
                 st.link_btn_hwnd,
                 st.lua_btn_hwnd,
                 st.polling,
+                peers_changed,
             )
         };
 
@@ -1765,7 +1814,9 @@ impl HubDialog {
         } else {
             format!("尚未绑定 imehub 跨网账号（{hub_url}）\r\n绑定后可通过 IPv6 直连或 QUIC 同端口 STUN 打洞在手机移动网络下协同输入，并跨端收敛个人词频。\r\n本机 ID：{dev_id}")
         };
-        let w_status = wide(&status_text);
+        if !is_polling {
+            self.set_status_text(&status_text);
+        }
         let link_title = wide(if linked {
             "解绑本机账号"
         } else if is_polling {
@@ -1774,23 +1825,68 @@ impl HubDialog {
             "绑定 imehub 账号"
         });
         unsafe {
-            if !is_polling {
-                let _ = SetWindowTextW(status_hwnd, PCWSTR(w_status.as_ptr()));
-            }
             let _ = EnableWindow(lua_btn_hwnd, pending_lua.is_some());
             let _ = EnableWindow(link_btn_hwnd, !is_polling || linked);
             let _ = SetWindowTextW(link_btn_hwnd, PCWSTR(link_title.as_ptr()));
-            SendMessageW(list_hwnd, LB_RESETCONTENT, None, None);
         }
-        for line in peer_lines {
-            let w_line = wide(&line);
+        if peers_changed {
             unsafe {
-                SendMessageW(
-                    list_hwnd,
-                    LB_ADDSTRING,
-                    None,
-                    Some(LPARAM(w_line.as_ptr() as isize)),
-                );
+                SendMessageW(list_hwnd, LB_RESETCONTENT, None, None);
+            }
+            for line in peer_lines {
+                let w_line = wide(&line);
+                unsafe {
+                    SendMessageW(
+                        list_hwnd,
+                        LB_ADDSTRING,
+                        None,
+                        Some(LPARAM(w_line.as_ptr() as isize)),
+                    );
+                }
+            }
+        }
+    }
+
+    fn set_status_text(&self, text: &str) {
+        let status_hwnd = {
+            let mut st = self.mut_state.borrow_mut();
+            if st.last_status_text == text {
+                return;
+            }
+            st.last_status_text.clear();
+            st.last_status_text.push_str(text);
+            st.status_hwnd
+        };
+        let w_status = wide(text);
+        unsafe {
+            let _ = SetWindowTextW(status_hwnd, PCWSTR(w_status.as_ptr()));
+        }
+    }
+
+    fn sync_poll_timer(&self, hwnd: HWND) {
+        if hwnd.0.is_null() {
+            return;
+        }
+        let (desired, current) = {
+            let st = self.mut_state.borrow();
+            (
+                desired_hub_poll_interval_ms(self.closed.get(), st.polling),
+                st.active_timer_ms,
+            )
+        };
+        if current == desired {
+            return;
+        }
+        match desired {
+            Some(ms) => {
+                let ok = unsafe { SetTimer(Some(hwnd), IDT_HUB_POLL, ms, None) } != 0;
+                self.mut_state.borrow_mut().active_timer_ms = if ok { Some(ms) } else { None };
+            }
+            None => {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), IDT_HUB_POLL);
+                }
+                self.mut_state.borrow_mut().active_timer_ms = None;
             }
         }
     }
@@ -1801,8 +1897,20 @@ impl HubDialog {
             st.polling = false;
             st.browser_opened = false;
         }
-        unsafe {
-            let _ = KillTimer(Some(hwnd), IDT_HUB_POLL);
+        self.sync_poll_timer(hwnd);
+    }
+
+    fn stop_all_polling(&self, hwnd: HWND) {
+        {
+            let mut st = self.mut_state.borrow_mut();
+            st.polling = false;
+            st.browser_opened = false;
+            st.active_timer_ms = None;
+        }
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), IDT_HUB_POLL);
+            }
         }
     }
 }
@@ -1841,6 +1949,9 @@ pub(crate) fn show_hub_account_dialog(
             linked: false,
             polling: false,
             browser_opened: false,
+            active_timer_ms: None,
+            last_status_text: String::new(),
+            last_peer_lines: Vec::new(),
             hub_base_url: "https://imehub.socie.link".to_owned(),
             pending_lua: None,
         }),
@@ -1897,7 +2008,7 @@ pub(crate) fn show_hub_account_dialog(
     }
     if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
         dlg.closed.set(true);
-        dlg.stop_link_polling(hwnd);
+        dlg.stop_all_polling(hwnd);
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
@@ -2038,12 +2149,12 @@ fn hub_dialog_proc_inner(
                 st.lua_btn_hwnd = lua_btn;
             }
             dlg.refresh();
+            dlg.sync_poll_timer(hwnd);
             return LRESULT(0);
         }
         WM_NCDESTROY => {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), IDT_HUB_POLL);
-            }
+            dlg.closed.set(true);
+            dlg.stop_all_polling(hwnd);
             let ptr = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const HubDialog;
             if !ptr.is_null() {
                 unsafe { drop(Rc::from_raw(ptr)) };
@@ -2095,16 +2206,15 @@ fn hub_dialog_proc_inner(
             return LRESULT(0);
         }
         WM_TIMER if wparam.0 == IDT_HUB_POLL => {
+            if dlg.closed.get() {
+                return LRESULT(0);
+            }
             let should_poll = dlg.mut_state.borrow().polling;
             if should_poll {
                 if let Ok(v) = dispatch_action_json(&dlg.service, DataAction::PollHubAccountLink) {
                     match v["state"].as_str() {
                         Some("starting") => {
-                            let status_hwnd = dlg.mut_state.borrow().status_hwnd;
-                            let w_msg = wide("正在向 imehub 申请一次性设备授权码，请稍候…");
-                            unsafe {
-                                let _ = SetWindowTextW(status_hwnd, PCWSTR(w_msg.as_ptr()));
-                            }
+                            dlg.set_status_text("正在向 imehub 申请一次性设备授权码，请稍候…");
                         }
                         Some("waiting") => {
                             let user_code = v["user_code"].as_str().unwrap_or("");
@@ -2123,19 +2233,16 @@ fn hub_dialog_proc_inner(
                                 );
                                 return LRESULT(0);
                             }
-                            let (status_hwnd, open_now) = {
+                            let open_now = {
                                 let mut st = dlg.mut_state.borrow_mut();
                                 let open = !st.browser_opened;
                                 st.browser_opened = true;
-                                (st.status_hwnd, open)
+                                open
                             };
                             let msg = format!(
                                 "授权码：{user_code}\r\n请在浏览器登录并确认（地址：{verify_url}）…"
                             );
-                            let w_msg = wide(&msg);
-                            unsafe {
-                                let _ = SetWindowTextW(status_hwnd, PCWSTR(w_msg.as_ptr()));
-                            }
+                            dlg.set_status_text(&msg);
                             if open_now {
                                 let w_url = wide(verify_url);
                                 unsafe {
@@ -2190,9 +2297,9 @@ fn hub_dialog_proc_inner(
             if code == BN_CLICKED as u16 {
                 match id {
                     IDC_HUB_LINK_OR_UNLINK => {
-                        let (linked, polling, status_hwnd, link_btn_hwnd) = {
+                        let (linked, polling, link_btn_hwnd) = {
                             let st = dlg.mut_state.borrow();
-                            (st.linked, st.polling, st.status_hwnd, st.link_btn_hwnd)
+                            (st.linked, st.polling, st.link_btn_hwnd)
                         };
                         if linked {
                             if confirm(hwnd, "确定解除本机的 imehub 账号绑定吗？") {
@@ -2209,14 +2316,15 @@ fn hub_dialog_proc_inner(
                                         st.polling = true;
                                         st.browser_opened = false;
                                     }
-                                    let w_msg = wide("正在向 imehub 申请一次性设备授权码，请稍候…");
+                                    dlg.set_status_text(
+                                        "正在向 imehub 申请一次性设备授权码，请稍候…",
+                                    );
                                     let w_btn = wide("正在绑定…");
                                     unsafe {
-                                        let _ = SetWindowTextW(status_hwnd, PCWSTR(w_msg.as_ptr()));
                                         let _ = SetWindowTextW(link_btn_hwnd, PCWSTR(w_btn.as_ptr()));
                                         let _ = EnableWindow(link_btn_hwnd, false);
-                                        let _ = SetTimer(Some(hwnd), IDT_HUB_POLL, 1000, None);
                                     }
+                                    dlg.sync_poll_timer(hwnd);
                                 }
                                 Err(err) => {
                                     show_error(hwnd, &format!("发起 imehub 绑定失败：{err}"));
@@ -2290,7 +2398,7 @@ fn hub_dialog_proc_inner(
         }
         WM_CLOSE => {
             dlg.closed.set(true);
-            dlg.stop_link_polling(hwnd);
+            dlg.stop_all_polling(hwnd);
             if unsafe { IsWindow(Some(dlg.parent)) }.as_bool() {
                 unsafe {
                     let _ = EnableWindow(dlg.parent, true);

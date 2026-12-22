@@ -74,16 +74,26 @@ public struct SyncAndBackupTabView: View {
                         Button("配对新手机 (扫码)") {
                             showPairingSheet = true
                         }
-                        .disabled(!store.serverOnline || !store.config.preferences.collaboration.listen)
+                        .disabled(!store.serverOnline || store.p2pDegraded || !store.config.preferences.collaboration.listen)
 
                         Button(store.hubLinked ? "管理账号同步 (已登录)" : "登录账本同步 (imehub)") {
                             showHubSheet = true
                         }
-                        .disabled(!store.serverOnline)
+                        .disabled(!store.serverOnline || store.p2pDegraded || (!store.hubLinked && !store.config.preferences.collaboration.listen))
 
                         Button("刷新状态") {
                             store.refreshP2pState()
                         }
+                    }
+
+                    if store.p2pDegraded {
+                        Text("系统钥匙串当前不可用（安全降级模式），已禁用多端协同与 imehub 账本同步。")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                    } else if !store.config.preferences.collaboration.listen {
+                        Text("请先开启「允许已配对的手机连接」（局域网协同监听），再配对新手机或登录账本同步 (imehub)。")
+                            .font(.caption)
+                            .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
                     }
 
                     if !store.pairedDevices.isEmpty {
@@ -100,8 +110,22 @@ public struct SyncAndBackupTabView: View {
                                 }
                                 Spacer()
                                 Button("取消配对", role: .destructive) {
-                                    _ = try? store.client.p2pAction(["action": "unpair_device", "device_id_hex": dev.id])
-                                    store.refreshP2pState()
+                                    let client = store.client
+                                    let deviceId = dev.id
+                                    Task { @MainActor in
+                                        let errMsg: String? = await Task.detached(priority: .userInitiated) {
+                                            do {
+                                                _ = try client.p2pAction(["action": "unpair_device", "device_id_hex": deviceId])
+                                                return nil
+                                            } catch {
+                                                return error.localizedDescription
+                                            }
+                                        }.value
+                                        if let errMsg {
+                                            store.statusMessage = "取消配对失败：\(errMsg)"
+                                        }
+                                        store.refreshP2pState()
+                                    }
                                 }
                             }
                         }

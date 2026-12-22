@@ -23,6 +23,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastPasteboardChangeCount: Int = NSPasteboard.general.changeCount
     private var lastWrittenRemoteText: String?
     private var clipboardSyncWasActive = false
+    private var wasSecureEventInputActive = false
     private var themeObserver: NSObjectProtocol?
     private var appearanceObservation: NSKeyValueObservation?
     private var sigtermSource: DispatchSourceSignal?
@@ -52,6 +53,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         Darwin.signal(SIGTERM, SIG_IGN)
         let sigSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         sigSource.setEventHandler { [weak self] in
+            self?.lastWrittenRemoteText = nil
+            self?.wasSecureEventInputActive = false
             self?.engine?.shutdown()
             NSApp.terminate(nil)
         }
@@ -64,6 +67,8 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         sigtermSource = nil
         clipboardTimer?.invalidate()
         clipboardTimer = nil
+        lastWrittenRemoteText = nil
+        wasSecureEventInputActive = false
         speedDecayTimer?.invalidate()
         speedDecayTimer = nil
         appearanceObservation?.invalidate()
@@ -199,6 +204,20 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private static func pasteboardContainsConcealedType(_ pb: NSPasteboard) -> Bool {
+        if let types = pb.types, types.contains(where: { concealedPasteboardTypes.contains($0) }) {
+            return true
+        }
+        if let items = pb.pasteboardItems {
+            for item in items {
+                if item.types.contains(where: { concealedPasteboardTypes.contains($0) }) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private func updateClipboardSyncTimer() {
         let active = engine?.clipboardSyncActive() ?? false
         if active != clipboardSyncWasActive {
@@ -207,55 +226,76 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             if active {
                 // Only what is copied from now on is shared, not what was copied while sync was off.
                 lastPasteboardChangeCount = NSPasteboard.general.changeCount
+                wasSecureEventInputActive = IsSecureEventInputEnabled()
             } else {
-                // Drain any stale remote text so it cannot be written while sync is off.
-                _ = engine?.takePendingRemoteClipboard()
+                // Clear cached remote text and drain all queued remote items so nothing leaks while sync is off.
+                lastWrittenRemoteText = nil
+                wasSecureEventInputActive = false
+                while engine?.takePendingRemoteClipboard() != nil {}
             }
         }
         if active {
             if clipboardTimer == nil {
-                let timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+                let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in
                     self?.pollPasteboardSync()
                 }
                 // Let the system coalesce wakeups; clipboard sync does not need exact 0.4 s ticks.
                 timer.tolerance = 0.2
+                RunLoop.main.add(timer, forMode: .common)
                 clipboardTimer = timer
             }
         } else {
             clipboardTimer?.invalidate()
             clipboardTimer = nil
+            lastWrittenRemoteText = nil
+            wasSecureEventInputActive = false
         }
     }
 
     private func pollPasteboardSync() {
+        let pb = NSPasteboard.general
+        if IsSecureEventInputEnabled() {
+            wasSecureEventInputActive = true
+            return
+        }
+        if wasSecureEventInputActive {
+            wasSecureEventInputActive = false
+            // Skip any pasteboard changes made while SecureEventInput was active; never retroactively sync them.
+            lastPasteboardChangeCount = pb.changeCount
+        }
         guard let eng = engine else { return }
         guard eng.clipboardSyncActive() else {
             updateClipboardSyncTimer()
             return
         }
+
+        // Handle local pasteboard changes first so queued remote items never overwrite
+        // content the user just copied locally before it has a chance to sync.
+        if pb.changeCount != lastPasteboardChangeCount {
+            lastPasteboardChangeCount = pb.changeCount
+            if Self.pasteboardContainsConcealedType(pb) {
+                lastWrittenRemoteText = nil
+                return
+            }
+            if let text = pb.string(forType: .string), !text.isEmpty, text.utf8.count <= 65_536 {
+                if text == lastWrittenRemoteText {
+                    lastWrittenRemoteText = nil
+                } else {
+                    lastWrittenRemoteText = nil
+                    eng.pushLocalClipboardText(text: text)
+                    return
+                }
+            } else {
+                lastWrittenRemoteText = nil
+                return
+            }
+        }
+
         if let remoteText = eng.takePendingRemoteClipboard() {
-            let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(remoteText, forType: .string)
             lastWrittenRemoteText = remoteText
             lastPasteboardChangeCount = pb.changeCount
-            return
-        }
-
-        let pb = NSPasteboard.general
-        if pb.changeCount != lastPasteboardChangeCount {
-            lastPasteboardChangeCount = pb.changeCount
-            if let types = pb.types, types.contains(where: { Self.concealedPasteboardTypes.contains($0) }) {
-                return
-            }
-            guard let text = pb.string(forType: .string), !text.isEmpty, text.utf8.count <= 65_536 else {
-                return
-            }
-            if text == lastWrittenRemoteText {
-                lastWrittenRemoteText = nil
-                return
-            }
-            eng.pushLocalClipboardText(text: text)
         }
     }
 

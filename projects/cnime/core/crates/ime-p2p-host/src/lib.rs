@@ -88,4 +88,28 @@ mod tests {
         assert!(!switch.clipboard_sync_enabled());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn callback_clipboard_adapter_records_remote_only_after_success() {
+        use std::io;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let state = ClipboardSyncState::new(true);
+        let should_fail = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&should_fail);
+        let adapter = CallbackClipboardAdapter::new(Arc::new(move |_| {
+            if flag.load(Ordering::Acquire) {
+                Err(io::Error::other("pasteboard busy"))
+            } else {
+                Ok(())
+            }
+        }));
+        assert!(adapter.write_remote_text(&state, "hello", "abc").is_err());
+        assert!(!state.is_remote_echo(0, Some("abc")));
+
+        should_fail.store(false, Ordering::Release);
+        assert!(adapter.write_remote_text(&state, "hello", "abc").is_ok());
+        assert!(state.is_remote_echo(0, Some("abc")));
+    }
 }

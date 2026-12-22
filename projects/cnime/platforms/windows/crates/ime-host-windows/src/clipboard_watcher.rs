@@ -127,29 +127,70 @@ pub(crate) fn write_remote_text_to_windows_clipboard(
         Ok(())
     })();
     let _ = unsafe { CloseClipboard() };
-    if write_res.is_ok() {
-        let post_seq = unsafe { GetClipboardSequenceNumber() };
-        state.record_remote_written(sha384_hex.to_owned(), post_seq);
-    }
     write_res
 }
 
+/// Result of probing an optional Win32 clipboard DWORD flag such as
+/// `CanIncludeInClipboardHistory` or `CanUploadToCloudClipboard`.
+///
+/// Strictly separates "format absent on clipboard (`IsClipboardFormatAvailable == 0`)"
+/// from "format present (or unregistered) but unreadable/malformed" so sensitive-content
+/// exclusion always fails closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardDwordFlag {
+    /// Format is genuinely absent on the clipboard (`IsClipboardFormatAvailable == 0`).
+    Absent,
+    /// Format is present and its 4-byte little-endian DWORD was read cleanly.
+    Value(u32),
+    /// Format could not be registered, or is present on the clipboard but `GetClipboardData`,
+    /// `GlobalSize < 4`, or `GlobalLock` failed -> must fail closed (exclude from sync).
+    Unreadable,
+}
+
+/// Pure classifier for a clipboard DWORD flag read, decoupled from Win32 APIs for unit tests.
+#[must_use]
+fn classify_clipboard_dword_probe(
+    format_registered: bool,
+    format_available: bool,
+    raw_bytes: Option<&[u8]>,
+) -> ClipboardDwordFlag {
+    if !format_registered {
+        return ClipboardDwordFlag::Unreadable;
+    }
+    if !format_available {
+        return ClipboardDwordFlag::Absent;
+    }
+    let Some(bytes) = raw_bytes else {
+        return ClipboardDwordFlag::Unreadable;
+    };
+    if bytes.len() < 4 {
+        return ClipboardDwordFlag::Unreadable;
+    }
+    ClipboardDwordFlag::Value(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
 /// Pure exclusion decision over the 4 standard Windows sensitive clipboard formats:
-/// - `ExcludeClipboardContentFromMonitorProcessing`: presence excludes
-/// - `Clipboard Viewer Ignore`: presence excludes (KeePass, legacy password managers)
-/// - `CanIncludeInClipboardHistory`: DWORD == 0 excludes
-/// - `CanUploadToCloudClipboard`: DWORD == 0 excludes
+/// - `ExcludeClipboardContentFromMonitorProcessing`: presence (or failed registration) excludes
+/// - `Clipboard Viewer Ignore`: presence (or failed registration) excludes (KeePass, legacy password managers)
+/// - `CanIncludeInClipboardHistory`: DWORD == 0 or unreadable excludes (fail-closed)
+/// - `CanUploadToCloudClipboard`: DWORD == 0 or unreadable excludes (fail-closed)
 #[must_use]
 pub(crate) fn should_exclude_clipboard_formats(
     has_exclude_monitor: bool,
     has_viewer_ignore: bool,
-    can_include_history: Option<u32>,
-    can_upload_cloud: Option<u32>,
+    can_include_history: ClipboardDwordFlag,
+    can_upload_cloud: ClipboardDwordFlag,
 ) -> bool {
     has_exclude_monitor
         || has_viewer_ignore
-        || can_include_history == Some(0)
-        || can_upload_cloud == Some(0)
+        || matches!(
+            can_include_history,
+            ClipboardDwordFlag::Value(0) | ClipboardDwordFlag::Unreadable
+        )
+        || matches!(
+            can_upload_cloud,
+            ClipboardDwordFlag::Value(0) | ClipboardDwordFlag::Unreadable
+        )
 }
 
 struct WatcherFormats {
@@ -174,25 +215,33 @@ impl WatcherFormats {
     }
 }
 
-unsafe fn read_clipboard_dword(format: u32) -> Option<u32> {
-    if format == 0 || unsafe { IsClipboardFormatAvailable(format) }.is_err() {
-        return None;
+unsafe fn read_clipboard_dword(format: u32) -> ClipboardDwordFlag {
+    if format == 0 {
+        return classify_clipboard_dword_probe(false, false, None);
     }
-    let handle = unsafe { GetClipboardData(format) }.ok()?;
+    if unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+        return classify_clipboard_dword_probe(true, false, None);
+    }
+    let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+        return classify_clipboard_dword_probe(true, true, None);
+    };
+    if handle.0.is_null() {
+        return classify_clipboard_dword_probe(true, true, None);
+    }
     let size = unsafe { GlobalSize(HGLOBAL(handle.0)) };
     if size < 4 {
-        return None;
+        return classify_clipboard_dword_probe(true, true, Some(&[]));
     }
     let ptr_src = unsafe { GlobalLock(HGLOBAL(handle.0)) } as *const u8;
     if ptr_src.is_null() {
-        return None;
+        return classify_clipboard_dword_probe(true, true, None);
     }
     let mut bytes = [0_u8; 4];
     unsafe {
         ptr::copy_nonoverlapping(ptr_src, bytes.as_mut_ptr(), 4);
         let _ = GlobalUnlock(HGLOBAL(handle.0));
     }
-    Some(u32::from_le_bytes(bytes))
+    classify_clipboard_dword_probe(true, true, Some(&bytes))
 }
 
 unsafe fn read_clipboard_text_if_allowed(hwnd: HWND, formats: &WatcherFormats) -> Option<String> {
@@ -210,10 +259,10 @@ unsafe fn read_clipboard_text_if_allowed(hwnd: HWND, formats: &WatcherFormats) -
         return None;
     }
     let result = (|| -> Option<String> {
-        let has_exclude_monitor = formats.exclude_monitor != 0
-            && unsafe { IsClipboardFormatAvailable(formats.exclude_monitor) }.is_ok();
-        let has_viewer_ignore = formats.viewer_ignore != 0
-            && unsafe { IsClipboardFormatAvailable(formats.viewer_ignore) }.is_ok();
+        let has_exclude_monitor = formats.exclude_monitor == 0
+            || unsafe { IsClipboardFormatAvailable(formats.exclude_monitor) }.is_ok();
+        let has_viewer_ignore = formats.viewer_ignore == 0
+            || unsafe { IsClipboardFormatAvailable(formats.viewer_ignore) }.is_ok();
         let can_include_history = unsafe { read_clipboard_dword(formats.can_include_history) };
         let can_upload_cloud = unsafe { read_clipboard_dword(formats.can_upload_cloud) };
         if should_exclude_clipboard_formats(
@@ -463,12 +512,101 @@ mod tests {
 
     #[test]
     fn sensitive_format_exclusion_blocks_all_four_windows_flags() {
-        assert!(!should_exclude_clipboard_formats(false, false, None, None));
-        assert!(!should_exclude_clipboard_formats(false, false, Some(1), Some(1)));
-        assert!(should_exclude_clipboard_formats(true, false, Some(1), Some(1)));
-        assert!(should_exclude_clipboard_formats(false, true, Some(1), Some(1)));
-        assert!(should_exclude_clipboard_formats(false, false, Some(0), Some(1)));
-        assert!(should_exclude_clipboard_formats(false, false, Some(1), Some(0)));
+        assert!(!should_exclude_clipboard_formats(
+            false,
+            false,
+            ClipboardDwordFlag::Absent,
+            ClipboardDwordFlag::Absent,
+        ));
+        assert!(!should_exclude_clipboard_formats(
+            false,
+            false,
+            ClipboardDwordFlag::Value(1),
+            ClipboardDwordFlag::Value(1),
+        ));
+        assert!(should_exclude_clipboard_formats(
+            true,
+            false,
+            ClipboardDwordFlag::Value(1),
+            ClipboardDwordFlag::Value(1),
+        ));
+        assert!(should_exclude_clipboard_formats(
+            false,
+            true,
+            ClipboardDwordFlag::Value(1),
+            ClipboardDwordFlag::Value(1),
+        ));
+        assert!(should_exclude_clipboard_formats(
+            false,
+            false,
+            ClipboardDwordFlag::Value(0),
+            ClipboardDwordFlag::Value(1),
+        ));
+        assert!(should_exclude_clipboard_formats(
+            false,
+            false,
+            ClipboardDwordFlag::Value(1),
+            ClipboardDwordFlag::Value(0),
+        ));
+    }
+
+    #[test]
+    fn sensitive_format_exclusion_fails_closed_when_present_dword_is_unreadable() {
+        // Unregistered format fails closed.
+        assert_eq!(
+            classify_clipboard_dword_probe(false, false, None),
+            ClipboardDwordFlag::Unreadable
+        );
+        // Format genuinely absent on clipboard is allowed.
+        assert_eq!(
+            classify_clipboard_dword_probe(true, false, None),
+            ClipboardDwordFlag::Absent
+        );
+        // Format present but GetClipboardData / GlobalLock failed -> Unreadable (fail-closed).
+        assert_eq!(
+            classify_clipboard_dword_probe(true, true, None),
+            ClipboardDwordFlag::Unreadable
+        );
+        // Format present but GlobalSize < 4 -> Unreadable (fail-closed).
+        assert_eq!(
+            classify_clipboard_dword_probe(true, true, Some(&[1, 0, 0])),
+            ClipboardDwordFlag::Unreadable
+        );
+        // Valid 4-byte LE DWORD payloads.
+        assert_eq!(
+            classify_clipboard_dword_probe(true, true, Some(&0_u32.to_le_bytes())),
+            ClipboardDwordFlag::Value(0)
+        );
+        assert_eq!(
+            classify_clipboard_dword_probe(true, true, Some(&1_u32.to_le_bytes())),
+            ClipboardDwordFlag::Value(1)
+        );
+
+        // Unreadable history or cloud exclusion flag must always exclude from sync.
+        assert!(should_exclude_clipboard_formats(
+            false,
+            false,
+            ClipboardDwordFlag::Unreadable,
+            ClipboardDwordFlag::Absent,
+        ));
+        assert!(should_exclude_clipboard_formats(
+            false,
+            false,
+            ClipboardDwordFlag::Absent,
+            ClipboardDwordFlag::Unreadable,
+        ));
+        assert!(should_exclude_clipboard_formats(
+            false,
+            false,
+            ClipboardDwordFlag::Unreadable,
+            ClipboardDwordFlag::Value(1),
+        ));
+        assert!(should_exclude_clipboard_formats(
+            false,
+            false,
+            ClipboardDwordFlag::Value(1),
+            ClipboardDwordFlag::Unreadable,
+        ));
     }
 
     #[test]

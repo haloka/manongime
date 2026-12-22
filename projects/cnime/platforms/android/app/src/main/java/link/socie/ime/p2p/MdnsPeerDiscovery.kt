@@ -33,8 +33,15 @@ object MdnsPeerDiscovery {
         onFinished: (String?) -> Unit,
     ): DiscoveryHandle {
         val appContext = context.applicationContext
+        val credsCopy = credentialsJson.copyOf()
+        val credsLock = Any()
+        fun wipeCredsLocked() {
+            credsCopy.fill(0)
+        }
+
         val nsd = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
         if (nsd == null) {
+            synchronized(credsLock) { wipeCredsLocked() }
             onFinished(null)
             return DiscoveryHandle {}
         }
@@ -55,6 +62,7 @@ object MdnsPeerDiscovery {
 
         fun finishWith(addr: String?) {
             if (!done.compareAndSet(false, true)) return
+            synchronized(credsLock) { wipeCredsLocked() }
             stopDiscoveryLocked()
             onFinished(addr)
         }
@@ -82,7 +90,18 @@ object MdnsPeerDiscovery {
                             if (done.get()) return
                             val tagBytes = serviceInfo.attributes?.get("tag16")
                             val tag16 = tagBytes?.let { String(it, StandardCharsets.UTF_8) }
-                            if (tag16 != null && matchMdnsPeerTag(credentialsJson, tag16) != null) {
+                            val tagMatched = if (tag16 != null) {
+                                synchronized(credsLock) {
+                                    if (done.get()) {
+                                        false
+                                    } else {
+                                        matchMdnsPeerTag(credsCopy, tag16) != null
+                                    }
+                                }
+                            } else {
+                                false
+                            }
+                            if (tagMatched) {
                                 @Suppress("DEPRECATION")
                                 val host = serviceInfo.host
                                 val usableHost = host != null &&
@@ -144,6 +163,7 @@ object MdnsPeerDiscovery {
         mainHandler.postDelayed(timeoutRunnable, timeoutMs)
         return DiscoveryHandle {
             if (done.compareAndSet(false, true)) {
+                synchronized(credsLock) { wipeCredsLocked() }
                 stopDiscoveryLocked()
             }
         }

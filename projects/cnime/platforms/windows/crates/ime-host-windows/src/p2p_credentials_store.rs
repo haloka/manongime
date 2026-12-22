@@ -1,6 +1,7 @@
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +19,8 @@ use zeroize::Zeroize;
 const PQC_CREDS_MAGIC: &[u8; 8] = b"CNIMEPQ1";
 const PQC_DPAPI_ENTROPY: &[u8] = b"CNIME|p2p-pqc-creds|v1";
 const MAX_CREDS_FILE_BYTES: usize = 4 * 1024 * 1024;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -28,6 +31,132 @@ fn wide_path(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
+fn ensure_no_reparse_point(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to traverse reparse point: {}", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn ensure_parent_not_reparse(path: &Path) -> io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    // Check `parent` directly; if `parent` does not exist yet (before `create_dir_all`),
+    // walk up to the nearest existing ancestor so creating nested subdirectories cannot
+    // traverse a junction or symlink.
+    let mut cur = Some(parent);
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing to traverse reparse point parent: {}",
+                            dir.display()
+                        ),
+                    ));
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                cur = dir.parent();
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+fn write_temp_file(tmp_path: &Path, payload: &[u8]) -> io::Result<()> {
+    ensure_no_reparse_point(tmp_path)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(tmp_path)?;
+        file.write_all(payload)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn publish_temp_replacing_no_backup(target: &Path, tmp_path: &Path) -> io::Result<()> {
+    ensure_no_reparse_point(target)?;
+    let target_exists = match fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to overwrite directory: {}", target.display()),
+                ));
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+
+    if target_exists {
+        let cur_w = wide_path(target);
+        let tmp_w = wide_path(tmp_path);
+        // SAFETY: both NUL-terminated UTF-16 path buffers stay live for ReplaceFileW.
+        // Passing `PCWSTR::null()` as backup prevents demoting an older (potentially revoked)
+        // credential generation into `.dpapi.bak`.
+        let replaced = unsafe {
+            ReplaceFileW(
+                PCWSTR(cur_w.as_ptr()),
+                PCWSTR(tmp_w.as_ptr()),
+                PCWSTR::null(),
+                REPLACEFILE_WRITE_THROUGH,
+                None,
+                None,
+            )
+        };
+        if let Err(err) = replaced {
+            return Err(io::Error::other(err.to_string()));
+        }
+        Ok(())
+    } else {
+        fs::rename(tmp_path, target)
+    }
+}
+
+fn remove_file_if_present_no_reparse(path: &Path) -> io::Result<()> {
+    ensure_no_reparse_point(path)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) fn fill_random(bytes: &mut [u8]) -> io::Result<()> {
     // SAFETY: `bytes` is a valid writable byte slice for the duration of BCryptGenRandom.
     unsafe { BCryptGenRandom(None, bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
@@ -36,12 +165,21 @@ pub(crate) fn fill_random(bytes: &mut [u8]) -> io::Result<()> {
 }
 
 /// Saves `DeviceCredentialsBlob` (including the 32-byte ML-DSA-87 seed, Bearer token, and
-/// trusted peer public keys) encrypted with Windows DPAPI (`CryptProtectData`), using an
-/// atomic write-through temp file and `ReplaceFileW` backup swap.
+/// trusted peer public keys) encrypted with Windows DPAPI (`CryptProtectData`), using atomic
+/// write-through temp files and mirroring the SAME newly committed ciphertext into `.dpapi.bak`
+/// so single-file corruption recovery can never resurrect a revoked peer or old `device_token`.
 pub fn save_credentials(path: &Path, blob: &DeviceCredentialsBlob) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+    ensure_parent_not_reparse(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
+        ensure_no_reparse_point(parent)?;
     }
+    let backup = backup_path(path);
+    ensure_no_reparse_point(path)?;
+    ensure_no_reparse_point(&backup)?;
+
     let mut plain = blob
         .to_json_bytes()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -52,58 +190,89 @@ pub fn save_credentials(path: &Path, blob: &DeviceCredentialsBlob) -> io::Result
     let mut payload = Vec::with_capacity(PQC_CREDS_MAGIC.len() + protected.len());
     payload.extend_from_slice(PQC_CREDS_MAGIC);
     payload.extend_from_slice(&protected);
+    if payload.len() > MAX_CREDS_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "encrypted PQC credentials payload exceeds maximum size",
+        ));
+    }
 
-    let tmp_path = temporary_path(path);
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+    let tmp_primary = temporary_path(path);
+    write_temp_file(&tmp_primary, &payload)?;
+
+    let tmp_backup = temporary_path(path);
+    if let Err(err) = write_temp_file(&tmp_backup, &payload) {
+        let _ = fs::remove_file(&tmp_primary);
         return Err(err);
     }
 
-    if path.exists() {
-        let backup = backup_path(path);
-        let cur_w = wide_path(path);
-        let tmp_w = wide_path(&tmp_path);
-        let bak_w = wide_path(&backup);
-        // SAFETY: the three NUL-terminated UTF-16 path buffers stay live for ReplaceFileW.
-        // ReplaceFileW atomically replaces any existing backup without an unprotected deletion window.
-        let replaced = unsafe {
-            ReplaceFileW(
-                PCWSTR(cur_w.as_ptr()),
-                PCWSTR(tmp_w.as_ptr()),
-                PCWSTR(bak_w.as_ptr()),
-                REPLACEFILE_WRITE_THROUGH,
-                None,
-                None,
-            )
-        };
-        if let Err(err) = replaced {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(io::Error::other(err.to_string()));
-        }
-        Ok(())
-    } else if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        Err(err)
-    } else {
-        Ok(())
+    // Clear any stale `.dpapi.bak` before replacing the primary so an older generation
+    // (which may contain revoked phones or old Hub tokens) can never remain on disk after
+    // the primary advances to the new generation.
+    if let Err(err) = remove_file_if_present_no_reparse(&backup) {
+        let _ = fs::remove_file(&tmp_primary);
+        let _ = fs::remove_file(&tmp_backup);
+        return Err(err);
     }
+
+    if let Err(err) = publish_temp_replacing_no_backup(path, &tmp_primary) {
+        let _ = fs::remove_file(&tmp_primary);
+        let _ = fs::remove_file(&tmp_backup);
+        return Err(err);
+    }
+
+    // Mirror the exact same newly committed ciphertext to `.dpapi.bak` for single-file
+    // corruption resilience without ever rolling back to a pre-revocation generation.
+    if let Err(err) = publish_temp_replacing_no_backup(&backup, &tmp_backup) {
+        let _ = fs::remove_file(&tmp_backup);
+        if let Err(rm_err) = remove_file_if_present_no_reparse(&backup) {
+            return Err(io::Error::new(
+                err.kind(),
+                format!(
+                    "failed to mirror credentials backup ({err}) and failed to clear backup ({rm_err})"
+                ),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 /// Loads and decrypts `DeviceCredentialsBlob` from disk. Returns `Ok(None)` when absent.
+/// Rejects reparse points / symlinks and bounds reads at `MAX_CREDS_FILE_BYTES + 1` bytes.
 pub fn load_credentials(path: &Path) -> io::Result<Option<DeviceCredentialsBlob>> {
-    if !path.exists() {
-        return Ok(None);
+    ensure_parent_not_reparse(path)?;
+    ensure_no_reparse_point(path)?;
+
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to read non-regular or reparse credentials file: {}",
+                path.display()
+            ),
+        ));
     }
-    let bytes = fs::read(path)?;
+    if meta.len() > MAX_CREDS_FILE_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PQC credentials file exceeds maximum size",
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    let max_read = (MAX_CREDS_FILE_BYTES + 1) as u64;
+    file.take(max_read).read_to_end(&mut bytes)?;
     if bytes.len() <= PQC_CREDS_MAGIC.len()
         || bytes.len() > MAX_CREDS_FILE_BYTES
         || &bytes[..PQC_CREDS_MAGIC.len()] != PQC_CREDS_MAGIC
@@ -120,11 +289,15 @@ pub fn load_credentials(path: &Path) -> io::Result<Option<DeviceCredentialsBlob>
     Ok(Some(parsed?))
 }
 
-/// Loads `DeviceCredentialsBlob` with `.dpapi.bak` recovery on corruption, or initializes a
-/// fresh unlinked ML-DSA-87 identity ONLY when no credentials file exists on disk.
+/// Loads `DeviceCredentialsBlob` with same-generation `.dpapi.bak` recovery on corruption, or
+/// initializes a fresh unlinked ML-DSA-87 identity ONLY when no credentials file exists on disk.
 /// Never overwrites an existing credentials file on transient I/O or DPAPI errors.
 pub fn load_or_init_credentials(path: &Path) -> io::Result<DeviceCredentialsBlob> {
+    ensure_parent_not_reparse(path)?;
+    ensure_no_reparse_point(path)?;
     let backup = backup_path(path);
+    ensure_no_reparse_point(&backup)?;
+
     match load_credentials(path) {
         Ok(Some(blob)) => return Ok(blob),
         Ok(None) => {
@@ -301,7 +474,8 @@ mod tests {
         let loaded = load_credentials(&path).unwrap().unwrap();
         assert_eq!(loaded, blob);
 
-        // Overwrite atomically and verify `.dpapi.bak` enables recovery after corruption.
+        // Overwrite atomically and verify `.dpapi.bak` recovers the SAME latest generation
+        // after primary corruption (never rolling back to an older generation).
         let mut updated = blob.clone();
         updated.trusted_peers[0].device_name = "Pixel-Updated".to_owned();
         save_credentials(&path, &updated).unwrap();
@@ -314,8 +488,175 @@ mod tests {
         assert!(load_credentials(&path).is_err());
 
         let recovered = load_or_init_credentials(&path).unwrap();
-        assert_eq!(recovered, blob);
+        assert_eq!(recovered, updated);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn revoked_peer_and_cleared_token_never_resurrect_from_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "cnime-pqc-revoke-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p2p-credentials.dpapi");
+
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let phone_a_id = MlDsa87Identity::generate().unwrap();
+        let phone_a_pk = phone_a_id.public_key_bytes().to_vec();
+
+        // Generation 1: contains Phone A and a Hub device_token.
+        let mut with_phone_a = DeviceCredentialsBlob::new_unlinked([0x51; 16], &self_id);
+        with_phone_a.device_token = Some([0x77; 32]);
+        with_phone_a.trusted_peers.push(TrustedPeer {
+            device_id: [0xA1; 16],
+            device_name: "Phone-A".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: sha384_bytes(&phone_a_pk).to_vec(),
+            mldsa87_pubkey: phone_a_pk,
+            mdns_secret: None,
+            hub_only: false,
+        });
+        save_credentials(&path, &with_phone_a).unwrap();
+
+        // Generation 2: Phone A revoked and Hub unlinked (`device_token = None`).
+        let mut revoked = with_phone_a.clone();
+        revoked.trusted_peers.clear();
+        revoked.device_token = None;
+        save_credentials(&path, &revoked).unwrap();
+
+        // Case 1: primary file corrupted -> recovery MUST return revoked generation, never Phone A.
+        let mut tampered = fs::read(&path).unwrap();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        fs::write(&path, &tampered).unwrap();
+        assert!(load_credentials(&path).is_err());
+
+        let recovered_corrupt = load_or_init_credentials(&path).unwrap();
+        assert_eq!(recovered_corrupt, revoked);
+        assert!(recovered_corrupt.trusted_peers.is_empty());
+        assert!(recovered_corrupt.device_token.is_none());
+
+        // Case 2: primary file deleted -> recovery MUST return revoked generation, never Phone A.
+        fs::remove_file(&path).unwrap();
+        let recovered_deleted = load_or_init_credentials(&path).unwrap();
+        assert_eq!(recovered_deleted, revoked);
+        assert!(recovered_deleted.trusted_peers.is_empty());
+        assert!(recovered_deleted.device_token.is_none());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_credentials_rejects_oversized_file_without_full_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "cnime-pqc-oversize-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p2p-credentials.dpapi");
+
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(PQC_CREDS_MAGIC).unwrap();
+            file.set_len((MAX_CREDS_FILE_BYTES + 64) as u64).unwrap();
+        }
+
+        let err = load_credentials(&path).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn credentials_store_rejects_reparse_point_parent_and_leaf() {
+        let root = std::env::temp_dir().join(format!(
+            "cnime-pqc-reparse-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let outside = root.join("outside");
+        let host_dir = root.join("host");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&host_dir).unwrap();
+
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let blob = DeviceCredentialsBlob::new_unlinked([0x44; 16], &self_id);
+        save_credentials(&outside.join("p2p-credentials.dpapi"), &blob).unwrap();
+
+        // 1. Reparse-point parent directory (NTFS directory junction).
+        let junction_parent = host_dir.join("linked-dir");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction_parent.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke cmd mklink /J");
+        assert!(status.success(), "mklink /J for parent failed");
+
+        let via_parent = junction_parent.join("p2p-credentials.dpapi");
+        assert_eq!(
+            load_credentials(&via_parent).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            save_credentials(&via_parent, &blob).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            load_or_init_credentials(&via_parent).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let nested_via_parent = junction_parent.join("nested").join("p2p-credentials.dpapi");
+        assert_eq!(
+            save_credentials(&nested_via_parent, &blob)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!outside.join("nested").exists());
+
+        // 2. Reparse-point target leaf itself.
+        let leaf_target = host_dir.join("leaf-creds.dpapi");
+        let status_leaf = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &leaf_target.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke cmd mklink /J for leaf");
+        assert!(status_leaf.success(), "mklink /J for leaf failed");
+        assert_eq!(
+            load_credentials(&leaf_target).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            save_credentials(&leaf_target, &blob).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            load_or_init_credentials(&leaf_target).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+
+        let _ = fs::remove_dir(&junction_parent);
+        let _ = fs::remove_dir(&leaf_target);
+        let _ = fs::remove_dir_all(&root);
     }
 }

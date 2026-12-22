@@ -38,7 +38,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import link.socie.ime.p2p.MdnsPeerDiscovery
 import link.socie.ime.security.ClipboardEntry
-import link.socie.ime.security.InputPrivacyClassifier
+import link.socie.ime.security.ClipboardSecurityPolicy
+import link.socie.ime.security.HubRevocationRetryCoordinator
+import link.socie.ime.security.InputPrivacyGuard
 import link.socie.ime.security.KeystoreClipboardStore
 import link.socie.ime.security.KeystoreCredentialsStore
 import link.socie.ime.security.KeystoreUserDataStore
@@ -71,6 +73,7 @@ import uniffi.ime_ffi.convertScriptToSimplified
 import uniffi.ime_ffi.evaluateDevicePerformance
 import uniffi.ime_ffi.isHubAccountLinked
 import uniffi.ime_ffi.listTrustedPeers
+import uniffi.ime_ffi.unlinkHubAccountIfTokenSha384Matches
 
 class CnimeInputMethodService :
     InputMethodService(),
@@ -195,6 +198,7 @@ class CnimeInputMethodService :
                     runCatching {
                         if (s != null) {
                             s.clearUserData()
+                            runCatching { s.takeIncomingClipboardItems() }
                             val snap = s.exportUserDataSnapshot()
                             userDataStore.save(snap.bytes)
                             s.markUserDataSaved(snap.seq)
@@ -212,7 +216,11 @@ class CnimeInputMethodService :
                             }
                         }
                         clipboardStore.clearAll()
-                        mainHandler.post { clipboardEntries = emptyList() }
+                        mainHandler.post {
+                            clipboardEntries = emptyList()
+                            dismissClipboardPill()
+                            if (panel == Panel.CLIPBOARD && !isPassword) render()
+                        }
                     }.onFailure { Log.w(TAG, "clear user data failed", it) }
                 }
                 if (hasComposition() && !emojiSearch) updateComposition()
@@ -235,19 +243,21 @@ class CnimeInputMethodService :
                 runMode = nextMode
                 session?.setRunMode(nextMode)
                 if (nextMode == RunMode.LOCAL_ONLY) {
-                    activeMdnsHandle?.cancel()
-                    activeMdnsHandle = null
+                    cancelActiveMdns()
                     val s = session
                     if (s != null) submitSafe(p2pExecutor) { runCatching { s.sleepP2p() } }
                 } else {
-                    lastMdnsAttemptElapsed = 0L
-                    if (!isPassword) triggerLazyPeerWakeup()
+                    // Bump epoch so switching LOCAL_ONLY -> collaborative within the same editor
+                    // advances past mdnsCancelledEpoch and allows fresh mDNS discovery.
+                    bumpEpoch()
+                    resetMdnsCooldown()
+                    if (!isSensitiveInput) triggerLazyPeerWakeup()
                 }
                 refreshLink()
                 renderTopBar()
             }
             ImePrefs.KEY_P2P_RELOAD_SEQ -> {
-                lastMdnsAttemptElapsed = 0L
+                resetMdnsCooldown()
                 latencies.clear()
                 reloadP2pConfiguration()
             }
@@ -258,7 +268,7 @@ class CnimeInputMethodService :
                     mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
                     dismissClipboardPill()
                     renderTopBar()
-                } else if (inputViewVisible && !isPassword) {
+                } else if (inputViewVisible && !isSensitiveInput) {
                     scheduleClipboardPoll()
                 }
             }
@@ -278,10 +288,13 @@ class CnimeInputMethodService :
     @Volatile private var lastLocalCopyGuardAt: Long = 0L
     private var recommendedRunMode: RunMode = RunMode.SMART_COLLABORATIVE
     @Volatile private var runMode: RunMode = RunMode.SMART_COLLABORATIVE
-    @Volatile private var fieldClass: InputFieldClass = InputFieldClass.NORMAL
-    @Volatile private var noPersonalizedLearning: Boolean = false
-    @Volatile private var activeMdnsHandle: MdnsPeerDiscovery.DiscoveryHandle? = null
+    private val privacyGuard = InputPrivacyGuard()
+    private val mdnsLock = Any()
+    private var activeMdnsHandle: MdnsPeerDiscovery.DiscoveryHandle? = null
+    private var activeMdnsEpoch: ULong = 0uL
+    private var mdnsCancelledEpoch: ULong = 0uL
     private var lastMdnsAttemptElapsed = 0L
+    private var windowSecureApplied = false
     private var lastAutoCrdtSyncElapsed = 0L
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -354,7 +367,9 @@ class CnimeInputMethodService :
     private fun hasComposition(): Boolean =
         composing.isNotEmpty() || t9LockedSyllables.isNotEmpty() || t9Digits.isNotEmpty()
 
-    private var epoch: ULong = 1uL
+    private val epochCounter = AtomicLong(1L)
+    private val epoch: ULong get() = epochCounter.get().toULong()
+    private fun bumpEpoch(): ULong = epochCounter.incrementAndGet().toULong()
     private var generation: ULong = 0uL
     private val latencies = ArrayDeque<Long>()
     private var link = TopBar.LinkStatus("本机", TopBar.Tone.OFF)
@@ -365,8 +380,7 @@ class CnimeInputMethodService :
 
     private val sleepRunnable = Runnable {
         // Keyboard hidden for 30 s: release P2P sockets and timers so idle battery draw stays 0.
-        activeMdnsHandle?.cancel()
-        activeMdnsHandle = null
+        cancelActiveMdns()
         val s = session ?: return@Runnable
         submitSafe(p2pExecutor) { runCatching { s.sleepP2p() } }
     }
@@ -380,14 +394,15 @@ class CnimeInputMethodService :
 
     private val pollIncomingClipboardRunnable = object : Runnable {
         override fun run() {
-            if (!inputViewVisible || isPassword || !ImePrefs.clipboardSync(this@CnimeInputMethodService)) {
+            if (!inputViewVisible || isSensitiveInput || !ImePrefs.clipboardSync(this@CnimeInputMethodService)) {
                 return
             }
             val s = session
             if (s != null && peerReady()) {
                 submitSafe(p2pExecutor) {
-                    if (isPassword || !ImePrefs.clipboardSync(this@CnimeInputMethodService)) return@submitSafe
+                    if (isSensitiveInput || !ImePrefs.clipboardSync(this@CnimeInputMethodService)) return@submitSafe
                     val items = runCatching { s.takeIncomingClipboardItems() }.getOrDefault(emptyList())
+                    drainHubUnauthorizedIfNeeded(s)
                     for (item in items) {
                         handleIncomingRemoteClipboardItem(item)
                     }
@@ -397,7 +412,52 @@ class CnimeInputMethodService :
         }
     }
 
-    private val isPassword get() = fieldClass == InputFieldClass.PASSWORD
+    private val fieldClass: InputFieldClass get() = privacyGuard.fieldClass
+    private val noPersonalizedLearning: Boolean get() = privacyGuard.noPersonalizedLearning
+    private val isPassword: Boolean get() = privacyGuard.isPassword
+    private val isSensitiveInput: Boolean get() = privacyGuard.isSensitiveContext
+
+    private fun cancelActiveMdns(cancelThroughEpoch: ULong = epoch) {
+        val handleToCancel: MdnsPeerDiscovery.DiscoveryHandle?
+        synchronized(mdnsLock) {
+            if (cancelThroughEpoch > mdnsCancelledEpoch) {
+                mdnsCancelledEpoch = cancelThroughEpoch
+            }
+            handleToCancel = activeMdnsHandle
+            activeMdnsHandle = null
+            activeMdnsEpoch = 0uL
+        }
+        handleToCancel?.cancel()
+    }
+
+    private fun resetMdnsCooldown() {
+        synchronized(mdnsLock) {
+            lastMdnsAttemptElapsed = 0L
+        }
+    }
+
+    private fun cutoffP2pAndClipboardForSensitive(curEpoch: ULong) {
+        mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
+        dismissClipboardPill()
+        cancelActiveMdns(curEpoch)
+        updateActivePeer(null)
+        val s = session
+        if (s != null) submitSafe(p2pExecutor) { runCatching { s.sleepP2p() } }
+    }
+
+    private fun syncWindowSecureFlag() {
+        val shouldSecure = ClipboardSecurityPolicy.shouldSecureImeWindow(isPassword, panel == Panel.CLIPBOARD)
+        if (shouldSecure == windowSecureApplied) return
+        val w = window?.window ?: return
+        runCatching {
+            if (shouldSecure) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            windowSecureApplied = shouldSecure
+        }
+    }
 
     private fun submitSafe(executor: ExecutorService, block: () -> Unit) {
         if (executor.isShutdown) return
@@ -489,20 +549,24 @@ class CnimeInputMethodService :
     private fun applyP2pCredentialsFromDisk(s: MobileImeSession) {
         val peerFile = File(filesDir, "p2p_peer_addr.txt")
         val credentials = runCatching { credentialsStore.load() }.getOrNull()
-        val addr = if (peerFile.isFile) runCatching { peerFile.readText().trim() }.getOrNull().orEmpty() else ""
-        val hasHubOrPeers = credentials != null && (
-            addr.isNotEmpty() ||
-                isHubAccountLinked(credentials) ||
-                runCatching { listTrustedPeers(credentials).isNotEmpty() }.getOrDefault(false)
-            )
-        if (credentials != null && hasHubOrPeers) {
-            runCatching { s.configureP2pPeer(credentials, addr) }
-                .onFailure {
-                    Log.w(TAG, "P2P peer config failed", it)
-                    s.clearP2pPeer()
-                }
-        } else {
-            s.clearP2pPeer()
+        try {
+            val addr = if (peerFile.isFile) runCatching { peerFile.readText().trim() }.getOrNull().orEmpty() else ""
+            val hasHubOrPeers = credentials != null && (
+                addr.isNotEmpty() ||
+                    isHubAccountLinked(credentials) ||
+                    runCatching { listTrustedPeers(credentials).isNotEmpty() }.getOrDefault(false)
+                )
+            if (credentials != null && hasHubOrPeers) {
+                runCatching { s.configureP2pPeer(credentials, addr) }
+                    .onFailure {
+                        Log.w(TAG, "P2P peer config failed", it)
+                        s.clearP2pPeer()
+                    }
+            } else {
+                s.clearP2pPeer()
+            }
+        } finally {
+            credentials?.fill(0)
         }
     }
 
@@ -531,15 +595,14 @@ class CnimeInputMethodService :
             mainHandler.post {
                 refreshLink()
                 renderTopBar()
-                if (!isPassword) triggerLazyPeerWakeup()
+                if (!isSensitiveInput) triggerLazyPeerWakeup()
             }
         }
     }
 
     override fun onDestroy() {
         if (activeServiceRef?.get() === this) activeServiceRef = null
-        activeMdnsHandle?.cancel()
-        activeMdnsHandle = null
+        cancelActiveMdns()
         clipboardListener?.let { listener ->
             val cm = getSystemService(ClipboardManager::class.java)
             runCatching { cm?.removePrimaryClipChangedListener(listener) }
@@ -591,16 +654,33 @@ class CnimeInputMethodService :
                 assets.openFd(ASSET_LEXICON).use { lexicon ->
                     assets.openFd(ASSET_LM).use { lm ->
                         val lexPfd = ParcelFileDescriptor.dup(lexicon.fileDescriptor)
-                        val lmPfd = try {
-                            ParcelFileDescriptor.dup(lm.fileDescriptor)
-                        } catch (t: Throwable) {
-                            runCatching { lexPfd.close() }
-                            throw t
+                        var lexFd = -1
+                        var lmPfd: ParcelFileDescriptor? = null
+                        var lmFd = -1
+                        var transferred = false
+                        try {
+                            lmPfd = ParcelFileDescriptor.dup(lm.fileDescriptor)
+                            lexFd = lexPfd.detachFd()
+                            lmFd = lmPfd.detachFd()
+                            transferred = true
+                            s.loadLexiconFds(
+                                lexFd, lexicon.startOffset.toULong(), lexicon.length.toULong(),
+                                lmFd, lm.startOffset.toULong(), lm.length.toULong(),
+                            )
+                        } finally {
+                            if (!transferred) {
+                                if (lexFd >= 0) {
+                                    runCatching { ParcelFileDescriptor.adoptFd(lexFd).close() }
+                                } else {
+                                    runCatching { lexPfd.close() }
+                                }
+                                if (lmFd >= 0) {
+                                    runCatching { ParcelFileDescriptor.adoptFd(lmFd).close() }
+                                } else {
+                                    runCatching { lmPfd?.close() }
+                                }
+                            }
                         }
-                        s.loadLexiconFds(
-                            lexPfd.detachFd(), lexicon.startOffset.toULong(), lexicon.length.toULong(),
-                            lmPfd.detachFd(), lm.startOffset.toULong(), lm.length.toULong(),
-                        )
                     }
                 }
                 "apk"
@@ -622,6 +702,7 @@ class CnimeInputMethodService :
         r.setHeightScale(KeyHeightPreset.factorFor(ImePrefs.heightPreset(this)))
         symbolLayoutCache = null
         applyTheme()
+        syncWindowSecureFlag()
         render()
         return r
     }
@@ -643,20 +724,34 @@ class CnimeInputMethodService :
     private fun isLandscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        val curEpoch = bumpEpoch()
+        privacyGuard.onInputStarted(attribute, SystemClock.elapsedRealtime())
+        syncWindowSecureFlag()
+        if (isSensitiveInput) {
+            cutoffP2pAndClipboardForSensitive(curEpoch)
+        }
+    }
+
+    override fun onFinishInput() {
+        super.onFinishInput()
+        privacyGuard.onFinishInput()
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         inputViewVisible = true
         mainHandler.removeCallbacks(sleepRunnable)
         root?.cancelAllTouches()
-        epoch += 1uL
-        fieldClass = InputPrivacyClassifier.classify(info)
-        noPersonalizedLearning = ((info?.imeOptions ?: 0) and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+        val curEpoch = bumpEpoch()
+        privacyGuard.onInputStarted(info, SystemClock.elapsedRealtime())
         inlineComposing.reset()
         clearComposition(clearInline = false)
         clearPrediction(clearChain = true)
         undoCommitBuffer.clear()
         lastEnglishSpaceAtElapsed = 0L
-        if (isPassword) {
+        if (isSensitiveInput) {
             dismissClipboardPill()
         }
         expanded = false
@@ -665,18 +760,14 @@ class CnimeInputMethodService :
         shift = ShiftState.OFF
         configureForEditor(info)
         applyTheme()
+        syncWindowSecureFlag()
         refreshLink()
         refreshAutoCaps()
         render()
         // The keyboard's slide-in (~150-300 ms) is the lazy wake-up window for QUIC 0/1-RTT probing.
-        // ADR-01: entering a Password field cancels mDNS discovery and cuts active P2P sockets at once.
-        if (isPassword) {
-            mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
-            activeMdnsHandle?.cancel()
-            activeMdnsHandle = null
-            updateActivePeer(null)
-            val s = session
-            if (s != null) submitSafe(p2pExecutor) { runCatching { s.sleepP2p() } }
+        // ADR-01 / P0-2: entering a Password or Incognito field cancels mDNS discovery and cuts active P2P sockets at once.
+        if (isSensitiveInput) {
+            cutoffP2pAndClipboardForSensitive(curEpoch)
         } else {
             triggerLazyPeerWakeup()
             if (ImePrefs.clipboardSync(this)) scheduleClipboardPoll()
@@ -685,10 +776,11 @@ class CnimeInputMethodService :
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        val wasPassword = isPassword
+        val wasSensitive = isSensitiveInput
         inputViewVisible = false
-        fieldClass = InputFieldClass.NORMAL
-        noPersonalizedLearning = false
+        // NEVER reset fieldClass or noPersonalizedLearning here; sticky sensitivity remains active
+        // until onStartInput / onStartInputView explicitly binds a non-password, non-incognito editor.
+        privacyGuard.onFinishInputView(finishingInput)
         mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
         dismissClipboardPill()
         if (inlineComposing.active) {
@@ -704,13 +796,15 @@ class CnimeInputMethodService :
         mainHandler.removeCallbacks(flushUserDataRunnable)
         flushUserDataAsync()
         val s = session
-        if (!wasPassword && runMode != RunMode.LOCAL_ONLY && s != null && s.hasConfiguredPeer()) {
+        if (!wasSensitive && runMode != RunMode.LOCAL_ONLY && s != null && s.hasConfiguredPeer()) {
             val now = SystemClock.elapsedRealtime()
             if (now - lastAutoCrdtSyncElapsed >= CRDT_AUTO_SYNC_INTERVAL_MS && !p2pExecutor.isShutdown) {
                 lastAutoCrdtSyncElapsed = now
                 submitSafe(p2pExecutor) {
-                    if (isPassword || runMode == RunMode.LOCAL_ONLY) return@submitSafe
-                    if (runCatching { s.syncUserDataNow() }.getOrDefault(false)) {
+                    if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
+                    val synced = runCatching { s.syncUserDataNow() }.getOrDefault(false)
+                    drainHubUnauthorizedIfNeeded(s)
+                    if (synced) {
                         flushUserDataAsync()
                     }
                 }
@@ -845,6 +939,7 @@ class CnimeInputMethodService :
     }
 
     private fun render() {
+        syncWindowSecureFlag()
         val r = root ?: return
         if (panel == Panel.CLIPBOARD && !isPassword) {
             expanded = false
@@ -1578,7 +1673,7 @@ class CnimeInputMethodService :
     }
 
     private fun onChineseWordCommitted(committedWord: String, leftAfterCommit: String) {
-        if (isPassword || lang != Lang.ZH || panel != Panel.LETTERS || emojiSearch || !ImePrefs.nextWord(this)) {
+        if (isSensitiveInput || lang != Lang.ZH || panel != Panel.LETTERS || emojiSearch || !ImePrefs.nextWord(this)) {
             clearPrediction(clearChain = true)
             return
         }
@@ -1610,12 +1705,13 @@ class CnimeInputMethodService :
         val prev1Copy = lastCommittedPrev1
         val leftCopy = leftAfterCommit.takeLast(LEFT_CONTEXT_CHARS)
         submitSafe(decodeExecutor) {
+            if (curEpoch != epoch || isSensitiveInput) return@submitSafe
             val local = runCatching {
                 s.predictNextWordsLocal(cls, leftCopy, prev2Copy, prev1Copy, 8u)
             }.getOrDefault(emptyList())
             mainHandler.post {
                 if (curEpoch != epoch || predGen != predictionGeneration || hasComposition() ||
-                    isPassword || lang != Lang.ZH || panel != Panel.LETTERS || !ImePrefs.nextWord(this)
+                    isSensitiveInput || lang != Lang.ZH || panel != Panel.LETTERS || !ImePrefs.nextWord(this)
                 ) {
                     return@post
                 }
@@ -1624,14 +1720,19 @@ class CnimeInputMethodService :
                 if (predictionCandidates.size >= 2 && peerReady()) {
                     val localTexts = predictionCandidates.map { it.text }
                     submitSafe(p2pExecutor) {
-                        if (latestGeneration.get() != predGen.toLong() || isPassword) return@submitSafe
+                        if (curEpoch != epoch || latestGeneration.get() != predGen.toLong() ||
+                            isSensitiveInput || runMode == RunMode.LOCAL_ONLY
+                        ) {
+                            return@submitSafe
+                        }
                         val fused = runCatching {
                             s.requestRemoteNextWordRerank(cls, curEpoch, predGen, leftCopy, prev1Copy, localTexts, REMOTE_TIMEOUT_MS)
                         }.getOrNull()
+                        drainHubUnauthorizedIfNeeded(s)
                         if (fused != null && fused.usedRemote) {
                             mainHandler.post {
                                 if (curEpoch != epoch || predGen != predictionGeneration || hasComposition() ||
-                                    isPassword || lang != Lang.ZH || panel != Panel.LETTERS
+                                    isSensitiveInput || lang != Lang.ZH || panel != Panel.LETTERS
                                 ) {
                                     return@post
                                 }
@@ -1702,7 +1803,7 @@ class CnimeInputMethodService :
 
     private fun peerReady(): Boolean {
         val s = session ?: return false
-        return !isPassword && runMode != RunMode.LOCAL_ONLY && runCatching { s.hasConfiguredPeer() }.getOrDefault(false)
+        return !isSensitiveInput && runMode != RunMode.LOCAL_ONLY && runCatching { s.hasConfiguredPeer() }.getOrDefault(false)
     }
 
     private fun medianLatency(): Long = latencies.sorted()[latencies.size / 2]
@@ -1737,56 +1838,142 @@ class CnimeInputMethodService :
         }
     }
 
+    private fun drainHubUnauthorizedIfNeeded(
+        s: MobileImeSession,
+        appContext: Context = applicationContext,
+    ): Boolean {
+        val unlinked = persistHubUnauthorizedIfNeeded(appContext, credentialsStore, s)
+        if (unlinked) {
+            val refreshed = ImePrefs.activePeerSnapshot
+            mainHandler.post {
+                updateActivePeer(refreshed)
+                refreshLink()
+                renderTopBar()
+            }
+        }
+        return unlinked
+    }
+
     private fun triggerLazyPeerWakeup() {
         val s = session ?: return
         if (!peerReady()) return
         val e = epoch
         submitSafe(p2pExecutor) {
-            if (isPassword || runMode == RunMode.LOCAL_ONLY) return@submitSafe
+            if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
             val connected = runCatching { s.wakeupPeer() }.getOrDefault(false)
+            drainHubUnauthorizedIfNeeded(s)
+            if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
             val info = if (connected) runCatching { s.activePeerInfo() }.getOrNull() else null
-            if (connected && !isPassword && ImePrefs.clipboardSync(this)) {
+            if (connected && e == epoch && !isSensitiveInput && ImePrefs.clipboardSync(this)) {
                 pullLatestClipboardAsync(s)
             }
-            if (!connected && !isPassword && runMode != RunMode.LOCAL_ONLY) {
+            if (!connected && e == epoch && !isSensitiveInput && runMode != RunMode.LOCAL_ONLY) {
                 val now = SystemClock.elapsedRealtime()
-                val creds = runCatching { credentialsStore.load() }.getOrNull()
-                if (creds != null && now - lastMdnsAttemptElapsed >= MDNS_COOLDOWN_MS) {
-                    lastMdnsAttemptElapsed = now
-                    activeMdnsHandle?.cancel()
-                    activeMdnsHandle = MdnsPeerDiscovery.discoverPeerAddr(this, creds) { foundAddr ->
-                        if (foundAddr != null && !isPassword && runMode != RunMode.LOCAL_ONLY) {
-                            submitSafe(p2pExecutor) {
-                                if (isPassword || runMode == RunMode.LOCAL_ONLY) return@submitSafe
-                                val updatedOk = runCatching {
-                                    s.updatePeerAddr(foundAddr)
-                                    s.wakeupPeer()
-                                }.getOrDefault(false)
-                                val updatedInfo = if (updatedOk) runCatching { s.activePeerInfo() }.getOrNull() else null
-                                if (updatedOk && !isPassword && ImePrefs.clipboardSync(this)) {
-                                    pullLatestClipboardAsync(s)
-                                }
-                                mainHandler.post {
-                                    if (e != epoch || isPassword) return@post
-                                    if (updatedOk) {
-                                        updateActivePeer(updatedInfo)
-                                        val prefix = linkLabelPrefix()
-                                        val rttText = when {
-                                            latencies.isNotEmpty() -> "${medianLatency()} ms"
-                                            updatedInfo != null -> "${updatedInfo.rttMs} ms"
-                                            else -> "已连接"
-                                        }
-                                        link = TopBar.LinkStatus("$prefix · $rttText", TopBar.Tone.OK)
-                                        renderTopBar()
-                                    }
+                val eligibleForMdns = synchronized(mdnsLock) {
+                    ClipboardSecurityPolicy.isMdnsEpochAllowed(
+                        taskEpoch = e,
+                        currentEpoch = epoch,
+                        cancelledEpoch = mdnsCancelledEpoch,
+                        isSensitive = isSensitiveInput,
+                        isLocalOnly = runMode == RunMode.LOCAL_ONLY,
+                    ) && now - lastMdnsAttemptElapsed >= MDNS_COOLDOWN_MS
+                }
+                if (eligibleForMdns) {
+                    val creds = runCatching { credentialsStore.load() }.getOrNull()
+                    if (creds != null) {
+                        try {
+                            val shouldStart = synchronized(mdnsLock) {
+                                if (
+                                    !ClipboardSecurityPolicy.isMdnsEpochAllowed(
+                                        taskEpoch = e,
+                                        currentEpoch = epoch,
+                                        cancelledEpoch = mdnsCancelledEpoch,
+                                        isSensitive = isSensitiveInput,
+                                        isLocalOnly = runMode == RunMode.LOCAL_ONLY,
+                                    )
+                                ) {
+                                    false
+                                } else {
+                                    lastMdnsAttemptElapsed = SystemClock.elapsedRealtime()
+                                    true
                                 }
                             }
+                            if (shouldStart) {
+                                val newHandle = MdnsPeerDiscovery.discoverPeerAddr(this, creds) { foundAddr ->
+                                    val callbackAllowed = synchronized(mdnsLock) {
+                                        if (activeMdnsEpoch == e) {
+                                            activeMdnsHandle = null
+                                            activeMdnsEpoch = 0uL
+                                        }
+                                        foundAddr != null && ClipboardSecurityPolicy.isMdnsEpochAllowed(
+                                            taskEpoch = e,
+                                            currentEpoch = epoch,
+                                            cancelledEpoch = mdnsCancelledEpoch,
+                                            isSensitive = isSensitiveInput,
+                                            isLocalOnly = runMode == RunMode.LOCAL_ONLY,
+                                        )
+                                    }
+                                    if (callbackAllowed && foundAddr != null) {
+                                        submitSafe(p2pExecutor) {
+                                            if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
+                                            val updatedOk = runCatching {
+                                                s.updatePeerAddr(foundAddr)
+                                                s.wakeupPeer()
+                                            }.getOrDefault(false)
+                                            drainHubUnauthorizedIfNeeded(s)
+                                            val updatedInfo = if (updatedOk) runCatching { s.activePeerInfo() }.getOrNull() else null
+                                            if (updatedOk && e == epoch && !isSensitiveInput && ImePrefs.clipboardSync(this)) {
+                                                pullLatestClipboardAsync(s)
+                                            }
+                                            mainHandler.post {
+                                                if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@post
+                                                if (updatedOk) {
+                                                    updateActivePeer(updatedInfo)
+                                                    val prefix = linkLabelPrefix()
+                                                    val rttText = when {
+                                                        latencies.isNotEmpty() -> "${medianLatency()} ms"
+                                                        updatedInfo != null -> "${updatedInfo.rttMs} ms"
+                                                        else -> "已连接"
+                                                    }
+                                                    link = TopBar.LinkStatus("$prefix · $rttText", TopBar.Tone.OK)
+                                                    renderTopBar()
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                var previousHandle: MdnsPeerDiscovery.DiscoveryHandle? = null
+                                var cancelNewImmediately = false
+                                synchronized(mdnsLock) {
+                                    if (
+                                        !ClipboardSecurityPolicy.isMdnsEpochAllowed(
+                                            taskEpoch = e,
+                                            currentEpoch = epoch,
+                                            cancelledEpoch = mdnsCancelledEpoch,
+                                            isSensitive = isSensitiveInput,
+                                            isLocalOnly = runMode == RunMode.LOCAL_ONLY,
+                                        )
+                                    ) {
+                                        cancelNewImmediately = true
+                                    } else {
+                                        previousHandle = activeMdnsHandle
+                                        activeMdnsHandle = newHandle
+                                        activeMdnsEpoch = e
+                                    }
+                                }
+                                previousHandle?.cancel()
+                                if (cancelNewImmediately) {
+                                    newHandle.cancel()
+                                }
+                            }
+                        } finally {
+                            creds.fill(0)
                         }
                     }
                 }
             }
             mainHandler.post {
-                if (e != epoch || isPassword) return@post
+                if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@post
                 updateActivePeer(info)
                 val prefix = linkLabelPrefix()
                 link = if (connected) {
@@ -1822,10 +2009,11 @@ class CnimeInputMethodService :
         }
         submitSafe(p2pExecutor) {
             // A newer keystroke superseded this one while it waited in the queue.
-            if (latestGeneration.get() != g.toLong() || isPassword) return@submitSafe
+            if (latestGeneration.get() != g.toLong() || isSensitiveInput) return@submitSafe
             val started = SystemClock.elapsedRealtime()
             val fused = runCatching { s.requestRemoteRerank(field, e, g, pinyin, left, texts, REMOTE_TIMEOUT_MS) }.getOrNull()
             val ms = SystemClock.elapsedRealtime() - started
+            drainHubUnauthorizedIfNeeded(s)
             mainHandler.post { onRemoteResult(e, g, fused, ms, targetConsumed, tailWords) }
         }
     }
@@ -1838,7 +2026,7 @@ class CnimeInputMethodService :
         targetConsumed: Int,
         tailWords: List<Cand>,
     ) {
-        if (e != epoch || g != generation || !hasComposition() || isPassword) return
+        if (e != epoch || g != generation || !hasComposition() || isSensitiveInput) return
         if (fused != null && fused.usedRemote) {
             latencies.addLast(ms)
             while (latencies.size > LATENCY_SAMPLES) latencies.removeFirst()
@@ -1861,12 +2049,13 @@ class CnimeInputMethodService :
             val s = session
             if (s != null && peerReady()) {
                 submitSafe(p2pExecutor) {
-                    if (isPassword || runMode == RunMode.LOCAL_ONLY) return@submitSafe
+                    if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
                     if (runCatching { s.shouldDriftReelect() }.getOrDefault(false)) {
                         val ok = runCatching { s.driftReelectPeer() }.getOrDefault(false)
+                        drainHubUnauthorizedIfNeeded(s)
                         val info = if (ok) runCatching { s.activePeerInfo() }.getOrNull() else null
                         mainHandler.post {
-                            if (isPassword) return@post
+                            if (isSensitiveInput) return@post
                             updateActivePeer(info)
                             refreshLink()
                             renderTopBar()
@@ -2004,6 +2193,7 @@ class CnimeInputMethodService :
         commitAllComposition()
         clearPrediction(clearChain = true)
         panel = next
+        syncWindowSecureFlag()
         if (next != Panel.EDIT) editSelecting = false
         if (next == Panel.SYMBOLS) {
             // Back where the panel was left, with fresh 最近 and 收藏.
@@ -2696,13 +2886,18 @@ class CnimeInputMethodService :
      * calling `primaryClip`.
      */
     private fun onSystemPrimaryClipChanged(cm: ClipboardManager) {
-        if (isPassword || noPersonalizedLearning || (!inputViewVisible && !ImePrefs.clipboardSync(this))) return
+        val nowElapsed = SystemClock.elapsedRealtime()
+        if (!privacyGuard.canObserveClipboard(nowElapsed, isClipSensitive = false) ||
+            (!inputViewVisible && !ImePrefs.clipboardSync(this))
+        ) {
+            return
+        }
         val desc = runCatching { cm.primaryClipDescription }.getOrNull() ?: return
         val isText = desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
             desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
         if (!isText) return
         val isSensitive = desc.extras?.getBoolean(EXTRA_IS_SENSITIVE_KEY, false) == true
-        if (isSensitive) return
+        if (!privacyGuard.canObserveClipboard(nowElapsed, isClipSensitive = isSensitive)) return
         val ts = desc.timestamp
         if (ts > 0L && ts == lastHandledClipTs) return
         lastHandledClipTs = ts
@@ -2723,6 +2918,9 @@ class CnimeInputMethodService :
         val cls = fieldClass
         val devName = localDeviceName()
         submitSafe(userDataExecutor) {
+            if (!privacyGuard.canObserveClipboard(SystemClock.elapsedRealtime(), isClipSensitive = false)) {
+                return@submitSafe
+            }
             val saved = runCatching {
                 clipboardStore.upsert(
                     text = text,
@@ -2743,8 +2941,13 @@ class CnimeInputMethodService :
         val s = session
         if (syncOn && s != null && peerReady()) {
             submitSafe(p2pExecutor) {
-                if (isPassword || !ImePrefs.clipboardSync(this)) return@submitSafe
+                if (!privacyGuard.canObserveClipboard(SystemClock.elapsedRealtime(), isClipSensitive = false) ||
+                    !ImePrefs.clipboardSync(this)
+                ) {
+                    return@submitSafe
+                }
                 runCatching { s.pushClipboardTextToPeer(cls, devName, text) }
+                drainHubUnauthorizedIfNeeded(s)
             }
         }
     }
@@ -2766,20 +2969,24 @@ class CnimeInputMethodService :
      * history and raises the 15-second TopBar paste pill. NEVER overwrites Android system clipboard.
      */
     private fun handleIncomingRemoteClipboardItem(item: ClipboardSyncItemFfi) {
-        if (isPassword || !ImePrefs.clipboardSync(this)) return
+        if (isSensitiveInput || !ImePrefs.clipboardSync(this)) return
+        val clampedTs = ClipboardSecurityPolicy.clampRemoteTimestampMs(
+            remoteUnixMs = item.createdUnixMs,
+            nowMs = System.currentTimeMillis(),
+        )
         val saved = runCatching {
             clipboardStore.upsert(
                 text = item.text,
                 source = ClipboardEntry.SOURCE_REMOTE_PC,
                 originDeviceName = item.originDeviceName,
-                createdUnixMs = item.createdUnixMs.toLong(),
+                createdUnixMs = clampedTs,
                 sha384Hex = item.sha384Hex,
                 id = item.itemId,
             )
         }.getOrNull() ?: return
         val all = runCatching { clipboardStore.loadEntries() }.getOrDefault(emptyList())
         mainHandler.post {
-            if (isPassword || !ImePrefs.clipboardSync(this)) return@post
+            if (isSensitiveInput || !ImePrefs.clipboardSync(this)) return@post
             clipboardEntries = all
             if (panel == Panel.CLIPBOARD) {
                 render()
@@ -2843,11 +3050,13 @@ class CnimeInputMethodService :
 
     override fun onClipboardPushToPc(entry: ClipboardEntry) {
         val s = session ?: return
-        if (isPassword || !ImePrefs.clipboardSync(this) || !peerReady()) return
+        if (isSensitiveInput || !ImePrefs.clipboardSync(this) || !peerReady()) return
         val cls = fieldClass
         val devName = localDeviceName()
         submitSafe(p2pExecutor) {
+            if (isSensitiveInput || !ImePrefs.clipboardSync(this)) return@submitSafe
             val ok = runCatching { s.pushClipboardTextToPeer(cls, devName, entry.text) }.getOrDefault(false)
+            drainHubUnauthorizedIfNeeded(s)
             mainHandler.post {
                 root?.topBar?.flashStatus(if (ok) "已推送到电脑剪贴板" else "电脑未连接或未开启剪贴板同步")
             }
@@ -2896,7 +3105,7 @@ class CnimeInputMethodService :
     override fun onClipboardBackspace() = onBackspace()
 
     override fun canPushClipboardToPc(): Boolean =
-        !isPassword && ImePrefs.clipboardSync(this) && peerReady()
+        !isSensitiveInput && ImePrefs.clipboardSync(this) && peerReady()
 
     override fun onExpandCandidates() {
         if (!hasComposition()) return
@@ -3038,12 +3247,67 @@ class CnimeInputMethodService :
         @Volatile
         private var activeServiceRef: WeakReference<CnimeInputMethodService>? = null
 
+        private val hubRevocationCoordinator = HubRevocationRetryCoordinator()
+
         fun peekPendingLuaFromActiveService(): PendingLuaProposalFfi? =
             activeServiceRef?.get()?.session?.peekPendingLuaProposal()
 
         /**
-         * Verifies [expectedSha384Hex] against the pending Lua slot, validates & loads it into
-         * the sandbox FIRST, and only then atomically writes `user_rules.lua` to disk.
+         * Drains any pending Hub HTTP 401 revocation from [session] and atomically unlinks the
+         * revoked token inside [KeystoreCredentialsStore.updateLocked] only if its SHA-384 still
+         * matches (preventing lost updates against concurrent pairing or Hub re-linking).
+         * Transient Keystore/fsync errors retain the digest in [hubRevocationCoordinator] for retry.
+         */
+        fun persistHubUnauthorizedIfNeeded(
+            context: Context,
+            store: KeystoreCredentialsStore,
+            session: MobileImeSession,
+        ): Boolean {
+            val appContext = context.applicationContext
+            val unlinked = hubRevocationCoordinator.drainAndPersist(
+                takePendingTokenSha384 = {
+                    runCatching { session.takeHubUnauthorizedTokenSha384() }.getOrNull()
+                },
+                applyAtomicUnlink = { revokedTokenSha ->
+                    store.updateLocked { current, save ->
+                        if (current == null) return@updateLocked false
+                        val updated = unlinkHubAccountIfTokenSha384Matches(current, revokedTokenSha)
+                            ?: return@updateLocked false
+                        try {
+                            val hasRemainingPeers = runCatching { listTrustedPeers(updated).isNotEmpty() }.getOrDefault(false)
+                            save(updated)
+                            if (!hasRemainingPeers) {
+                                runCatching { File(appContext.filesDir, "p2p_peer_addr.txt").delete() }
+                            }
+                            true
+                        } finally {
+                            updated.fill(0)
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    Log.w(TAG, "persist hub-revoked credentials failed; will retry", err)
+                },
+            )
+            if (!unlinked) return false
+            ImePrefs.activePeerSnapshot = runCatching { session.activePeerInfo() }.getOrNull()
+            ImePrefs.bumpP2pReloadSeq(appContext)
+            return true
+        }
+
+        /**
+         * Drains any pending Hub HTTP 401 revocation from the active IME session and persists the
+         * unlinked credentials (guarded by token SHA-384 match) on the caller's background thread.
+         */
+        fun drainHubUnauthorizedOnActiveService(context: Context): Boolean {
+            val svc = activeServiceRef?.get() ?: return false
+            val s = svc.session ?: return false
+            return svc.drainHubUnauthorizedIfNeeded(s, context.applicationContext)
+        }
+
+        /**
+         * Atomically verifies [expectedSha384Hex] and activates the pending Lua script inside Rust
+         * under both `pending_lua` and `lua` locks, then atomically persists `user_rules.lua`.
          * Must be invoked from a background thread (never on the UI thread).
          */
         fun respondPendingLuaOnActiveService(
@@ -3056,27 +3320,27 @@ class CnimeInputMethodService :
             val s = svc.session
                 ?: return Result.failure(IllegalStateException("输入法引擎未初始化"))
             return runCatching {
-                val script = s.respondPendingLuaProposal(accept, expectedSha384Hex)
-                if (accept && script != null) {
-                    // Validate & activate in sandbox BEFORE touching disk.
-                    s.reloadLuaScript(script)
-                    val appFiles = context.applicationContext.filesDir
-                    val target = File(appFiles, USER_LUA_FILE)
-                    val tmp = File(appFiles, "$USER_LUA_FILE.${UUID.randomUUID()}.tmp")
-                    try {
-                        FileOutputStream(tmp).use { fos ->
-                            fos.write(script.toByteArray(StandardCharsets.UTF_8))
-                            fos.fd.sync()
-                        }
-                        if (!tmp.renameTo(target)) {
-                            throw java.io.IOException("无法原子写入 Lua 规则文件")
-                        }
-                    } catch (t: Throwable) {
-                        tmp.delete()
-                        throw t
-                    }
+                val committed = s.respondPendingLuaProposal(accept, expectedSha384Hex)
+                    ?: return@runCatching null
+                if (!accept) {
+                    return@runCatching committed
                 }
-                script
+                val appFiles = context.applicationContext.filesDir
+                val target = File(appFiles, USER_LUA_FILE)
+                val tmp = File(appFiles, "$USER_LUA_FILE.${UUID.randomUUID()}.tmp")
+                try {
+                    FileOutputStream(tmp).use { fos ->
+                        fos.write(committed.toByteArray(StandardCharsets.UTF_8))
+                        fos.fd.sync()
+                    }
+                    if (!tmp.renameTo(target)) {
+                        throw java.io.IOException("无法原子写入 Lua 规则文件")
+                    }
+                } catch (t: Throwable) {
+                    tmp.delete()
+                    throw t
+                }
+                committed
             }
         }
 
@@ -3088,6 +3352,7 @@ class CnimeInputMethodService :
                 svc.mainHandler.removeCallbacks(svc.flushUserDataRunnable)
                 svc.userDataExecutor.submit<Unit> {
                     s.clearUserData()
+                    runCatching { s.takeIncomingClipboardItems() }
                     val snap = s.exportUserDataSnapshot()
                     svc.userDataStore.save(snap.bytes)
                     s.markUserDataSaved(snap.seq)
@@ -3095,6 +3360,8 @@ class CnimeInputMethodService :
                 }.get()
                 svc.mainHandler.post {
                     svc.clipboardEntries = emptyList()
+                    svc.dismissClipboardPill()
+                    if (svc.panel == Panel.CLIPBOARD && !svc.isPassword) svc.render()
                     if (svc.hasComposition() && !svc.emojiSearch) svc.updateComposition()
                 }
             }
@@ -3103,14 +3370,18 @@ class CnimeInputMethodService :
         fun syncUserDataNowOnActiveService(): Result<Boolean>? {
             val svc = activeServiceRef?.get() ?: return null
             val s = svc.session ?: return null
-            if (svc.isPassword) {
-                return Result.failure(IllegalStateException("密码输入框内禁止网络同步"))
+            if (svc.isSensitiveInput) {
+                return Result.failure(IllegalStateException("密码或无痕输入框内禁止网络同步"))
             }
             if (svc.runMode == RunMode.LOCAL_ONLY) {
                 return Result.failure(IllegalStateException("当前处于仅本机离线模式"))
             }
             return runCatching {
-                val changed = s.syncUserDataNow()
+                val changed = try {
+                    s.syncUserDataNow()
+                } finally {
+                    svc.drainHubUnauthorizedIfNeeded(s)
+                }
                 if (s.hasDirtyUserData() && !svc.userDataExecutor.isShutdown) {
                     svc.userDataExecutor.submit<Unit> {
                         if (s.hasDirtyUserData()) {

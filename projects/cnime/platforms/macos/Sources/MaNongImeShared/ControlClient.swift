@@ -23,7 +23,7 @@ public enum ControlClientError: Error, LocalizedError {
 
 /// POSIX AF_UNIX JSON-line RPC client used by `MaNongImeSettings.app` to talk to `MaNongIme.app`,
 /// with offline `preferences.json` read/write fallback when no input client has started the server yet.
-public final class ControlClient {
+public final class ControlClient: Sendable {
     public static let configDidChangeNotification = Notification.Name("com.manongime.inputmethod.MaNongIme.ConfigDidChange")
     public static let hostConfigDidChangeNotification = Notification.Name("com.manongime.inputmethod.MaNongIme.HostConfigDidChange")
 
@@ -84,9 +84,13 @@ public final class ControlClient {
         }
     }
 
-    public func saveConfigJson(_ configJson: String) throws -> String {
+    public func saveConfigJson(_ configJson: String, expectedRevision: UInt64? = nil) throws -> String {
         do {
-            let res = try request(op: "save_config", body: ["config_json": configJson])
+            var body: [String: Any] = ["config_json": configJson]
+            if let expectedRevision {
+                body["expected_revision"] = NSNumber(value: expectedRevision)
+            }
+            let res = try request(op: "save_config", body: body)
             notifyConfigChanged()
             return res
         } catch ControlClientError.socketUnavailable {

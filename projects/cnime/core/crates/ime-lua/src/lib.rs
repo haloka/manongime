@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand as aws_rand;
+use mlua::chunk::ChunkMode;
 use mlua::{Error as MluaError, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, VmState};
 
 const INSTRUCTION_STEP: u32 = 1_000;
@@ -183,14 +184,23 @@ impl LuaRuleEngine {
             .lua
             .load(script)
             .set_name("cnime_rules.lua")
+            .set_mode(ChunkMode::Text)
             .into_function()
             .map_err(|e| self.map_error(e))?;
+        let globals = self.lua.globals();
+        let prev_hook: mlua::Value = globals
+            .get("on_candidates")
+            .map_err(|e| self.map_error(e))?;
         self.counter.store(0, Ordering::Relaxed);
-        self.lua
-            .globals()
+        globals
             .set("on_candidates", mlua::Value::Nil)
             .map_err(|e| self.map_error(e))?;
-        chunk.call::<()>(()).map_err(|e| self.map_error(e))
+        if let Err(err) = chunk.call::<()>(()) {
+            let _ = globals.set("on_candidates", prev_hook);
+            self.counter.store(0, Ordering::Relaxed);
+            return Err(self.map_error(err));
+        }
+        Ok(())
     }
 
     pub fn apply_on_candidates(
@@ -277,6 +287,7 @@ impl LuaRuleEngine {
         self.counter.store(0, Ordering::Relaxed);
         self.lua
             .load(expr)
+            .set_mode(ChunkMode::Text)
             .eval::<bool>()
             .map_err(|e| self.map_error(e))
     }
@@ -302,6 +313,33 @@ impl LuaRuleEngine {
     }
 }
 
+/// Returns `true` if `script` contains Unicode BiDi formatting controls or illegal control
+/// characters (anything `char::is_control()` other than `\n`, `\r`, `\t`).
+#[must_use]
+pub fn contains_disallowed_script_chars(script: &str) -> bool {
+    script.chars().any(|ch| {
+        (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            || matches!(
+                ch,
+                '\u{061C}'
+                    | '\u{200E}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    })
+}
+
+/// Validates an untrusted Lua proposal script: rejects empty text, Unicode BiDi/illegal control
+/// characters, binary bytecode chunks, and syntax errors without executing top-level code.
+pub fn validate_proposal_script(script: &str) -> Result<(), LuaEngineError> {
+    if contains_disallowed_script_chars(script) {
+        return Err(LuaEngineError::Script(
+            "Lua script contains disallowed BiDi or control characters".to_owned(),
+        ));
+    }
+    validate_syntax(script)
+}
+
 /// Validates Lua 5.4 syntax in an isolated sandboxed VM WITHOUT executing any top-level code.
 /// Safe to run on untrusted remote Lua proposals before human review.
 pub fn validate_syntax(script: &str) -> Result<(), LuaEngineError> {
@@ -315,6 +353,7 @@ pub fn validate_syntax(script: &str) -> Result<(), LuaEngineError> {
     let _ = lua
         .load(script)
         .set_name("cnime_rules.lua")
+        .set_mode(ChunkMode::Text)
         .into_function()
         .map_err(|e| LuaEngineError::Script(e.to_string()))?;
     Ok(())
@@ -676,5 +715,32 @@ mod tests {
             .eval_sandbox_check("pcall == nil and xpcall == nil and load == nil")
             .expect("check globals");
         assert!(pcall_hidden);
+    }
+
+    #[test]
+    fn text_mode_blocks_lua_bytecode_and_proposal_validator_blocks_bidi_and_controls() {
+        // Lua 5.4 binary chunk header `\x1bLua` must be rejected by ChunkMode::Text.
+        let bytecode = "\x1bLuaT\0\x19\r\n\x1a\n";
+        assert!(LuaRuleEngine::new(bytecode, 5_000).is_err());
+        assert!(validate_syntax(bytecode).is_err());
+        assert!(validate_proposal_script(bytecode).is_err());
+        // Real dumped bytecode chunk passed to `ChunkMode::Text` must also be rejected.
+        let lua = Lua::new_with(StdLib::NONE, LuaOptions::default()).unwrap();
+        let dumped = lua
+            .load("return true")
+            .set_mode(ChunkMode::Text)
+            .into_function()
+            .unwrap()
+            .dump(false);
+        assert!(lua.load(&dumped).set_mode(ChunkMode::Text).into_function().is_err());
+
+        // Disallowed BiDi and control chars must be rejected; normal tabs/newlines allowed.
+        assert!(validate_proposal_script("function f()\n\treturn 1\r\nend").is_ok());
+        assert!(validate_proposal_script("function f() return '\u{202E}evil' end").is_err());
+        assert!(validate_proposal_script("function f() return '\u{2066}x' end").is_err());
+        assert!(validate_proposal_script("function f() return '\u{200F}x' end").is_err());
+        assert!(validate_proposal_script("function f() return '\u{061C}x' end").is_err());
+        assert!(validate_proposal_script("function f() return '\x07' end").is_err());
+        assert!(validate_proposal_script("function f() return '\0' end").is_err());
     }
 }

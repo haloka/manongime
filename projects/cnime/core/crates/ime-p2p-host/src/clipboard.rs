@@ -234,8 +234,9 @@ impl ClipboardPlatformAdapter for CallbackClipboardAdapter {
                 "clipboard text out of bounds",
             ));
         }
+        (self.write_handler)(text)?;
         state.record_remote_written(sha384_hex.to_owned(), 0);
-        (self.write_handler)(text)
+        Ok(())
     }
 
     fn start_watcher(

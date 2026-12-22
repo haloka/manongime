@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -18,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
@@ -38,8 +40,11 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import java.io.File
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import link.socie.ime.p2p.MdnsPeerDiscovery
 import link.socie.ime.security.KeystoreClipboardStore
 import link.socie.ime.security.KeystoreCredentialsStore
@@ -56,6 +61,7 @@ import uniffi.ime_ffi.HubLinkPollOutcome
 import uniffi.ime_ffi.MobileImeSession
 import uniffi.ime_ffi.PendingLuaProposalFfi
 import uniffi.ime_ffi.RunMode
+import uniffi.ime_ffi.TrustedPeerSummary
 import uniffi.ime_ffi.connectPairingQr
 import uniffi.ime_ffi.generateDeviceCredentials
 import uniffi.ime_ffi.isHubAccountLinked
@@ -72,13 +78,54 @@ import uniffi.ime_ffi.unlinkHubAccount
  */
 class SettingsActivity : Activity() {
 
-    private val pairingExecutor = Executors.newSingleThreadExecutor()
-    private val cancelExecutor = Executors.newSingleThreadExecutor()
+    private val pairingExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val cancelExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val collabRefreshSeq = AtomicLong(0L)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeHubCancelled: AtomicBoolean? = null
     private var activePairingCancelled: AtomicBoolean? = null
     private var activePairingCancelFn: (() -> Unit)? = null
     private val openDialogs = ArrayList<Dialog>()
+
+    private data class CollabSnapshot(
+        val peers: List<TrustedPeerSummary>,
+        val currentAddr: String,
+        val hubLinked: Boolean,
+        val pendingLua: PendingLuaProposalFfi?,
+    )
+
+    private fun submitSafe(executor: ExecutorService, block: () -> Unit) {
+        if (executor.isShutdown) return
+        try {
+            executor.execute(block)
+        } catch (_: RejectedExecutionException) {
+            // Activity is tearing down; drop late background work cleanly.
+        }
+    }
+
+    private fun dispatchCancelSafe(action: () -> Unit) {
+        val submitted = if (!cancelExecutor.isShutdown) {
+            runCatching {
+                cancelExecutor.execute { runCatching(action) }
+            }.isSuccess
+        } else {
+            false
+        }
+        if (!submitted) {
+            Thread({ runCatching(action) }, "cnime-late-cancel").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun showSecureDialog(dlg: Dialog): Dialog {
+        dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        trackDialog(dlg)
+        dlg.show()
+        return dlg
+    }
 
     private lateinit var credentialsStore: KeystoreCredentialsStore
     private lateinit var palette: SettingsPalette
@@ -1043,7 +1090,6 @@ class SettingsActivity : Activity() {
         // 1. Paired peer telemetry card(s)
         peersContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         page.addView(peersContainer, ui.cardMarginParams(6f))
-        refreshPairedPeers()
 
         // 2. Pair new PC & imehub account card
         val pairCard = ui.card()
@@ -1070,7 +1116,7 @@ class SettingsActivity : Activity() {
 
         hubContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         pairCard.addView(hubContainer)
-        refreshHubAndLuaSection()
+        refreshCollabSectionsAsync()
         page.addView(pairCard, ui.cardMarginParams(12f))
 
         // 3. Collaboration run mode & opt-in clipboard sync
@@ -1221,6 +1267,11 @@ class SettingsActivity : Activity() {
 
         fun renderTryoutKind(kind: Int) {
             currentKind = kind
+            if (kind == 2) {
+                dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            } else {
+                dlg.window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
             val land = isLandscape()
             fieldHost.removeAllViews()
             statusHost.removeAllViews()
@@ -1440,8 +1491,7 @@ class SettingsActivity : Activity() {
         }
         syncControlsFromPrefs()
         refreshReadinessCard()
-        refreshHubAndLuaSection()
-        refreshPairedPeers()
+        refreshCollabSectionsAsync()
     }
 
     override fun onDestroy() {
@@ -1449,7 +1499,7 @@ class SettingsActivity : Activity() {
         activeHubCancelled?.set(true)
         activePairingCancelled?.set(true)
         activePairingCancelFn?.let { cancelFn ->
-            runCatching { cancelExecutor.execute { runCatching { cancelFn() } } }
+            dispatchCancelSafe(cancelFn)
         }
         activePairingCancelFn = null
         for (dlg in openDialogs.toList()) {
@@ -1457,6 +1507,7 @@ class SettingsActivity : Activity() {
         }
         openDialogs.clear()
         mainHandler.removeCallbacksAndMessages(null)
+        ioExecutor.shutdownNow()
         pairingExecutor.shutdownNow()
         cancelExecutor.shutdown()
         super.onDestroy()
@@ -1503,7 +1554,7 @@ class SettingsActivity : Activity() {
             }
             REQ_EXPORT_BACKUP -> {
                 val uri = data?.data ?: return
-                pairingExecutor.execute {
+                submitSafe(pairingExecutor) {
                     val res = runCatching {
                         val json = ImePrefs.exportBackupJson(applicationContext, versionName)
                         contentResolver.openOutputStream(uri)?.use { out ->
@@ -1523,7 +1574,7 @@ class SettingsActivity : Activity() {
             }
             REQ_IMPORT_BACKUP -> {
                 val uri = data?.data ?: return
-                pairingExecutor.execute {
+                submitSafe(pairingExecutor) {
                     val res = runCatching {
                         val rawBytes = contentResolver.openInputStream(uri)?.use { input ->
                             val buf = ByteArray(AndroidSettingsBackup.MAX_BACKUP_BYTES + 1)
@@ -1754,7 +1805,7 @@ class SettingsActivity : Activity() {
                 .setTitle("清空个人学习数据")
                 .setMessage("确定清空所有已学习的词频、上下文偏好与自造词记录吗？此操作不可撤销。")
                 .setPositiveButton("清空") { _, _ ->
-                    pairingExecutor.execute {
+                    submitSafe(pairingExecutor) {
                         val learningOn = ImePrefs.learning(applicationContext)
                         val activeRes = CnimeInputMethodService.clearUserDataOnActiveService()
                         val finalRes = activeRes ?: runCatching {
@@ -1794,7 +1845,17 @@ class SettingsActivity : Activity() {
     private fun showManualPairingDialog() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clipText = runCatching {
-            cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+            val desc = cm?.primaryClipDescription
+            val isText = desc != null && (
+                desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+                    desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+                )
+            val isSensitive = desc?.extras?.getBoolean(EXTRA_IS_SENSITIVE_KEY, false) == true
+            if (isText && !isSensitive) {
+                cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim()
+            } else {
+                null
+            }
         }.getOrNull().orEmpty()
         val input = ui.styledEditText(
             hint = "cnime://pair?v=2&...",
@@ -1807,7 +1868,7 @@ class SettingsActivity : Activity() {
             setPadding(ui.dp(20f), ui.dp(8f), ui.dp(20f), ui.dp(4f))
             addView(input)
         }
-        trackDialog(
+        showSecureDialog(
             AlertDialog.Builder(this)
                 .setTitle("粘贴电脑配对链接")
                 .setMessage("在电脑设置「关于 → 配对新手机」点击「复制配对链接」后粘贴到此处：")
@@ -1821,7 +1882,7 @@ class SettingsActivity : Activity() {
                     }
                 }
                 .setNegativeButton("取消", null)
-                .show(),
+                .create(),
         )
     }
 
@@ -1831,34 +1892,48 @@ class SettingsActivity : Activity() {
         activePairingCancelled = pairingCancelled
         activePairingCancelFn = null
 
-        val connectingDlg = trackDialog(
+        val connectingDlg = showSecureDialog(
             AlertDialog.Builder(this)
                 .setTitle("正在连接电脑")
                 .setMessage("正在执行 ML-KEM-1024 + ML-DSA-87 后量子握手…")
                 .setCancelable(false)
                 .setNegativeButton("取消") { _, _ -> pairingCancelled.set(true) }
-                .show(),
+                .create(),
         )
 
-        pairingExecutor.execute {
+        submitSafe(pairingExecutor) {
             val connectResult = runCatching {
-                val existing = credentialsStore.load()
-                val creds = existing ?: generateDeviceCredentials().also { credentialsStore.save(it) }
-                val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
-                connectPairingQr(uri, creds, deviceName)
+                val creds = credentialsStore.updateLocked { current, save ->
+                    if (current != null) {
+                        current.copyOf()
+                    } else {
+                        generateDeviceCredentials().also { save(it) }
+                    }
+                }
+                try {
+                    val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
+                    connectPairingQr(uri, creds, deviceName)
+                } finally {
+                    creds.fill(0)
+                }
+            }
+            if (pairingCancelled.get()) {
+                connectResult.onSuccess { pending -> runCatching { pending.cancel() } }
+                runOnUiThread { dismissDialog(connectingDlg) }
+                return@submitSafe
             }
             runOnUiThread {
                 dismissDialog(connectingDlg)
                 if (pairingCancelled.get() || isFinishing || isDestroyed) {
                     connectResult.onSuccess { pending ->
-                        runCatching { cancelExecutor.execute { runCatching { pending.cancel() } } }
+                        dispatchCancelSafe { pending.cancel() }
                     }
                     return@runOnUiThread
                 }
                 connectResult
                     .onSuccess { pending ->
                         activePairingCancelFn = { pending.cancel() }
-                        val sasDlg = trackDialog(
+                        val sasDlg = showSecureDialog(
                             AlertDialog.Builder(this)
                                 .setTitle("核对 6 位安全比对码")
                                 .setMessage(
@@ -1871,17 +1946,34 @@ class SettingsActivity : Activity() {
                                 .setNegativeButton("取消配对") { _, _ ->
                                     pairingCancelled.set(true)
                                     activePairingCancelFn = null
-                                    runCatching { cancelExecutor.execute { runCatching { pending.cancel() } } }
+                                    dispatchCancelSafe { pending.cancel() }
                                 }
-                                .show(),
+                                .create(),
                         )
 
-                        pairingExecutor.execute {
+                        submitSafe(pairingExecutor) {
                             val confirmResult = if (pairingCancelled.get()) {
                                 runCatching { pending.cancel() }
                                 Result.failure(IllegalStateException("用户已取消配对"))
                             } else {
-                                runCatching { pending.awaitConfirmation(45_000u) }
+                                runCatching {
+                                    val outcome = pending.awaitConfirmation(45_000u)
+                                    if (pairingCancelled.get()) {
+                                        throw IllegalStateException("用户已取消配对")
+                                    }
+                                    try {
+                                        credentialsStore.updateLocked { _, save ->
+                                            save(outcome.updatedCredentialsJson)
+                                            MdnsPeerDiscovery.writePeerAddrAtomically(applicationContext.filesDir, outcome.peerAddr)
+                                        }
+                                        ImePrefs.bumpP2pReloadSeq(applicationContext)
+                                    } catch (saveErr: Throwable) {
+                                        throw IllegalStateException("保存配对凭据失败：${saveErr.message}", saveErr)
+                                    } finally {
+                                        outcome.updatedCredentialsJson.fill(0)
+                                    }
+                                    outcome.peerDeviceName
+                                }
                             }
                             runOnUiThread {
                                 activePairingCancelFn = null
@@ -1890,18 +1982,9 @@ class SettingsActivity : Activity() {
                                     return@runOnUiThread
                                 }
                                 confirmResult
-                                    .onSuccess { outcome ->
-                                        runCatching {
-                                            credentialsStore.save(outcome.updatedCredentialsJson)
-                                            MdnsPeerDiscovery.writePeerAddrAtomically(applicationContext.filesDir, outcome.peerAddr)
-                                            ImePrefs.bumpP2pReloadSeq(this)
-                                        }.onSuccess {
-                                            refreshHubAndLuaSection()
-                                            refreshPairedPeers()
-                                            Toast.makeText(this, "已成功配对：${outcome.peerDeviceName}", Toast.LENGTH_LONG).show()
-                                        }.onFailure { err ->
-                                            Toast.makeText(this, "保存配对凭据失败：${err.message}", Toast.LENGTH_LONG).show()
-                                        }
+                                    .onSuccess { peerDeviceName ->
+                                        refreshCollabSectionsAsync()
+                                        Toast.makeText(this, "已成功配对：$peerDeviceName", Toast.LENGTH_LONG).show()
                                     }
                                     .onFailure { err ->
                                         trackDialog(
@@ -1934,11 +2017,42 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun refreshPairedPeers() {
+    private fun refreshCollabSectionsAsync() {
+        if (!::peersContainer.isInitialized && !::hubContainer.isInitialized) return
+        val seq = collabRefreshSeq.incrementAndGet()
+        submitSafe(ioExecutor) {
+            CnimeInputMethodService.drainHubUnauthorizedOnActiveService(applicationContext)
+            val creds = runCatching { credentialsStore.load() }.getOrNull()
+            val peers: List<TrustedPeerSummary>
+            val hubLinked: Boolean
+            if (creds != null) {
+                try {
+                    peers = runCatching { listTrustedPeers(creds) }.getOrDefault(emptyList())
+                    hubLinked = runCatching { isHubAccountLinked(creds) }.getOrDefault(false)
+                } finally {
+                    creds.fill(0)
+                }
+            } else {
+                peers = emptyList()
+                hubLinked = false
+            }
+            val currentAddr = runCatching {
+                val peerFile = File(applicationContext.filesDir, "p2p_peer_addr.txt")
+                if (peerFile.isFile) peerFile.readText().trim() else ""
+            }.getOrNull().orEmpty()
+            val pendingLua = CnimeInputMethodService.peekPendingLuaFromActiveService()
+            val snapshot = CollabSnapshot(peers, currentAddr, hubLinked, pendingLua)
+            runOnUiThread {
+                if (isFinishing || isDestroyed || collabRefreshSeq.get() != seq) return@runOnUiThread
+                renderPairedPeers(snapshot.peers, snapshot.currentAddr)
+                renderHubAndLuaSection(snapshot.hubLinked, snapshot.pendingLua)
+            }
+        }
+    }
+
+    private fun renderPairedPeers(peers: List<TrustedPeerSummary>, currentAddr: String) {
         if (!::peersContainer.isInitialized) return
         peersContainer.removeAllViews()
-        val creds = runCatching { credentialsStore.load() }.getOrNull()
-        val peers = if (creds != null) runCatching { listTrustedPeers(creds) }.getOrDefault(emptyList()) else emptyList()
 
         if (peers.isEmpty()) {
             val emptyCard = ui.card()
@@ -1960,7 +2074,6 @@ class SettingsActivity : Activity() {
             return
         }
 
-        val currentAddr = runCatching { File(filesDir, "p2p_peer_addr.txt").readText().trim() }.getOrNull().orEmpty()
         val liveActive = ImePrefs.activePeerSnapshot
 
         peers.forEachIndexed { idx, peer ->
@@ -2068,23 +2181,33 @@ class SettingsActivity : Activity() {
                 .setTitle("解除绑定")
                 .setMessage("确定移除「$deviceName」的信任公钥吗？")
                 .setPositiveButton("移除") { _, _ ->
-                    pairingExecutor.execute {
+                    submitSafe(pairingExecutor) {
                         val res = runCatching {
-                            val latestCreds = credentialsStore.load() ?: return@runCatching false
-                            val updated = removeTrustedPeer(latestCreds, targetDeviceId)
-                            credentialsStore.save(updated)
-                            if (listTrustedPeers(updated).isEmpty()) {
-                                File(filesDir, "p2p_peer_addr.txt").delete()
+                            val removed = credentialsStore.updateLocked { latestCreds, save ->
+                                if (latestCreds == null) return@updateLocked false
+                                val updated = removeTrustedPeer(latestCreds, targetDeviceId)
+                                try {
+                                    save(updated)
+                                } finally {
+                                    updated.fill(0)
+                                }
+                                // Always purge stale peer IP cache under storeLock so IME cannot keep probing a removed PC.
+                                File(applicationContext.filesDir, "p2p_peer_addr.txt").delete()
+                                true
                             }
-                            ImePrefs.bumpP2pReloadSeq(applicationContext)
-                            true
+                            if (removed) {
+                                if (ImePrefs.activePeerSnapshot?.deviceIdHex?.equals(targetDeviceId, ignoreCase = true) == true) {
+                                    ImePrefs.activePeerSnapshot = null
+                                }
+                                ImePrefs.bumpP2pReloadSeq(applicationContext)
+                            }
+                            removed
                         }
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread
                             res.onSuccess { removed ->
                                 if (removed) {
-                                    refreshHubAndLuaSection()
-                                    refreshPairedPeers()
+                                    refreshCollabSectionsAsync()
                                     Toast.makeText(this@SettingsActivity, "已解除绑定", Toast.LENGTH_SHORT).show()
                                 }
                             }.onFailure { err ->
@@ -2098,11 +2221,9 @@ class SettingsActivity : Activity() {
         )
     }
 
-    private fun refreshHubAndLuaSection() {
+    private fun renderHubAndLuaSection(hubLinked: Boolean, pendingLua: PendingLuaProposalFfi?) {
         if (!::hubContainer.isInitialized) return
         hubContainer.removeAllViews()
-        val creds = runCatching { credentialsStore.load() }.getOrNull()
-        val hubLinked = creds != null && isHubAccountLinked(creds)
 
         val hubRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2154,7 +2275,6 @@ class SettingsActivity : Activity() {
             hubContainer.addView(extraRow, ui.cardMarginParams(10f))
         }
 
-        val pendingLua = CnimeInputMethodService.peekPendingLuaFromActiveService()
         if (pendingLua != null) {
             hubContainer.addView(ui.divider(10f))
             val luaBox = ui.infoBanner(
@@ -2180,20 +2300,35 @@ class SettingsActivity : Activity() {
                 .setTitle("解绑跨网账号")
                 .setMessage("解绑后将停用跨网 IPv6/打洞连接与跨网心跳，已本地配对的局域网设备仍可保留。确定解绑吗？")
                 .setPositiveButton("解绑") { _, _ ->
-                    pairingExecutor.execute {
+                    submitSafe(pairingExecutor) {
                         val res = runCatching {
-                            val latest = credentialsStore.load() ?: return@runCatching false
-                            val updated = unlinkHubAccount(latest)
-                            credentialsStore.save(updated)
-                            ImePrefs.bumpP2pReloadSeq(applicationContext)
-                            true
+                            val unlinked = credentialsStore.updateLocked { latest, save ->
+                                if (latest == null) return@updateLocked false
+                                val updated = unlinkHubAccount(latest)
+                                try {
+                                    val hasRemainingPeers = runCatching { listTrustedPeers(updated).isNotEmpty() }.getOrDefault(false)
+                                    save(updated)
+                                    if (!hasRemainingPeers) {
+                                        File(applicationContext.filesDir, "p2p_peer_addr.txt").delete()
+                                    }
+                                } finally {
+                                    updated.fill(0)
+                                }
+                                true
+                            }
+                            if (unlinked) {
+                                if (ImePrefs.activePeerSnapshot?.channel != "LAN") {
+                                    ImePrefs.activePeerSnapshot = null
+                                }
+                                ImePrefs.bumpP2pReloadSeq(applicationContext)
+                            }
+                            unlinked
                         }
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread
                             res.onSuccess { unlinked ->
                                 if (unlinked) {
-                                    refreshHubAndLuaSection()
-                                    refreshPairedPeers()
+                                    refreshCollabSectionsAsync()
                                     Toast.makeText(this@SettingsActivity, "已解绑跨网账号", Toast.LENGTH_SHORT).show()
                                 }
                             }.onFailure { err ->
@@ -2208,20 +2343,29 @@ class SettingsActivity : Activity() {
     }
 
     private fun startHubLinkFlow() {
-        val loadingDlg = trackDialog(
+        val loadingDlg = showSecureDialog(
             AlertDialog.Builder(this)
                 .setTitle("连接 imehub.socie.link")
                 .setMessage("正在申请设备绑定授权码并执行 ML-DSA-87 持有证明…")
                 .setCancelable(false)
-                .show(),
+                .create(),
         )
 
-        pairingExecutor.execute {
+        submitSafe(pairingExecutor) {
             val initResult = runCatching {
-                val existing = credentialsStore.load()
-                val creds = existing ?: generateDeviceCredentials().also { credentialsStore.save(it) }
-                val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
-                startHubLink(creds, deviceName)
+                val creds = credentialsStore.updateLocked { current, save ->
+                    if (current != null) {
+                        current.copyOf()
+                    } else {
+                        generateDeviceCredentials().also { save(it) }
+                    }
+                }
+                try {
+                    val deviceName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"
+                    startHubLink(creds, deviceName)
+                } finally {
+                    creds.fill(0)
+                }
             }
             runOnUiThread {
                 dismissDialog(loadingDlg)
@@ -2253,7 +2397,17 @@ class SettingsActivity : Activity() {
                             addView(
                                 ui.pillButton("复制验证码并打开浏览器", ButtonStyle.PRIMARY, compact = true) {
                                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("imehub-code", userCode))
+                                    val sensitiveKey = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        ClipDescription.EXTRA_IS_SENSITIVE
+                                    } else {
+                                        EXTRA_IS_SENSITIVE_KEY
+                                    }
+                                    val clip = ClipData.newPlainText("imehub-code", userCode).apply {
+                                        description.extras = PersistableBundle().apply {
+                                            putBoolean(sensitiveKey, true)
+                                        }
+                                    }
+                                    cm?.setPrimaryClip(clip)
                                     val parsed = runCatching { Uri.parse(verifyUrl) }.getOrNull()
                                     val safeScheme = parsed != null && (
                                         parsed.scheme.equals("https", ignoreCase = true) ||
@@ -2274,13 +2428,13 @@ class SettingsActivity : Activity() {
                             )
                         }
 
-                        val dlg = trackDialog(
+                        val dlg = showSecureDialog(
                             AlertDialog.Builder(this)
                                 .setTitle("登录绑定 imehub 跨网账号")
                                 .setView(panel)
                                 .setNegativeButton("取消") { _, _ -> cancelled.set(true) }
                                 .setOnDismissListener { cancelled.set(true) }
-                                .show(),
+                                .create(),
                         )
 
                         val deadlineMs = SystemClock.elapsedRealtime() + HUB_POLL_MAX_MS
@@ -2294,9 +2448,24 @@ class SettingsActivity : Activity() {
                                 Toast.makeText(this@SettingsActivity, "绑定授权超时，请重新发起绑定", Toast.LENGTH_LONG).show()
                                 return
                             }
-                            pairingExecutor.execute {
-                                if (cancelled.get()) return@execute
-                                val outcome = runCatching { pending.pollOnce() }
+                            submitSafe(pairingExecutor) {
+                                if (cancelled.get()) return@submitSafe
+                                val outcome = runCatching {
+                                    val polled = pending.pollOnce()
+                                    if (polled is HubLinkPollOutcome.Linked) {
+                                        try {
+                                            if (!cancelled.get()) {
+                                                credentialsStore.updateLocked { _, save ->
+                                                    save(polled.updatedCredentialsJson)
+                                                }
+                                                ImePrefs.bumpP2pReloadSeq(applicationContext)
+                                            }
+                                        } finally {
+                                            polled.updatedCredentialsJson.fill(0)
+                                        }
+                                    }
+                                    polled
+                                }
                                 runOnUiThread {
                                     if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
                                     outcome.onSuccess { res ->
@@ -2313,20 +2482,12 @@ class SettingsActivity : Activity() {
                                             is HubLinkPollOutcome.Linked -> {
                                                 cancelled.set(true)
                                                 dismissDialog(dlg)
-                                                runCatching {
-                                                    credentialsStore.save(res.updatedCredentialsJson)
-                                                    ImePrefs.bumpP2pReloadSeq(this@SettingsActivity)
-                                                }.onSuccess {
-                                                    refreshHubAndLuaSection()
-                                                    refreshPairedPeers()
-                                                    Toast.makeText(
-                                                        this@SettingsActivity,
-                                                        "已绑定跨网账号，发现 ${res.peerCount} 台同账号设备",
-                                                        Toast.LENGTH_LONG,
-                                                    ).show()
-                                                }.onFailure { err ->
-                                                    Toast.makeText(this@SettingsActivity, "保存凭据失败：${err.message}", Toast.LENGTH_LONG).show()
-                                                }
+                                                refreshCollabSectionsAsync()
+                                                Toast.makeText(
+                                                    this@SettingsActivity,
+                                                    "已绑定跨网账号，发现 ${res.peerCount} 台同账号设备",
+                                                    Toast.LENGTH_LONG,
+                                                ).show()
                                             }
                                         }
                                     }.onFailure { err ->
@@ -2367,36 +2528,41 @@ class SettingsActivity : Activity() {
             return
         }
         Toast.makeText(this, "正在连接电脑同步跨端词频…", Toast.LENGTH_SHORT).show()
-        pairingExecutor.execute {
+        submitSafe(pairingExecutor) {
             val learningOn = ImePrefs.learning(applicationContext)
             val activeRes = CnimeInputMethodService.syncUserDataNowOnActiveService()
             val result = activeRes ?: runCatching {
                 val creds = credentialsStore.load() ?: error("尚未生成设备凭据")
-                val udStore = KeystoreUserDataStore(applicationContext)
-                val existingUd = udStore.load()
-                val peerFile = File(filesDir, "p2p_peer_addr.txt")
-                val addr = if (peerFile.isFile) peerFile.readText().trim() else ""
-                val tmp = MobileImeSession(RunMode.SMART_COLLABORATIVE)
                 try {
-                    if (existingUd != null) tmp.loadUserDataBytes(existingUd)
-                    tmp.setLearningEnabled(learningOn)
-                    tmp.configureP2pPeer(creds, addr)
-                    val changed = tmp.syncUserDataNow()
-                    if (changed || tmp.hasDirtyUserData()) {
-                        udStore.save(tmp.exportUserDataSnapshot().bytes)
-                        ImePrefs.bumpUserDataReloadSeq(applicationContext)
+                    val udStore = KeystoreUserDataStore(applicationContext)
+                    val existingUd = udStore.load()
+                    val peerFile = File(filesDir, "p2p_peer_addr.txt")
+                    val addr = if (peerFile.isFile) peerFile.readText().trim() else ""
+                    val tmp = MobileImeSession(RunMode.SMART_COLLABORATIVE)
+                    try {
+                        if (existingUd != null) tmp.loadUserDataBytes(existingUd)
+                        tmp.setLearningEnabled(learningOn)
+                        tmp.configureP2pPeer(creds, addr)
+                        val changed = tmp.syncUserDataNow()
+                        if (changed || tmp.hasDirtyUserData()) {
+                            udStore.save(tmp.exportUserDataSnapshot().bytes)
+                            ImePrefs.bumpUserDataReloadSeq(applicationContext)
+                        }
+                        tmp.sleepP2p()
+                        changed
+                    } finally {
+                        CnimeInputMethodService.persistHubUnauthorizedIfNeeded(applicationContext, credentialsStore, tmp)
+                        runCatching { tmp.close() }
                     }
-                    tmp.sleepP2p()
-                    changed
                 } finally {
-                    runCatching { tmp.close() }
+                    creds.fill(0)
                 }
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 result
                     .onSuccess { changed ->
-                        refreshHubAndLuaSection()
+                        refreshCollabSectionsAsync()
                         Toast.makeText(
                             this,
                             if (changed) "跨端词频 CRDT 同步成功（已合并更新）" else "跨端词频同步完成（已是最新）",
@@ -2404,6 +2570,7 @@ class SettingsActivity : Activity() {
                         ).show()
                     }
                     .onFailure { err ->
+                        refreshCollabSectionsAsync()
                         Toast.makeText(this, "跨端同步失败：${err.message}", Toast.LENGTH_LONG).show()
                     }
             }
@@ -2446,7 +2613,7 @@ class SettingsActivity : Activity() {
                 .setTitle("审核来自电脑的 Lua 脚本")
                 .setView(bodyView)
                 .setPositiveButton("信任并启用") { _, _ ->
-                    pairingExecutor.execute {
+                    submitSafe(pairingExecutor) {
                         val res = CnimeInputMethodService.respondPendingLuaOnActiveService(
                             applicationContext,
                             true,
@@ -2454,7 +2621,7 @@ class SettingsActivity : Activity() {
                         )
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread
-                            refreshHubAndLuaSection()
+                            refreshCollabSectionsAsync()
                             res.onSuccess { applied ->
                                 Toast.makeText(
                                     this,
@@ -2468,7 +2635,7 @@ class SettingsActivity : Activity() {
                     }
                 }
                 .setNegativeButton("拒绝丢弃") { _, _ ->
-                    pairingExecutor.execute {
+                    submitSafe(pairingExecutor) {
                         CnimeInputMethodService.respondPendingLuaOnActiveService(
                             applicationContext,
                             false,
@@ -2476,7 +2643,7 @@ class SettingsActivity : Activity() {
                         )
                         runOnUiThread {
                             if (isFinishing || isDestroyed) return@runOnUiThread
-                            refreshHubAndLuaSection()
+                            refreshCollabSectionsAsync()
                             Toast.makeText(this, "已拒绝该 Lua 脚本", Toast.LENGTH_SHORT).show()
                         }
                     }
@@ -2486,6 +2653,7 @@ class SettingsActivity : Activity() {
     }
 
     companion object {
+        private const val EXTRA_IS_SENSITIVE_KEY = "android.content.extra.IS_SENSITIVE"
         private const val TAB_APPEARANCE = 0
         private const val TAB_TYPING = 1
         private const val TAB_LEXICON = 2

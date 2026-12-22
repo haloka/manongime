@@ -11,10 +11,10 @@ pub mod transport;
 
 pub use crypto::{
     CryptoError, DEFAULT_HUB_BASE_URL, DEVICE_TOKEN_BYTES, DeviceCredentialsBlob,
-    MDNS_SECRET_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MLDSA87_SIG_BYTES,
-    MlDsa87Identity, POP_DOMAIN_PREFIX, PlatformKind, PqcManifestPayload, PqcSignedManifest,
-    SHA384_BYTES, TrustedPeer, encode_hex, extract_mldsa87_pubkey_from_cert, generate_device_id,
-    generate_mdns_secret, sha384_bytes, verify_link_pop, verify_mldsa87,
+    MAX_REVOKED_ENTRIES, MDNS_SECRET_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES,
+    MLDSA87_SIG_BYTES, MlDsa87Identity, POP_DOMAIN_PREFIX, PlatformKind, PqcManifestPayload,
+    PqcSignedManifest, SHA384_BYTES, TrustedPeer, encode_hex, extract_mldsa87_pubkey_from_cert,
+    generate_device_id, generate_mdns_secret, sha384_bytes, verify_link_pop, verify_mldsa87,
 };
 pub use hub::{
     DEFAULT_STUN_PROBE_HOST, HubClient, HubError, HubLinkPollResult, HubLinkSession,
@@ -1122,5 +1122,165 @@ mod tests {
         let dbg = format!("{blob:?}");
         assert!(dbg.contains("<redacted>"));
         assert!(!dbg.contains(&encode_hex(pc_id.seed())));
+    }
+
+    #[test]
+    fn hub_url_uuid_null_punch_signals_and_nested_error_contracts() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        // URL bypasses must all be rejected.
+        assert!(HubClient::new("http://127.0.0.1@evil.example.com").is_err());
+        assert!(HubClient::new("http://127.0.0.1\\evil.example.com").is_err());
+        assert!(HubClient::new("http://127.0.0.1?evil=1").is_err());
+        assert!(HubClient::new("http://127.0.0.1#frag").is_err());
+        assert!(HubClient::new("http://localhost.evil.example.com").is_err());
+        assert!(HubClient::new("http://127.0.0.1:0").is_err());
+        assert!(HubClient::new("http://127.0.0.1:99999").is_err());
+        assert!(HubClient::new("http://127.0.0.1:abc").is_err());
+        assert!(HubClient::new("http://[::1]:41890").is_ok());
+        assert!(HubClient::new("http://[::1]:0").is_err());
+        assert!(HubClient::new("https://imehub.socie.link@evil.com").is_err());
+        assert!(HubClient::new("https://imehub.socie.link\\evil.com").is_err());
+        assert!(validate_hub_verify_url(
+            "https://imehub.socie.link@evil.com/link",
+            "https://imehub.socie.link"
+        )
+        .is_err());
+        assert!(validate_hub_verify_url(
+            "https://imehub.socie.link/link\\evil",
+            "https://imehub.socie.link"
+        )
+        .is_err());
+        assert!(validate_hub_verify_url(
+            "https://imehub.socie.link?next=evil.com",
+            "https://imehub.socie.link"
+        )
+        .is_err());
+        assert!(validate_hub_verify_url(
+            "https://imehub.socie.link:443/link?code=AB",
+            "https://imehub.socie.link:443"
+        )
+        .is_ok());
+
+        // Strict canonical UUID format check.
+        assert!(parse_uuid_bytes("11111111-2222-3333-4444-555555555555").is_ok());
+        assert!(parse_uuid_bytes("11111111222233334444555555555555").is_err());
+        assert!(parse_uuid_bytes("1-1111111-2222-3333-4444-55555555555").is_err());
+        assert!(parse_uuid_bytes("11111111-2222-3333-4444-555555555555-").is_err());
+
+        // Mock Hub returning null `punch_signals` and nested buildplay 401 error body.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = std::thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf);
+                let (status, body) = match idx {
+                    0 => ("200 OK", r#"{"punch_signals":null}"#),
+                    1 => ("200 OK", r#"{"punch_signals":null}"#),
+                    _ => (
+                        "401 Unauthorized",
+                        "{\"error\":{\"code\":\"unauthorized\\u202e\",\"message\":\"bad\\u0007token\"}}",
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let client = HubClient::new_with_timeout(&base_url, Duration::from_secs(3)).unwrap();
+        let tok = [0x42; DEVICE_TOKEN_BYTES];
+        assert!(client.heartbeat(&tok, &[], &[], None, 10, true).unwrap().is_empty());
+        assert!(client.wait_punch(&tok, 1).unwrap().is_empty());
+        let err = client.get_peers(&tok).unwrap_err();
+        assert!(err.is_unauthorized());
+        match err {
+            HubError::Status { status, code, message } => {
+                assert_eq!(status, 401);
+                assert_eq!(code, "unauthorized");
+                assert_eq!(message, "badtoken");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn credentials_revocation_lists_serde_default_debug_and_bounds() {
+        let id = MlDsa87Identity::generate().unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0xAA; 16], &id);
+        let raw_old = serde_json::json!({
+            "version": 1,
+            "device_id": vec![1_u8; 16],
+            "mldsa87_seed": id.seed().to_vec(),
+            "device_token": null,
+            "hub_base_url": DEFAULT_HUB_BASE_URL,
+            "trusted_peers": []
+        });
+        let decoded: DeviceCredentialsBlob = serde_json::from_value(raw_old).unwrap();
+        assert!(decoded.revoked_pubkey_sha384.is_empty());
+
+        for i in 0..(MAX_REVOKED_ENTRIES + 10) {
+            let mut did = [0_u8; 16];
+            did[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            let mut sha = [0_u8; SHA384_BYTES];
+            sha[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            blob.record_revoked_peer(did, &sha);
+        }
+        assert_eq!(blob.revoked_peer_ids.len(), MAX_REVOKED_ENTRIES);
+        assert_eq!(blob.revoked_pubkey_sha384.len(), MAX_REVOKED_ENTRIES);
+        let last_id = {
+            let mut d = [0_u8; 16];
+            d[..8].copy_from_slice(&((MAX_REVOKED_ENTRIES + 9) as u64).to_be_bytes());
+            d
+        };
+        let last_sha = {
+            let mut s = [0_u8; SHA384_BYTES];
+            s[..8].copy_from_slice(&((MAX_REVOKED_ENTRIES + 9) as u64).to_be_bytes());
+            s
+        };
+        assert!(blob.is_peer_revoked(&last_id, &[0_u8; SHA384_BYTES]));
+        assert!(blob.is_peer_revoked(&[0xFF; 16], &last_sha));
+        let dbg = format!("{blob:?}");
+        assert!(dbg.contains("revoked_pubkey_sha384_len: 1024"));
+        blob.unrevoke_peer(&last_id, &last_sha);
+        assert!(!blob.is_peer_revoked(&last_id, &last_sha));
+    }
+
+    #[test]
+    fn cert_extractor_rejects_trailing_garbage_and_non_minimal_der_lengths() {
+        let id = MlDsa87Identity::generate().unwrap();
+        let (cert, _) = id.generate_self_signed_cert("cnime-test").unwrap();
+        let valid_der = cert.as_ref();
+        assert_eq!(
+            extract_mldsa87_pubkey_from_cert(valid_der).unwrap().as_slice(),
+            id.public_key_bytes()
+        );
+
+        // Trailing garbage after outer Certificate SEQUENCE must be rejected.
+        let mut trailing = valid_der.to_vec();
+        trailing.push(0x00);
+        assert!(extract_mldsa87_pubkey_from_cert(&trailing).is_err());
+
+        // Non-minimal DER length (0x81 0x05 instead of 0x05) inside SPKI OID header must fail.
+        let mut non_minimal = valid_der.to_vec();
+        let oid = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13];
+        if let Some(pos) = non_minimal.windows(oid.len()).position(|w| w == oid) {
+            // Patch the outer AlgorithmIdentifier SEQ length to include a trailing NULL parameter.
+            if pos >= 2 && non_minimal[pos - 2] == 0x30 && non_minimal[pos - 1] == 0x0B {
+                non_minimal[pos - 1] = 0x0D;
+                non_minimal.insert(pos + oid.len(), 0x05);
+                non_minimal.insert(pos + oid.len() + 1, 0x00);
+                assert!(extract_mldsa87_pubkey_from_cert(&non_minimal).is_err());
+            }
+        }
+        // Directly assert non-minimal DER length rejected in extract_mldsa87_pubkey_from_cert
+        // by wrapping an inner SPKI sequence with 0x81 0x0B.
+        let fake_non_minimal = [0x30_u8, 0x81, 0x05, 0x30, 0x00, 0x30, 0x00, 0x03];
+        assert!(extract_mldsa87_pubkey_from_cert(&fake_non_minimal).is_err());
     }
 }

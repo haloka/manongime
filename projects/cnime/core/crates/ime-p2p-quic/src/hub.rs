@@ -15,11 +15,14 @@ use crate::crypto::{
     CryptoError, DEFAULT_HUB_BASE_URL, DEVICE_TOKEN_BYTES, MLDSA87_PUBKEY_BYTES, MlDsa87Identity,
     PlatformKind, TrustedPeer, sha384_bytes,
 };
-use crate::pairing::sanitize_device_name;
+use crate::pairing::{sanitize_device_name, strip_disallowed_and_truncate};
 
 pub const DEFAULT_STUN_PROBE_HOST: &str = "stun.imehub.socie.link:3478";
 const MAX_HUB_RESPONSE_BYTES: u64 = 512 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 512;
+const MAX_ERROR_CODE_CHARS: usize = 64;
+const MAX_USER_CODE_CHARS: usize = 32;
+const DEFAULT_HUB_TIMEOUT: Duration = Duration::from_secs(35);
 
 #[derive(Debug)]
 pub enum HubError {
@@ -28,6 +31,13 @@ pub enum HubError {
     Status { status: u16, code: String, message: String },
     Decode(String),
     Crypto(CryptoError),
+}
+
+impl HubError {
+    #[must_use]
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Status { status: 401, .. })
+    }
 }
 
 impl Display for HubError {
@@ -122,50 +132,107 @@ pub struct HubClient {
     agent: Agent,
 }
 
-fn is_loopback_http_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    authority == "127.0.0.1"
-        || authority.starts_with("127.0.0.1:")
-        || authority == "[::1]"
-        || authority.starts_with("[::1]:")
-        || authority.eq_ignore_ascii_case("localhost")
-        || authority
-            .get(..10)
-            .is_some_and(|p| p.eq_ignore_ascii_case("localhost:"))
-}
-
-fn extract_origin(url: &str) -> Option<&str> {
-    let scheme_end = url.find("://")?;
-    let after_scheme = &url[scheme_end + 3..];
-    if after_scheme.is_empty() {
+fn extract_authority(url: &str) -> Option<(&str, &str)> {
+    let (scheme, after_scheme) = url.split_once("://")?;
+    if scheme.is_empty() || after_scheme.is_empty() {
         return None;
     }
     let host_end = after_scheme.find('/').unwrap_or(after_scheme.len());
-    Some(&url[..scheme_end + 3 + host_end])
+    let authority = &after_scheme[..host_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return None;
+    }
+    Some((scheme, authority))
+}
+
+fn is_valid_port(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
+fn is_valid_authority(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        return after.is_empty() || after.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return false;
+    }
+    if let Some((host, port)) = authority.split_once(':') {
+        if port.contains(':') || host.is_empty() || !is_valid_port(port) {
+            return false;
+        }
+        return true;
+    }
+    !authority.is_empty()
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    if let Some(rest) = authority.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
+    }
+    if let Some((host, port)) = authority.split_once(':') {
+        if port.contains(':') {
+            return false;
+        }
+        let host_ok = host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost");
+        return host_ok && is_valid_port(port);
+    }
+    authority == "127.0.0.1" || authority.eq_ignore_ascii_case("localhost")
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Some((scheme, authority)) = extract_authority(url) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("http") && is_loopback_authority(authority)
+}
+
+fn extract_origin(url: &str) -> Option<&str> {
+    let (scheme, authority) = extract_authority(url)?;
+    if !is_valid_authority(authority) {
+        return None;
+    }
+    Some(&url[..scheme.len() + 3 + authority.len()])
 }
 
 /// Validates that a Hub-supplied `verify_url` is a clean `https://` (or loopback `http://` matching
 /// a loopback test Hub) URL on the exact same origin as `hub_base_url` with no whitespace/controls.
 pub fn validate_hub_verify_url(verify_url: &str, hub_base_url: &str) -> Result<(), HubError> {
     let trimmed = verify_url.trim();
+    let base_trimmed = hub_base_url.trim();
     if trimmed.is_empty()
         || trimmed.len() > 2048
+        || trimmed.contains('\\')
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(HubError::InvalidUrl(
             "verify_url contains invalid characters or length".to_owned(),
         ));
     }
-    let Some(base_origin) = extract_origin(hub_base_url.trim()) else {
+    let Some(base_origin) = extract_origin(base_trimmed) else {
         return Err(HubError::InvalidUrl("invalid hub_base_url origin".to_owned()));
     };
     let Some(verify_origin) = extract_origin(trimmed) else {
         return Err(HubError::InvalidUrl("verify_url missing origin".to_owned()));
     };
-    if !trimmed.starts_with("https://") && !(is_loopback_http_url(hub_base_url) && is_loopback_http_url(trimmed)) {
+    let Some((scheme, _)) = extract_authority(trimmed) else {
+        return Err(HubError::InvalidUrl("verify_url missing authority".to_owned()));
+    };
+    if !scheme.eq_ignore_ascii_case("https")
+        && !(is_loopback_http_url(base_trimmed) && is_loopback_http_url(trimmed))
+    {
         return Err(HubError::InvalidUrl(
             "verify_url must use https://".to_owned(),
         ));
@@ -186,16 +253,35 @@ pub fn validate_hub_verify_url(verify_url: &str, hub_base_url: &str) -> Result<(
 
 impl HubClient {
     pub fn new(base_url: &str) -> Result<Self, HubError> {
+        Self::new_with_timeout(base_url, DEFAULT_HUB_TIMEOUT)
+    }
+
+    pub fn new_with_timeout(base_url: &str, timeout: Duration) -> Result<Self, HubError> {
         let trimmed = base_url.trim().trim_end_matches('/');
-        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(HubError::InvalidUrl(
                 "hub base_url contains invalid whitespace or controls".to_owned(),
             ));
         }
-        let allowed_scheme = trimmed.starts_with("https://") || is_loopback_http_url(trimmed);
+        let Some((scheme, authority)) = extract_authority(trimmed) else {
+            return Err(HubError::InvalidUrl(
+                "hub base_url has invalid origin or authority".to_owned(),
+            ));
+        };
+        if !is_valid_authority(authority) {
+            return Err(HubError::InvalidUrl(
+                "hub base_url has invalid host or port".to_owned(),
+            ));
+        }
+        let allowed_scheme = scheme.eq_ignore_ascii_case("https") || is_loopback_http_url(trimmed);
         if !allowed_scheme {
             return Err(HubError::InvalidUrl(
                 "hub base_url must use https:// (http:// is allowed for loopback only)".to_owned(),
+            ));
+        }
+        if trimmed.contains('?') || trimmed.contains('#') {
+            return Err(HubError::InvalidUrl(
+                "hub base_url must not contain query or fragment".to_owned(),
             ));
         }
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -208,7 +294,7 @@ impl HubClient {
             .tls_config(tls)
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(35)))
+            .timeout_global(Some(timeout))
             .build();
         Ok(Self {
             base_url: trimmed.to_owned(),
@@ -291,9 +377,14 @@ impl HubClient {
             return Err(HubError::Decode("hub did not confirm pop_verified".to_owned()));
         }
 
+        let clean_user_code = strip_disallowed_and_truncate(&init.user_code, MAX_USER_CODE_CHARS);
+        if clean_user_code.is_empty() {
+            return Err(HubError::Decode("empty user_code from hub".to_owned()));
+        }
+
         Ok(HubLinkSession {
             link_id: init.link_id,
-            user_code: init.user_code,
+            user_code: clean_user_code,
             verify_url: init.verify_url,
             signature_b64,
         })
@@ -384,7 +475,7 @@ impl HubClient {
         }
         #[derive(Deserialize)]
         struct HeartbeatResp {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_vec")]
             punch_signals: Vec<PunchSignal>,
         }
         let url = format!("{}/api/v1/ime/heartbeat", self.base_url);
@@ -532,7 +623,7 @@ impl HubClient {
     ) -> Result<Vec<PunchSignal>, HubError> {
         #[derive(Deserialize)]
         struct WaitResp {
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_vec")]
             punch_signals: Vec<PunchSignal>,
         }
         let sec = timeout_s.clamp(1, 30);
@@ -555,22 +646,34 @@ pub fn format_uuid(id: &[u8; 16]) -> String {
 }
 
 pub fn parse_uuid_bytes(text: &str) -> Result<[u8; 16], HubError> {
-    let hex_only: String = text.chars().filter(|c| *c != '-').collect();
-    if hex_only.len() != 32 {
+    let b = text.as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
         return Err(HubError::Decode(format!("invalid UUID: {text}")));
     }
-    let bytes = hex_only.as_bytes();
     let mut out = [0_u8; 16];
-    for i in 0..16 {
-        let hi = (bytes[i * 2] as char)
+    let mut src = 0_usize;
+    for byte in &mut out {
+        if matches!(src, 8 | 13 | 18 | 23) {
+            src += 1;
+        }
+        let hi = (b[src] as char)
             .to_digit(16)
             .ok_or_else(|| HubError::Decode(format!("invalid UUID hex: {text}")))?;
-        let lo = (bytes[i * 2 + 1] as char)
+        let lo = (b[src + 1] as char)
             .to_digit(16)
             .ok_or_else(|| HubError::Decode(format!("invalid UUID hex: {text}")))?;
-        out[i] = ((hi << 4) | lo) as u8;
+        *byte = ((hi << 4) | lo) as u8;
+        src += 2;
     }
     Ok(out)
+}
+
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 fn decode_hex_48(hex: &str) -> Result<[u8; 48], HubError> {
@@ -677,23 +780,47 @@ fn get_json_ok<Resp: for<'de> Deserialize<'de>>(
 
 fn parse_error_status(status: u16, bytes: &[u8]) -> HubError {
     #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ErrorField {
+        Nested {
+            #[serde(default)]
+            code: String,
+            #[serde(default)]
+            message: String,
+        },
+        Flat(String),
+    }
+    #[derive(Deserialize)]
     struct ErrBody {
         #[serde(default)]
-        error: String,
+        error: Option<ErrorField>,
         #[serde(default)]
         message: String,
     }
     if let Ok(parsed) = serde_json::from_slice::<ErrBody>(bytes) {
+        let (raw_code, raw_message) = match parsed.error {
+            Some(ErrorField::Nested { code, message }) => {
+                let msg = if message.is_empty() {
+                    parsed.message
+                } else {
+                    message
+                };
+                (code, msg)
+            }
+            Some(ErrorField::Flat(code)) => (code, parsed.message),
+            None => (String::new(), parsed.message),
+        };
         return HubError::Status {
             status,
-            code: parsed.error,
-            message: parsed.message,
+            code: strip_disallowed_and_truncate(&raw_code, MAX_ERROR_CODE_CHARS),
+            message: strip_disallowed_and_truncate(&raw_message, MAX_ERROR_BODY_BYTES),
         };
     }
     let capped = &bytes[..bytes.len().min(MAX_ERROR_BODY_BYTES)];
+    let raw_msg = String::from_utf8_lossy(capped);
     HubError::Status {
         status,
         code: String::new(),
-        message: String::from_utf8_lossy(capped).into_owned(),
+        message: strip_disallowed_and_truncate(&raw_msg, MAX_ERROR_BODY_BYTES),
     }
 }

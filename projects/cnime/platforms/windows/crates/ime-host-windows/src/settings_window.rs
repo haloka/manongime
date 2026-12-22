@@ -204,7 +204,11 @@ impl SettingsService {
         self.notify(&saved);
         Ok(())
     }
-    fn import(&self, value: Configuration) -> io::Result<()> {
+    fn import(&self, mut value: Configuration) -> io::Result<()> {
+        // Security invariant: importing an external configuration or backup must never
+        // silently enable LAN phone collaboration listening or cross-device clipboard sync.
+        value.preferences.collaboration.listen = false;
+        value.preferences.collaboration.clipboard_sync = false;
         let saved = {
             let mut store = self
                 .config
@@ -1870,6 +1874,7 @@ impl Model {
                     192,
                     inner_w - 40,
                 );
+                self.sync_collaboration_controls();
                 self.label_toned(
                     "配对二维码、已配对手机与跨网协同中心（含 Lua 同步审查）均在本机完成端到端握手。",
                     rect(left + 20, 232, right_edge - 20, 254),
@@ -1969,6 +1974,16 @@ impl Model {
         redraw.finish(self.controls.iter().map(|b| b.hwnd));
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
     }
+    fn sync_collaboration_controls(&self) {
+        let listen = self.config.preferences.collaboration.listen;
+        for c in self.controls.iter().filter(|c| {
+            matches!(c.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY)
+        }) {
+            unsafe {
+                let _ = EnableWindow(c.hwnd, listen);
+            }
+        }
+    }
     fn refresh_values(&mut self) {
         // Caption changes can synchronously ask BUTTON to owner-draw, too.
         // Keep them in the same redraw transaction as page changes.
@@ -2017,6 +2032,7 @@ impl Model {
                 let _ = unsafe { SetWindowTextW(binding.hwnd, PCWSTR(caption.as_ptr())) };
             }
         }
+        self.sync_collaboration_controls();
         self.publish_scene();
         redraw.finish(self.controls.iter().map(|b| b.hwnd));
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
@@ -4868,8 +4884,9 @@ fn command_with_input(
 ) -> io::Result<()> {
     let reflow = matches!(
         binding.kind,
-        BindingKind::Action(1 | 3 | 4 | 5 | 7 | 8 | 15 | 17 | 18 | 19 | 23 | 24 | 25 | 27 | 28 | 29)
-            | BindingKind::Skin(_)
+        BindingKind::Action(
+            1 | 3 | 4 | 5 | 7 | 8 | 11 | 12 | 15 | 17 | 18 | 19 | 23 | 24 | 25 | 27 | 28 | 29
+        ) | BindingKind::Skin(_)
     ) || matches!(
         &binding.kind,
         BindingKind::Choice(key, _) if speed_style_key(key).is_some() || *key == FONT_KEY
@@ -4891,9 +4908,14 @@ fn command_with_input(
             state.layout();
             return Ok(());
         }
-        BindingKind::Toggle(key) if notification == BN_CLICKED as u16 => state
-            .service
-            .change(key, json!(!state.value(key).as_bool().unwrap_or(false)))?,
+        BindingKind::Toggle(key) if notification == BN_CLICKED as u16 => {
+            if key == PHONE_CLIPBOARD_KEY && !state.config.preferences.collaboration.listen {
+                return Ok(());
+            }
+            state
+                .service
+                .change(key, json!(!state.value(key).as_bool().unwrap_or(false)))?;
+        }
         BindingKind::Radio(value) if notification == BN_CLICKED as u16 => {
             state.service.change("traditional", json!(value))?
         }
@@ -5272,6 +5294,7 @@ pub(crate) fn run_preview(service: Arc<SettingsService>) -> Result<(), Box<dyn s
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 
     static SETTINGS_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -5451,7 +5474,8 @@ mod tests {
             );
         }
 
-        // Verify SyncAndBackup tab retains every phone-collaboration, backup, and diagnostic action.
+        // Verify SyncAndBackup tab retains every phone-collaboration, backup, and diagnostic action,
+        // disables clipboard_sync whenever collaboration.listen is false, and resets both on import.
         {
             let mut st = owner.borrow_mut();
             st.page = SettingsTab::SyncAndBackup.index();
@@ -5464,6 +5488,88 @@ mod tests {
                     "SyncAndBackup tab must preserve action {required_action}"
                 );
             }
+            let clip_binding = st
+                .controls
+                .iter()
+                .find(|b| matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY))
+                .expect("clipboard_sync toggle binding")
+                .clone();
+            let listen_binding = st
+                .controls
+                .iter()
+                .find(|b| matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_LINK_KEY))
+                .expect("listen toggle binding")
+                .clone();
+
+            // Initially listen == false -> clipboard_sync toggle must be disabled and ignore clicks.
+            assert!(!service.snapshot().preferences.collaboration.listen);
+            assert!(!unsafe { IsWindowEnabled(clip_binding.hwnd) }.as_bool());
+            command(&mut st, clip_binding.clone(), BN_CLICKED as u16).unwrap();
+            assert!(!service.snapshot().preferences.collaboration.clipboard_sync);
+
+            // Turning listen ON must immediately enable clipboard_sync toggle.
+            command(&mut st, listen_binding.clone(), BN_CLICKED as u16).unwrap();
+            assert!(service.snapshot().preferences.collaboration.listen);
+            let clip_hwnd_on = st
+                .controls
+                .iter()
+                .find(|b| matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY))
+                .unwrap()
+                .hwnd;
+            assert!(unsafe { IsWindowEnabled(clip_hwnd_on) }.as_bool());
+
+            // While listen == true, clipboard_sync can be toggled ON.
+            command(&mut st, clip_binding.clone(), BN_CLICKED as u16).unwrap();
+            assert!(service.snapshot().preferences.collaboration.clipboard_sync);
+
+            // Turning listen OFF must disable clipboard_sync toggle again.
+            command(&mut st, listen_binding, BN_CLICKED as u16).unwrap();
+            assert!(!service.snapshot().preferences.collaboration.listen);
+            let clip_hwnd_off = st
+                .controls
+                .iter()
+                .find(|b| matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY))
+                .unwrap()
+                .hwnd;
+            assert!(!unsafe { IsWindowEnabled(clip_hwnd_off) }.as_bool());
+
+            // Importing a backup JSON with listen=true & clipboard_sync=true must force both to false.
+            let mut imported_doc = Configuration::default();
+            imported_doc.preferences.collaboration.listen = true;
+            imported_doc.preferences.collaboration.clipboard_sync = true;
+            let import_path = root.join("imported-collab-on.json");
+            std::fs::write(
+                &import_path,
+                serde_json::to_vec_pretty(&imported_doc).unwrap(),
+            )
+            .unwrap();
+            let import_binding = st
+                .controls
+                .iter()
+                .find(|b| matches!(b.kind, BindingKind::Action(11)))
+                .expect("import action binding")
+                .clone();
+            command_with_input(
+                &mut st,
+                import_binding,
+                BN_CLICKED as u16,
+                &CommandInput {
+                    path: Some(import_path),
+                    confirmed: true,
+                    ..CommandInput::default()
+                },
+            )
+            .unwrap();
+            let after_import = service.snapshot();
+            assert!(!after_import.preferences.collaboration.listen);
+            assert!(!after_import.preferences.collaboration.clipboard_sync);
+            let clip_hwnd_after_import = st
+                .controls
+                .iter()
+                .find(|b| matches!(b.kind, BindingKind::Toggle(key) if key == PHONE_CLIPBOARD_KEY))
+                .unwrap()
+                .hwnd;
+            assert!(!unsafe { IsWindowEnabled(clip_hwnd_after_import) }.as_bool());
         }
 
         // Verify Appearance "恢复本页默认" (Action(15)) reflows and removes custom speed color swatches.
@@ -5569,6 +5675,131 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pairing_uri_clipboard_requires_all_exclusion_formats_and_empties_on_failure() {
+        let utf16_bytes = b"m\0a\0n\0o\0n\0g\0\0\0";
+
+        // 1. Missing registration for any of the 3 formats must fail before touching clipboard.
+        for (e, h, c) in [(0, 1002, 1003), (1001, 0, 1003), (1001, 1002, 0)] {
+            let mut empty_calls = 0usize;
+            let mut set_calls = 0usize;
+            let res = write_sensitive_clipboard_formats(
+                e,
+                h,
+                c,
+                utf16_bytes,
+                || {
+                    empty_calls += 1;
+                    Ok(())
+                },
+                |_, _, _| {
+                    set_calls += 1;
+                    Ok(())
+                },
+            );
+            assert!(res.is_err());
+            assert_eq!(empty_calls, 0);
+            assert_eq!(set_calls, 0);
+        }
+
+        // 2. Failure writing any exclusion format or CF_UNICODETEXT must empty clipboard and fail.
+        for fail_fmt in [1001_u32, 1002, 1003, CF_UNICODETEXT_ID] {
+            let mut empty_calls = 0usize;
+            let res = write_sensitive_clipboard_formats(
+                1001,
+                1002,
+                1003,
+                utf16_bytes,
+                || {
+                    empty_calls += 1;
+                    Ok(())
+                },
+                |fmt, _, _| {
+                    if fmt == fail_fmt {
+                        Err(io::Error::other("simulated SetClipboardData failure"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert!(res.is_err(), "format {fail_fmt} failure must return Err");
+            assert_eq!(
+                empty_calls, 2,
+                "initial EmptyClipboard + rollback EmptyClipboard must both run on format {fail_fmt} failure"
+            );
+        }
+
+        // 3. All 4 writes succeeding publishes all 3 exclusion markers + CF_UNICODETEXT once.
+        let mut empty_calls = 0usize;
+        let mut written: Vec<(u32, Vec<u8>)> = Vec::new();
+        write_sensitive_clipboard_formats(
+            1001,
+            1002,
+            1003,
+            utf16_bytes,
+            || {
+                empty_calls += 1;
+                Ok(())
+            },
+            |fmt, bytes, _| {
+                written.push((fmt, bytes.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(empty_calls, 1);
+        assert_eq!(written.len(), 4);
+        assert_eq!(written[0], (1001, 0_u32.to_le_bytes().to_vec()));
+        assert_eq!(written[1], (1002, 0_u32.to_le_bytes().to_vec()));
+        assert_eq!(written[2], (1003, 0_u32.to_le_bytes().to_vec()));
+        assert_eq!(written[3], (CF_UNICODETEXT_ID, utf16_bytes.to_vec()));
+    }
+
+    #[test]
+    fn hub_dialog_poll_interval_refreshes_when_open_and_stops_when_closed() {
+        assert_eq!(
+            desired_hub_poll_interval_ms(false, true),
+            Some(HUB_LINK_POLL_INTERVAL_MS)
+        );
+        assert_eq!(
+            desired_hub_poll_interval_ms(false, false),
+            Some(HUB_STATUS_POLL_INTERVAL_MS)
+        );
+        assert_eq!(desired_hub_poll_interval_ms(true, true), None);
+        assert_eq!(desired_hub_poll_interval_ms(true, false), None);
+    }
+
+    #[test]
+    fn config_import_forces_collaboration_switches_off() {
+        let root = std::env::temp_dir().join(format!(
+            "cnime-settings-import-collab-test-{}-{}",
+            std::process::id(),
+            SETTINGS_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = InputConfigStore::open(root.join("input-config.json")).unwrap();
+        let service = SettingsService {
+            config: Arc::new(Mutex::new(store)),
+            actions: None,
+            generation: "import-test".into(),
+            directory: root.clone(),
+            on_change: None,
+        };
+
+        let mut external = Configuration::default();
+        external.preferences.collaboration.listen = true;
+        external.preferences.collaboration.clipboard_sync = true;
+        external.preferences.appearance.page_size = 7;
+
+        service.import(external).unwrap();
+        let saved = service.snapshot();
+        assert_eq!(saved.preferences.appearance.page_size, 7);
+        assert!(!saved.preferences.collaboration.listen);
+        assert!(!saved.preferences.collaboration.clipboard_sync);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

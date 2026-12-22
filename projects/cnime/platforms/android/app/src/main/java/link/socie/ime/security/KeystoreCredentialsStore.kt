@@ -29,6 +29,37 @@ class KeystoreCredentialsStore(context: Context) {
     private val blobFile = File(appFilesDir, BLOB_FILE_NAME)
 
     fun save(plaintext: ByteArray) = synchronized(storeLock) {
+        saveLocked(plaintext)
+    }
+
+    fun load(): ByteArray? = synchronized(storeLock) {
+        loadLocked()
+    }
+
+    /**
+     * Executes an atomic Read-Modify-Write transaction while holding [storeLock] across both
+     * decrypt-load and encrypt-save, preventing lost updates between concurrent pairing, Hub link,
+     * peer removal, and Hub HTTP 401 revocation writers.
+     *
+     * The loaded [current] plaintext buffer is automatically zeroized in `finally`.
+     */
+    fun <R> updateLocked(block: (current: ByteArray?, save: (ByteArray) -> Unit) -> R): R =
+        synchronized(storeLock) {
+            val current = loadLocked()
+            try {
+                block(current) { nextPlaintext ->
+                    saveLocked(nextPlaintext)
+                }
+            } finally {
+                current?.fill(0)
+            }
+        }
+
+    fun clear() = synchronized(storeLock) {
+        clearLocked()
+    }
+
+    private fun saveLocked(plaintext: ByteArray) {
         val key = getOrCreateMasterKeyLocked()
         val header = ByteBuffer.allocate(4).putInt(FORMAT_VERSION_V2).array()
         val cipher = Cipher.getInstance(TRANSFORMATION)
@@ -58,7 +89,7 @@ class KeystoreCredentialsStore(context: Context) {
         }
     }
 
-    fun load(): ByteArray? = synchronized(storeLock) {
+    private fun loadLocked(): ByteArray? {
         if (!blobFile.exists()) return null
         val raw = blobFile.readBytes()
         if (raw.size <= 4 + GCM_IV_BYTES) {
@@ -100,10 +131,6 @@ class KeystoreCredentialsStore(context: Context) {
             clearLocked()
             null
         }
-    }
-
-    fun clear() = synchronized(storeLock) {
-        clearLocked()
     }
 
     private fun clearLocked() {

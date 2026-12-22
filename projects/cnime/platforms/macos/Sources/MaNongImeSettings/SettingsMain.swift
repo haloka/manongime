@@ -308,9 +308,12 @@ public final class SettingsStore: ObservableObject {
     @Published public var speedAllTimeBestCpm: UInt32 = 0
     @Published public var serverOnline: Bool = false
     @Published public var p2pStatusLine: String = "未启用"
+    @Published public var p2pDegraded: Bool = false
     @Published public var pairedDevices: [PairedDeviceItem] = []
     @Published public var hubLinked: Bool = false
     @Published public var hubDeviceName: String = ""
+    @Published public var hubBaseUrl: String = "https://imehub.socie.link"
+    @Published public var pendingLuaFromDevice: String? = nil
     @Published public var pendingLuaScript: String? = nil
     @Published public var pendingLuaSha: String? = nil
 
@@ -380,19 +383,36 @@ public final class SettingsStore: ObservableObject {
 
     public func saveConfig() {
         guard !isHydrating, config != lastSyncedConfig else { return }
+        let expectedRev = lastSyncedConfig.revision
         do {
-            config.preferences.appearance.layout_generation = AppearanceModel.currentLayoutGeneration
-            config.revision = max(config.revision, lastSyncedConfig.revision) &+ 1
-            let data = try JSONEncoder().encode(config)
+            var pending = config
+            pending.preferences.appearance.layout_generation = AppearanceModel.currentLayoutGeneration
+            pending.revision = max(pending.revision, lastSyncedConfig.revision) &+ 1
+            let data = try JSONEncoder().encode(pending)
             guard let json = String(data: data, encoding: .utf8) else { return }
             if !serverOnline, let previewEngine {
                 try previewEngine.updateConfigJson(json: json)
             }
-            _ = try client.saveConfigJson(json)
-            lastSyncedConfig = config
+            let savedJson = try client.saveConfigJson(json, expectedRevision: serverOnline ? expectedRev : nil)
+            if let savedData = savedJson.data(using: .utf8),
+               let savedCfg = try? JSONDecoder().decode(ConfigurationModel.self, from: savedData) {
+                isHydrating = true
+                config = savedCfg
+                lastSyncedConfig = savedCfg
+                isHydrating = false
+            } else {
+                isHydrating = true
+                config = pending
+                lastSyncedConfig = pending
+                isHydrating = false
+            }
             statusMessage = "已保存"
         } catch {
-            statusMessage = "保存失败：\(error.localizedDescription)"
+            let errMsg = error.localizedDescription
+            if errMsg.contains("已被其他窗口更新") || errMsg.contains("期望版本") {
+                refreshAll()
+            }
+            statusMessage = "保存失败：\(errMsg)"
         }
     }
 
@@ -450,6 +470,7 @@ public final class SettingsStore: ObservableObject {
 
     private func applyP2pObject(_ p2p: [String: Any]) {
         p2pStatusLine = (p2p["status_line"] as? String) ?? ""
+        p2pDegraded = (p2p["degraded"] as? Bool) ?? false
         if let devs = p2p["devices"] as? [[String: Any]] {
             pairedDevices = devs.compactMap { d in
                 let id = (d["device_id_hex"] as? String) ?? ""
@@ -465,13 +486,24 @@ public final class SettingsStore: ObservableObject {
         if let hub = p2p["hub"] as? [String: Any] {
             hubLinked = (hub["linked"] as? Bool) ?? false
             hubDeviceName = (hub["self_device_name"] as? String) ?? ""
+            if let baseUrl = hub["hub_base_url"] as? String, !baseUrl.isEmpty {
+                hubBaseUrl = baseUrl
+            }
             if let pending = hub["pending_lua"] as? [String: Any] {
+                pendingLuaFromDevice = pending["from_device_name"] as? String
                 pendingLuaScript = pending["script"] as? String
                 pendingLuaSha = pending["sha384_hex"] as? String
             } else {
+                pendingLuaFromDevice = nil
                 pendingLuaScript = nil
                 pendingLuaSha = nil
             }
+        } else {
+            hubLinked = false
+            hubDeviceName = ""
+            pendingLuaFromDevice = nil
+            pendingLuaScript = nil
+            pendingLuaSha = nil
         }
     }
 }

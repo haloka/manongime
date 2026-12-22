@@ -60,7 +60,9 @@ import uniffi.ime_ffi.decodeQrLuma
  */
 class QrScanActivity : Activity() {
     private lateinit var textureView: TextureView
-    private val cameraLock = Any()
+    private val cameraStateLock = Any()
+    private val imageReaderLock = Any()
+    private var activeOpenToken = 0L
     private var cameraThread: HandlerThread? = null
     private var cameraHandler: Handler? = null
     private var cameraDevice: CameraDevice? = null
@@ -81,6 +83,7 @@ class QrScanActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         window.attributes = window.attributes.apply {
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -193,8 +196,9 @@ class QrScanActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        isResumed = true
-        startBackgroundThread()
+        synchronized(cameraStateLock) {
+            isResumed = true
+        }
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERM)
             return
@@ -207,10 +211,8 @@ class QrScanActivity : Activity() {
     }
 
     override fun onPause() {
-        isResumed = false
         textureView.surfaceTextureListener = null
-        closeCamera()
-        stopBackgroundThread()
+        closeCameraAsync()
         super.onPause()
     }
 
@@ -241,97 +243,117 @@ class QrScanActivity : Activity() {
         override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
     }
 
-    private fun startBackgroundThread() {
-        if (cameraThread != null) return
-        val t = HandlerThread("cnime-qr-cam").apply { start() }
-        cameraThread = t
-        cameraHandler = Handler(t.looper)
-    }
-
-    private fun stopBackgroundThread() {
-        cameraThread?.quitSafely()
-        runCatching { cameraThread?.join(500) }
-        cameraThread = null
-        cameraHandler = null
-    }
-
     @SuppressLint("MissingPermission")
     private fun openCamera() {
-        val handler = cameraHandler ?: return
-        synchronized(cameraLock) {
-            if (!isResumed || cameraDevice != null || cameraOpening) return
-            cameraOpening = true
+        val canStart = synchronized(cameraStateLock) {
+            isResumed && cameraDevice == null && !cameraOpening
         }
+        if (!canStart) return
+
         val manager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val cameraId = selectCamera(manager) ?: run {
-            synchronized(cameraLock) { cameraOpening = false }
             Toast.makeText(this, "未检测到可用摄像头", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
+        val chars = runCatching { manager.getCameraCharacteristics(cameraId) }.getOrElse { err ->
+            Log.w(TAG, "getCameraCharacteristics failed for $cameraId", err)
+            Toast.makeText(this, "无法启动相机", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+        val orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        sensorOrientation = orientation
+        val chosen = chooseScanSize(chars)
+        scanWidth = chosen.width
+        scanHeight = chosen.height
+        configureTransform(textureView.width, textureView.height, orientation)
+
+        val openThread: HandlerThread
+        val openHandler: Handler
+        val token: Long
+        synchronized(cameraStateLock) {
+            if (!isResumed || cameraDevice != null || cameraOpening) return
+            activeOpenToken += 1L
+            token = activeOpenToken
+            openThread = HandlerThread("cnime-qr-cam-$token").apply { start() }
+            openHandler = Handler(openThread.looper)
+            cameraOpening = true
+            cameraThread = openThread
+            cameraHandler = openHandler
+        }
+
         runCatching {
-            val chars = manager.getCameraCharacteristics(cameraId)
-            val orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-            sensorOrientation = orientation
-            val chosen = chooseScanSize(chars)
-            scanWidth = chosen.width
-            scanHeight = chosen.height
-            configureTransform(textureView.width, textureView.height, orientation)
             manager.openCamera(
                 cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        val shouldUse = synchronized(cameraLock) {
-                            cameraOpening = false
-                            if (!isResumed) {
-                                false
-                            } else {
+                        val shouldUse = synchronized(cameraStateLock) {
+                            val current = token == activeOpenToken && isResumed
+                            if (current) {
+                                cameraOpening = false
                                 cameraDevice = camera
                                 true
+                            } else {
+                                if (token == activeOpenToken) {
+                                    cameraOpening = false
+                                }
+                                false
                             }
                         }
                         if (!shouldUse) {
-                            runCatching { camera.close() }
+                            try {
+                                runCatching { camera.close() }
+                            } finally {
+                                runCatching { openThread.quitSafely() }
+                            }
                             return
                         }
-                        runCatching { createPreviewSession(camera) }.onFailure { err ->
+                        runCatching { createPreviewSession(camera, token, openThread, openHandler) }.onFailure { err ->
                             Log.w(TAG, "createPreviewSession failed", err)
-                            closeCamera()
-                            runOnUiThread {
-                                if (!isFinishing && !isDestroyed) {
-                                    Toast.makeText(this@QrScanActivity, "相机预览启动失败", Toast.LENGTH_SHORT).show()
-                                    finish()
+                            val wasCurrent = synchronized(cameraStateLock) { token == activeOpenToken && isResumed }
+                            detachAndCloseForToken(token, fallbackDevice = camera, fallbackThread = openThread)
+                            if (wasCurrent) {
+                                runOnUiThread {
+                                    if (!isFinishing && !isDestroyed) {
+                                        Toast.makeText(this@QrScanActivity, "相机预览启动失败", Toast.LENGTH_SHORT).show()
+                                        finish()
+                                    }
                                 }
                             }
                         }
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
-                        synchronized(cameraLock) {
-                            cameraOpening = false
-                            if (cameraDevice === camera) cameraDevice = null
-                        }
-                        runCatching { camera.close() }
+                        detachAndCloseForToken(token, fallbackDevice = camera, fallbackThread = openThread)
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
-                        synchronized(cameraLock) {
-                            cameraOpening = false
-                            if (cameraDevice === camera) cameraDevice = null
-                        }
-                        runCatching { camera.close() }
-                        runOnUiThread {
-                            if (!isFinishing && !isDestroyed) {
-                                Toast.makeText(this@QrScanActivity, "相机打开失败（$error）", Toast.LENGTH_SHORT).show()
-                                finish()
+                        val wasCurrent = synchronized(cameraStateLock) { token == activeOpenToken && isResumed }
+                        detachAndCloseForToken(token, fallbackDevice = camera, fallbackThread = openThread)
+                        if (wasCurrent) {
+                            runOnUiThread {
+                                if (!isFinishing && !isDestroyed) {
+                                    Toast.makeText(this@QrScanActivity, "相机打开失败（$error）", Toast.LENGTH_SHORT).show()
+                                    finish()
+                                }
                             }
                         }
                     }
                 },
-                handler,
+                openHandler,
             )
         }.onFailure {
-            synchronized(cameraLock) { cameraOpening = false }
+            synchronized(cameraStateLock) {
+                if (token == activeOpenToken) {
+                    cameraOpening = false
+                    if (cameraThread === openThread) {
+                        cameraThread = null
+                        cameraHandler = null
+                    }
+                }
+            }
+            runCatching { openThread.quitSafely() }
             Log.w(TAG, "openCamera failed", it)
             Toast.makeText(this, "无法启动相机", Toast.LENGTH_SHORT).show()
             finish()
@@ -340,11 +362,19 @@ class QrScanActivity : Activity() {
 
     private fun selectCamera(manager: CameraManager): String? {
         val ids = runCatching { manager.cameraIdList }.getOrNull() ?: return null
+        var fallbackId: String? = null
         for (id in ids) {
-            val facing = manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)
+            val charsResult = runCatching {
+                manager.getCameraCharacteristics(id)
+            }.onFailure { err ->
+                Log.w(TAG, "getCameraCharacteristics failed for camera $id", err)
+            }
+            val chars = charsResult.getOrNull() ?: continue
+            if (fallbackId == null) fallbackId = id
+            val facing = chars.get(CameraCharacteristics.LENS_FACING)
             if (facing == CameraCharacteristics.LENS_FACING_BACK) return id
         }
-        return ids.firstOrNull()
+        return fallbackId
     }
 
     private fun chooseScanSize(chars: CameraCharacteristics): Size {
@@ -358,56 +388,101 @@ class QrScanActivity : Activity() {
         } ?: Size(DEFAULT_SCAN_W, DEFAULT_SCAN_H)
     }
 
-    private fun createPreviewSession(camera: CameraDevice) {
-        val handler = cameraHandler ?: return
+    private fun createPreviewSession(
+        camera: CameraDevice,
+        token: Long,
+        openThread: HandlerThread,
+        handler: Handler,
+    ) {
         val texture = textureView.surfaceTexture ?: return
         texture.setDefaultBufferSize(scanWidth, scanHeight)
         val surface = Surface(texture)
 
-        val reader = ImageReader.newInstance(scanWidth, scanHeight, ImageFormat.YUV_420_888, 2).apply {
-            setOnImageAvailableListener({ r ->
+        val reader = try {
+            ImageReader.newInstance(scanWidth, scanHeight, ImageFormat.YUV_420_888, 2)
+        } catch (t: Throwable) {
+            runCatching { surface.release() }
+            throw t
+        }
+        reader.setOnImageAvailableListener({ r ->
+            var frameWidth = 0
+            var frameHeight = 0
+            var rowStride = 0
+            var pixelStride = 0
+            var yBytes: ByteArray? = null
+
+            synchronized(imageReaderLock) {
+                val active = synchronized(cameraStateLock) {
+                    token == activeOpenToken && isResumed && imageReader === r
+                }
+                if (!active || found.get()) return@setOnImageAvailableListener
                 val image = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
                 try {
-                    if (found.get()) return@setOnImageAvailableListener
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastDecodeElapsed < DECODE_INTERVAL_MS) return@setOnImageAvailableListener
                     lastDecodeElapsed = now
 
                     val yPlane = image.planes[0]
                     val buf = yPlane.buffer
-                    val yBytes = ByteArray(buf.remaining())
-                    buf.get(yBytes)
-                    val decoded = decodeQrLuma(
-                        image.width.toUInt(),
-                        image.height.toUInt(),
-                        yPlane.rowStride.toUInt(),
-                        yPlane.pixelStride.toUInt(),
-                        yBytes,
-                    )
-                    if (decoded != null && decoded.startsWith("cnime://pair?") && found.compareAndSet(false, true)) {
-                        runOnUiThread {
-                            setResult(RESULT_OK, Intent().putExtra(EXTRA_PAIRING_URI, decoded))
-                            finish()
-                        }
-                    }
+                    val copied = ByteArray(buf.remaining())
+                    buf.get(copied)
+                    frameWidth = image.width
+                    frameHeight = image.height
+                    rowStride = yPlane.rowStride
+                    pixelStride = yPlane.pixelStride
+                    yBytes = copied
                 } catch (t: Throwable) {
-                    Log.w(TAG, "qr decode error", t)
+                    Log.w(TAG, "qr frame capture error", t)
                 } finally {
-                    image.close()
+                    runCatching { image.close() }
                 }
-            }, handler)
-        }
-        synchronized(cameraLock) {
-            if (!isResumed || cameraDevice !== camera) {
-                runCatching { surface.release() }
-                runCatching { reader.close() }
-                return
             }
-            previewSurface?.let { runCatching { it.release() } }
-            imageReader?.let { runCatching { it.close() } }
-            previewSurface = surface
-            imageReader = reader
+
+            val bytes = yBytes ?: return@setOnImageAvailableListener
+            val stillActive = synchronized(cameraStateLock) { token == activeOpenToken && isResumed }
+            if (!stillActive || found.get()) return@setOnImageAvailableListener
+            runCatching {
+                val decoded = decodeQrLuma(
+                    frameWidth.toUInt(),
+                    frameHeight.toUInt(),
+                    rowStride.toUInt(),
+                    pixelStride.toUInt(),
+                    bytes,
+                )
+                if (decoded != null && decoded.startsWith("cnime://pair?") && found.compareAndSet(false, true)) {
+                    runOnUiThread {
+                        setResult(RESULT_OK, Intent().putExtra(EXTRA_PAIRING_URI, decoded))
+                        finish()
+                    }
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "qr decode error", err)
+            }
+        }, handler)
+
+        var staleSurface: Surface? = null
+        var staleReader: ImageReader? = null
+        var keep = false
+        synchronized(cameraStateLock) {
+            if (token != activeOpenToken || !isResumed || cameraDevice !== camera || cameraThread !== openThread) {
+                staleSurface = surface
+                staleReader = reader
+            } else {
+                staleSurface = previewSurface
+                staleReader = imageReader
+                previewSurface = surface
+                imageReader = reader
+                keep = true
+            }
         }
+        staleReader?.let { readerToClose ->
+            synchronized(imageReaderLock) {
+                runCatching { readerToClose.setOnImageAvailableListener(null, null) }
+                runCatching { readerToClose.close() }
+            }
+        }
+        staleSurface?.let { runCatching { it.release() } }
+        if (!keep) return
 
         val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
             addTarget(surface)
@@ -419,8 +494,8 @@ class QrScanActivity : Activity() {
             listOf(surface, reader.surface),
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
-                    val active = synchronized(cameraLock) {
-                        if (!isResumed || cameraDevice !== camera) {
+                    val active = synchronized(cameraStateLock) {
+                        if (token != activeOpenToken || !isResumed || cameraDevice !== camera) {
                             false
                         } else {
                             captureSession = session
@@ -436,10 +511,14 @@ class QrScanActivity : Activity() {
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
                     runCatching { session.close() }
-                    runOnUiThread {
-                        if (!isFinishing && !isDestroyed) {
-                            Toast.makeText(this@QrScanActivity, "相机预览配置失败", Toast.LENGTH_SHORT).show()
-                            finish()
+                    val wasCurrent = synchronized(cameraStateLock) { token == activeOpenToken && isResumed }
+                    detachAndCloseForToken(token, fallbackDevice = camera, fallbackThread = openThread)
+                    if (wasCurrent) {
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@QrScanActivity, "相机预览配置失败", Toast.LENGTH_SHORT).show()
+                                finish()
+                            }
                         }
                     }
                 }
@@ -467,12 +546,87 @@ class QrScanActivity : Activity() {
         textureView.setTransform(matrix)
     }
 
-    private fun closeCamera() {
+    private fun closeResources(
+        session: CameraCaptureSession?,
+        device: CameraDevice?,
+        reader: ImageReader?,
+        surface: Surface?,
+        threadToQuit: HandlerThread?,
+    ) {
+        runCatching { session?.stopRepeating() }
+        runCatching { session?.close() }
+        runCatching { device?.close() }
+        if (reader != null) {
+            synchronized(imageReaderLock) {
+                runCatching { reader.setOnImageAvailableListener(null, null) }
+                runCatching { reader.close() }
+            }
+        }
+        runCatching { surface?.release() }
+        runCatching { threadToQuit?.quitSafely() }
+    }
+
+    /**
+     * Runs on the per-open camera thread when `createPreviewSession`, `onDisconnected`,
+     * `onError`, or `onConfigureFailed` tears down that specific open generation.
+     */
+    private fun detachAndCloseForToken(
+        token: Long,
+        fallbackDevice: CameraDevice,
+        fallbackThread: HandlerThread,
+    ) {
         val oldSession: CameraCaptureSession?
         val oldDevice: CameraDevice?
         val oldReader: ImageReader?
         val oldSurface: Surface?
-        synchronized(cameraLock) {
+        val oldThread: HandlerThread?
+        synchronized(cameraStateLock) {
+            if (token == activeOpenToken) {
+                cameraOpening = false
+                activeOpenToken += 1L
+                oldSession = captureSession
+                captureSession = null
+                oldDevice = cameraDevice ?: fallbackDevice
+                cameraDevice = null
+                oldReader = imageReader
+                imageReader = null
+                oldSurface = previewSurface
+                previewSurface = null
+                oldThread = cameraThread ?: fallbackThread
+                cameraThread = null
+                cameraHandler = null
+            } else {
+                oldSession = null
+                oldDevice = fallbackDevice
+                oldReader = null
+                oldSurface = null
+                oldThread = fallbackThread
+            }
+        }
+        closeResources(oldSession, oldDevice, oldReader, oldSurface, oldThread)
+    }
+
+    /**
+     * Non-blocking main-thread teardown for `onPause()`:
+     * - Invalidates [activeOpenToken] and marks `isResumed = false` immediately.
+     * - If `openCamera()` is still in flight (`wasOpening && oldDevice == null`), keeps that
+     *   open's dedicated [HandlerThread] alive so the late `onOpened`/`onDisconnected`/`onError`
+     *   callback closes the [CameraDevice] and quits the thread cleanly without leaking.
+     * - Otherwise posts asynchronous resource teardown + `quitSafely()` onto the dedicated thread
+     *   (with daemon-thread fallback), guaranteeing 0 ms main-thread blocking.
+     */
+    private fun closeCameraAsync() {
+        val wasOpening: Boolean
+        val oldSession: CameraCaptureSession?
+        val oldDevice: CameraDevice?
+        val oldReader: ImageReader?
+        val oldSurface: Surface?
+        val oldThread: HandlerThread?
+        val oldHandler: Handler?
+        synchronized(cameraStateLock) {
+            isResumed = false
+            activeOpenToken += 1L
+            wasOpening = cameraOpening
             cameraOpening = false
             oldSession = captureSession
             captureSession = null
@@ -482,11 +636,40 @@ class QrScanActivity : Activity() {
             imageReader = null
             oldSurface = previewSurface
             previewSurface = null
+            oldThread = cameraThread
+            cameraThread = null
+            oldHandler = cameraHandler
+            cameraHandler = null
         }
-        runCatching { oldSession?.close() }
-        runCatching { oldDevice?.close() }
-        runCatching { oldReader?.close() }
-        runCatching { oldSurface?.release() }
+
+        // In-flight openCamera(): never quit oldThread prematurely — its StateCallback will close & quit.
+        if (wasOpening && oldDevice == null) {
+            if (oldSession != null || oldReader != null || oldSurface != null) {
+                val cleanup = Runnable {
+                    closeResources(oldSession, null, oldReader, oldSurface, threadToQuit = null)
+                }
+                if (oldHandler?.post(cleanup) != true) {
+                    Thread(cleanup, "cnime-qr-close").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }
+            return
+        }
+
+        if (oldSession == null && oldDevice == null && oldReader == null && oldSurface == null && oldThread == null) {
+            return
+        }
+        val cleanup = Runnable {
+            closeResources(oldSession, oldDevice, oldReader, oldSurface, oldThread)
+        }
+        if (oldHandler?.post(cleanup) != true) {
+            Thread(cleanup, "cnime-qr-close").apply {
+                isDaemon = true
+                start()
+            }
+        }
     }
 
     /** Translucent scrim with a centered rounded viewfinder window and terracotta corner brackets. */

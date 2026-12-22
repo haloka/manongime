@@ -26,7 +26,7 @@ if [ ! -f "$ORT_OUT/libonnxruntime.${VER}.dylib" ] \
     || [ ! -f "$LICENSES_OUT/ONNXRUNTIME-LICENSE.txt" ] \
     || [ ! -f "$LICENSES_OUT/ONNXRUNTIME-ThirdPartyNotices.txt" ]; then
     echo "Fetching $COMP $VER ($ARCH)..."
-    curl -fsSL -o "$TAR_PATH.tmp" "$URL"
+    curl -fsSL --retry 4 --retry-delay 3 --retry-all-errors -o "$TAR_PATH.tmp" "$URL"
     ACTUAL_PKG="$(shasum -a 256 "$TAR_PATH.tmp" | awk '{print toupper($1)}')"
     if [ "$ACTUAL_PKG" != "$(echo "$PKG_SHA" | tr '[:lower:]' '[:upper:]')" ]; then
         rm -f "$TAR_PATH.tmp"
@@ -93,7 +93,7 @@ if not all_ok:
     for url in lock["urls"]:
         print(f"Fetching build assets {lock['bundle_id']} from {url}...")
         try:
-            subprocess.check_call(["curl", "-fsSL", "-o", tmp_path, url])
+            subprocess.check_call(["curl", "-fsSL", "--retry", "4", "--retry-delay", "3", "--retry-all-errors", "-o", tmp_path, url])
             downloaded = True
             break
         except subprocess.CalledProcessError:

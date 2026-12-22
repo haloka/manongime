@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+    # Pushes to main build all three packages without publishing: packaging breaks show up before a
+    # tag is spent, and the release caches are saved where tag builds can read them.
+    # (paths-ignore is not evaluated for tag pushes.)
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'projects/cnime-website/**'
   workflow_dispatch:
     inputs:
       prerelease:
@@ -12,7 +19,12 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  # Queue instead of cancelling: caches are only saved by jobs that complete.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   prepare:
@@ -33,9 +45,33 @@ jobs:
           fi
           printf 'release_tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
+  # CI already runs the full suite on main; tags get their own gate, in parallel with the builds.
+  test-windows:
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore CI Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/cnime
+          shared-key: cnime-windows
+          save-if: false
+
+      - name: Run core safety & protocol unit tests
+        working-directory: projects/cnime
+        run: cargo test --locked -p ime-lua -p ime-user-data -p ime-p2p-quic -p ime-p2p-host -p ime-preferences -p ime-ipc-protocol
+
   build-windows:
     needs: prepare
     runs-on: windows-latest
+    timeout-minutes: 40
     defaults:
       run:
         shell: pwsh
@@ -50,13 +86,10 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
-          shared-key: cnime-windows
-
-      - name: Run core safety & protocol unit tests
-        working-directory: projects/cnime
-        run: |
-          cargo test -p ime-lua -p ime-user-data -p ime-p2p-quic -p ime-p2p-host -p ime-preferences -p ime-ipc-protocol
-          if ($LASTEXITCODE -ne 0) { throw 'Release unit-test gate failed.' }
+          # Never share a key with ci.yml: whichever workflow saves first wins, and a debug-only
+          # cache leaves every release dependency to be compiled from scratch.
+          shared-key: cnime-windows-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build dynamic-CRT first-party Rust binaries
         working-directory: projects/cnime
@@ -64,7 +97,7 @@ jobs:
           . .\scripts\lib\rust-build-env.ps1
           $env:RUSTFLAGS = $null
           $env:CARGO_ENCODED_RUSTFLAGS = Get-CnimeReleaseRustFlags
-          cargo build --release -p ime-host-windows -p cnime-tipctl
+          cargo build --release --locked -p ime-host-windows -p cnime-tipctl
           if ($LASTEXITCODE -ne 0) { throw 'Dynamic-CRT release build failed.' }
 
       - name: Build static-CRT TIP, launcher, and lexicon inspector
@@ -73,7 +106,7 @@ jobs:
           . .\scripts\lib\rust-build-env.ps1
           $env:RUSTFLAGS = $null
           $env:CARGO_ENCODED_RUSTFLAGS = Get-CnimeReleaseRustFlags -ExtraFlags @('-C', 'target-feature=+crt-static')
-          cargo build --release -p ime-tip-windows -p manongime-launcher -p cnime-lexicon --target-dir target/static-crt
+          cargo build --release --locked -p ime-tip-windows -p manongime-launcher -p cnime-lexicon --target-dir target/static-crt
           if ($LASTEXITCODE -ne 0) { throw 'Static-CRT release build failed.' }
 
       - name: Compile standalone payload-free uninstaller and stage first-party binaries
@@ -114,10 +147,19 @@ jobs:
       - name: Fetch and SHA-256-verify data bundle, ONNX Runtime, and Windows font licenses
         id: assets
         run: |
-          $fetched = & .\projects\cnime\scripts\fetch-build-assets.ps1 `
-            -CacheRoot (Join-Path $env:RUNNER_TEMP 'build-assets-cache') `
-            -RuntimeOutputRoot (Join-Path $env:RUNNER_TEMP 'onnx-runtime') `
-            -FontOutputRoot (Join-Path $env:RUNNER_TEMP 'windows-font') | ConvertFrom-Json
+          foreach ($attempt in 1..3) {
+            try {
+              $fetched = & .\projects\cnime\scripts\fetch-build-assets.ps1 `
+                -CacheRoot (Join-Path $env:RUNNER_TEMP 'build-assets-cache') `
+                -RuntimeOutputRoot (Join-Path $env:RUNNER_TEMP 'onnx-runtime') `
+                -FontOutputRoot (Join-Path $env:RUNNER_TEMP 'windows-font') | ConvertFrom-Json
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Host "Asset fetch attempt $attempt failed, retrying: $_"
+              Start-Sleep -Seconds 10
+            }
+          }
           if (-not $fetched.passed) { throw 'Asset fetch failed.' }
           "data_dir=$($fetched.data_directory)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "onnx_root=$($fetched.onnx_runtime.runtime_root)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -165,10 +207,12 @@ jobs:
           name: windows-installer
           path: ${{ runner.temp }}\release-out\*
           if-no-files-found: error
+          retention-days: 7
 
   build-macos:
     needs: prepare
     runs-on: macos-26
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -182,7 +226,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
-          shared-key: cnime-macos
+          shared-key: cnime-macos-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install macOS build tools
         env:
@@ -198,7 +243,8 @@ jobs:
         env:
           P12_B64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           P12_PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
-          NOTARY_KEY_B64: ${{ secrets.MACOS_NOTARY_KEY_BASE64 }}
+          # Builds of plain main pushes are never shipped, so do not send them to Apple.
+          NOTARY_KEY_B64: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.MACOS_NOTARY_KEY_BASE64 || '' }}
         run: |
           if [ -n "${P12_B64:-}" ] && [ -n "${P12_PASS:-}" ]; then
             KEYCHAIN_PATH="$RUNNER_TEMP/cnime-signing.keychain-db"
@@ -237,6 +283,7 @@ jobs:
           name: macos-release
           path: projects/cnime/platforms/macos/build/release/*
           if-no-files-found: error
+          retention-days: 7
 
       - name: Clean up temporary Apple signing credentials
         if: always()
@@ -247,6 +294,7 @@ jobs:
   build-android:
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -256,11 +304,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
-          cache-dependency-path: |
-            projects/cnime/platforms/android/**/*.gradle*
-            projects/cnime/platforms/android/gradle/wrapper/gradle-wrapper.properties
-            projects/cnime/Cargo.lock
+
+      # setup-java's Gradle cache has no fallback key: any change to the hashed files means an empty
+      # cache and hundreds of downloads. restore-keys reuses the previous one instead.
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-release-${{ hashFiles('projects/cnime/platforms/android/**/*.gradle.kts', 'projects/cnime/platforms/android/gradle/wrapper/gradle-wrapper.properties', 'projects/cnime/Cargo.lock') }}
+          restore-keys: |
+            gradle-release-
+            gradle-ci-
 
       - name: Install Rust toolchain (arm64 Android)
         uses: dtolnay/rust-toolchain@stable
@@ -271,7 +327,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
-          shared-key: cnime-android
+          shared-key: cnime-android-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-ndk (verified prebuilt binary)
         run: |
@@ -325,10 +382,19 @@ jobs:
         id: data
         shell: pwsh
         run: |
-          $fetched = & ./projects/cnime/scripts/fetch-build-assets.ps1 `
-            -CacheRoot (Join-Path $env:RUNNER_TEMP 'build-assets-cache') `
-            -SkipOnnxRuntime `
-            -SkipWindowsFont | ConvertFrom-Json
+          foreach ($attempt in 1..3) {
+            try {
+              $fetched = & ./projects/cnime/scripts/fetch-build-assets.ps1 `
+                -CacheRoot (Join-Path $env:RUNNER_TEMP 'build-assets-cache') `
+                -SkipOnnxRuntime `
+                -SkipWindowsFont | ConvertFrom-Json
+              break
+            } catch {
+              if ($attempt -eq 3) { throw }
+              Write-Host "Data bundle fetch attempt $attempt failed, retrying: $_"
+              Start-Sleep -Seconds 10
+            }
+          }
           if (-not $fetched.passed) { throw 'Android data bundle fetch failed.' }
           "CNIME_DATA_DIR=$($fetched.data_directory)" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -449,15 +515,19 @@ jobs:
           name: android-release
           path: ${{ runner.temp }}/release-out-android/*
           if-no-files-found: error
+          retention-days: 7
 
       - name: Clean up temporary Android keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/android-release.jks"
 
   publish-release:
-    needs: [prepare, build-windows, build-macos, build-android]
+    needs: [prepare, test-windows, build-windows, build-macos, build-android]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
       - name: Download release installer and checksums
         uses: actions/download-artifact@v7

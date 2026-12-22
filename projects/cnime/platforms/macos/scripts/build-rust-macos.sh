@@ -38,11 +38,14 @@ else
     fi
 fi
 
+TARGET_ARGS=()
 for target in "${TARGETS[@]}"; do
-    echo "Building ime-macos-ffi for $target ($TARGET_SUB)..."
     rustup target add "$target" >/dev/null 2>&1 || true
-    cargo build --manifest-path "$CNIME_DIR/Cargo.toml" -p ime-macos-ffi ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"} --target "$target"
+    TARGET_ARGS+=(--target "$target")
 done
+# One invocation lets cargo compile both architectures in parallel.
+echo "Building ime-macos-ffi for ${TARGETS[*]} ($TARGET_SUB)..."
+cargo build --manifest-path "$CNIME_DIR/Cargo.toml" -p ime-macos-ffi ${CARGO_ARGS[@]+"${CARGO_ARGS[@]}"} "${TARGET_ARGS[@]}"
 
 if [ "${#TARGETS[@]}" -eq 2 ]; then
     lipo -create \

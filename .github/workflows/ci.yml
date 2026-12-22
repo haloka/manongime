@@ -5,9 +5,15 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  # Let main runs finish: caches are only saved by jobs that complete.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test-windows:
     runs-on: windows-latest
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -23,11 +29,14 @@ jobs:
         with:
           workspaces: projects/cnime
           shared-key: cnime-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Rust checks and tests
         working-directory: projects/cnime
         run: |
-          cargo check --workspace
+          # pwsh steps only report the last exit code; without this, earlier failures pass silently.
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo check --workspace --locked
           cargo test -p ime-preferences -p ime-script-convert -p ime-ui-shared -p ime-desktop-engine -p ime-p2p-quic -p ime-p2p-host -p ime-lua -p ime-ffi -p ime-macos-ffi
           cargo test -p ime-desktop-engine --features "neural-ort test-fixtures"
           cargo test -p ime-types -p ime-pinyin -p ime-context -p ime-lexicon -p ime-user-data -p ime-model-api -p ime-model-ort -p ime-core -p ime-engine -p ime-preferences-windows -p ime-ipc-protocol -p ime-ipc-windows -p ime-host-windows -p ime-tip-windows -- --test-threads=4
@@ -69,6 +78,7 @@ jobs:
 
   test-macos:
     runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -83,6 +93,7 @@ jobs:
         with:
           workspaces: projects/cnime
           shared-key: cnime-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run shared & macOS FFI Rust tests
         working-directory: projects/cnime
@@ -111,6 +122,7 @@ jobs:
 
   test-android:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -120,11 +132,18 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
-          cache-dependency-path: |
-            projects/cnime/platforms/android/**/*.gradle*
-            projects/cnime/platforms/android/gradle/wrapper/gradle-wrapper.properties
-            projects/cnime/Cargo.lock
+
+      # setup-java's Gradle cache has no fallback key: any change to the hashed files means an empty
+      # cache and hundreds of downloads. restore-keys reuses the previous one instead.
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-ci-${{ hashFiles('projects/cnime/platforms/android/**/*.gradle.kts', 'projects/cnime/platforms/android/gradle/wrapper/gradle-wrapper.properties', 'projects/cnime/Cargo.lock') }}
+          restore-keys: |
+            gradle-ci-
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -134,6 +153,7 @@ jobs:
         with:
           workspaces: projects/cnime
           shared-key: cnime-android
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Generate UniFFI Kotlin bindings from ime-ffi
         working-directory: projects/cnime

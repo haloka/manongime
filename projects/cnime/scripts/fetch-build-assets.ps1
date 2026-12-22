@@ -1,13 +1,13 @@
 [CmdletBinding()]
 param(
-    [string]$LockPath = (Join-Path $PSScriptRoot '..\config\build-assets.lock.json'),
-    [string]$CacheRoot = (Join-Path $PSScriptRoot '..\data-local\cache\build-assets'),
-    [string]$RuntimeOutputRoot = (Join-Path $PSScriptRoot '..\artifacts\m0-5\runtime'),
+    [string]$LockPath = (Join-Path $PSScriptRoot '../config/build-assets.lock.json'),
+    [string]$CacheRoot = (Join-Path $PSScriptRoot '../data-local/cache/build-assets'),
+    [string]$RuntimeOutputRoot = (Join-Path $PSScriptRoot '../artifacts/m0-5/runtime'),
     # Optional local .7z archive path (verified against archive_sha256 in the lock file).
     [string]$LocalBundlePath,
     [string]$SevenZipPath = $(if ($IsWindows -and $env:ProgramFiles) { Join-Path $env:ProgramFiles '7-Zip\7z.exe' } else { [string](Get-Command 7zz, 7z -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source) }),
     [switch]$SkipOnnxRuntime,
-    [string]$FontOutputRoot = (Join-Path $PSScriptRoot '..\data-local\cache\build-assets\windows-font'),
+    [string]$FontOutputRoot = (Join-Path $PSScriptRoot '../data-local/cache/build-assets/windows-font'),
     [switch]$SkipWindowsFont
 )
 
@@ -69,7 +69,7 @@ function Test-ExtractedBundle {
         if ($rel.StartsWith('../') -or [IO.Path]::IsPathRooted($rel)) {
             throw "Unsafe path in build-assets lock: $rel"
         }
-        $full = Join-Path $extractedDir $rel.Replace('/', '\')
+        $full = Join-Path $extractedDir $rel.Replace('/', [IO.Path]::DirectorySeparatorChar)
         if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { return $false }
         Assert-FileIdentity -Path $full -Bytes ([int64]$entry.bytes) -Sha256 ([string]$entry.sha256) -Label $rel
     }
@@ -132,7 +132,7 @@ if (-not (Test-ExtractedBundle)) {
             if ($rel.StartsWith('../') -or [IO.Path]::IsPathRooted($rel)) {
                 throw "Unsafe path in build-assets lock: $rel"
             }
-            $full = Join-Path $stagedFiles $rel.Replace('/', '\')
+            $full = Join-Path $stagedFiles $rel.Replace('/', [IO.Path]::DirectorySeparatorChar)
             Assert-FileIdentity -Path $full -Bytes ([int64]$entry.bytes) -Sha256 ([string]$entry.sha256) -Label $rel
         }
 

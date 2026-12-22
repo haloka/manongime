@@ -258,8 +258,196 @@ jobs:
           security delete-keychain "$RUNNER_TEMP/cnime-signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/certs.p12" "$RUNNER_TEMP/AuthKey.p8"
 
+  build-android:
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Rust toolchain (arm64 Android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/cnime
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Ensure Android SDK 35, NDK, and 7-Zip are available
+        id: android-env
+        run: |
+          set -euo pipefail
+          if ! command -v 7z >/dev/null 2>&1 && ! command -v 7zz >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y p7zip-full
+          fi
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK_ROOT/platforms/android-35" ] || [ ! -d "$SDK_ROOT/build-tools/35.0.0" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            if [ ! -x "$SDKMANAGER" ]; then
+              SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+            fi
+            if [ -n "${SDKMANAGER:-}" ] && [ -x "$SDKMANAGER" ]; then
+              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0" >/dev/null || true
+            fi
+          fi
+          NDK_HOME="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
+            NDK_HOME="$(find "$SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$NDK_HOME" ] || [ ! -d "$NDK_HOME" ]; then
+            echo "Android NDK not found under $SDK_ROOT/ndk" >&2
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
+          echo "Using ANDROID_HOME=$SDK_ROOT, ANDROID_NDK_HOME=$NDK_HOME"
+
+      - name: Fetch and SHA-256-verify locked data bundle
+        id: data
+        shell: pwsh
+        run: |
+          $fetched = & ./projects/cnime/scripts/fetch-build-assets.ps1 `
+            -CacheRoot (Join-Path $env:RUNNER_TEMP 'build-assets-cache') `
+            -SkipOnnxRuntime `
+            -SkipWindowsFont | ConvertFrom-Json
+          if (-not $fetched.passed) { throw 'Android data bundle fetch failed.' }
+          "CNIME_DATA_DIR=$($fetched.data_directory)" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Configure Android version and signing keystore (production secret or ad-hoc fallback)
+        id: sign
+        env:
+          RELEASE_TAG: ${{ needs.build-binaries.outputs.release_tag }}
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          VER_NAME="${RELEASE_TAG#v}"
+          if [ -z "$VER_NAME" ]; then VER_NAME="0.1.0"; fi
+          VER_CODE=1
+          if [[ "$VER_NAME" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            MAJOR=$((10#${BASH_REMATCH[1]}))
+            MINOR=$((10#${BASH_REMATCH[2]}))
+            PATCH=$((10#${BASH_REMATCH[3]}))
+            VER_CODE=$((MAJOR * 10000 + MINOR * 100 + PATCH))
+            if [ "$VER_CODE" -lt 1 ]; then VER_CODE=1; fi
+          fi
+          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
+          echo "CNIME_VERSION_NAME=$VER_NAME" >> "$GITHUB_ENV"
+          echo "CNIME_VERSION_CODE=$VER_CODE" >> "$GITHUB_ENV"
+          echo "CNIME_ANDROID_ABIS=arm64-v8a" >> "$GITHUB_ENV"
+
+          KS_PATH="$RUNNER_TEMP/android-release.jks"
+          if [ -n "${KEYSTORE_B64:-}" ] && [ -n "${KEYSTORE_PASS:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASS:-}" ]; then
+            printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            echo "CNIME_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "CNIME_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "CNIME_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "CNIME_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            echo "signing_mode=release" >> "$GITHUB_OUTPUT"
+          else
+            ADHOC_PASS="$(openssl rand -hex 24)"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storepass "$ADHOC_PASS" \
+              -alias cnime-adhoc \
+              -keypass "$ADHOC_PASS" \
+              -keyalg RSA -keysize 4096 -validity 3650 \
+              -dname "CN=MaNongIme Ad-Hoc Release, O=MaNongIme" >/dev/null 2>&1
+            chmod 600 "$KS_PATH"
+            echo "CNIME_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "CNIME_KEYSTORE_PASSWORD=$ADHOC_PASS" >> "$GITHUB_ENV"
+            echo "CNIME_KEY_ALIAS=cnime-adhoc" >> "$GITHUB_ENV"
+            echo "CNIME_KEY_PASSWORD=$ADHOC_PASS" >> "$GITHUB_ENV"
+            echo "signing_mode=adhoc" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Rust FFI tests and build Android arm64 release APK
+        run: |
+          set -euo pipefail
+          (cd projects/cnime && cargo test -p ime-ffi -p ime-p2p-quic -p ime-p2p-host -p ime-lua)
+          cd projects/cnime/platforms/android
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease --no-daemon
+
+      - name: Verify 16 KB ELF alignment, zipalign, APK signature, privacy manifest, and checksums
+        env:
+          RELEASE_TAG: ${{ needs.build-binaries.outputs.release_tag }}
+          SIGNING_MODE: ${{ steps.sign.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          APK="projects/cnime/platforms/android/app/build/outputs/apk/release/app-release.apk"
+          SO="projects/cnime/platforms/android/app/src/main/jniLibs/arm64-v8a/libcnime_ffi.so"
+          MANIFEST="projects/cnime/platforms/android/app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml"
+
+          test -f "$APK"
+          test -f "$SO"
+          test -f "$MANIFEST"
+
+          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-readelf -type f | head -n 1)"
+          test -x "$READELF"
+          LOADS="$("$READELF" -lW "$SO" | grep -E '^\s*LOAD\s+')"
+          test -n "$LOADS"
+          echo "$LOADS" | while IFS= read -r line; do
+            if [[ ! "$line" =~ 0x4000[[:space:]]*$ ]]; then
+              echo "Non-16KB aligned ELF LOAD segment: $line" >&2
+              exit 1
+            fi
+          done
+
+          ZIPALIGN="$(find "$ANDROID_HOME/build-tools" -name zipalign -type f | sort -V | tail -n 1)"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
+          test -x "$ZIPALIGN"
+          test -x "$APKSIGNER"
+          "$ZIPALIGN" -c -P 16 4 "$APK"
+          "$APKSIGNER" verify --verbose "$APK"
+
+          grep -q 'android:allowBackup="false"' "$MANIFEST"
+          if grep -q 'android:directBootAware="true"' "$MANIFEST"; then
+            echo "Merged release manifest violates ADR-02 (directBootAware must remain false)" >&2
+            exit 1
+          fi
+
+          OUT_DIR="$RUNNER_TEMP/release-out-android"
+          mkdir -p "$OUT_DIR"
+          SUFFIX=""
+          if [ "$SIGNING_MODE" != "release" ]; then
+            SUFFIX="-adhoc"
+          fi
+          OUT_NAME="MaNongIme-${RELEASE_TAG}-android-arm64${SUFFIX}.apk"
+          cp "$APK" "$OUT_DIR/$OUT_NAME"
+          (cd "$OUT_DIR" && sha256sum "$OUT_NAME" > SHA256SUMS-android.txt)
+          cat "$OUT_DIR/SHA256SUMS-android.txt"
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-release
+          path: ${{ runner.temp }}/release-out-android/*
+          if-no-files-found: error
+
+      - name: Clean up temporary Android keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/android-release.jks"
+
   publish-release:
-    needs: [build-binaries, pack-installer, build-macos]
+    needs: [build-binaries, pack-installer, build-macos, build-android]
     if: github.ref_type == 'tag'
     runs-on: windows-latest
     defaults:
@@ -278,6 +466,12 @@ jobs:
           name: macos-release
           path: ${{ runner.temp }}\release-out-macos
 
+      - name: Download Android release artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: android-release
+          path: ${{ runner.temp }}\release-out-android
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -289,6 +483,7 @@ jobs:
             - **隐私说明**：[PRIVACY.md](https://github.com/haloka/manongime/blob/main/PRIVACY.md)（默认 100% 本机离线、零遥测，可选开启后量子多端协同）
             - **Windows 安装提示**：下载下方 `Setup.exe` 双击安装即可，单文件已包含所需运行库与离线词库。由于尚未购买商业代码签名证书，首次运行如遇 Windows SmartScreen 拦截，可先对照 `SHA256SUMS.txt` 校验文件哈希，再点击「更多信息 → 仍要运行」。
             - **macOS 安装提示**：下载下方 `MaNongIme-*-macOS.pkg` 双击安装，或在「系统设置 → 键盘 → 输入法」中添加「码农输入法」。如未经过 Apple 公证，请先核对 `SHA256SUMS-macos.txt`，并在系统设置隐私与安全性中放行。
+            - **Android 安装提示**：下载下方 `MaNongIme-*-android-arm64*.apk`（Android 9+ / 支持 16 KB 页大小，内置完整离线词库与语言模型，安装前可核对 `SHA256SUMS-android.txt`）。若文件名含 `-adhoc` 表示本次未配置固定发布签名密钥，覆盖升级新版本前需先卸载旧版；配置发布签名后支持直接覆盖升级。
             - **关于更新**：单机默认不联网、不会自动检查更新，欢迎收藏本页不定期回来看看～
           files: |
             ${{ runner.temp }}\release-out\*.exe
@@ -296,5 +491,7 @@ jobs:
             ${{ runner.temp }}\release-out-macos\*.pkg
             ${{ runner.temp }}\release-out-macos\*.command
             ${{ runner.temp }}\release-out-macos\SHA256SUMS-macos.txt
+            ${{ runner.temp }}\release-out-android\*.apk
+            ${{ runner.temp }}\release-out-android\SHA256SUMS-android.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

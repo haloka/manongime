@@ -15,23 +15,33 @@ permissions:
   contents: write
 
 jobs:
-  build-binaries:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.mode.outputs.release_tag }}
+    steps:
+      - name: Determine release mode
+        id: mode
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            TAG="$REF_NAME"
+          else
+            TAG="preview-$(date -u +%Y%m%d-%H%M)"
+          fi
+          printf 'release_tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: prepare
     runs-on: windows-latest
     defaults:
       run:
         shell: pwsh
-    outputs:
-      release_tag: ${{ steps.mode.outputs.release_tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
-
-      - name: Determine release mode
-        id: mode
-        run: |
-          $isTag = '${{ github.ref_type }}' -eq 'tag'
-          $tag = if ($isTag) { '${{ github.ref_name }}' } else { 'preview-' + (Get-Date -Format 'yyyyMMdd-HHmm') }
-          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -40,6 +50,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
+          shared-key: cnime-windows
 
       - name: Run core safety & protocol unit tests
         working-directory: projects/cnime
@@ -65,7 +76,7 @@ jobs:
           cargo build --release -p ime-tip-windows -p manongime-launcher -p cnime-lexicon --target-dir target/static-crt
           if ($LASTEXITCODE -ne 0) { throw 'Static-CRT release build failed.' }
 
-      - name: Compile standalone payload-free uninstaller
+      - name: Compile standalone payload-free uninstaller and stage first-party binaries
         run: |
           $sources = Join-Path $PWD 'projects\cnime\platforms\windows\installer'
           $icon = Join-Path $PWD 'projects\cnime\platforms\windows\crates\ime-tip-windows\resources\icons\app.ico'
@@ -100,43 +111,6 @@ jobs:
           Copy-Item 'projects\cnime\target\release\cnime-settings.exe' (Join-Path $outDir 'MaNongIme.exe')
           Copy-Item 'projects\cnime\target\release\cnime-tipctl.exe' (Join-Path $outDir 'MaNongImeControl.exe')
 
-      - name: Upload first-party binaries
-        id: upload-binaries
-        uses: actions/upload-artifact@v7
-        with:
-          name: first-party-binaries
-          path: ${{ runner.temp }}\first-party-binaries\*
-          if-no-files-found: error
-
-      - name: Upload lexicon inspector tool (for Setup.exe --verify)
-        uses: actions/upload-artifact@v7
-        with:
-          name: lexicon-tool
-          path: projects\cnime\target\static-crt\release\cnime-lexicon.exe
-          if-no-files-found: error
-
-  pack-installer:
-    needs: build-binaries
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Download first-party binaries
-        uses: actions/download-artifact@v7
-        with:
-          name: first-party-binaries
-          path: ${{ runner.temp }}\binaries
-
-      - name: Download lexicon inspector tool
-        uses: actions/download-artifact@v7
-        with:
-          name: lexicon-tool
-          path: ${{ runner.temp }}\tools
-
       - name: Fetch and SHA-256-verify data bundle, ONNX Runtime, and Windows font licenses
         id: assets
         run: |
@@ -151,11 +125,16 @@ jobs:
 
       - name: Assemble validated install set and build Setup.exe
         id: pack
+        env:
+          CNIME_DATA_DIR: ${{ steps.assets.outputs.data_dir }}
+          CNIME_ONNX_ROOT: ${{ steps.assets.outputs.onnx_root }}
+          CNIME_FONT_ROOT: ${{ steps.assets.outputs.font_root }}
         run: |
+          $binariesDir = Join-Path $env:RUNNER_TEMP 'first-party-binaries'
           $assembleArgs = @{
-            BinariesDirectory = (Join-Path $env:RUNNER_TEMP 'binaries')
-            DataDirectory = '${{ steps.assets.outputs.data_dir }}'
-            OnnxRuntimeRoot = '${{ steps.assets.outputs.onnx_root }}'
+            BinariesDirectory = $binariesDir
+            DataDirectory = $env:CNIME_DATA_DIR
+            OnnxRuntimeRoot = $env:CNIME_ONNX_ROOT
             OutputRoot = (Join-Path $env:RUNNER_TEMP 'install-sets')
           }
           $installSet = & .\projects\cnime\scripts\assemble-release-install-set.ps1 @assembleArgs | ConvertFrom-Json
@@ -164,9 +143,9 @@ jobs:
           & .\projects\cnime\scripts\build-windows-installer.ps1 `
             -InstallSetPath $installSet.package_directory `
             -OutputRoot $buildOut `
-            -LexiconToolPath (Join-Path $env:RUNNER_TEMP 'tools\cnime-lexicon.exe') `
-            -PrebuiltUninstallerPath (Join-Path $env:RUNNER_TEMP 'binaries\MaNongIme-Uninstall.exe') `
-            -FontRoot '${{ steps.assets.outputs.font_root }}' `
+            -LexiconToolPath (Join-Path $PWD 'projects\cnime\target\static-crt\release\cnime-lexicon.exe') `
+            -PrebuiltUninstallerPath (Join-Path $binariesDir 'MaNongIme-Uninstall.exe') `
+            -FontRoot $env:CNIME_FONT_ROOT `
             -Verify
           if ($LASTEXITCODE -ne 0) { throw 'build-windows-installer.ps1 failed.' }
           $built = Get-Content -LiteralPath (Join-Path $buildOut 'build-result.json') -Raw | ConvertFrom-Json
@@ -188,7 +167,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    needs: build-binaries
+    needs: prepare
     runs-on: macos-26
     steps:
       - name: Checkout repository
@@ -203,9 +182,16 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
+          shared-key: cnime-macos
 
       - name: Install macOS build tools
-        run: brew install sevenzip
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          if ! command -v 7zz >/dev/null 2>&1 && ! command -v 7z >/dev/null 2>&1; then
+            brew install sevenzip
+          fi
 
       - name: Import Apple Developer ID certificates & Notary API key (optional)
         id: certs
@@ -234,7 +220,7 @@ jobs:
 
       - name: Build Universal2 macOS app, .pkg installer & checksums
         env:
-          CNIME_VERSION: ${{ needs.build-binaries.outputs.release_tag }}
+          CNIME_VERSION: ${{ needs.prepare.outputs.release_tag }}
           CNIME_MACOS_UNIVERSAL: '1'
           MACOS_APP_SIGN_IDENTITY: ${{ secrets.MACOS_APP_SIGN_IDENTITY || '-' }}
           MACOS_INSTALLER_SIGN_IDENTITY: ${{ secrets.MACOS_INSTALLER_SIGN_IDENTITY }}
@@ -259,7 +245,7 @@ jobs:
           rm -f "$RUNNER_TEMP/certs.p12" "$RUNNER_TEMP/AuthKey.p8"
 
   build-android:
-    needs: build-binaries
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -270,6 +256,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            projects/cnime/platforms/android/**/*.gradle*
+            projects/cnime/platforms/android/gradle/wrapper/gradle-wrapper.properties
+            projects/cnime/Cargo.lock
 
       - name: Install Rust toolchain (arm64 Android)
         uses: dtolnay/rust-toolchain@stable
@@ -280,9 +271,23 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
+          shared-key: cnime-android
 
-      - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+      - name: Install cargo-ndk (verified prebuilt binary)
+        run: |
+          set -euo pipefail
+          CARGO_NDK_VERSION="4.1.2"
+          CARGO_NDK_SHA256="dc148bebbfcd7d5355e9858530d5a69c20ce69cf3268c54b9f63c60cb4c9a966"
+          CARGO_NDK_URL="https://github.com/bbqsrc/cargo-ndk/releases/download/v${CARGO_NDK_VERSION}/cargo-ndk-x86_64-unknown-linux-musl-v${CARGO_NDK_VERSION}.tgz"
+          ARCHIVE="$RUNNER_TEMP/cargo-ndk.tgz"
+          BIN_DIR="$RUNNER_TEMP/cargo-ndk-bin"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$ARCHIVE" "$CARGO_NDK_URL"
+          echo "${CARGO_NDK_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          mkdir -p "$BIN_DIR"
+          tar -xzf "$ARCHIVE" -C "$BIN_DIR" --strip-components=1
+          rm -f "$ARCHIVE"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_DIR/cargo-ndk" --version
 
       - name: Ensure Android SDK 35, NDK, and 7-Zip are available
         id: android-env
@@ -329,7 +334,7 @@ jobs:
       - name: Configure Android version and signing keystore (production secret or ad-hoc fallback)
         id: sign
         env:
-          RELEASE_TAG: ${{ needs.build-binaries.outputs.release_tag }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -388,7 +393,7 @@ jobs:
 
       - name: Verify 16 KB ELF alignment, zipalign, APK signature, privacy manifest, and checksums
         env:
-          RELEASE_TAG: ${{ needs.build-binaries.outputs.release_tag }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           SIGNING_MODE: ${{ steps.sign.outputs.signing_mode }}
         run: |
           set -euo pipefail
@@ -447,36 +452,33 @@ jobs:
         run: rm -f "$RUNNER_TEMP/android-release.jks"
 
   publish-release:
-    needs: [build-binaries, pack-installer, build-macos, build-android]
+    needs: [prepare, build-windows, build-macos, build-android]
     if: github.ref_type == 'tag'
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
+    runs-on: ubuntu-latest
     steps:
       - name: Download release installer and checksums
         uses: actions/download-artifact@v7
         with:
           name: windows-installer
-          path: ${{ runner.temp }}\release-out
+          path: ${{ runner.temp }}/release-out
 
       - name: Download macOS release artifacts
         uses: actions/download-artifact@v7
         with:
           name: macos-release
-          path: ${{ runner.temp }}\release-out-macos
+          path: ${{ runner.temp }}/release-out-macos
 
       - name: Download Android release artifacts
         uses: actions/download-artifact@v7
         with:
           name: android-release
-          path: ${{ runner.temp }}\release-out-android
+          path: ${{ runner.temp }}/release-out-android
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ needs.build-binaries.outputs.release_tag }}
-          prerelease: ${{ inputs.prerelease == true || contains(needs.build-binaries.outputs.release_tag, '-') }}
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          prerelease: ${{ inputs.prerelease == true || contains(needs.prepare.outputs.release_tag, '-') }}
           generate_release_notes: false
           body: |
             - **官网首页**：https://ime.socie.link
@@ -486,12 +488,12 @@ jobs:
             - **Android 安装提示**：下载下方 `MaNongIme-*-android-arm64*.apk`（Android 9+ / 支持 16 KB 页大小，内置完整离线词库与语言模型，安装前可核对 `SHA256SUMS-android.txt`）。若文件名含 `-adhoc` 表示本次未配置固定发布签名密钥，覆盖升级新版本前需先卸载旧版；配置发布签名后支持直接覆盖升级。
             - **关于更新**：单机默认不联网、不会自动检查更新，欢迎收藏本页不定期回来看看～
           files: |
-            ${{ runner.temp }}\release-out\*.exe
-            ${{ runner.temp }}\release-out\SHA256SUMS.txt
-            ${{ runner.temp }}\release-out-macos\*.pkg
-            ${{ runner.temp }}\release-out-macos\*.command
-            ${{ runner.temp }}\release-out-macos\SHA256SUMS-macos.txt
-            ${{ runner.temp }}\release-out-android\*.apk
-            ${{ runner.temp }}\release-out-android\SHA256SUMS-android.txt
+            ${{ runner.temp }}/release-out/*.exe
+            ${{ runner.temp }}/release-out/SHA256SUMS.txt
+            ${{ runner.temp }}/release-out-macos/*.pkg
+            ${{ runner.temp }}/release-out-macos/*.command
+            ${{ runner.temp }}/release-out-macos/SHA256SUMS-macos.txt
+            ${{ runner.temp }}/release-out-android/*.apk
+            ${{ runner.temp }}/release-out-android/SHA256SUMS-android.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

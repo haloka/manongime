@@ -22,6 +22,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
+          shared-key: cnime-windows
 
       - name: Run Rust checks and tests
         working-directory: projects/cnime
@@ -81,6 +82,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
+          shared-key: cnime-macos
 
       - name: Run shared & macOS FFI Rust tests
         working-directory: projects/cnime
@@ -118,6 +120,11 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            projects/cnime/platforms/android/**/*.gradle*
+            projects/cnime/platforms/android/gradle/wrapper/gradle-wrapper.properties
+            projects/cnime/Cargo.lock
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -126,6 +133,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: projects/cnime
+          shared-key: cnime-android
 
       - name: Generate UniFFI Kotlin bindings from ime-ffi
         working-directory: projects/cnime

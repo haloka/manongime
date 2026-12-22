@@ -398,6 +398,7 @@ jobs:
           SIGNING_MODE: ${{ steps.sign.outputs.signing_mode }}
         run: |
           set -euo pipefail
+          trap 'echo "Check failed: $BASH_COMMAND" >&2' ERR
           APK="projects/cnime/platforms/android/app/build/outputs/apk/release/app-release.apk"
           SO="projects/cnime/platforms/android/app/src/main/jniLibs/arm64-v8a/libcnime_ffi.so"
           MANIFEST="projects/cnime/platforms/android/app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml"
@@ -406,7 +407,8 @@ jobs:
           test -f "$SO"
           test -f "$MANIFEST"
 
-          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-readelf -type f | head -n 1)"
+          # llvm-readelf is a symlink to llvm-readobj in the Linux NDK, so do not filter with -type f.
+          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name llvm-readelf | head -n 1)"
           test -x "$READELF"
           LOADS="$("$READELF" -lW "$SO" | grep -E '^\s*LOAD\s+')"
           test -n "$LOADS"

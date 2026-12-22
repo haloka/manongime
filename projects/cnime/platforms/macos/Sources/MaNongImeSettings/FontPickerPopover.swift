@@ -15,7 +15,7 @@ public struct FontPickerPopover: View {
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("选择中文字体")
+            Text("选择候选框字体")
                 .font(.headline)
             TextField("搜索已安装中文字体...", text: $query)
                 .textFieldStyle(.roundedBorder)
@@ -28,7 +28,7 @@ public struct FontPickerPopover: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.displayName)
-                                .font(.custom(item.family, size: 15))
+                                .font(.system(size: 13.5))
                             if item.isRecommended {
                                 Text("推荐系统字体")
                                     .font(.caption2)
@@ -36,6 +36,9 @@ public struct FontPickerPopover: View {
                             }
                         }
                         Spacer()
+                        Text("汉字 Aa")
+                            .font(.custom(item.family, size: 14))
+                            .foregroundColor(.secondary)
                         if item.family == selectedFamily {
                             Image(systemName: "checkmark")
                                 .foregroundColor(.accentColor)

@@ -391,10 +391,17 @@ final class SnapshotGalleryTests: XCTestCase {
         bar.glassMode = true
         XCTAssertEqual(bar.preferredSize(), size, "glass chrome must not change the layout")
 
-        // Morph A · 极简微豆 (`56 × 34pt` with mode badge, `36 × 34pt` without)
+        // Morph A · 极简微豆 (`102 × 34pt` with compact speedometer, `56 × 34pt` without speedometer,
+        // `36 × 34pt` icon-only without mode or speedometer)
         var collapsedSnap = snap
         collapsedSnap.collapsed = true
         collapsedSnap.showModeIcon = true
+        collapsedSnap.speedometer = true
+        collapsedSnap.speedIsMatrix = false
+        bar.snapshot = collapsedSnap
+        XCTAssertEqual(bar.preferredSize(), NSSize(width: 102, height: 34))
+
+        collapsedSnap.speedometer = false
         bar.snapshot = collapsedSnap
         XCTAssertEqual(bar.preferredSize(), NSSize(width: 56, height: 34))
         bar.frame = NSRect(origin: .zero, size: bar.preferredSize())

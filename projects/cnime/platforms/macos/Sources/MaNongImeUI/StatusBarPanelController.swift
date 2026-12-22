@@ -123,7 +123,7 @@ public final class StatusBarPanelController: NSObject {
         GlassChrome.matchAppearance(of: panel, dark: tokens.dark)
 
         // SAFE-001: silence and immediately dismiss speed hover card under secure input.
-        if isSecureInputActive() || !snapshot.visible || snapshot.collapsed || !snapshot.speedometer {
+        if isSecureInputActive() || !snapshot.visible || !snapshot.speedometer {
             dismissSpeedHoverCard()
         }
 
@@ -152,7 +152,7 @@ public final class StatusBarPanelController: NSObject {
             persistCurrentOrigin()
         }
 
-        if snapshot.speedometer, !snapshot.collapsed, engine != nil {
+        if snapshot.speedometer, engine != nil {
             if snapshot.speedIsMatrix || snapshot.speedOff {
                 stopMotion(todayBest: snapshot.todayBestCpm)
                 renderSpeed(dark: tokens.dark)
@@ -199,11 +199,12 @@ public final class StatusBarPanelController: NSObject {
     /// Draws the meter at the value it shows now (rolling toward the reading) with its effects.
     private func renderSpeed(dark: Bool) {
         guard let eng = engine else { return }
+        let compact = statusView.snapshot?.collapsed ?? false
         let shown = motion.shownCpm
         let scale = Float(panel.backingScaleFactor > 0 ? panel.backingScaleFactor : 2.0)
         let frame = eng.renderSpeedPanelRgba(
             systemDark: dark,
-            compact: false,
+            compact: compact,
             scaleFactor: scale,
             glass: statusView.glassMode,
             narrow: !statusView.showsSpeedUnit,
@@ -215,10 +216,12 @@ public final class StatusBarPanelController: NSObject {
             height: frame.height,
             rgba: frame.rgba
         )
-        statusView.speedLabel = eng.speedPanelLabel(systemDark: dark, glass: statusView.glassMode, previewCpm: nil, shownCpm: shown)
-            .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
+        statusView.speedLabel = compact
+            ? nil
+            : eng.speedPanelLabel(systemDark: dark, glass: statusView.glassMode, previewCpm: nil, shownCpm: shown)
+                .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
         let now = CACurrentMediaTime()
-        if !statusView.glassMode && statusView.speedLabel != nil && motion.boostPhase(now: now) != nil {
+        if !compact && !statusView.glassMode && statusView.speedLabel != nil && motion.boostPhase(now: now) != nil {
             let trail = eng.renderSpeedPanelRgba(
                 systemDark: dark,
                 compact: false,

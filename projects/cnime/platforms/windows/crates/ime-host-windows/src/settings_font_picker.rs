@@ -384,7 +384,7 @@ fn create_picker_ui_font(height_px: i32, bold: bool) -> HFONT {
             0,
             0,
             0,
-            if bold { 600 } else { 400 },
+            if bold { 700 } else { 400 },
             0,
             0,
             0,

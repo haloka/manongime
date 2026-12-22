@@ -139,12 +139,15 @@ public final class StatusBarView: NSView {
     private static let menuTriggerWidth: CGFloat = 26
     private static let itemGap: CGFloat = 4
 
-    // Morph A · 极简微豆 (`56 × 34pt` with mode badge, or `36 × 34pt` single-icon)
+    // Morph A · 极简微豆 (`34pt` tall): `[🐼 + 中/EN]` + optional compact mini speedometer
     private static let beanPadWithBadge: CGFloat = 6
     private static let beanPadSingle: CGFloat = 8
     private static let beanBrandSize: CGFloat = 20
     private static let beanGap: CGFloat = 4
     private static let beanBadgeSize: CGFloat = 20
+    private static let compactSpeedWidth: CGFloat = 42
+    private static let compactMatrixSpeedWidth: CGFloat = 56
+    private static let compactSpeedHeight: CGFloat = 24
 
     private struct Layout {
         var brand: NSRect
@@ -154,20 +157,22 @@ public final class StatusBarView: NSView {
         var size: NSSize
     }
 
-    /// Three-tier morph layout matching §2.4:
-    /// - Morph A (`collapsed == true`): `56 × 34pt` micro-bean `[🐼 + 中/EN]` (or `36 × 34pt` if mode hidden)
+    /// Three-tier morph layout matching Windows `status_bar.rs`:
+    /// - Morph A (`collapsed == true`): `[🐼 + 中/EN + compact mini speed]` when `speedometer` is on,
+    ///   or `56 × 34pt` micro-bean `[🐼 + 中/EN]` (`36 × 34pt` if mode hidden) when `speedometer` is off.
     /// - Morph B (`!collapsed && !speedometer`): streamlined capsule (`36pt` high)
     /// - Morph C (`!collapsed && speedometer`): signature 7-segment LED capsule (`36pt` high)
     private static func layout(for snap: MacStatusBarSnapshot, showsSpeedUnit: Bool) -> Layout {
         if snap.collapsed {
             let hasMode = snap.showModeIcon || snap.showModeText
-            let pad = hasMode ? beanPadWithBadge : beanPadSingle
+            let pad = (hasMode || snap.speedometer) ? beanPadWithBadge : beanPadSingle
             let y = (collapsedHeight - beanBrandSize) / 2
             let brand = NSRect(x: pad, y: y, width: beanBrandSize, height: beanBrandSize)
             var items: [ButtonItem] = []
+            var cursor = brand.maxX
             if hasMode {
                 let badgeRect = NSRect(
-                    x: brand.maxX + beanGap,
+                    x: cursor + beanGap,
                     y: (collapsedHeight - beanBadgeSize) / 2,
                     width: beanBadgeSize,
                     height: beanBadgeSize
@@ -179,12 +184,22 @@ public final class StatusBarView: NSView {
                     label: label,
                     kind: .modeBadge(chinese: snap.chineseMode)
                 ))
-                let width = ceil(badgeRect.maxX + pad) // 6 + 20 + 4 + 20 + 6 = 56pt
-                return Layout(brand: brand, items: items, speed: nil, separators: [], size: NSSize(width: width, height: collapsedHeight))
-            } else {
-                let width = ceil(brand.maxX + pad) // 8 + 20 + 8 = 36pt
-                return Layout(brand: brand, items: items, speed: nil, separators: [], size: NSSize(width: width, height: collapsedHeight))
+                cursor = badgeRect.maxX
             }
+            var speed: NSRect?
+            if snap.speedometer {
+                let sw = snap.speedIsMatrix ? compactMatrixSpeedWidth : compactSpeedWidth
+                let sRect = NSRect(
+                    x: cursor + beanGap,
+                    y: (collapsedHeight - compactSpeedHeight) / 2,
+                    width: sw,
+                    height: compactSpeedHeight
+                )
+                speed = sRect
+                cursor = sRect.maxX
+            }
+            let width = ceil(cursor + pad)
+            return Layout(brand: brand, items: items, speed: speed, separators: [], size: NSSize(width: width, height: collapsedHeight))
         }
 
         let y = (expandedHeight - itemHeight) / 2
@@ -343,7 +358,9 @@ public final class StatusBarView: NSView {
             }
             ctx.restoreGState()
             if showsSpeedUnit, let label = speedLabel {
-                let font = FontCatalog.resolveFont(family: tok.fontFamily, size: 10.5, weight: .semibold)
+                // Status bar chrome always stays on the macOS system default UI font;
+                // user font selection applies exclusively to the candidate window.
+                let font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
                 let area = NSRect(
                     x: sRect.minX + Self.speedLabelInset,
                     y: sRect.minY + 1,
@@ -470,13 +487,19 @@ public final class StatusBarView: NSView {
         }
         dragStartScreen = nil
 
-        // Morph A · 极简微豆 interaction contract (§2.4):
-        // Single-click toggles Chinese/English; double-click expands back to full capsule.
+        // Morph A · 极简微豆 interaction contract:
+        // Double-click anywhere expands back to full capsule; single-click on panda/badge toggles CN/EN,
+        // while single-click directly on the compact speedometer opens/toggles the speed popover.
         if snapshot?.collapsed == true {
+            let pt = convert(event.locationInWindow, from: nil)
             if event.clickCount >= 2 {
                 pendingCollapsedToggle?.cancel()
                 pendingCollapsedToggle = nil
                 onAction?(.toggleCollapse)
+            } else if let sRect = currentSpeedRect, sRect.contains(pt) {
+                pendingCollapsedToggle?.cancel()
+                pendingCollapsedToggle = nil
+                onAction?(.showSpeedPopover(sRect))
             } else {
                 pendingCollapsedToggle?.cancel()
                 let work = DispatchWorkItem { [weak self] in

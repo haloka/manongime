@@ -915,9 +915,9 @@ impl Model {
             .filter(|panel| panel.style == SPEED_STYLE_CUSTOM)
             .count() as i32;
         match SettingsTab::from_index(self.page) {
-            SettingsTab::Appearance => 716 + 44 * custom,
+            SettingsTab::Appearance => 676 + 44 * custom,
             SettingsTab::General if self.advanced => 710,
-            SettingsTab::Toolbar => 692,
+            SettingsTab::Toolbar => 672,
             SettingsTab::SyncAndBackup => 764,
             _ => 640,
         }
@@ -1082,17 +1082,17 @@ impl Model {
                     _ => self.dark,
                 };
                 self.card(
-                    rect(left, 76, right_edge, 210),
+                    rect(left, 72, right_edge, 212),
                     10,
                     CardTone::PreviewStage(stage_dark),
                 );
 
-                self.card(rect(left, 220, right_edge, 354), 10, CardTone::Surface);
+                self.card(rect(left, 220, right_edge, 344), 10, CardTone::Surface);
                 self.inline_choice(
                     "候选排列",
                     "preferences.appearance.orientation",
                     left + 18,
-                    230,
+                    228,
                     78,
                     124,
                     Self::choices(&[("竖排", 0), ("横排", 1)]),
@@ -1101,7 +1101,7 @@ impl Model {
                     "整体缩放",
                     "preferences.appearance.ui_scale",
                     left + 18,
-                    268,
+                    264,
                     78,
                     124,
                     Self::choices(&[
@@ -1121,7 +1121,7 @@ impl Model {
                     "高分屏缩放",
                     "preferences.appearance.high_dpi_ui_scale",
                     left + 18,
-                    306,
+                    300,
                     78,
                     124,
                     Self::choices(&[
@@ -1140,32 +1140,32 @@ impl Model {
                 let preset_w = (right_edge - 18 - preset_x - 16) / 3;
                 self.label(
                     "场景与双屏预设（高亮当前生效项）",
-                    rect(preset_x, 232, right_edge - 18, 254),
+                    rect(preset_x, 228, right_edge - 18, 250),
                     13,
                     true,
                 );
-                self.action("紧凑 90%", preset_x, 262, preset_w, 34, 23);
-                self.action("标准 100%", preset_x + preset_w + 8, 262, preset_w, 34, 24);
+                self.action("紧凑 90%", preset_x, 258, preset_w, 34, 23);
+                self.action("标准 100%", preset_x + preset_w + 8, 258, preset_w, 34, 24);
                 self.action(
                     "双屏高分 125%",
                     preset_x + (preset_w + 8) * 2,
-                    262,
+                    258,
                     right_edge - 18 - (preset_x + (preset_w + 8) * 2),
                     34,
                     25,
                 );
                 self.label_toned(
                     "高分屏缩放对系统 ≥150% 屏幕单独生效，外接 1080p 屏自动保持整体缩放",
-                    rect(preset_x, 306, right_edge - 18, 336),
+                    rect(preset_x, 300, right_edge - 18, 330),
                     12,
                     false,
                     LabelTone::Secondary,
                 );
 
-                self.card(rect(left, 364, right_edge, 460), 10, CardTone::Surface);
+                self.card(rect(left, 352, right_edge, 444), 10, CardTone::Surface);
                 self.label(
                     "皮肤与明暗主题",
-                    rect(left + 18, 376, right_edge - 210, 400),
+                    rect(left + 18, 362, right_edge - 210, 386),
                     14,
                     true,
                 );
@@ -1173,7 +1173,7 @@ impl Model {
                     "明暗主题",
                     "preferences.appearance.theme",
                     right_edge - 210,
-                    372,
+                    358,
                     64,
                     128,
                     Self::choices(&[("跟随系统", 0), ("浅色", 1), ("深色", 2)]),
@@ -1184,7 +1184,7 @@ impl Model {
                     let sx = left + 18 + i32::from(skin_id) * (skin_w + skin_gap);
                     self.button(
                         SKIN_NAMES.get(usize::from(skin_id)).copied().unwrap_or("奶油宇宙"),
-                        rect(sx, 410, sx + skin_w, 450),
+                        rect(sx, 396, sx + skin_w, 434),
                         BindingKind::Skin(skin_id),
                     );
                 }
@@ -1195,11 +1195,11 @@ impl Model {
                     .filter(|p| p.style == SPEED_STYLE_CUSTOM)
                     .count() as i32;
                 let font_choices = crate::system_fonts::installed_chinese_font_choices(&app_cfg.font);
-                let card3_bottom = 692 + 44 * custom_count;
-                self.card(rect(left, 470, right_edge, card3_bottom), 10, CardTone::Surface);
+                let card3_bottom = 664 + 44 * custom_count;
+                self.card(rect(left, 452, right_edge, card3_bottom), 10, CardTone::Surface);
                 self.label(
-                    "字体排版与测速读数板",
-                    rect(left + 18, 480, right_edge - 200, 504),
+                    "候选框字体与测速读数板",
+                    rect(left + 18, 462, right_edge - 200, 486),
                     14,
                     true,
                 );
@@ -1207,7 +1207,7 @@ impl Model {
                     "候选注解",
                     "preferences.appearance.annotations",
                     right_edge - 178,
-                    476,
+                    458,
                     160,
                 );
 
@@ -1217,10 +1217,10 @@ impl Model {
                 let cx2 = cx1 + cell_w + g_gap;
                 let cx3 = cx2 + cell_w + g_gap;
                 self.labeled_choice(
-                    "字体",
+                    "候选框字体",
                     "preferences.appearance.font",
                     cx1,
-                    512,
+                    494,
                     cell_w,
                     font_choices,
                 );
@@ -1228,7 +1228,7 @@ impl Model {
                     "拼音字号",
                     "preferences.appearance.preedit_size",
                     cx2,
-                    512,
+                    494,
                     cell_w,
                     Self::choices(&[
                         ("11", 11),
@@ -1249,7 +1249,7 @@ impl Model {
                     "候选字号",
                     "preferences.appearance.candidate_size",
                     cx3,
-                    512,
+                    494,
                     cell_w,
                     Self::choices(&[
                         ("11", 11),
@@ -1269,7 +1269,7 @@ impl Model {
                     "输入框高度",
                     "preferences.appearance.header_height",
                     cx1,
-                    568,
+                    548,
                     cell_w,
                     Self::choices(&[
                         ("极紧凑 (26)", 26),
@@ -1284,7 +1284,7 @@ impl Model {
                     "候选行高",
                     "preferences.appearance.row_height",
                     cx2,
-                    568,
+                    548,
                     cell_w,
                     Self::choices(&[
                         ("极紧凑 (24)", 24),
@@ -1300,7 +1300,7 @@ impl Model {
                     "每页候选数",
                     "preferences.appearance.page_size",
                     cx3,
-                    568,
+                    548,
                     cell_w,
                     Self::choices(&[("3 个", 3), ("5 个", 5), ("7 个", 7), ("9 个", 9)]),
                 );
@@ -1318,7 +1318,7 @@ impl Model {
                     "显示模式",
                     "preferences.appearance.diagnostics",
                     cx1,
-                    624,
+                    602,
                     cell_w,
                     vec![("日常", json!(false)), ("调试对照", json!(true))],
                 );
@@ -1326,7 +1326,7 @@ impl Model {
                     "浅色测速读数板",
                     "preferences.appearance.speed_light.style",
                     cx2,
-                    624,
+                    602,
                     cell_w,
                     styles.clone(),
                 );
@@ -1334,12 +1334,12 @@ impl Model {
                     "深色测速读数板",
                     "preferences.appearance.speed_dark.style",
                     cx3,
-                    624,
+                    602,
                     cell_w,
                     styles,
                 );
 
-                let mut cy = 686;
+                let mut cy = 660;
                 for (dark_mode, name, reset_id) in [(false, "浅色配色", 18), (true, "深色配色", 19)] {
                     let appearance = &self.config.preferences.appearance;
                     let panel = if dark_mode {
@@ -1623,14 +1623,14 @@ impl Model {
                     self.toggle_row(label, key, x, y, col_w);
                 }
                 self.label_toned(
-                    "极简微豆单击切中/英、双击展开，右键随时打开自绘快捷菜单。",
+                    "微豆保留迷你测速，双击展开，右键打开快捷菜单",
                     rect(col2_x, 452, right_edge - 18, 484),
                     12,
                     false,
                     LabelTone::Muted,
                 );
 
-                self.card(rect(left, 506, right_edge, 670), 10, CardTone::Surface);
+                self.card(rect(left, 506, right_edge, 662), 10, CardTone::Surface);
                 self.label(
                     "今日输入测速与窗口位置",
                     rect(left + 18, 518, right_edge - 240, 542),
@@ -1644,7 +1644,7 @@ impl Model {
                     false,
                     LabelTone::Muted,
                 );
-                let stats_box = rect(left + 18, 550, right_edge - 18, 596);
+                let stats_box = rect(left + 18, 550, right_edge - 18, 594);
                 self.card(stats_box, 8, CardTone::Recessed);
                 let summary_copy = self.typing_summary.clone();
                 self.label(
@@ -1659,11 +1659,11 @@ impl Model {
                     false,
                 );
 
-                self.action("恢复默认位置", left + 18, 614, 152, 34, 2);
-                self.action("清空测速记录", left + 182, 614, 152, 34, 17);
+                self.action("恢复默认位置", left + 18, 610, 152, 34, 2);
+                self.action("清空测速记录", left + 182, 610, 152, 34, 17);
                 self.label_toned(
-                    "悬停测速板 260ms 可展开今日趋势微浮卡，拖动出屏自动回弹。",
-                    rect(left + 348, 614, right_edge - 18, 648),
+                    "悬停测速板显示今日趋势浮卡，拖出屏幕自动回弹",
+                    rect(left + 348, 610, right_edge - 18, 644),
                     12,
                     false,
                     LabelTone::Secondary,
@@ -1686,14 +1686,14 @@ impl Model {
                 self.label_toned(
                     "输入码（拼音或 /斜杠码）",
                     rect(left + 18, 116, left + 180, 134),
-                    11,
+                    12,
                     false,
                     LabelTone::Secondary,
                 );
                 self.label_toned(
                     "展开短语文字",
                     rect(left + 184, 116, right_edge - 240, 134),
-                    11,
+                    12,
                     false,
                     LabelTone::Secondary,
                 );
@@ -2741,7 +2741,7 @@ fn text_aligned(
             0,
             0,
             0,
-            if bold { 600 } else { 400 },
+            if bold { 700 } else { 400 },
             0,
             0,
             0,
@@ -2783,11 +2783,20 @@ fn preview_text_aligned(
     if s.is_empty() || r.right <= r.left || r.bottom <= r.top {
         return;
     }
+    let px_size = scale(size, dpi).max(8) as f32;
+    if rendering::draw_dwrite_text(dc, family, s, r, color, px_size, bold, alignment) {
+        return;
+    }
     let gdi_family = crate::system_fonts::resolve_gdi_face_name(family);
     let mut wide_family: Vec<u16> = gdi_family.encode_utf16().take(31).collect();
     wide_family.push(0);
     let height = -scale(size, dpi);
-    let weight = if bold { 600 } else { 400 };
+    // Avoid synthetic GDI bolding on single-weight calligraphic fonts like LXGW WenKai.
+    let weight = if bold && family.eq_ignore_ascii_case("Microsoft YaHei UI") {
+        700
+    } else {
+        400
+    };
     let make_font = |face: PCWSTR| unsafe {
         CreateFontW(
             height,
@@ -2956,6 +2965,7 @@ fn preview_palette(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_preview_speed_panel(
     dc: HDC,
     dpi: u32,
@@ -2963,12 +2973,14 @@ fn paint_preview_speed_panel(
     dark: bool,
     sp_logical: RECT,
     panel_radius: i32,
+    compact: bool,
     app: &ime_preferences_windows::Appearance,
 ) {
     let panel = if dark { &app.speed_dark } else { &app.speed_light };
     let look = crate::speed_readout::look_for(panel, dark, skin_id);
     let to_ref = |c: [u8; 3]| rgb(c[0], c[1], c[2]);
     let sp_phys = physical(sp_logical, dpi);
+    let radius = if compact { panel_radius.min(4) } else { panel_radius };
     match look {
         crate::speed_readout::PanelLook::Readout(style) => {
             let cpm = 128_u32;
@@ -2978,34 +2990,51 @@ fn paint_preview_speed_panel(
             rounded(
                 dc,
                 sp_phys,
-                scale(panel_radius, dpi),
+                scale(radius, dpi),
                 to_ref(fill_rgb),
                 to_ref(border_rgb),
             );
-            let inner_w = (sp_phys.right - sp_phys.left - 4).max(8) as usize;
-            let inner_h = (sp_phys.bottom - sp_phys.top - 4).max(8) as usize;
+            let inner = physical(
+                rect(
+                    sp_logical.left + 2,
+                    sp_logical.top + 2,
+                    sp_logical.right - 2,
+                    sp_logical.bottom - 2,
+                ),
+                dpi,
+            );
+            let inner_w = (inner.right - inner.left).max(1) as usize;
+            let inner_h = (inner.bottom - inner.top).max(1) as usize;
             let scale_f = dpi.max(96) as f32 / 96.0;
             let mut pixels = crate::speed_readout::Pixels::new(
                 inner_w,
                 inner_h,
                 scale_f,
-                0.0,
-                0.0,
+                inner.left as f32,
+                inner.top as f32,
                 fill_rgb,
             );
-            let logical_w = inner_w as f32 / scale_f;
-            let logical_h = inner_h as f32 / scale_f;
-            let bar_h = 2.6_f32;
-            let digit_h = (logical_h - bar_h - 6.0).clamp(9.0, 14.0);
-            let digit_w = (digit_h * 0.56).clamp(5.0, 8.2);
-            let geometry = crate::speed_readout::ReadoutGeometry {
-                digit_left: 4.0,
-                digit_top: 2.0,
-                digit_width: digit_w,
-                digit_height: digit_h,
-                stroke: (digit_h * 0.14).clamp(1.2, 2.0),
-                digit_gap: 2.2,
-                bar: Some([4.0, (logical_h - bar_h - 1.5).max(digit_h + 3.0), (logical_w - 8.0).max(20.0), bar_h]),
+            // Exact same ReadoutGeometry as `status_bar.rs::paint_speed` so preview == live bar 1:1.
+            let geometry = if compact {
+                crate::speed_readout::ReadoutGeometry {
+                    digit_left: sp_logical.left as f32 + 4.0,
+                    digit_top: sp_logical.top as f32 + 4.0,
+                    digit_width: 8.0,
+                    digit_height: 12.5,
+                    stroke: 2.0,
+                    digit_gap: 2.5,
+                    bar: Some([sp_logical.left as f32 + 4.0, sp_logical.top as f32 + 19.5, 34.0, 1.8]),
+                }
+            } else {
+                crate::speed_readout::ReadoutGeometry {
+                    digit_left: sp_logical.left as f32 + 6.0,
+                    digit_top: sp_logical.top as f32 + 3.5,
+                    digit_width: 10.0,
+                    digit_height: 16.0,
+                    stroke: 2.4,
+                    digit_gap: 2.0,
+                    bar: Some([sp_logical.left as f32 + 6.0, sp_logical.top as f32 + 23.0, 72.0, 2.0]),
+                }
             };
             crate::speed_readout::paint(
                 &mut pixels,
@@ -3029,8 +3058,8 @@ fn paint_preview_speed_panel(
             unsafe {
                 let _ = SetDIBitsToDevice(
                     dc,
-                    sp_phys.left + 2,
-                    sp_phys.top + 2,
+                    inner.left,
+                    inner.top,
                     inner_w as u32,
                     inner_h as u32,
                     0,
@@ -3042,20 +3071,24 @@ fn paint_preview_speed_panel(
                     DIB_RGB_COLORS,
                 );
             }
-            let unit_left = sp_logical.left + 44;
-            if sp_logical.right - unit_left >= 22 {
+            if !compact {
                 text_aligned(
                     dc,
                     "字/分",
                     physical(
-                        rect(unit_left, sp_logical.top + 1, sp_logical.right - 3, sp_logical.bottom - 5),
+                        rect(
+                            sp_logical.left + 43,
+                            sp_logical.top + 2,
+                            sp_logical.right - 2,
+                            sp_logical.top + 23,
+                        ),
                         dpi,
                     ),
                     to_ref(style.label(color, false)),
-                    8,
+                    11,
                     true,
                     dpi,
-                    DT_RIGHT,
+                    DT_CENTER,
                 );
             }
         }
@@ -3063,14 +3096,33 @@ fn paint_preview_speed_panel(
             rounded(
                 dc,
                 sp_phys,
-                scale(panel_radius, dpi),
+                scale(radius, dpi),
                 to_ref(crate::speed_readout::MATRIX_PANEL),
                 to_ref(crate::speed_readout::MATRIX_BORDER),
             );
             let sample = [1_u8, 2, 2, 3, 4, 4, 3, 2, 2, 3, 4, 4, 3, 3, 4];
+            let (cell_right, size, columns) = if compact { (24, 11, 7) } else { (34, 14, 15) };
+            text_aligned(
+                dc,
+                "128",
+                physical(
+                    rect(
+                        sp_logical.left + 2,
+                        sp_logical.top,
+                        sp_logical.left + cell_right,
+                        sp_logical.bottom,
+                    ),
+                    dpi,
+                ),
+                to_ref(crate::speed_readout::MATRIX_DIGITS),
+                size,
+                true,
+                dpi,
+                DT_RIGHT,
+            );
             let frame = crate::speed_readout::render_matrix_dots_rgba(
-                &sample,
-                false,
+                &sample[sample.len() - columns..],
+                compact,
                 dpi.max(96) as f32 / 96.0,
             );
             let mut bgra: Vec<u32> = Vec::with_capacity((frame.width * frame.height) as usize);
@@ -3089,12 +3141,12 @@ fn paint_preview_speed_panel(
                 },
                 ..Default::default()
             };
-            let dx = sp_phys.left + ((sp_phys.right - sp_phys.left - frame.width as i32) / 2).max(2);
-            let dy = sp_phys.top + ((sp_phys.bottom - sp_phys.top - frame.height as i32) / 2).max(2);
+            let dx = sp_phys.right - scale(if compact { 5 } else { 7 }, dpi) - frame.width as i32;
+            let dy = sp_phys.top + ((sp_phys.bottom - sp_phys.top - frame.height as i32) / 2).max(1);
             unsafe {
                 let _ = SetDIBitsToDevice(
                     dc,
-                    dx,
+                    dx.max(sp_phys.left + scale(cell_right + 2, dpi)),
                     dy,
                     frame.width,
                     frame.height,
@@ -3109,6 +3161,29 @@ fn paint_preview_speed_panel(
             }
         }
     }
+}
+
+fn paint_preview_badge_cn(
+    dc: HDC,
+    dpi: u32,
+    badge: RECT,
+    radius: i32,
+    fill_col: COLORREF,
+    text_col: COLORREF,
+) {
+    let phys = physical(badge, dpi);
+    rounded(dc, phys, scale(radius.min(5), dpi), fill_col, fill_col);
+    let lift = scale(1, dpi);
+    text_aligned(
+        dc,
+        "中",
+        rect(phys.left, phys.top - lift, phys.right, phys.bottom - lift),
+        text_col,
+        12,
+        true,
+        dpi,
+        DT_CENTER,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3130,68 +3205,78 @@ fn paint_mini_toolbar(
     let text_col = to_ref(tone.text);
     let sep_col = to_ref(tone.separator);
     let tool_col = to_ref(tone.tools);
+    let (b_fill, b_text) = match tone.badge {
+        Some((bf, bt)) => (to_ref(bf), to_ref(bt)),
+        None => (rgb(0xC9, 0x7A, 0x2B), rgb(0xFF, 0xFF, 0xFF)),
+    };
+    let radius = match shape.window {
+        ime_preferences_windows::skins::WindowCorner::Round => 8,
+        ime_preferences_windows::skins::WindowCorner::RoundSmall => 4,
+        ime_preferences_windows::skins::WindowCorner::Square => 0,
+    };
+    let panel = if dark { &app.speed_dark } else { &app.speed_light };
+    let look = crate::speed_readout::look_for(panel, dark, skin_id);
 
     if toolbar.collapsed {
-        let h = 34;
-        let radius = match shape.window {
-            ime_preferences_windows::skins::WindowCorner::Round => 17,
-            ime_preferences_windows::skins::WindowCorner::RoundSmall => 10,
-            ime_preferences_windows::skins::WindowCorner::Square => 4,
+        let h = 36;
+        let compact_speed_w = look.width(true);
+        let after = if toolbar.mode_icon { 51 } else { 27 };
+        let total_w = if toolbar.speedometer {
+            after + 5 + compact_speed_w + 7
+        } else {
+            after + 7
         };
-        let total_w = if toolbar.mode_icon { 56 } else { 36 };
         let bar = rect(cx - total_w / 2, cy - h / 2, cx + total_w / 2, cy + h / 2);
         rounded(dc, physical(bar, dpi), scale(radius, dpi), surface, border);
         draw_product_icon(
             dc,
-            scale(bar.left + if toolbar.mode_icon { 6 } else { 8 }, dpi),
-            scale(bar.top + 7, dpi),
+            scale(bar.left + 7, dpi),
+            scale(bar.top + 8, dpi),
             scale(20, dpi),
         );
         if toolbar.mode_icon {
-            let badge = rect(bar.left + 30, bar.top + 7, bar.left + 50, bar.top + 27);
-            let (b_fill, b_text) = match tone.badge {
-                Some((bf, bt)) => (to_ref(bf), to_ref(bt)),
-                None => (rgb(0xC9, 0x7A, 0x2B), rgb(0xFF, 0xFF, 0xFF)),
-            };
-            rounded(
+            paint_preview_badge_cn(
                 dc,
-                physical(badge, dpi),
-                scale(i32::from(shape.badge_radius), dpi),
+                dpi,
+                rect(bar.left + 31, bar.top + 8, bar.left + 51, bar.top + 28),
+                i32::from(shape.badge_radius),
                 b_fill,
-                b_fill,
+                b_text,
             );
-            text_aligned(dc, "中", physical(badge, dpi), b_text, 11, true, dpi, DT_CENTER);
+        }
+        if toolbar.speedometer {
+            let sp_left = bar.left + after + 5;
+            paint_preview_speed_panel(
+                dc,
+                dpi,
+                skin_id,
+                dark,
+                rect(sp_left, bar.top + 6, sp_left + compact_speed_w, bar.top + 30),
+                i32::from(shape.panel_radius),
+                true,
+                app,
+            );
         }
         return;
     }
 
     let h = 36;
-    let radius = match shape.window {
-        ime_preferences_windows::skins::WindowCorner::Round => 18,
-        ime_preferences_windows::skins::WindowCorner::RoundSmall => 10,
-        ime_preferences_windows::skins::WindowCorner::Square => 4,
-    };
-    let panel = if dark { &app.speed_dark } else { &app.speed_light };
-    let speed_w = match crate::speed_readout::look_for(panel, dark, skin_id) {
-        crate::speed_readout::PanelLook::Matrix => 96,
-        crate::speed_readout::PanelLook::Readout(_) => 82,
-    };
-
+    let speed_w = look.width(false);
     let mut total_w = 34;
     if toolbar.mode_icon {
-        total_w += 24;
-    }
-    if toolbar.mode_text {
         total_w += 22;
     }
+    if toolbar.mode_text {
+        total_w += 38;
+    }
     if toolbar.speedometer {
-        total_w += speed_w + 10;
+        total_w += speed_w + 14;
     }
     if toolbar.punctuation {
-        total_w += 26;
+        total_w += 38;
     }
     if toolbar.settings_button {
-        total_w += 24;
+        total_w += 28;
     }
     total_w = total_w.max(92);
     let bar = rect(cx - total_w / 2, cy - h / 2, cx + total_w / 2, cy + h / 2);
@@ -3203,43 +3288,38 @@ fn paint_mini_toolbar(
         scale(bar.top + 8, dpi),
         scale(20, dpi),
     );
-    let mut x = bar.left + 32;
+    let mut x = bar.left + 34;
     if toolbar.mode_icon {
-        let badge = rect(x, bar.top + 8, x + 20, bar.top + 28);
-        let (b_fill, b_text) = match tone.badge {
-            Some((bf, bt)) => (to_ref(bf), to_ref(bt)),
-            None => (rgb(0xC9, 0x7A, 0x2B), rgb(0xFF, 0xFF, 0xFF)),
-        };
-        rounded(
+        paint_preview_badge_cn(
             dc,
-            physical(badge, dpi),
-            scale(i32::from(shape.badge_radius), dpi),
+            dpi,
+            rect(x, bar.top + 8, x + 20, bar.top + 28),
+            i32::from(shape.badge_radius),
             b_fill,
-            b_fill,
+            b_text,
         );
-        text_aligned(dc, "中", physical(badge, dpi), b_text, 11, true, dpi, DT_CENTER);
-        x += 23;
+        x += 22;
     }
     if toolbar.mode_text {
         text_aligned(
             dc,
-            "简",
-            physical(rect(x, bar.top, x + 18, bar.bottom), dpi),
+            "拼音",
+            physical(rect(x + 2, bar.top, x + 36, bar.bottom), dpi),
             text_col,
             13,
             false,
             dpi,
             DT_CENTER,
         );
-        x += 20;
+        x += 38;
     }
     if toolbar.speedometer {
         fill(
             dc,
-            physical(rect(x + 2, bar.top + 11, x + 3, bar.bottom - 11), dpi),
+            physical(rect(x + 3, bar.top + 9, x + 4, bar.bottom - 9), dpi),
             sep_col,
         );
-        x += 6;
+        x += 8;
         let sp = rect(x, bar.top + 4, (x + speed_w).min(bar.right - 6), bar.bottom - 4);
         paint_preview_speed_panel(
             dc,
@@ -3248,32 +3328,47 @@ fn paint_mini_toolbar(
             dark,
             sp,
             i32::from(shape.panel_radius),
+            false,
             app,
         );
-        x += speed_w + 5;
+        x += speed_w + 6;
     }
     if toolbar.punctuation {
         fill(
             dc,
-            physical(rect(x, bar.top + 11, x + 1, bar.bottom - 11), dpi),
+            physical(rect(x, bar.top + 9, x + 1, bar.bottom - 9), dpi),
             sep_col,
         );
+        let lift = scale(4, dpi).max(3);
+        let p_rect = physical(rect(x + 4, bar.top, x + 36, bar.bottom), dpi);
+        let lifted = rect(p_rect.left, p_rect.top - lift, p_rect.right, p_rect.bottom - lift);
+        let mid = (lifted.left + lifted.right) / 2;
         text_aligned(
             dc,
-            "，。",
-            physical(rect(x + 3, bar.top, x + 24, bar.bottom), dpi),
-            text_col,
-            11,
-            true,
+            "，",
+            rect(lifted.left, lifted.top, mid + scale(4, dpi), lifted.bottom),
+            tool_col,
+            13,
+            false,
             dpi,
             DT_CENTER,
         );
-        x += 25;
+        text_aligned(
+            dc,
+            "。",
+            rect(mid - scale(2, dpi), lifted.top, lifted.right, lifted.bottom),
+            tool_col,
+            13,
+            false,
+            dpi,
+            DT_CENTER,
+        );
+        x += 38;
     }
-    if toolbar.settings_button && x + 16 <= bar.right {
+    if toolbar.settings_button && x + 18 <= bar.right {
         let dot_cy = scale(bar.top + h / 2, dpi);
         let dot_r = scale(2, dpi).max(2);
-        let center_x = scale(x + 9, dpi);
+        let center_x = scale(x + 12, dpi);
         let step = scale(5, dpi).max(4);
         for offset in [-step, 0, step] {
             rounded(
@@ -3301,7 +3396,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
     };
     let left = SIDEBAR_W + 26;
     let right_edge = state.width - 26;
-    let box_rect = rect(left, 76, right_edge, 210);
+    let box_rect = rect(left, 72, right_edge, 212);
     let stage_muted = if preview_dark {
         rgb(0x98, 0xA2, 0xB6)
     } else {
@@ -3325,14 +3420,14 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
             rect(
                 box_rect.left + 16,
                 box_rect.top + 8,
-                box_rect.right - 224,
+                box_rect.right - 236,
                 box_rect.top + 26,
             ),
             state.dpi,
         ),
         stage_muted,
         12,
-        true,
+        false,
         state.dpi,
     );
     text_aligned(
@@ -3340,7 +3435,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
         "候选框 + 7 段测速浮动托盘实时联动",
         physical(
             rect(
-                box_rect.right - 228,
+                box_rect.right - 236,
                 box_rect.top + 8,
                 box_rect.right - 16,
                 box_rect.top + 26,
@@ -3348,7 +3443,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
             state.dpi,
         ),
         stage_muted,
-        11,
+        12,
         false,
         state.dpi,
         DT_RIGHT,
@@ -3357,15 +3452,15 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
     let pal = preview_palette(app, preview_dark);
     let shape = ime_preferences_windows::skins::skin(app.skin).shape;
     let card_radius = match shape.window {
-        ime_preferences_windows::skins::WindowCorner::Round => 12,
-        ime_preferences_windows::skins::WindowCorner::RoundSmall => 10,
-        ime_preferences_windows::skins::WindowCorner::Square => 4,
+        ime_preferences_windows::skins::WindowCorner::Round => 8,
+        ime_preferences_windows::skins::WindowCorner::RoundSmall => 4,
+        ime_preferences_windows::skins::WindowCorner::Square => 0,
     };
     let sel_radius = i32::from(shape.selection_radius.min(8));
 
-    let win_w = if horizontal { 290 } else { 256 };
-    let header_h = 28;
-    let row_h = 26;
+    let win_w = if horizontal { 300 } else { 296 };
+    let header_h = 30;
+    let row_h = 30;
     let body_pad = 4;
     let card_h = if horizontal {
         header_h + body_pad * 2 + row_h
@@ -3373,7 +3468,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
         header_h + body_pad * 2 + row_h * 2
     };
     let card_top =
-        box_rect.top + 30 + ((box_rect.bottom - box_rect.top - 36 - card_h).max(0) / 2);
+        box_rect.top + 28 + ((box_rect.bottom - box_rect.top - 32 - card_h).max(0) / 2);
     let card_rect = rect(
         box_rect.left + 16,
         card_top,
@@ -3405,7 +3500,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
     if app.skin == ime_preferences_windows::SKIN_COSMIC {
         rendering::draw_saturn_emblem(
             dc,
-            scale(card_rect.right - 20, state.dpi) as f32,
+            scale(card_rect.right - 22, state.dpi) as f32,
             scale(card_rect.top + header_h / 2, state.dpi) as f32,
             scale(100, state.dpi) as f32 / 100.0,
             preview_dark,
@@ -3425,16 +3520,15 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
         pal.border,
     );
 
-    let header_font = (i32::from(app.preedit_size.clamp(11, 32)) * ui_pct * 75 / 10_000).clamp(11, 15);
-    let cand_font = (i32::from(app.candidate_size.clamp(11, 32)) * ui_pct * 75 / 10_000).clamp(11, 15);
-    // Header left aligned cleanly to 14pt (cancelling old 40px blank indent).
+    let header_font = (i32::from(app.preedit_size.clamp(11, 32)) * ui_pct * 85 / 10_000).clamp(13, 16);
+    let cand_font = (i32::from(app.candidate_size.clamp(11, 32)) * ui_pct * 88 / 10_000).clamp(14, 17);
     let preedit_x = hdr_rect.left + 14;
     preview_text_aligned(
         dc,
         &app.font,
         "luo'xia",
         physical(
-            rect(preedit_x, hdr_rect.top + 1, hdr_rect.right - 36, hdr_rect.bottom),
+            rect(preedit_x, hdr_rect.top + 1, hdr_rect.right - 40, hdr_rect.bottom),
             state.dpi,
         ),
         pal.preedit,
@@ -3446,7 +3540,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
 
     let row_top = hdr_rect.bottom + body_pad;
     if horizontal {
-        let slot_w = ((card_rect.right - card_rect.left - 16) / 3).max(52);
+        let slot_w = ((card_rect.right - card_rect.left - 16) / 3).max(58);
         for (idx, (num, word)) in [("1", "落霞"), ("2", "落下"), ("3", "洛下")].iter().enumerate() {
             let x = card_rect.left + 8 + idx as i32 * slot_w;
             let r = rect(x, row_top, (x + slot_w - 4).min(card_rect.right - 8), row_top + row_h);
@@ -3458,7 +3552,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
                     pal.selected,
                     pal.selected,
                 );
-                let bar = rect(r.left + 3, r.top + 5, r.left + 6, r.bottom - 5);
+                let bar = rect(r.left + 3, r.top + 6, r.left + 6, r.bottom - 6);
                 rounded(
                     dc,
                     physical(bar, state.dpi),
@@ -3469,11 +3563,11 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
             }
             preview_text_aligned(
                 dc,
-                &app.font,
+                "Segoe UI",
                 num,
-                physical(rect(r.left + 9, r.top, r.left + 21, r.bottom), state.dpi),
+                physical(rect(r.left + 10, r.top, r.left + 23, r.bottom), state.dpi),
                 if idx == 0 { pal.selection_index } else { pal.muted },
-                cand_font - 1,
+                (cand_font - 2).max(11),
                 idx == 0,
                 state.dpi,
                 DT_LEFT,
@@ -3482,7 +3576,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
                 dc,
                 &app.font,
                 word,
-                physical(rect(r.left + 22, r.top, r.right - 4, r.bottom), state.dpi),
+                physical(rect(r.left + 24, r.top, r.right - 4, r.bottom), state.dpi),
                 if idx == 0 { pal.selected_text } else { pal.text },
                 cand_font,
                 idx == 0,
@@ -3510,7 +3604,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
                     pal.selected,
                     pal.selected,
                 );
-                let bar = rect(r.left + 3, r.top + 5, r.left + 6, r.bottom - 5);
+                let bar = rect(r.left + 3, r.top + 6, r.left + 6, r.bottom - 6);
                 rounded(
                     dc,
                     physical(bar, state.dpi),
@@ -3521,17 +3615,17 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
             }
             preview_text_aligned(
                 dc,
-                &app.font,
+                "Segoe UI",
                 num,
-                physical(rect(r.left + 10, r.top, r.left + 24, r.bottom), state.dpi),
+                physical(rect(r.left + 11, r.top, r.left + 25, r.bottom), state.dpi),
                 if idx == 0 { pal.selection_index } else { pal.muted },
-                cand_font - 1,
+                (cand_font - 2).max(11),
                 idx == 0,
                 state.dpi,
                 DT_LEFT,
             );
             let word_right = if subtitle.is_some() {
-                r.right - 84
+                r.right - 96
             } else {
                 r.right - 8
             };
@@ -3539,7 +3633,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
                 dc,
                 &app.font,
                 word,
-                physical(rect(r.left + 26, r.top, word_right, r.bottom), state.dpi),
+                physical(rect(r.left + 27, r.top, word_right, r.bottom), state.dpi),
                 if idx == 0 { pal.selected_text } else { pal.text },
                 cand_font,
                 idx == 0,
@@ -3551,9 +3645,9 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
                     dc,
                     &app.font,
                     sub,
-                    physical(rect(word_right, r.top, r.right - 6, r.bottom), state.dpi),
+                    physical(rect(word_right, r.top, r.right - 8, r.bottom), state.dpi),
                     pal.muted,
-                    10,
+                    11,
                     false,
                     state.dpi,
                     DT_RIGHT,
@@ -3611,7 +3705,7 @@ fn paint_toolbar_preview(dc: HDC, state: &PaintSnapshot) {
         ),
         stage_muted,
         12,
-        true,
+        false,
         state.dpi,
     );
     text_aligned(
@@ -3627,7 +3721,7 @@ fn paint_toolbar_preview(dc: HDC, state: &PaintSnapshot) {
             state.dpi,
         ),
         stage_muted,
-        11,
+        12,
         false,
         state.dpi,
         DT_RIGHT,
@@ -3859,9 +3953,9 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
     text(
         dc,
         &sidebar_sub,
-        physical(rect(60, 37, SIDEBAR_W - 10, 54), state.dpi),
+        physical(rect(60, 38, SIDEBAR_W - 10, 56), state.dpi),
         state.muted(),
-        11,
+        12,
         false,
         state.dpi,
     );
@@ -3871,8 +3965,8 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
             group_title,
             physical(rect(20, gy, SIDEBAR_W - 16, gy + 18), state.dpi),
             state.muted(),
-            11,
-            true,
+            12,
+            false,
             state.dpi,
         );
     }
@@ -4137,19 +4231,35 @@ fn draw_control_content(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
             let fg = if on { state.accent_text() } else { state.text() };
             rounded(dc, box_r, scale(8, dpi), bg, bd);
             let tone = ime_preferences_windows::skins::skin(*skin_id).tone(state.dark);
-            let (sw_bg, sw_dot) = if let Some(c) = tone.candidate {
-                (
-                    rgb(c.surface[0], c.surface[1], c.surface[2]),
-                    rgb(
-                        c.selection_indicator[0],
-                        c.selection_indicator[1],
-                        c.selection_indicator[2],
-                    ),
-                )
-            } else if state.dark {
-                (rgb(0x21, 0x27, 0x3A), rgb(0xF5, 0xCE, 0x7A))
-            } else {
-                (rgb(0xFF, 0xF4, 0xDD), rgb(0xC9, 0x7A, 0x2B))
+            let sw_bg = tone
+                .candidate
+                .map_or_else(
+                    || rgb(tone.toolbar.surface[0], tone.toolbar.surface[1], tone.toolbar.surface[2]),
+                    |c| rgb(c.surface[0], c.surface[1], c.surface[2]),
+                );
+            let sw_dot = match *skin_id {
+                0 => {
+                    if state.dark {
+                        rgb(0xF2, 0xCE, 0x86)
+                    } else {
+                        rgb(0x2B, 0x5B, 0x9E)
+                    }
+                }
+                1 => {
+                    if state.dark {
+                        rgb(0x9C, 0xA3, 0xAF)
+                    } else {
+                        rgb(0x71, 0x71, 0x7A)
+                    }
+                }
+                2 => {
+                    if state.dark {
+                        rgb(0x60, 0xA5, 0xFA)
+                    } else {
+                        rgb(0x1D, 0x5F, 0xD6)
+                    }
+                }
+                _ => rgb(0xD4, 0x55, 0x2B),
             };
             let chip = scale(20, dpi);
             let top = r.top + (r.bottom - r.top - chip) / 2;
@@ -5175,7 +5285,11 @@ fn action_command(state: &mut Model, action: u16, input: &CommandInput) -> io::R
                 let mut config = state.service.snapshot();
                 let defaults = Preferences::default();
                 match SettingsTab::from_index(state.page) {
-                    SettingsTab::Appearance => config.preferences.appearance = defaults.appearance,
+                    SettingsTab::Appearance => {
+                        let classics_subtitle = config.preferences.appearance.classics_subtitle;
+                        config.preferences.appearance = defaults.appearance;
+                        config.preferences.appearance.classics_subtitle = classics_subtitle;
+                    }
                     SettingsTab::General => {
                         config.chinese_mode = true;
                         config.full_width_punctuation = true;

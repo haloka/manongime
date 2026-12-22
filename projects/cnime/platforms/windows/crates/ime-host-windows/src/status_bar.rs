@@ -18,20 +18,22 @@ use ime_ipc_protocol::{
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmGetWindowAttribute,
-    DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreatePen, CreateRoundRectRgn, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE, FW_BOLD, FW_SEMIBOLD,
-    FillRect, GetMonitorInfoW, GetTextFaceW, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    DeleteObject, DrawTextW, Ellipse, EndPaint, FF_DONTCARE, FW_BOLD, FW_NORMAL, FillRect,
+    GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow,
     OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode,
     SetDIBitsToDevice, SetTextColor, SetWindowRgn, TRANSPARENT,
 };
+use windows::Win32::Graphics::GdiPlus as gp;
+use windows::core::BOOL as WinBool;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, RRF_RT_REG_DWORD,
@@ -703,11 +705,11 @@ impl LogicalLayout {
     /// (docs/154), and everything after the panel moves with it.
     fn expanded_with(items: ToolbarItems, speed_width: i32) -> Self {
         let mode = if items.mode_icon {
-            rect(34, 7, 58, 29)
+            rect(34, 8, 54, 28)
         } else {
             NO_RECT
         };
-        let label_left = if items.mode_icon { 64 } else { 34 };
+        let label_left = if items.mode_icon { 60 } else { 34 };
         let label = if items.mode_text {
             rect(label_left, 4, label_left + 40, 32)
         } else {
@@ -715,7 +717,7 @@ impl LogicalLayout {
         };
         let mode_area = match (items.mode_icon, items.mode_text) {
             (false, false) => NO_RECT,
-            (true, false) => rect(31, 4, 61, 32),
+            (true, false) => rect(31, 4, 57, 32),
             (_, true) => rect(31, 4, label.right + 2, 32),
         };
         let mode_end = if items.mode_text {
@@ -744,7 +746,7 @@ impl LogicalLayout {
             NO_RECT
         };
         let punctuation = if items.punctuation {
-            let button = rect(x, 4, x + 38, 32);
+            let button = rect(x, 4, x + 34, 32);
             (x, end) = (button.right + 4, button.right);
             button
         } else {
@@ -771,39 +773,42 @@ impl LogicalLayout {
         }
     }
 
-    /// Form A · 极简微豆 (`56 × 34pt`): `[🐼 + 中/EN]` (or `36 × 34pt` icon-only when `mode_icon` is off).
+    /// Form A · 极简微豆 (`36pt` tall): `[🐼]` + optional `[中/EN]` + optional compact mini
+    /// speedometer (`42pt` 7-seg digits or `62pt` 7-column dot matrix when `speedometer` is on).
     #[cfg(test)]
     fn collapsed(items: ToolbarItems) -> Self {
         Self::collapsed_with(items, STANDARD_SPEED.width(true))
     }
 
-    fn collapsed_with(items: ToolbarItems, _speed_width: i32) -> Self {
-        if items.mode_icon {
-            Self {
-                width: 56,
-                height: 34,
-                app: rect(6, 7, 26, 27),
-                mode: rect(30, 7, 50, 27),
-                label: NO_RECT,
-                mode_area: rect(28, 4, 52, 30),
-                speed: NO_RECT,
-                punctuation: NO_RECT,
-                settings: NO_RECT,
-                separators: [None, None],
-            }
+    fn collapsed_with(items: ToolbarItems, speed_width: i32) -> Self {
+        let mode = if items.mode_icon {
+            rect(31, 8, 51, 28)
         } else {
-            Self {
-                width: 36,
-                height: 34,
-                app: rect(8, 7, 28, 27),
-                mode: NO_RECT,
-                label: NO_RECT,
-                mode_area: NO_RECT,
-                speed: NO_RECT,
-                punctuation: NO_RECT,
-                settings: NO_RECT,
-                separators: [None, None],
-            }
+            NO_RECT
+        };
+        let mode_area = if items.mode_icon {
+            rect(29, 4, 53, 32)
+        } else {
+            NO_RECT
+        };
+        let after = if items.mode_icon { 51 } else { 27 };
+        let speed = if items.speed {
+            rect(after + 5, 6, after + 5 + speed_width, 30)
+        } else {
+            NO_RECT
+        };
+        let end = if items.speed { speed.right } else { after };
+        Self {
+            width: end + 7,
+            height: 36,
+            app: rect(7, 8, 27, 28),
+            mode,
+            label: NO_RECT,
+            mode_area,
+            speed,
+            punctuation: NO_RECT,
+            settings: NO_RECT,
+            separators: [None, None],
         }
     }
 }
@@ -1178,8 +1183,6 @@ struct WindowState {
     theme_preference: ThemePreference,
     /// The skin (docs/154): toolbar colours, corners, and whether the mode badge is drawn.
     skin: u8,
-    /// User-selected font family for Chinese/English labels on the toolbar.
-    font: String,
     /// User scale percentage for toolbar and candidate windows (75..=200).
     ui_scale: u8,
     /// Optional high-DPI monitor scale percentage (0 follows `ui_scale`).
@@ -1260,7 +1263,6 @@ impl WindowState {
                 PanelLook::Readout(speed_readout::DARK),
             ],
             skin: ime_preferences_windows::SKIN_COSMIC,
-            font: ime_preferences_windows::DEFAULT_FONT_FAMILY.to_owned(),
             ui_scale: 100,
             high_dpi_ui_scale: 0,
             horizontal_candidates: false,
@@ -1720,8 +1722,8 @@ unsafe fn handle_message(
             refresh_live_state(hwnd, &mut state);
             let card_visible = window.speed_card.borrow().is_some();
             if card_visible {
-                if !state.expanded
-                    || !state.speedometer
+                if !state.speedometer
+                    || !shown(state.layout().speed)
                     || state.menu_open
                     || foreground_is_sensitive_or_inactive(&state.source)
                 {
@@ -1740,8 +1742,7 @@ unsafe fn handle_message(
         WM_TIMER if wparam.0 == SPEED_HOVER_TIMER_ID => {
             let _ = unsafe { KillTimer(Some(hwnd), SPEED_HOVER_TIMER_ID) };
             state.speed_hover_armed = false;
-            if state.expanded
-                && state.speedometer
+            if state.speedometer
                 && !state.menu_open
                 && state.pressed_at.is_none()
                 && !foreground_is_sensitive_or_inactive(&state.source)
@@ -1816,8 +1817,7 @@ unsafe fn handle_message(
                 state.hovered = hovered;
                 repaint(hwnd);
             }
-            let over_speed = state.expanded
-                && shown(layout.speed)
+            let over_speed = shown(layout.speed)
                 && contains(layout.speed, logical)
                 && state.pressed_at.is_none()
                 && !state.menu_open;
@@ -2215,7 +2215,6 @@ fn build_quick_menu_model(state: &WindowState) -> QuickMenuModel {
         expanded: state.expanded,
         can_open_settings,
         preview_mode: matches!(&state.source, UiSource::Preview),
-        font_family: state.font.clone(),
     }
 }
 
@@ -2227,7 +2226,6 @@ fn build_speed_card_model(state: &WindowState) -> SpeedCardModel {
         is_idle: state.speed.phase == SpeedPhase::Off,
         summary: state.speed_summary(),
         samples: state.speed.raw_history,
-        font_family: state.font.clone(),
     }
 }
 
@@ -2244,8 +2242,13 @@ fn handle_click(hwnd: HWND, window: &Rc<ToolbarWindow>, point: POINT) {
     let target = {
         let mut state = window.state.borrow_mut();
         if !state.expanded {
-            // Form A · 极简微豆: debounce single-click CN/EN toggle so double-click expands
-            // without any optimistic mode flip or 100ms heartbeat race.
+            // Clicking directly on the collapsed mini speedometer does not flip CN/EN
+            // (double-clicking anywhere still expands); clicking the panda or mode badge
+            // debounces single-click CN/EN toggle against double-click expand.
+            let layout = state.layout();
+            if shown(layout.speed) && contains(layout.speed, logical) {
+                return;
+            }
             let delay_ms = (unsafe { GetDoubleClickTime() } / 2).clamp(120, 220);
             let timer = unsafe { SetTimer(Some(hwnd), BEAN_CLICK_TIMER_ID, delay_ms, None) };
             state.bean_click_armed = timer != 0;
@@ -2971,7 +2974,6 @@ fn apply_runtime_preferences(hwnd: HWND, state: &mut WindowState) {
             ),
         );
     }
-    state.font = appearance.font.clone();
     state.ui_scale = appearance.ui_scale.clamp(
         ime_preferences_windows::UI_SCALE_MIN,
         ime_preferences_windows::UI_SCALE_MAX,
@@ -3103,13 +3105,12 @@ fn paint(hwnd: HWND, state: &mut WindowState) {
     let _ = unsafe { EndPaint(hwnd, &paint) };
 }
 
-/// Capsule corner radius: `18pt` for 36pt expanded capsule (`17pt` for 34pt micro-bean),
-/// `10pt` for Frost (`RoundSmall`), and `4pt` for Ink (`Square`).
-const fn frame_radius_for(corner: WindowCorner, logical_height: i32) -> i32 {
+/// Native Windows 11 DWM corner radii: `8pt` for `Round`, `4pt` for `RoundSmall`, `0pt` for `Square`.
+const fn frame_radius_for(corner: WindowCorner, _logical_height: i32) -> i32 {
     match corner {
-        WindowCorner::Round => logical_height / 2,
-        WindowCorner::RoundSmall => 10,
-        WindowCorner::Square => 4,
+        WindowCorner::Round => 8,
+        WindowCorner::RoundSmall => 4,
+        WindowCorner::Square => 0,
     }
 }
 
@@ -3123,10 +3124,25 @@ fn paint_surface(dc: HDC, client: &RECT, dpi: u32, state: &WindowState) {
     let shape = state.shape();
     let layout = state.layout();
     let radius = scale(frame_radius_for(shape.window, layout.height), dpi);
+    // Let DWM composite the rounded window corners and crisp outer border (`DWMWA_BORDER_COLOR`)
+    // cleanly without a competing inner RoundRect border. Square windows (`DWMWCP_DONOTROUND`)
+    // draw their own crisp 1px outer border just like the candidate window.
     fill_solid(dc, client, palette.surface);
-    fill_rounded(dc, *client, radius, palette.surface, palette.border);
+    if shape.window == WindowCorner::Square {
+        let w = client.right;
+        let h = client.bottom;
+        let edge = (dpi / 96).max(1) as i32;
+        for strip in [
+            rect(0, 0, w, edge),
+            rect(0, h.saturating_sub(edge), w, h),
+            rect(0, 0, edge, h),
+            rect(w.saturating_sub(edge), 0, w, h),
+        ] {
+            fill_solid(dc, &strip, palette.border);
+        }
+    }
     if let Some(gloss) = palette.gloss {
-        // One pixel row under the border, clear of the rounded corners.
+        // One pixel row under the top border, clear of the rounded corners.
         let line = (dpi / 96).max(1) as i32;
         fill_solid(
             dc,
@@ -3152,7 +3168,7 @@ fn paint_surface(dc: HDC, client: &RECT, dpi: u32, state: &WindowState) {
             palette.hover
         };
         let hover_radius = if target == HoverTarget::Expand {
-            scale(frame_radius_for(shape.window, layout.height - 6), dpi)
+            scale(frame_radius_for(shape.window, layout.height).saturating_sub(2).max(2), dpi)
         } else {
             scale(i32::from(shape.badge_radius), dpi)
         };
@@ -3173,7 +3189,7 @@ fn paint_expanded(dc: HDC, dpi: u32, state: &WindowState) {
         paint_mode(dc, dpi, layout.mode, false, state);
     }
     if shown(layout.label) {
-        draw_user_label(
+        draw_text(
             dc,
             if state.mode == PreviewMode::Chinese {
                 "拼音"
@@ -3182,10 +3198,11 @@ fn paint_expanded(dc: HDC, dpi: u32, state: &WindowState) {
             },
             scale_rect(layout.label, dpi),
             dpi,
-            15,
-            FW_SEMIBOLD.0 as i32,
+            13,
+            FW_NORMAL.0 as i32,
             palette.text,
-            &state.font,
+            w!("Microsoft YaHei UI"),
+            DT_CENTER,
         );
     }
     if shown(layout.speed) {
@@ -3199,19 +3216,12 @@ fn paint_expanded(dc: HDC, dpi: u32, state: &WindowState) {
         );
     }
     if shown(layout.punctuation) {
-        draw_user_label(
+        paint_punctuation(
             dc,
-            if state.full_width_punctuation {
-                "，。"
-            } else {
-                ", ."
-            },
             scale_rect(layout.punctuation, dpi),
             dpi,
-            16,
-            FW_SEMIBOLD.0 as i32,
+            state.full_width_punctuation,
             palette.tools,
-            &state.font,
         );
     }
     if shown(layout.settings) {
@@ -3219,19 +3229,77 @@ fn paint_expanded(dc: HDC, dpi: u32, state: &WindowState) {
     }
 }
 
+/// Optically centered punctuation toggle: Chinese `，` and `。` sit low in their em box and carry
+/// wide right-side bearings, so drawing the pair side-by-side with a slight upward lift keeps them
+/// balanced with `中` and the speedometer at 96..192 DPI.
+fn paint_punctuation(dc: HDC, area: RECT, dpi: u32, full_width: bool, color: COLORREF) {
+    let lift = if full_width {
+        scale(4, dpi).max(3)
+    } else {
+        scale(2, dpi).max(1)
+    };
+    let lifted = rect(area.left, area.top - lift, area.right, area.bottom - lift);
+    if full_width {
+        let cx = (lifted.left + lifted.right) / 2;
+        let offset = scale(4, dpi).max(3);
+        draw_text(
+            dc,
+            "，",
+            rect(lifted.left, lifted.top, cx + offset, lifted.bottom),
+            dpi,
+            14,
+            FW_NORMAL.0 as i32,
+            color,
+            w!("Microsoft YaHei UI"),
+            DT_CENTER,
+        );
+        draw_text(
+            dc,
+            "。",
+            rect(cx - scale(2, dpi), lifted.top, lifted.right, lifted.bottom),
+            dpi,
+            14,
+            FW_NORMAL.0 as i32,
+            color,
+            w!("Microsoft YaHei UI"),
+            DT_CENTER,
+        );
+    } else {
+        draw_text(
+            dc,
+            ", .",
+            lifted,
+            dpi,
+            14,
+            FW_BOLD.0 as i32,
+            color,
+            w!("Segoe UI"),
+            DT_CENTER,
+        );
+    }
+}
+
 fn paint_more_dots(dc: HDC, area: RECT, dpi: u32, color: COLORREF) {
-    let cx = (area.left + area.right) / 2;
-    let cy = (area.top + area.bottom) / 2;
-    let r = scale(2, dpi).max(2);
-    let step = scale(6, dpi).max(4);
+    let cx = (area.left + area.right) as f32 * 0.5;
+    let cy = (area.top + area.bottom) as f32 * 0.5;
+    let s = dpi.max(96) as f32 / 96.0;
+    let r = (1.6 * s).max(1.5);
+    let step = 5.5 * s;
+    if fill_dots_aa(dc, cx, cy, step, r, color) {
+        return;
+    }
+    let ir = r.round() as i32;
+    let istep = step.round() as i32;
+    let icx = cx.round() as i32;
+    let icy = cy.round() as i32;
     let brush = unsafe { CreateSolidBrush(color) };
     let pen = unsafe { CreatePen(PS_SOLID, 1, color) };
     if !brush.is_invalid() && !pen.is_invalid() {
         unsafe {
             let old_brush = SelectObject(dc, HGDIOBJ(brush.0));
             let old_pen = SelectObject(dc, HGDIOBJ(pen.0));
-            for dx in [-step, 0, step] {
-                let _ = Ellipse(dc, cx + dx - r, cy - r, cx + dx + r, cy + r);
+            for dx in [-istep, 0, istep] {
+                let _ = Ellipse(dc, icx + dx - ir, icy - ir, icx + dx + ir, icy + ir);
             }
             SelectObject(dc, old_pen);
             SelectObject(dc, old_brush);
@@ -3253,6 +3321,9 @@ fn paint_collapsed(dc: HDC, dpi: u32, state: &WindowState) {
     if shown(layout.mode) {
         paint_mode(dc, dpi, layout.mode, true, state);
     }
+    if shown(layout.speed) {
+        paint_speed(dc, dpi, layout.speed, true, state);
+    }
 }
 
 /// High-DPI vector `中`/`EN` badge across all 4 built-in skins (`badge` for Chinese, `badge_en` for English).
@@ -3272,27 +3343,30 @@ fn paint_mode(dc: HDC, dpi: u32, area: RECT, small: bool, state: &WindowState) {
         );
         return;
     };
-    let radius = i32::from(state.shape().badge_radius);
-    let radius = scale(if small { radius.min(6) } else { radius }, dpi);
-    fill_rounded(dc, scale_rect(area, dpi), radius, fill, fill);
+    let radius = i32::from(state.shape().badge_radius).min(5);
+    let radius = scale(radius, dpi);
+    let phys = scale_rect(area, dpi);
+    fill_rounded(dc, phys, radius, fill, fill);
     if chinese {
-        draw_user_label(
+        let lift = scale(1, dpi);
+        draw_text(
             dc,
             "中",
-            scale_rect(area, dpi),
+            rect(phys.left, phys.top - lift, phys.right, phys.bottom - lift),
             dpi,
-            if small { 12 } else { 14 },
+            12,
             FW_BOLD.0 as i32,
             text,
-            &state.font,
+            w!("Microsoft YaHei UI"),
+            DT_CENTER,
         );
     } else {
         draw_text(
             dc,
             "EN",
-            scale_rect(area, dpi),
+            phys,
             dpi,
-            if small { 10 } else { 11 },
+            10,
             FW_BOLD.0 as i32,
             text,
             w!("Segoe UI"),
@@ -3315,12 +3389,12 @@ fn paint_speed(dc: HDC, dpi: u32, panel: RECT, compact: bool, state: &WindowStat
     let geometry = if compact {
         ReadoutGeometry {
             digit_left: panel.left as f32 + 4.0,
-            digit_top: panel.top as f32 + 5.0,
+            digit_top: panel.top as f32 + 4.0,
             digit_width: 8.0,
-            digit_height: 13.0,
+            digit_height: 12.5,
             stroke: 2.0,
             digit_gap: 2.5,
-            bar: Some([panel.left as f32 + 4.0, panel.top as f32 + 20.0, 34.0, 1.5]),
+            bar: Some([panel.left as f32 + 4.0, panel.top as f32 + 19.5, 34.0, 1.8]),
         }
     } else {
         ReadoutGeometry {
@@ -3407,7 +3481,7 @@ fn paint_speed(dc: HDC, dpi: u32, panel: RECT, compact: bool, state: &WindowStat
             "字/分"
         };
         let label_color = style.label(color, off);
-        draw_user_label(
+        draw_text(
             dc,
             label,
             scale_rect(
@@ -3420,10 +3494,11 @@ fn paint_speed(dc: HDC, dpi: u32, panel: RECT, compact: bool, state: &WindowStat
                 dpi,
             ),
             dpi,
-            12,
-            FW_SEMIBOLD.0 as i32,
+            11,
+            FW_BOLD.0 as i32,
             color_ref(label_color),
-            &state.font,
+            w!("Microsoft YaHei UI"),
+            DT_CENTER,
         );
     }
 }
@@ -3536,7 +3611,120 @@ fn fill_solid(dc: HDC, rect: &RECT, color: COLORREF) {
     let _ = unsafe { DeleteObject(HGDIOBJ(brush.0)) };
 }
 
+fn gdiplus_available() -> bool {
+    static TOKEN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *TOKEN.get_or_init(|| {
+        let mut token = 0;
+        let input = gp::GdiplusStartupInput {
+            GdiplusVersion: 1,
+            SuppressExternalCodecs: WinBool(1),
+            ..Default::default()
+        };
+        if unsafe { gp::GdiplusStartup(&raw mut token, &input, std::ptr::null_mut()) }.0 == 0 {
+            token
+        } else {
+            0
+        }
+    }) != 0
+}
+
+fn colorref_argb(color: COLORREF) -> u32 {
+    0xff000000 | ((color.0 & 255) << 16) | (color.0 & 0xff00) | ((color.0 >> 16) & 255)
+}
+
+fn fill_rounded_aa(
+    dc: HDC,
+    area: RECT,
+    radius: i32,
+    fill: COLORREF,
+    border: COLORREF,
+) -> bool {
+    if !gdiplus_available() || area.right <= area.left || area.bottom <= area.top {
+        return false;
+    }
+    unsafe {
+        let mut graphics = std::ptr::null_mut();
+        if gp::GdipCreateFromHDC(dc, &raw mut graphics).0 != 0 {
+            return false;
+        }
+        gp::GdipSetSmoothingMode(graphics, gp::SmoothingModeAntiAlias8x8);
+        gp::GdipSetPixelOffsetMode(graphics, gp::PixelOffsetModeHalf);
+        let mut path = std::ptr::null_mut();
+        if gp::GdipCreatePath(gp::FillModeWinding, &raw mut path).0 != 0 {
+            gp::GdipDeleteGraphics(graphics);
+            return false;
+        }
+        let x = area.left as f32 + 0.5;
+        let y = area.top as f32 + 0.5;
+        let w = (area.right - area.left - 1).max(1) as f32;
+        let h = (area.bottom - area.top - 1).max(1) as f32;
+        if radius <= 0 {
+            gp::GdipAddPathRectangle(path, x, y, w, h);
+        } else {
+            let d = (radius as f32 * 2.0).min(w).min(h).max(1.0);
+            for (ax, ay, angle) in [
+                (x, y, 180.0),
+                (x + w - d, y, 270.0),
+                (x + w - d, y + h - d, 0.0),
+                (x, y + h - d, 90.0),
+            ] {
+                gp::GdipAddPathArc(path, ax, ay, d, d, angle, 90.0);
+            }
+            gp::GdipClosePathFigure(path);
+        }
+        let mut brush = std::ptr::null_mut();
+        if gp::GdipCreateSolidFill(colorref_argb(fill), &raw mut brush).0 == 0 {
+            gp::GdipFillPath(graphics, brush.cast(), path);
+            gp::GdipDeleteBrush(brush.cast());
+        }
+        if border != fill {
+            let mut pen = std::ptr::null_mut();
+            if gp::GdipCreatePen1(colorref_argb(border), 1.0, gp::UnitPixel, &raw mut pen).0 == 0 {
+                gp::GdipDrawPath(graphics, pen, path);
+                gp::GdipDeletePen(pen);
+            }
+        }
+        gp::GdipDeletePath(path);
+        gp::GdipDeleteGraphics(graphics);
+    }
+    true
+}
+
+fn fill_dots_aa(dc: HDC, cx: f32, cy: f32, step: f32, radius: f32, color: COLORREF) -> bool {
+    if !gdiplus_available() {
+        return false;
+    }
+    unsafe {
+        let mut graphics = std::ptr::null_mut();
+        if gp::GdipCreateFromHDC(dc, &raw mut graphics).0 != 0 {
+            return false;
+        }
+        gp::GdipSetSmoothingMode(graphics, gp::SmoothingModeAntiAlias8x8);
+        gp::GdipSetPixelOffsetMode(graphics, gp::PixelOffsetModeHalf);
+        let mut brush = std::ptr::null_mut();
+        if gp::GdipCreateSolidFill(colorref_argb(color), &raw mut brush).0 == 0 {
+            let d = radius * 2.0;
+            for dx in [-step, 0.0, step] {
+                let _ = gp::GdipFillEllipse(
+                    graphics,
+                    brush.cast(),
+                    cx + dx - radius,
+                    cy - radius,
+                    d,
+                    d,
+                );
+            }
+            gp::GdipDeleteBrush(brush.cast());
+        }
+        gp::GdipDeleteGraphics(graphics);
+    }
+    true
+}
+
 fn fill_rounded(dc: HDC, area: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+    if fill_rounded_aa(dc, area, radius, fill, border) {
+        return;
+    }
     let brush = unsafe { CreateSolidBrush(fill) };
     let pen = unsafe { CreatePen(PS_SOLID, 1, border) };
     if !brush.is_invalid() && !pen.is_invalid() {
@@ -3602,23 +3790,9 @@ impl Drop for CompatibleBuffer {
     }
 }
 
-/// Text centred in `rect` using the user's preferred font family (with safe fallback).
-#[allow(clippy::too_many_arguments)]
-fn draw_user_label(
-    dc: HDC,
-    text: &str,
-    rect: RECT,
-    dpi: u32,
-    logical_size: i32,
-    weight: i32,
-    color: COLORREF,
-    family: &str,
-) {
-    let font = create_user_label_font(dc, dpi, logical_size, weight, family);
-    draw_text_with_font(dc, text, rect, color, font, DT_CENTER);
-}
-
 /// One line of text, vertically centred in `rect`; `align` is `DT_CENTER` or `DT_RIGHT`.
+/// Status bar chrome always renders in the Windows system UI font; the user's configured
+/// font preference applies exclusively to the candidate window.
 #[allow(clippy::too_many_arguments)]
 fn draw_text(
     dc: HDC,
@@ -3660,46 +3834,6 @@ fn draw_text_with_font(
         SelectObject(dc, old);
     }
     let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
-}
-
-fn create_user_label_font(
-    dc: HDC,
-    dpi: u32,
-    logical_size: i32,
-    weight: i32,
-    family: &str,
-) -> HFONT {
-    let gdi_family = crate::system_fonts::resolve_gdi_face_name(family);
-    let mut wide: Vec<u16> = gdi_family.encode_utf16().take(31).collect();
-    wide.push(0);
-    let font = create_label_font(dpi, logical_size, weight, PCWSTR(wide.as_ptr()));
-    if font.is_invalid() || dc.is_invalid() {
-        return font;
-    }
-    let mut face_buf = [0_u16; 64];
-    let face_len = unsafe {
-        let old = SelectObject(dc, HGDIOBJ(font.0));
-        let len = GetTextFaceW(dc, Some(&mut face_buf));
-        SelectObject(dc, old);
-        len
-    };
-    let actual = if face_len > 0 {
-        let end = face_buf[..usize::try_from(face_len).unwrap_or(0)]
-            .iter()
-            .position(|ch| *ch == 0)
-            .unwrap_or(face_len as usize);
-        String::from_utf16_lossy(&face_buf[..end])
-    } else {
-        String::new()
-    };
-    if !family.eq_ignore_ascii_case(ime_preferences_windows::LEGACY_DEFAULT_FONT_FAMILY)
-        && !actual.is_empty()
-        && !crate::system_fonts::font_family_matches(family, &actual)
-    {
-        let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
-        return create_label_font(dpi, logical_size, weight, w!("Microsoft YaHei UI"));
-    }
-    font
 }
 
 fn create_label_font(dpi: u32, logical_size: i32, weight: i32, family: PCWSTR) -> HFONT {
@@ -3992,45 +4126,53 @@ fn apply_frame(hwnd: HWND, state: &WindowState) {
     let corner = state.shape().window;
     let preference = match corner {
         WindowCorner::Round => DWMWCP_ROUND,
-        WindowCorner::RoundSmall => DWMWCP_ROUND,
-        WindowCorner::Square => DWMWCP_ROUNDSMALL,
+        WindowCorner::RoundSmall => DWMWCP_ROUNDSMALL,
+        WindowCorner::Square => DWMWCP_DONOTROUND,
     };
     let preference = DWM_WINDOW_CORNER_PREFERENCE(preference.0);
     let border = state.palette().border;
-    unsafe {
-        let _ = DwmSetWindowAttribute(
+    let dwm_ok = unsafe {
+        DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             (&raw const preference).cast(),
             size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        );
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            (&raw const border).cast(),
-            size_of::<COLORREF>() as u32,
-        );
+        )
     }
-    if corner == WindowCorner::Round {
-        let mut r = RECT::default();
-        if unsafe { GetClientRect(hwnd, &raw mut r) }.is_ok() {
-            let w = r.right.saturating_sub(r.left);
-            let h = r.bottom.saturating_sub(r.top);
-            if w > 0 && h > 0 {
-                let eff_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
-                let radius = scale(frame_radius_for(corner, state.layout().height), eff_dpi);
-                let region = unsafe {
-                    CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2)
-                };
-                if !region.is_invalid()
-                    && unsafe { SetWindowRgn(hwnd, Some(region), true) } == 0
-                {
-                    let _ = unsafe { DeleteObject(HGDIOBJ(region.0)) };
-                }
+    .is_ok();
+    if dwm_ok {
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const border).cast(),
+                size_of::<COLORREF>() as u32,
+            );
+            SetWindowRgn(hwnd, None, true);
+        }
+        return;
+    }
+    // Fallback for legacy OS without Windows 11 DWM rounded corners.
+    let eff_dpi = effective_dpi(hwnd, state.ui_scale, state.high_dpi_ui_scale);
+    let radius = scale(frame_radius_for(corner, state.layout().height), eff_dpi);
+    if radius <= 0 {
+        unsafe { SetWindowRgn(hwnd, None, true) };
+        return;
+    }
+    let mut r = RECT::default();
+    if unsafe { GetClientRect(hwnd, &raw mut r) }.is_ok() {
+        let w = r.right.saturating_sub(r.left);
+        let h = r.bottom.saturating_sub(r.top);
+        if w > 0 && h > 0 {
+            let region = unsafe {
+                CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2)
+            };
+            if !region.is_invalid()
+                && unsafe { SetWindowRgn(hwnd, Some(region), true) } == 0
+            {
+                let _ = unsafe { DeleteObject(HGDIOBJ(region.0)) };
             }
         }
-    } else {
-        unsafe { SetWindowRgn(hwnd, None, true) };
     }
 }
 
@@ -4161,7 +4303,7 @@ mod tests {
     #[test]
     fn expanded_layout_has_one_mode_control_and_non_overlapping_actions() {
         let layout = LogicalLayout::expanded(NO_SPEED);
-        assert_eq!((layout.width, layout.height), (193, 36));
+        assert_eq!((layout.width, layout.height), (185, 36));
         assert!(layout.mode.right <= layout.label.left);
         assert!(layout.label.right <= layout.punctuation.left);
         assert!(layout.punctuation.right <= layout.settings.left);
@@ -4171,28 +4313,34 @@ mod tests {
     #[test]
     fn speed_panel_sits_between_the_label_and_the_actions_without_covering_a_target() {
         let layout = LogicalLayout::expanded(ToolbarItems::ALL);
-        assert_eq!((layout.width, layout.height), (288, 36));
+        assert_eq!((layout.width, layout.height), (280, 36));
         assert!(layout.label.right + 5 < layout.speed.left);
         assert!(layout.speed.right + 6 < layout.punctuation.left);
         assert!(layout.punctuation.right <= layout.settings.left);
-        assert_eq!(layout.separators, [Some(109), Some(205)]);
+        assert_eq!(layout.separators, [Some(105), Some(201)]);
         for (point, expected) in [
-            (POINT { x: 84, y: 18 }, Some(HoverTarget::Mode)),
-            (POINT { x: 155, y: 18 }, None),
-            (POINT { x: 229, y: 18 }, Some(HoverTarget::Punctuation)),
-            (POINT { x: 266, y: 18 }, Some(HoverTarget::Settings)),
-            (POINT { x: 284, y: 18 }, None),
+            (POINT { x: 80, y: 18 }, Some(HoverTarget::Mode)),
+            (POINT { x: 150, y: 18 }, None),
+            (POINT { x: 223, y: 18 }, Some(HoverTarget::Punctuation)),
+            (POINT { x: 258, y: 18 }, Some(HoverTarget::Settings)),
+            (POINT { x: 276, y: 18 }, None),
         ] {
             assert_eq!(hover_target(&layout, true, point), expected);
         }
 
-        // Form A · 极简微豆 (`56 × 34pt`): `[🐼 + 中/EN]`
+        // Collapsed with speedometer keeps the compact 42pt mini speed readout (`105 × 36pt`);
+        // turning off speedometer shrinks to the `58 × 36pt` pure micro-bean `[🐼 + 中/EN]`.
         let compact = LogicalLayout::collapsed(ToolbarItems::ALL);
-        assert_eq!((compact.width, compact.height), (56, 34));
+        assert_eq!((compact.width, compact.height), (105, 36));
         assert!(compact.app.right < compact.mode.left);
-        assert!(!shown(compact.speed));
+        assert!(shown(compact.speed));
+        assert_eq!(compact.speed.right - compact.speed.left, 42);
+        assert!(compact.mode.right < compact.speed.left);
+        let bean = LogicalLayout::collapsed(NO_SPEED);
+        assert_eq!((bean.width, bean.height), (58, 36));
+        assert!(!shown(bean.speed));
         assert_eq!(
-            hover_target(&compact, false, POINT { x: 38, y: 17 }),
+            hover_target(&compact, false, POINT { x: 38, y: 18 }),
             Some(HoverTarget::Expand)
         );
     }
@@ -4202,10 +4350,10 @@ mod tests {
         let matrix = PanelLook::Matrix;
         let standard = LogicalLayout::expanded(ToolbarItems::ALL);
         let wide = LogicalLayout::expanded_with(ToolbarItems::ALL, matrix.width(false));
-        assert_eq!((standard.width, wide.width), (288, 329));
+        assert_eq!((standard.width, wide.width), (280, 321));
         assert_eq!(wide.speed.left, standard.speed.left);
         assert_eq!(wide.speed.right - wide.speed.left, 125);
-        assert_eq!(wide.separators, [Some(109), Some(246)]);
+        assert_eq!(wide.separators, [Some(105), Some(242)]);
         for (moved, original) in [
             (wide.punctuation, standard.punctuation),
             (wide.settings, standard.settings),
@@ -4214,12 +4362,13 @@ mod tests {
             assert_eq!(moved.right - original.right, 41);
         }
         assert_eq!(
-            hover_target(&wide, true, POINT { x: 307, y: 18 }),
+            hover_target(&wide, true, POINT { x: 299, y: 18 }),
             Some(HoverTarget::Settings)
         );
-        // Collapsed micro-bean stays 56x34 regardless of speed panel style.
+        // Collapsed toolbar with dot matrix widens from 105pt (42pt 7-seg) to 125pt (62pt matrix).
         let compact = LogicalLayout::collapsed_with(ToolbarItems::ALL, matrix.width(true));
-        assert_eq!((compact.width, compact.height), (56, 34));
+        assert_eq!((compact.width, compact.height), (125, 36));
+        assert_eq!(compact.speed.right - compact.speed.left, 62);
         // Without the speed panel its look changes nothing.
         let no_speed = ToolbarItems {
             speed: false,
@@ -4228,6 +4377,10 @@ mod tests {
         assert_eq!(
             LogicalLayout::expanded_with(no_speed, matrix.width(false)).width,
             LogicalLayout::expanded(no_speed).width
+        );
+        assert_eq!(
+            LogicalLayout::collapsed_with(no_speed, matrix.width(true)).width,
+            58
         );
     }
 
@@ -4262,9 +4415,9 @@ mod tests {
 
         let ink = Palette::of(SKIN_INK, Theme::Dark);
         assert_eq!(ink.badge, Some((rgb(0xFA, 0xF8, 0xF4), rgb(0x15, 0x15, 0x14))));
-        assert_eq!(frame_radius(WindowCorner::Square), 4);
-        assert_eq!(frame_radius(WindowCorner::Round), 18);
-        assert_eq!(frame_radius_for(WindowCorner::Round, 34), 17);
+        assert_eq!(frame_radius(WindowCorner::Square), 0);
+        assert_eq!(frame_radius(WindowCorner::RoundSmall), 4);
+        assert_eq!(frame_radius(WindowCorner::Round), 8);
         assert!(frame_radius(WindowCorner::Square) < frame_radius(WindowCorner::RoundSmall));
         assert!(frame_radius(WindowCorner::RoundSmall) < frame_radius(WindowCorner::Round));
     }
@@ -4319,13 +4472,13 @@ mod tests {
         let layout = LogicalLayout::expanded(NO_SPEED);
         for dpi in [96, 120, 144, 168, 192, 240, 288] {
             for (point, expected) in [
-                (POINT { x: 46, y: 18 }, Some(HoverTarget::Mode)),
-                (POINT { x: 84, y: 18 }, Some(HoverTarget::Mode)),
-                (POINT { x: 134, y: 18 }, Some(HoverTarget::Punctuation)),
-                (POINT { x: 171, y: 18 }, Some(HoverTarget::Settings)),
-                (POINT { x: 109, y: 18 }, None),
-                (POINT { x: 155, y: 18 }, None),
-                (POINT { x: 189, y: 18 }, None),
+                (POINT { x: 44, y: 18 }, Some(HoverTarget::Mode)),
+                (POINT { x: 80, y: 18 }, Some(HoverTarget::Mode)),
+                (POINT { x: 128, y: 18 }, Some(HoverTarget::Punctuation)),
+                (POINT { x: 163, y: 18 }, Some(HoverTarget::Settings)),
+                (POINT { x: 105, y: 18 }, None),
+                (POINT { x: 147, y: 18 }, None),
+                (POINT { x: 181, y: 18 }, None),
                 (POINT { x: 18, y: 18 }, None),
             ] {
                 let physical = POINT {
@@ -4355,14 +4508,14 @@ mod tests {
     fn hidden_items_take_no_room_and_the_rest_move_left() {
         let only = |items: ToolbarItems| LogicalLayout::expanded(items).width;
         let none = items_from_bits(0);
-        assert_eq!(only(ToolbarItems::ALL), 288);
-        assert_eq!(only(NO_SPEED), 193);
+        assert_eq!(only(ToolbarItems::ALL), 280);
+        assert_eq!(only(NO_SPEED), 185);
         let mode_only = ToolbarItems {
             mode_icon: true,
             mode_text: true,
             ..none
         };
-        assert_eq!(only(mode_only), 112);
+        assert_eq!(only(mode_only), 108);
         assert_eq!(
             only(ToolbarItems {
                 speed: true,
@@ -4372,10 +4525,10 @@ mod tests {
         );
         assert_eq!(only(none), 36);
         for (speed, punctuation, width) in [
-            (true, true, 288),
-            (false, true, 193),
-            (true, false, 246),
-            (false, false, 151),
+            (true, true, 280),
+            (false, true, 185),
+            (true, false, 242),
+            (false, false, 147),
         ] {
             let items = ToolbarItems {
                 speed,
@@ -4424,15 +4577,22 @@ mod tests {
                 "{items:?}"
             );
             let compact = LogicalLayout::collapsed(items);
+            let expected_compact_w = match (items.mode_icon, items.speed) {
+                (true, true) => 105,
+                (true, false) => 58,
+                (false, true) => 81,
+                (false, false) => 34,
+            };
             assert_eq!(
                 (compact.width, compact.height),
-                if items.mode_icon { (56, 34) } else { (36, 34) },
+                (expected_compact_w, 36),
                 "{items:?}"
             );
+            assert_eq!(shown(compact.speed), items.speed, "{items:?}");
         }
 
         // Where the punctuation toggle was, the settings button now answers.
-        for (speed, x) in [(false, 129), (true, 224)] {
+        for (speed, x) in [(false, 125), (true, 220)] {
             let layout = LogicalLayout::expanded(ToolbarItems {
                 speed,
                 punctuation: false,
@@ -4535,7 +4695,7 @@ mod tests {
         let state = || window.state.borrow();
         let set_expanded = |expanded| window.state.borrow_mut().expanded = expanded;
         let hwnd = HWND::default();
-        assert_eq!(state().layout().width, 288);
+        assert_eq!(state().layout().width, 280);
         let no_punctuation = ToolbarItems {
             punctuation: false,
             ..ToolbarItems::ALL
@@ -4543,7 +4703,7 @@ mod tests {
         set_toolbar_items(hwnd, &window, no_punctuation);
         assert!(!state().punctuation_button);
         assert!(state().full_width_punctuation);
-        assert_eq!(state().layout().width, 246);
+        assert_eq!(state().layout().width, 242);
         set_toolbar_items(
             hwnd,
             &window,
@@ -4552,9 +4712,9 @@ mod tests {
                 ..no_punctuation
             },
         );
-        assert_eq!(state().layout().width, 151);
+        assert_eq!(state().layout().width, 147);
         set_expanded(false);
-        assert_eq!(state().layout().width, 56);
+        assert_eq!(state().layout().width, 58);
         set_expanded(true);
         set_toolbar_items(
             hwnd,
@@ -4568,12 +4728,12 @@ mod tests {
         );
         assert!(!state().mode_icon && !state().mode_text && !state().settings_button);
         assert_eq!(state().chosen_items().speed, state().speedometer);
-        assert_eq!(state().layout().width, 175);
+        assert_eq!(state().layout().width, 171);
         set_expanded(false);
-        assert_eq!(state().layout().width, 36);
+        assert_eq!(state().layout().width, 81);
         set_expanded(true);
         set_toolbar_items(hwnd, &window, ToolbarItems::ALL);
-        assert_eq!(state().layout().width, 288);
+        assert_eq!(state().layout().width, 280);
         assert_eq!(
             state().speed_summary().menu_line(),
             "今日 1,284 字 · 最高 96 字/分"
@@ -4642,7 +4802,6 @@ mod tests {
             expanded: true,
             can_open_settings: true,
             preview_mode: false,
-            font_family: ime_preferences_windows::DEFAULT_FONT_FAMILY.to_owned(),
         };
         assert_eq!(
             status_bar_menu::hit_test_quick_menu(&model, POINT { x: 50, y: 36 }),
@@ -4664,19 +4823,19 @@ mod tests {
             );
         }
         assert_eq!(
-            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 160 }),
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 156 }),
             Some(QuickMenuAction::ToggleOrientation)
         );
         assert_eq!(
-            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 196 }),
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 190 }),
             Some(QuickMenuAction::ToggleCollapse)
         );
         assert_eq!(
-            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 232 }),
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 222 }),
             Some(QuickMenuAction::OpenPhrases)
         );
         assert_eq!(
-            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 268 }),
+            status_bar_menu::hit_test_quick_menu(&model, POINT { x: 120, y: 256 }),
             Some(QuickMenuAction::OpenSettings)
         );
     }
@@ -5535,11 +5694,11 @@ mod tests {
         }
         // Rapid double-click on an expanded button must NOT be swallowed by CS_DBLCLKS.
         let mode_before = toolbar.window.state.borrow().mode;
-        toolbar.send(WM_LBUTTONDOWN, 0, at(46, 18));
-        toolbar.send(WM_LBUTTONUP, 0, at(46, 18));
+        toolbar.send(WM_LBUTTONDOWN, 0, at(44, 18));
+        toolbar.send(WM_LBUTTONUP, 0, at(44, 18));
         assert_ne!(toolbar.window.state.borrow().mode, mode_before);
-        toolbar.send(WM_LBUTTONDBLCLK, 0, at(46, 18));
-        toolbar.send(WM_LBUTTONUP, 0, at(46, 18));
+        toolbar.send(WM_LBUTTONDBLCLK, 0, at(44, 18));
+        toolbar.send(WM_LBUTTONUP, 0, at(44, 18));
         assert_eq!(
             toolbar.window.state.borrow().mode,
             mode_before,

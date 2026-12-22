@@ -10,14 +10,14 @@ use ime_preferences_windows::skins::{self, Color, SKIN_NAMES, SKINS, WindowCorne
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWCP_ROUNDSMALL, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_DONTCARE, FW_BOLD,
-    FW_NORMAL, FW_SEMIBOLD, GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    FW_NORMAL, GdiFlush, GetMonitorInfoW, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -40,8 +40,11 @@ use windows::core::{PCWSTR, w};
 use crate::typing_speed::{HISTORY_COLUMNS, SpeedSummary};
 
 pub(super) const QUICK_MENU_WIDTH: i32 = 268;
-pub(super) const SPEED_CARD_WIDTH: i32 = 236;
-pub(super) const SPEED_CARD_HEIGHT: i32 = 136;
+pub(super) const SPEED_CARD_WIDTH: i32 = 264;
+pub(super) const SPEED_CARD_HEIGHT: i32 = 138;
+
+const MENU_UI_FONT: &str = "Microsoft YaHei UI";
+const MENU_ASCII_FONT: &str = "Segoe UI";
 
 const QUICK_MENU_CLASS: PCWSTR = w!("MaNongIme.StatusBarQuickMenu.v1");
 const SPEED_CARD_CLASS: PCWSTR = w!("MaNongIme.StatusBarSpeedCard.v1");
@@ -73,7 +76,6 @@ pub(super) struct QuickMenuModel {
     pub(super) expanded: bool,
     pub(super) can_open_settings: bool,
     pub(super) preview_mode: bool,
-    pub(super) font_family: String,
 }
 
 #[derive(Clone, Debug)]
@@ -84,7 +86,6 @@ pub(super) struct SpeedCardModel {
     pub(super) is_idle: bool,
     pub(super) summary: SpeedSummary,
     pub(super) samples: [u32; HISTORY_COLUMNS],
-    pub(super) font_family: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -291,6 +292,13 @@ impl DibCanvas {
         });
     }
 
+    fn chevron_right(&mut self, cx: f32, cy: f32, half_h: f32, width: f32, thickness: f32, color: Rgb) {
+        let left = cx - width * 0.5;
+        let right = cx + width * 0.5;
+        self.line_segment((left, cy - half_h), (right, cy), thickness, color);
+        self.line_segment((right, cy), (left, cy + half_h), thickness, color);
+    }
+
     fn fill_rect_px(&mut self, r: [i32; 4], color: Rgb) {
         let x0 = r[0].max(0);
         let y0 = r[1].max(0);
@@ -382,8 +390,14 @@ fn sdf_round_rect(x: f32, y: f32, rect: [f32; 4], radius: f32) -> f32 {
 }
 
 fn create_font(family: &str, logical_size: i32, dpi: u32, weight: i32) -> HFONT {
-    let gdi_family = crate::system_fonts::resolve_gdi_face_name(family);
-    let mut wide: Vec<u16> = gdi_family.encode_utf16().take(31).collect();
+    // Keep popup UI chrome on crisp native-hinted system weights (400 Regular / 700 Bold)
+    // so small labels never suffer GDI synthetic-bold smearing at 96 DPI.
+    let native_weight = if weight >= 600 {
+        FW_BOLD.0 as i32
+    } else {
+        FW_NORMAL.0 as i32
+    };
+    let mut wide: Vec<u16> = family.encode_utf16().take(31).collect();
     wide.push(0);
     let height = -scale_px(logical_size, dpi).max(8);
     unsafe {
@@ -392,7 +406,7 @@ fn create_font(family: &str, logical_size: i32, dpi: u32, weight: i32) -> HFONT 
             0,
             0,
             0,
-            weight,
+            native_weight,
             0,
             0,
             0,
@@ -404,6 +418,20 @@ fn create_font(family: &str, logical_size: i32, dpi: u32, weight: i32) -> HFONT 
             PCWSTR(wide.as_ptr()),
         )
     }
+}
+
+/// Distinct dual-tone swatch `(outer_surface, inner_accent)` per built-in skin so all 4 skins
+/// are immediately recognizable and match Settings + macOS 1:1 in both Light and Dark themes.
+fn skin_swatch_colors(skin_id: u8, dark: bool) -> (Rgb, Rgb) {
+    let tone = skins::skin(skin_id).tone(dark);
+    let outer = Rgb::from_color(tone.candidate.map_or(tone.toolbar.surface, |c| c.surface));
+    let inner = match skin_id {
+        0 => Rgb::from_color(if dark { [0xF2, 0xCE, 0x86] } else { [0x2B, 0x5B, 0x9E] }),
+        1 => Rgb::from_color(if dark { [0x9C, 0xA3, 0xAF] } else { [0x71, 0x71, 0x7A] }),
+        2 => Rgb::from_color(if dark { [0x60, 0xA5, 0xFA] } else { [0x1D, 0x5F, 0xD6] }),
+        _ => Rgb::from_color([0xD4, 0x55, 0x2B]),
+    };
+    (outer, inner)
 }
 
 fn scale_px(value: i32, dpi: u32) -> i32 {
@@ -437,7 +465,7 @@ fn rcontains(r: RECT, p: POINT) -> bool {
 }
 
 pub(super) fn quick_menu_height(preview_mode: bool) -> i32 {
-    if preview_mode { 334 } else { 298 }
+    if preview_mode { 315 } else { 282 }
 }
 
 fn build_menu_hits(model: &QuickMenuModel) -> Vec<HitEntry> {
@@ -446,7 +474,7 @@ fn build_menu_hits(model: &QuickMenuModel) -> Vec<HitEntry> {
     let pill_w = 78;
     let pill_gap = 5;
     let pill_top = 12;
-    let pill_bottom = 62;
+    let pill_bottom = 60;
     let pills = [
         (QuickMenuAction::ToggleMode, true),
         (
@@ -463,21 +491,21 @@ fn build_menu_hits(model: &QuickMenuModel) -> Vec<HitEntry> {
             enabled,
         });
     }
-    // Middle 4 skin swatches (y = 80..128)
+    // Middle 4 skin swatches (y = 78..128)
     let skin_left = 54;
     let skin_w = 50;
     let skin_gap = 2;
     for skin_id in 0..SKINS {
         let left = skin_left + (skin_w + skin_gap) * i32::from(skin_id);
         hits.push(HitEntry {
-            rect: lrect(left, 80, left + skin_w, 128),
+            rect: lrect(left, 78, left + skin_w, 128),
             action: QuickMenuAction::SelectSkin(skin_id),
             enabled: true,
         });
     }
-    // Bottom 4 high-frequency commands (y = 144..)
-    let mut y = 144;
-    let row_h = 34;
+    // Bottom 4 high-frequency commands (y = 142.., row height 31pt + 2pt gap)
+    let mut y = 142;
+    let row_h = 31;
     let commands = [
         (QuickMenuAction::ToggleOrientation, true),
         (QuickMenuAction::ToggleCollapse, true),
@@ -557,24 +585,22 @@ pub(super) fn paint_quick_menu_surface(
         .map_or((hover_bg, text), |(f, t)| (Rgb::from_color(f), Rgb::from_color(t)));
 
     let scale = dpi as f32 / 96.0;
-    let outer_radius = if skin_def.shape.window == WindowCorner::Square {
-        4.0 * scale
-    } else {
-        12.0 * scale
-    };
+    // Flush surface so Windows 11 DWM handles the rounded outer clip + `DWMWA_BORDER_COLOR`
+    // cleanly without any inner-vs-outer corner mismatch; draw crisp 1px edge for square Ink skin.
     canvas.fill(surface);
-    canvas.round_rect(
-        [0.5, 0.5, w as f32 - 0.5, h as f32 - 0.5],
-        outer_radius,
-        surface,
-        Some((border, (1.0 * scale).max(1.0))),
-    );
+    if skin_def.shape.window == WindowCorner::Square {
+        let edge = (scale.round() as i32).max(1);
+        canvas.fill_rect_px([0, 0, w, edge], border);
+        canvas.fill_rect_px([0, h - edge, w, h], border);
+        canvas.fill_rect_px([0, 0, edge, h], border);
+        canvas.fill_rect_px([w - edge, 0, w, h], border);
+    }
 
     let hits = build_menu_hits(model);
     let pill_r = if skin_def.shape.window == WindowCorner::Square {
-        4.0 * scale
+        3.0 * scale
     } else {
-        8.0 * scale
+        7.0 * scale
     };
 
     // 1. Top 3 status capsules
@@ -613,24 +639,29 @@ pub(super) fn paint_quick_menu_surface(
         let (bg, fg, sub_fg, bdr) = if is_mode {
             let (bf, bt) = if active { badge_cn } else { badge_en };
             let bg = if is_hover { bf.mix(text, 0.08) } else { bf };
-            (bg, bt, bt.mix(bg, 0.22), None)
+            (bg, bt, bt.mix(bg, 0.20), None)
         } else if active && enabled {
             let bg = if is_hover {
-                active_pill_bg.mix(accent, 0.12)
+                active_pill_bg.mix(text, 0.06)
             } else {
                 active_pill_bg
+            };
+            let stroke = if is_hover {
+                border.mix(text, 0.25)
+            } else {
+                border
             };
             (
                 bg,
                 active_pill_text,
-                active_pill_text.mix(bg, 0.30),
-                Some((accent.mix(border, 0.45), (1.0 * scale).max(1.0))),
+                muted.mix(active_pill_text, 0.25),
+                Some((stroke, (1.0 * scale).max(1.0))),
             )
         } else {
             let bg = if is_hover {
                 hover_bg
             } else {
-                surface.mix(border, 0.25)
+                surface.mix(border, 0.22)
             };
             let fg = if enabled { text } else { muted };
             (bg, fg, muted, Some((border, (1.0 * scale).max(1.0))))
@@ -641,42 +672,82 @@ pub(super) fn paint_quick_menu_surface(
             bg,
             bdr,
         );
-        let mid_y = sr.top + (sr.bottom - sr.top) * 58 / 100;
-        canvas.draw_text(
-            title,
-            RECT {
-                left: sr.left,
-                top: sr.top + scale_px(4, dpi),
-                right: sr.right,
-                bottom: mid_y,
-            },
-            dpi,
-            14,
-            FW_BOLD.0 as i32,
-            fg,
-            &model.font_family,
-            DT_CENTER,
-        );
+        let mid_y = sr.top + (sr.bottom - sr.top) * 56 / 100;
+        let is_punct = action == QuickMenuAction::TogglePunctuation;
+        if is_punct && model.full_width_punctuation {
+            // Optically center `，` and `。` side-by-side and lift slightly so they match `中文`/`简体`.
+            let lift = scale_px(3, dpi).max(2);
+            let cx = (sr.left + sr.right) / 2;
+            let top = sr.top + scale_px(3, dpi) - lift;
+            let bot = mid_y - lift;
+            canvas.draw_text(
+                "，",
+                RECT {
+                    left: sr.left + scale_px(10, dpi),
+                    top,
+                    right: cx + scale_px(5, dpi),
+                    bottom: bot,
+                },
+                dpi,
+                14,
+                FW_BOLD.0 as i32,
+                fg,
+                MENU_UI_FONT,
+                DT_CENTER,
+            );
+            canvas.draw_text(
+                "。",
+                RECT {
+                    left: cx - scale_px(3, dpi),
+                    top,
+                    right: sr.right - scale_px(10, dpi),
+                    bottom: bot,
+                },
+                dpi,
+                14,
+                FW_BOLD.0 as i32,
+                fg,
+                MENU_UI_FONT,
+                DT_CENTER,
+            );
+        } else {
+            let lift = if is_punct { scale_px(2, dpi) } else { 0 };
+            canvas.draw_text(
+                title,
+                RECT {
+                    left: sr.left,
+                    top: sr.top + scale_px(4, dpi) - lift,
+                    right: sr.right,
+                    bottom: mid_y - lift,
+                },
+                dpi,
+                14,
+                FW_BOLD.0 as i32,
+                fg,
+                if is_punct { MENU_ASCII_FONT } else { MENU_UI_FONT },
+                DT_CENTER,
+            );
+        }
         canvas.draw_text(
             sub,
             RECT {
                 left: sr.left,
-                top: mid_y - scale_px(2, dpi),
+                top: mid_y - scale_px(1, dpi),
                 right: sr.right,
                 bottom: sr.bottom - scale_px(3, dpi),
             },
             dpi,
-            10,
+            11,
             FW_NORMAL.0 as i32,
             sub_fg,
-            &model.font_family,
+            if is_mode { MENU_ASCII_FONT } else { MENU_UI_FONT },
             DT_CENTER,
         );
     }
 
     // Divider 1
     let line_h = (scale.round() as i32).max(1);
-    let div1_y = scale_px(71, dpi);
+    let div1_y = scale_px(69, dpi);
     canvas.fill_rect_px(
         [scale_px(12, dpi), div1_y, w - scale_px(12, dpi), div1_y + line_h],
         sep,
@@ -685,15 +756,15 @@ pub(super) fn paint_quick_menu_surface(
     // 2. Skin quick-switch strip
     canvas.draw_text(
         "皮肤",
-        srect(lrect(14, 80, 52, 128), dpi),
+        srect(lrect(14, 78, 52, 128), dpi),
         dpi,
         12,
-        FW_SEMIBOLD.0 as i32,
+        FW_NORMAL.0 as i32,
         muted,
-        &model.font_family,
+        MENU_UI_FONT,
         DT_LEFT,
     );
-    const SHORT_SKIN_NAMES: [&str; SKINS as usize] = ["奶油", "素墨", "霜蓝", "纸墨"];
+    const SHORT_SKIN_NAMES: [&str; SKINS as usize] = ["奶油", "素色", "霜蓝", "墨白"];
     for skin_id in 0..SKINS {
         let action = QuickMenuAction::SelectSkin(skin_id);
         let Some(entry) = hits.iter().find(|e| e.action == action) else {
@@ -710,22 +781,17 @@ pub(super) fn paint_quick_menu_surface(
                 selected.then_some((accent, (1.2 * scale).max(1.0))),
             );
         }
-        let s_tone = skins::skin(skin_id).tone(model.dark);
-        let dot_fill = Rgb::from_color(
-            s_tone
-                .toolbar
-                .badge
-                .map_or(s_tone.toolbar.text, |(fill, _)| fill),
-        );
+        let (outer_col, inner_col) = skin_swatch_colors(skin_id, model.dark);
         let dot_cx = (sr.left + sr.right) as f32 * 0.5;
-        let dot_cy = sr.top as f32 + 16.0 * scale;
-        let dot_r = 7.5 * scale;
+        let dot_cy = sr.top as f32 + 16.5 * scale;
+        let outer_r = 9.0 * scale;
         let ring = if selected {
-            Some((accent, 2.0 * scale))
+            Some((accent, 1.6 * scale))
         } else {
-            Some((border, 1.0 * scale))
+            Some((border.mix(text, 0.18), 1.0 * scale))
         };
-        canvas.disc(dot_cx, dot_cy, dot_r, dot_fill, ring);
+        canvas.disc(dot_cx, dot_cy, outer_r, outer_col, ring);
+        canvas.disc(dot_cx, dot_cy, 4.2 * scale, inner_col, None);
         let label = SHORT_SKIN_NAMES
             .get(usize::from(skin_id))
             .copied()
@@ -734,32 +800,32 @@ pub(super) fn paint_quick_menu_surface(
             label,
             RECT {
                 left: sr.left,
-                top: sr.top + scale_px(28, dpi),
+                top: sr.top + scale_px(29, dpi),
                 right: sr.right,
                 bottom: sr.bottom - scale_px(2, dpi),
             },
             dpi,
-            11,
+            12,
             if selected {
-                FW_SEMIBOLD.0 as i32
+                FW_BOLD.0 as i32
             } else {
                 FW_NORMAL.0 as i32
             },
             if selected { active_pill_text } else { text },
-            &model.font_family,
+            MENU_UI_FONT,
             DT_CENTER,
         );
     }
 
     // Divider 2
-    let div2_y = scale_px(136, dpi);
+    let div2_y = scale_px(135, dpi);
     canvas.fill_rect_px(
         [scale_px(12, dpi), div2_y, w - scale_px(12, dpi), div2_y + line_h],
         sep,
     );
 
     // 3. Bottom 4 high-frequency commands (+ ExitPreview in preview mode)
-    let cmd_specs: [(QuickMenuAction, &str, &str); 5] = [
+    let cmd_specs: [(QuickMenuAction, &str, Option<&str>, bool); 5] = [
         (
             QuickMenuAction::ToggleOrientation,
             if model.horizontal_candidates {
@@ -767,7 +833,12 @@ pub(super) fn paint_quick_menu_surface(
             } else {
                 "切换为横排候选"
             },
-            if model.horizontal_candidates { "当前横排" } else { "当前竖排" },
+            Some(if model.horizontal_candidates {
+                "当前横排"
+            } else {
+                "当前竖排"
+            }),
+            false,
         ),
         (
             QuickMenuAction::ToggleCollapse,
@@ -776,18 +847,19 @@ pub(super) fn paint_quick_menu_surface(
             } else {
                 "展开完整托盘"
             },
-            if model.expanded { "微豆" } else { "展开" },
+            Some(if model.expanded { "微豆" } else { "展开" }),
+            false,
         ),
-        (QuickMenuAction::OpenPhrases, "自定义短语库", "›"),
-        (QuickMenuAction::OpenSettings, "打开设置中心…", "›"),
-        (QuickMenuAction::ExitPreview, "退出预览", ""),
+        (QuickMenuAction::OpenPhrases, "自定义短语库", None, true),
+        (QuickMenuAction::OpenSettings, "打开设置中心…", None, true),
+        (QuickMenuAction::ExitPreview, "退出预览", None, false),
     ];
     let item_r = if skin_def.shape.window == WindowCorner::Square {
         3.0 * scale
     } else {
-        7.0 * scale
+        6.0 * scale
     };
-    for (action, label, hint) in cmd_specs {
+    for (action, label, hint, has_chevron) in cmd_specs {
         let Some(entry) = hits.iter().find(|e| e.action == action) else {
             continue;
         };
@@ -806,19 +878,19 @@ pub(super) fn paint_quick_menu_surface(
             RECT {
                 left: sr.left + scale_px(10, dpi),
                 top: sr.top,
-                right: sr.right - scale_px(64, dpi),
+                right: sr.right - scale_px(72, dpi),
                 bottom: sr.bottom,
             },
             dpi,
             13,
             FW_NORMAL.0 as i32,
             fg,
-            &model.font_family,
+            MENU_UI_FONT,
             DT_LEFT,
         );
-        if !hint.is_empty() {
+        if let Some(hint_text) = hint {
             canvas.draw_text(
-                hint,
+                hint_text,
                 RECT {
                     left: sr.right - scale_px(76, dpi),
                     top: sr.top,
@@ -826,11 +898,22 @@ pub(super) fn paint_quick_menu_surface(
                     bottom: sr.bottom,
                 },
                 dpi,
-                11,
+                12,
                 FW_NORMAL.0 as i32,
                 muted,
-                "Segoe UI",
+                MENU_UI_FONT,
                 DT_RIGHT,
+            );
+        } else if has_chevron {
+            let cy = (sr.top + sr.bottom) as f32 * 0.5;
+            let cx = sr.right as f32 - 14.0 * scale;
+            canvas.chevron_right(
+                cx,
+                cy,
+                4.2 * scale,
+                4.2 * scale,
+                (1.4 * scale).max(1.2),
+                muted,
             );
         }
     }
@@ -865,29 +948,25 @@ pub(super) fn paint_speed_card_surface(
     );
     let chart_bg = surface.mix(border, if model.dark { 0.28 } else { 0.22 });
     let scale = dpi as f32 / 96.0;
-    let outer_r = if skin_def.shape.window == WindowCorner::Square {
-        4.0 * scale
-    } else {
-        11.0 * scale
-    };
 
     canvas.fill(surface);
-    canvas.round_rect(
-        [0.5, 0.5, w as f32 - 0.5, h as f32 - 0.5],
-        outer_r,
-        surface,
-        Some((border, (1.0 * scale).max(1.0))),
-    );
+    if skin_def.shape.window == WindowCorner::Square {
+        let edge = (scale.round() as i32).max(1);
+        canvas.fill_rect_px([0, 0, w, edge], border);
+        canvas.fill_rect_px([0, h - edge, w, h], border);
+        canvas.fill_rect_px([0, 0, edge, h], border);
+        canvas.fill_rect_px([w - edge, 0, w, h], border);
+    }
 
     // Header: title + current CPM
     canvas.draw_text(
         "今日输入测速",
-        srect(lrect(12, 8, 132, 28), dpi),
+        srect(lrect(12, 8, 140, 28), dpi),
         dpi,
         12,
-        FW_SEMIBOLD.0 as i32,
+        FW_BOLD.0 as i32,
         text,
-        &model.font_family,
+        MENU_UI_FONT,
         DT_LEFT,
     );
     let live_text = if model.is_idle {
@@ -897,23 +976,23 @@ pub(super) fn paint_speed_card_surface(
     };
     canvas.draw_text(
         &live_text,
-        srect(lrect(132, 8, SPEED_CARD_WIDTH - 12, 28), dpi),
+        srect(lrect(142, 8, SPEED_CARD_WIDTH - 12, 28), dpi),
         dpi,
         12,
         FW_BOLD.0 as i32,
         accent,
-        &model.font_family,
+        MENU_UI_FONT,
         DT_RIGHT,
     );
 
     let line_h = (scale.round() as i32).max(1);
-    let div_y = scale_px(31, dpi);
+    let div_y = scale_px(32, dpi);
     canvas.fill_rect_px(
         [scale_px(12, dpi), div_y, w - scale_px(12, dpi), div_y + line_h],
         sep,
     );
 
-    // 4-stat compact grid (2 x 2)
+    // 4-stat compact grid (2 x 2) with generous 12pt center gutter
     let minutes = model.summary.today.active_ms / 60_000;
     let active_label = if model.summary.today.active_ms == 0 {
         "0 分钟".to_owned()
@@ -927,14 +1006,14 @@ pub(super) fn paint_speed_card_surface(
     let history_best = format!("{} 字/分", model.summary.best_cpm);
 
     let stats = [
-        (lrect(12, 36, 116, 56), "今日字数", units_label.as_str()),
-        (lrect(122, 36, SPEED_CARD_WIDTH - 12, 56), "有效时长", active_label.as_str()),
-        (lrect(12, 58, 116, 78), "今日峰值", today_best.as_str()),
-        (lrect(122, 58, SPEED_CARD_WIDTH - 12, 78), "历史最高", history_best.as_str()),
+        (lrect(12, 37, 126, 57), "今日字数", units_label.as_str()),
+        (lrect(138, 37, SPEED_CARD_WIDTH - 12, 57), "有效时长", active_label.as_str()),
+        (lrect(12, 59, 126, 79), "今日峰值", today_best.as_str()),
+        (lrect(138, 59, SPEED_CARD_WIDTH - 12, 79), "历史最高", history_best.as_str()),
     ];
     for (area, k, v) in stats {
         let sr = srect(area, dpi);
-        let split = sr.left + scale_px(50, dpi);
+        let split = sr.left + scale_px(52, dpi);
         canvas.draw_text(
             k,
             RECT {
@@ -944,10 +1023,10 @@ pub(super) fn paint_speed_card_surface(
                 bottom: sr.bottom,
             },
             dpi,
-            11,
+            12,
             FW_NORMAL.0 as i32,
             muted,
-            &model.font_family,
+            MENU_UI_FONT,
             DT_LEFT,
         );
         canvas.draw_text(
@@ -959,16 +1038,16 @@ pub(super) fn paint_speed_card_surface(
                 bottom: sr.bottom,
             },
             dpi,
-            11,
-            FW_SEMIBOLD.0 as i32,
+            12,
+            FW_BOLD.0 as i32,
             text,
-            &model.font_family,
+            MENU_UI_FONT,
             DT_RIGHT,
         );
     }
 
-    // 15-sample sparkline box (y = 84..124)
-    let chart = srect(lrect(12, 84, SPEED_CARD_WIDTH - 12, 124), dpi);
+    // 15-sample sparkline box (y = 86..126)
+    let chart = srect(lrect(12, 86, SPEED_CARD_WIDTH - 12, 126), dpi);
     canvas.round_rect(
         [
             chart.left as f32,
@@ -1346,8 +1425,9 @@ fn ensure_popup_class(
 fn apply_popup_frame(hwnd: HWND, skin_id: u8, dark: bool) {
     let skin = skins::skin(skin_id);
     let pref = match skin.shape.window {
-        WindowCorner::Square => DWMWCP_ROUNDSMALL,
-        _ => DWMWCP_ROUND,
+        WindowCorner::Square => DWMWCP_DONOTROUND,
+        WindowCorner::RoundSmall => DWMWCP_ROUNDSMALL,
+        WindowCorner::Round => DWMWCP_ROUND,
     };
     let pref = DWM_WINDOW_CORNER_PREFERENCE(pref.0);
     let border = Rgb::from_color(skin.tone(dark).toolbar.border).colorref();

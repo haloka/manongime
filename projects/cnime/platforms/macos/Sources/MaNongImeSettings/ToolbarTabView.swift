@@ -31,7 +31,7 @@ public struct ToolbarTabView: View {
 
         var badge: String {
             switch self {
-            case .microBean: return "56 × 34pt"
+            case .microBean: return "迷你测速"
             case .streamlined: return "轻量"
             case .speedometer: return "推荐默认"
             }
@@ -39,7 +39,7 @@ public struct ToolbarTabView: View {
 
         var summary: String {
             switch self {
-            case .microBean: return "仅保留熊猫与中/EN；单击切中英，双击展开"
+            case .microBean: return "保留熊猫、中/EN 与迷你测速；关闭测速可缩为纯微豆"
             case .streamlined: return "中/EN 徽章、标点与 ⋯ 快捷菜单，简洁无干扰"
             case .speedometer: return "完整保留招牌 7 段数码管测速读数板与悬停曲线"
             }
@@ -341,9 +341,10 @@ private struct StatusBarPreviewRepresentable: NSViewRepresentable {
         let dark = systemDark
         let snap = eng.statusBarSnapshot(systemDark: dark)
         let tok = eng.skinTokens(systemDark: dark)
+        let compact = snap.collapsed
         let frame = eng.renderSpeedPanelRgba(
             systemDark: dark,
-            compact: false,
+            compact: compact,
             scaleFactor: 2.0,
             glass: glass,
             narrow: !showsSpeedUnit,
@@ -356,8 +357,10 @@ private struct StatusBarPreviewRepresentable: NSViewRepresentable {
         nsView.snapshot = snap
         nsView.tokens = tok
         nsView.speedPanelImage = RgbaImageHelper.cgImage(width: frame.width, height: frame.height, rgba: frame.rgba)
-        nsView.speedLabel = eng.speedPanelLabel(systemDark: dark, glass: glass, previewCpm: Self.previewCpm, shownCpm: nil)
-            .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
+        nsView.speedLabel = compact
+            ? nil
+            : eng.speedPanelLabel(systemDark: dark, glass: glass, previewCpm: Self.previewCpm, shownCpm: nil)
+                .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
         let size = nsView.preferredSize()
         host.update(glass: glass, contentSize: size, cornerRadius: size.height / 2)
     }

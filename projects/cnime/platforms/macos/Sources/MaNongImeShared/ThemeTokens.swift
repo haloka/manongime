@@ -162,12 +162,12 @@ public enum SkinMetadata {
         Entry(
             id: 1,
             name: "素色",
-            shortName: "素墨",
-            subtitle: "素墨原生 · 极简中性浅白 / 暗石墨",
+            shortName: "素色",
+            subtitle: "素色原生 · 极简中性浅白 / 暗石墨",
             lightSurfaceHex: 0xFFFFFF,
-            lightAccentHex: 0x18181B,
+            lightAccentHex: 0x71717A,
             darkSurfaceHex: 0x1A1C21,
-            darkAccentHex: 0xE5E7EB
+            darkAccentHex: 0x9CA3AF
         ),
         Entry(
             id: 2,
@@ -182,12 +182,12 @@ public enum SkinMetadata {
         Entry(
             id: 3,
             name: "墨白",
-            shortName: "纸墨",
-            subtitle: "纸墨方角 · 宣白玄墨朱砂指示条",
+            shortName: "墨白",
+            subtitle: "墨白方角 · 宣白玄墨朱砂指示条",
             lightSurfaceHex: 0xFAF8F4,
             lightAccentHex: 0xD4552B,
             darkSurfaceHex: 0x151514,
-            darkAccentHex: 0xB94420
+            darkAccentHex: 0xD4552B
         ),
     ]
 

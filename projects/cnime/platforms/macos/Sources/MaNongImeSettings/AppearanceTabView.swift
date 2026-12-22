@@ -247,10 +247,10 @@ public struct AppearanceTabView: View {
             }
 
             // 3. Typography, Scale & Layout Metrics
-            SettingsCard("字体、缩放与排版度量") {
+            SettingsCard("候选框字体、缩放与排版度量") {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Text("候选字体")
+                        Text("候选框字体")
                         Spacer()
                         Text(store.config.preferences.appearance.font)
                             .foregroundColor(SettingsPalette.textMuted(for: colorScheme))
@@ -664,9 +664,10 @@ private struct StageStatusBarPreviewRepresentable: NSViewRepresentable {
             showHeaderDiagnostics: false,
             systemDark: effectiveDark
         )
+        let compact = snap.collapsed
         let frame = eng.renderSpeedPanelRgba(
             systemDark: effectiveDark,
-            compact: false,
+            compact: compact,
             scaleFactor: 2.0,
             glass: glass,
             narrow: !showsSpeedUnit,
@@ -679,8 +680,10 @@ private struct StageStatusBarPreviewRepresentable: NSViewRepresentable {
         nsView.snapshot = snap
         nsView.tokens = tok
         nsView.speedPanelImage = RgbaImageHelper.cgImage(width: frame.width, height: frame.height, rgba: frame.rgba)
-        nsView.speedLabel = eng.speedPanelLabel(systemDark: effectiveDark, glass: glass, previewCpm: Self.previewCpm, shownCpm: nil)
-            .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
+        nsView.speedLabel = compact
+            ? nil
+            : eng.speedPanelLabel(systemDark: effectiveDark, glass: glass, previewCpm: Self.previewCpm, shownCpm: nil)
+                .map { ($0.text, $0.color.nsColor.withAlphaComponent(CGFloat($0.alpha))) }
         let size = nsView.preferredSize()
         host.update(glass: glass, contentSize: size, cornerRadius: size.height / 2)
     }

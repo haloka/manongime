@@ -434,53 +434,66 @@ fn export_quick_menu_and_speed_card(
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     use ime_preferences_windows::SKINS;
     const NAMES: [&str; SKINS as usize] = ["cosmic", "plain", "frost", "ink"];
-    let dpi = 144;
-    let saved = (state.skin, state.theme);
-    for skin_id in 0..SKINS {
-        state.skin = skin_id;
-        for (theme_name, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
-            state.theme = theme;
-            let model = build_quick_menu_model(state);
-            let mw = scale(status_bar_menu::QUICK_MENU_WIDTH, dpi);
-            let mh = scale(status_bar_menu::quick_menu_height(model.preview_mode), dpi);
-            let mbuf = CompatibleBuffer::create(screen, mw, mh)
-                .ok_or("CreateCompatibleBitmap failed for quick menu")?;
-            status_bar_menu::paint_quick_menu_surface(
-                mbuf.memory,
-                rect(0, 0, mw, mh),
-                dpi,
-                &model,
-                Some(QuickMenuAction::OpenSettings),
-            );
-            let mfile = format!("quick-menu-{}-{theme_name}-{dpi}dpi.bmp", NAMES[usize::from(skin_id)]);
-            save_native_bitmap(&directory.join(&mfile), screen, &mbuf, mw, mh)?;
-            manifest.push(serde_json::json!({
-                "file": mfile, "dpi": dpi, "width": mw, "height": mh,
-                "theme": theme_name, "skin": NAMES[usize::from(skin_id)],
-                "state": "quick-menu", "renderer": "DIB anti-aliased quick menu"
-            }));
+    let saved = (
+        state.skin,
+        state.theme,
+        state.mode,
+        state.full_width_punctuation,
+    );
+    state.mode = PreviewMode::Chinese;
+    state.full_width_punctuation = true;
+    for dpi in [96, 144] {
+        for skin_id in 0..SKINS {
+            state.skin = skin_id;
+            for (theme_name, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+                state.theme = theme;
+                let model = build_quick_menu_model(state);
+                let mw = scale(status_bar_menu::QUICK_MENU_WIDTH, dpi);
+                let mh = scale(status_bar_menu::quick_menu_height(model.preview_mode), dpi);
+                let mbuf = CompatibleBuffer::create(screen, mw, mh)
+                    .ok_or("CreateCompatibleBitmap failed for quick menu")?;
+                status_bar_menu::paint_quick_menu_surface(
+                    mbuf.memory,
+                    rect(0, 0, mw, mh),
+                    dpi,
+                    &model,
+                    Some(QuickMenuAction::OpenSettings),
+                );
+                let mfile = format!("quick-menu-{}-{theme_name}-{dpi}dpi.bmp", NAMES[usize::from(skin_id)]);
+                save_native_bitmap(&directory.join(&mfile), screen, &mbuf, mw, mh)?;
+                manifest.push(serde_json::json!({
+                    "file": mfile, "dpi": dpi, "width": mw, "height": mh,
+                    "theme": theme_name, "skin": NAMES[usize::from(skin_id)],
+                    "state": "quick-menu", "renderer": "DIB anti-aliased quick menu"
+                }));
 
-            let card = build_speed_card_model(state);
-            let cw = scale(status_bar_menu::SPEED_CARD_WIDTH, dpi);
-            let ch = scale(status_bar_menu::SPEED_CARD_HEIGHT, dpi);
-            let cbuf = CompatibleBuffer::create(screen, cw, ch)
-                .ok_or("CreateCompatibleBitmap failed for speed card")?;
-            status_bar_menu::paint_speed_card_surface(
-                cbuf.memory,
-                rect(0, 0, cw, ch),
-                dpi,
-                &card,
-            );
-            let cfile = format!("speed-card-{}-{theme_name}-{dpi}dpi.bmp", NAMES[usize::from(skin_id)]);
-            save_native_bitmap(&directory.join(&cfile), screen, &cbuf, cw, ch)?;
-            manifest.push(serde_json::json!({
-                "file": cfile, "dpi": dpi, "width": cw, "height": ch,
-                "theme": theme_name, "skin": NAMES[usize::from(skin_id)],
-                "state": "speed-card", "renderer": "DIB anti-aliased hover speed card"
-            }));
+                let card = build_speed_card_model(state);
+                let cw = scale(status_bar_menu::SPEED_CARD_WIDTH, dpi);
+                let ch = scale(status_bar_menu::SPEED_CARD_HEIGHT, dpi);
+                let cbuf = CompatibleBuffer::create(screen, cw, ch)
+                    .ok_or("CreateCompatibleBitmap failed for speed card")?;
+                status_bar_menu::paint_speed_card_surface(
+                    cbuf.memory,
+                    rect(0, 0, cw, ch),
+                    dpi,
+                    &card,
+                );
+                let cfile = format!("speed-card-{}-{theme_name}-{dpi}dpi.bmp", NAMES[usize::from(skin_id)]);
+                save_native_bitmap(&directory.join(&cfile), screen, &cbuf, cw, ch)?;
+                manifest.push(serde_json::json!({
+                    "file": cfile, "dpi": dpi, "width": cw, "height": ch,
+                    "theme": theme_name, "skin": NAMES[usize::from(skin_id)],
+                    "state": "speed-card", "renderer": "DIB anti-aliased hover speed card"
+                }));
+            }
         }
     }
-    (state.skin, state.theme) = saved;
+    (
+        state.skin,
+        state.theme,
+        state.mode,
+        state.full_width_punctuation,
+    ) = saved;
     Ok(())
 }
 
@@ -491,13 +504,7 @@ fn check_native_font(
     use windows::Win32::Graphics::Gdi::{
         GGI_MARK_NONEXISTING_GLYPHS, GetGlyphIndicesW, GetTextFaceW, GetTextMetricsW, TEXTMETRICW,
     };
-    let font = create_user_label_font(
-        dc,
-        dpi,
-        16,
-        FW_SEMIBOLD.0 as i32,
-        ime_preferences_windows::DEFAULT_FONT_FAMILY,
-    );
+    let font = create_label_font(dpi, 16, FW_NORMAL.0 as i32, w!("Microsoft YaHei UI"));
     if font.is_invalid() {
         return Err("Native label font failed to load".into());
     }
@@ -651,11 +658,11 @@ fn native_interaction_check(
                 SendMessageW(hwnd, WM_LBUTTONUP, None, Some(point));
             }
         };
-        click(46, 18);
+        click(44, 18);
         if state().mode != PreviewMode::Direct {
             return Err("Mode click failed".into());
         }
-        click(84, 18);
+        click(80, 18);
         if state().mode != PreviewMode::Chinese {
             return Err("Mode label click failed".into());
         }
@@ -692,15 +699,15 @@ fn native_interaction_check(
             return Err("Collapse failed".into());
         }
         // Micro-bean single-click arms debounce timer -> timer toggles CN/EN; double-click expands.
-        click(35, 17);
+        click(38, 18);
         unsafe {
             SendMessageW(hwnd, WM_TIMER, Some(WPARAM(BEAN_CLICK_TIMER_ID)), None);
         }
         if state().expanded || state().mode != PreviewMode::Direct {
             return Err("Micro-bean single-click CN/EN toggle failed".into());
         }
-        click(35, 17);
-        let dbl_pt = LPARAM(((scale(17, dpi) as u32) << 16 | scale(35, dpi) as u32) as isize);
+        click(38, 18);
+        let dbl_pt = LPARAM(((scale(18, dpi) as u32) << 16 | scale(38, dpi) as u32) as isize);
         unsafe {
             SendMessageW(hwnd, WM_LBUTTONDBLCLK, None, Some(dbl_pt));
         }
@@ -714,7 +721,7 @@ fn native_interaction_check(
         // A click with no authenticated frontend target must not claim success.
         window.state.borrow_mut().source = UiSource::Live(FrontendRegistry::default());
         let original_mode = state().mode;
-        click(46, 18);
+        click(44, 18);
         if state().mode != original_mode {
             return Err("Rejected mouse command changed the displayed mode".into());
         }
@@ -803,7 +810,7 @@ fn check_toolbar_items(
                 punctuation: false,
                 ..ToolbarItems::ALL
             },
-            246,
+            242,
         ),
         (
             ToolbarItems {
@@ -811,22 +818,22 @@ fn check_toolbar_items(
                 punctuation: false,
                 ..ToolbarItems::ALL
             },
-            151,
+            147,
         ),
         (
             ToolbarItems {
                 speed: false,
                 ..ToolbarItems::ALL
             },
-            193,
+            185,
         ),
-        (ToolbarItems::ALL, 288),
+        (ToolbarItems::ALL, 280),
         (
             ToolbarItems {
                 mode_icon: false,
                 ..ToolbarItems::ALL
             },
-            258,
+            254,
         ),
         (
             ToolbarItems {
@@ -834,7 +841,7 @@ fn check_toolbar_items(
                 mode_text: false,
                 ..ToolbarItems::ALL
             },
-            207,
+            203,
         ),
         (
             ToolbarItems {
@@ -843,7 +850,7 @@ fn check_toolbar_items(
                 settings: false,
                 ..ToolbarItems::ALL
             },
-            175,
+            171,
         ),
         (
             ToolbarItems {
@@ -851,16 +858,16 @@ fn check_toolbar_items(
                 settings: false,
                 ..ToolbarItems::ALL
             },
-            210,
+            202,
         ),
         (
             ToolbarItems {
                 settings: false,
                 ..ToolbarItems::ALL
             },
-            256,
+            248,
         ),
-        (ToolbarItems::ALL, 288),
+        (ToolbarItems::ALL, 280),
     ] {
         set_toolbar_items(hwnd, toolbar, items);
         let state = toolbar.state.borrow();

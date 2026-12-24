@@ -772,6 +772,13 @@ fn baseline_product_candidates_base(
             limit,
             &mut candidates,
         )?;
+        append_same_frame_head_word_alternatives(
+            lexicon,
+            raw_pinyin,
+            resolution,
+            limit,
+            &mut candidates,
+        )?;
     }
     if include_mixed_english {
         mixed.merge_for_resolution(raw_pinyin, resolution, limit, &mut candidates)?;
@@ -1230,6 +1237,97 @@ pub fn append_supported_leading_homophone(
             );
             break;
         }
+    }
+    Ok(())
+}
+
+/// Bounded fallback recall when `ime-engine` does not rerank (e.g. `SensitiveBaseOnly` or without
+/// `lattice-lm.bin`): when the winner begins with a 2-char word and there are still vacant
+/// complete slots (`complete_count < MAX_PRODUCT_HOMEPAGE_COMPOSITION_CANDIDATES` and
+/// `output.len() < limit`), append up to 2 same-frame `Trusted` 2-char head alternatives without
+/// altering Top-1 or any existing order.
+pub fn append_same_frame_head_word_alternatives(
+    lexicon: &Lexicon,
+    raw: &str,
+    resolution: &CandidateResolution,
+    limit: usize,
+    output: &mut Vec<ProductDecodeCandidate>,
+) -> io::Result<()> {
+    let mut complete_count = output
+        .iter()
+        .filter(|c| c.consumed_input_bytes == raw.len())
+        .count();
+    if resolution.kind != CandidateResolutionKind::Decoded
+        || resolution.correction_count != 0
+        || resolution.consumed_input_bytes != raw.len()
+        || complete_count == 0
+        || complete_count >= MAX_PRODUCT_HOMEPAGE_COMPOSITION_CANDIDATES
+        || output.len() >= limit
+    {
+        return Ok(());
+    }
+    let base = output[0].candidate.clone();
+    if output[0].consumed_input_bytes != raw.len()
+        || base.source_role != LexiconLayerRole::Trusted
+        || !candidate_reading_matches_raw_pinyin(&base, raw)
+        || base.terms.len() < 2
+        || base.terms.len() != base.term_pinyin.len()
+        || base.terms[0].chars().count() != 2
+        || base.term_pinyin[0].split_ascii_whitespace().count() != 2
+    {
+        return Ok(());
+    }
+    let mut added = 0_usize;
+    for candidate in resolution
+        .candidates
+        .iter()
+        .skip(1)
+        .take(MAX_COMPOSITION_RERANK_CANDIDATES)
+    {
+        if added >= 2
+            || complete_count >= MAX_PRODUCT_HOMEPAGE_COMPOSITION_CANDIDATES
+            || output.len() >= limit
+        {
+            break;
+        }
+        if candidate.source_role != LexiconLayerRole::Trusted
+            || candidate.pinyin != base.pinyin
+            || candidate.term_pinyin != base.term_pinyin
+            || candidate.terms.len() != base.terms.len()
+            || candidate.terms[0] == base.terms[0]
+            || candidate.terms[0].chars().count() != 2
+            || candidate.terms[1..] != base.terms[1..]
+            || !lexical_coverage_is_not_worse(candidate, &base)
+            || base.base_log_score() - candidate.base_log_score() > 2.5
+            || !candidate_reading_matches_raw_pinyin(candidate, raw)
+            || decoded_candidate_has_nonterminal_sentence_particle(candidate)
+            || output.iter().any(|c| {
+                c.candidate.stable_id == candidate.stable_id || c.candidate.term == candidate.term
+            })
+        {
+            continue;
+        }
+        if !lexicon
+            .trusted_term_weight(&candidate.terms[0], &candidate.term_pinyin[0])?
+            .is_some_and(|w| w >= 5_000.0)
+        {
+            continue;
+        }
+        let position = output
+            .iter()
+            .rposition(|c| c.consumed_input_bytes == raw.len())
+            .unwrap()
+            + 1;
+        output.insert(
+            position,
+            ProductDecodeCandidate {
+                candidate: candidate.clone(),
+                consumed_input_bytes: raw.len(),
+                subtitle: None,
+            },
+        );
+        complete_count += 1;
+        added += 1;
     }
     Ok(())
 }
@@ -2925,4 +3023,129 @@ fn unsupported_negated_alternative(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c1_4_append_same_frame_head_word_alternatives_is_bounded_and_trusted_only() {
+        let lex_bytes = ime_lexicon::encode_layered(&[
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "本级".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 16_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "本机".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 22_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "本季".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 20_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "本集".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 18_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "本纪".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 1_200.0, // below 5,000 threshold -> skipped
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "笨鸡".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 9_000.0, // RecallOnly -> skipped
+                },
+                role: LexiconLayerRole::RecallOnly,
+            },
+        ])
+        .expect("encode layered lexicon");
+        let lex = Lexicon::from_bytes(lex_bytes).expect("open lexicon");
+
+        let raw = "benjiminglinghang";
+        let mk = |id: u64, head: &str, score: f32| Candidate {
+            stable_id: id,
+            term: format!("{head}命令行"),
+            pinyin: "ben ji ming ling hang".into(),
+            weight: score,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 5,
+                total_syllables: 5,
+            },
+            terms: vec![head.into(), "命令行".into()],
+            term_pinyin: vec!["ben ji".into(), "ming ling hang".into()],
+        };
+        let top = mk(1, "本级", 20.0);
+        let ro_alt = mk(2, "笨鸡", 19.8);
+        let low_alt = mk(3, "本纪", 19.7);
+        let alt1 = mk(4, "本机", 19.6);
+        let alt2 = mk(5, "本季", 19.5);
+        let alt3 = mk(6, "本集", 19.4);
+
+        let resolution = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: raw.len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![top.clone(), ro_alt, low_alt, alt1, alt2, alt3],
+        };
+        let prefix = ProductDecodeCandidate {
+            candidate: Candidate {
+                stable_id: 99,
+                term: "本级".into(),
+                pinyin: "ben ji".into(),
+                weight: 16_000.0,
+                score_kind: ime_lexicon::CandidateScoreKind::LexiconFrequency,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: 2,
+                    total_syllables: 2,
+                },
+                terms: vec!["本级".into()],
+                term_pinyin: vec!["ben ji".into()],
+            },
+            consumed_input_bytes: 5,
+            subtitle: None,
+        };
+        let mut output = vec![
+            ProductDecodeCandidate {
+                candidate: top,
+                consumed_input_bytes: raw.len(),
+                subtitle: None,
+            },
+            prefix,
+        ];
+
+        append_same_frame_head_word_alternatives(&lex, raw, &resolution, 9, &mut output)
+            .expect("append alternatives");
+        let texts: Vec<&str> = output.iter().map(|c| c.candidate.term.as_str()).collect();
+        // Top-1 unchanged; RecallOnly `笨鸡` & low-weight `本纪` skipped; at most 2 trusted
+        // alternatives appended before prefix row `本级`.
+        assert_eq!(texts, vec!["本级命令行", "本机命令行", "本季命令行", "本级"]);
+    }
 }

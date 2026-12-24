@@ -1522,22 +1522,41 @@ impl HybridLanguageModel {
         ids
     }
 
-    fn boundary_char_pmi(&self, prev_text: &str, next_text: &str) -> f32 {
-        let mut prev_chars = prev_text.chars().rev();
-        let mut c2 = prev_chars.next().map_or(BOS_ID, |c| self.char_id(c));
-        let mut c1 = prev_chars.next().map_or(BOS_ID, |c| self.char_id(c));
-        let mut total = 0.0_f32;
-        for (idx, ch) in next_text.chars().enumerate() {
-            let c3 = self.char_id(ch);
-            if idx == 0 {
-                let cond = self.char_log_prob(c1, c2, c3);
-                let uni = self.char_uni_ln(c3).unwrap_or(-14.0);
-                total += (cond - uni).clamp(-4.0, 4.0);
+    fn boundary_char_pmi(&self, prev2: Option<&str>, prev1: &str, next_text: &str) -> f32 {
+        let Some(first_next) = next_text.chars().next() else {
+            return 0.0;
+        };
+        let mut prev1_chars = prev1.chars().rev();
+        let c2_char = prev1_chars.next();
+        let c1_char = prev1_chars.next();
+        let c2 = c2_char.map_or(BOS_ID, |c| self.char_id(c));
+        let c1 = if let Some(ch) = c1_char {
+            self.char_id(ch)
+        } else if let Some(b_ch) = c2_char
+            && is_han(b_ch)
+            && !is_boundary_pmi_function_char(b_ch)
+            && let Some(p2) = prev2.filter(|&p| p != "<s>")
+            && let Some(a_ch) = single_char(p2)
+            && is_han(a_ch)
+            && !is_boundary_pmi_function_char(a_ch)
+        {
+            let mut joined = [0_u8; 8];
+            let a_len = a_ch.encode_utf8(&mut joined).len();
+            let b_len = b_ch.encode_utf8(&mut joined[a_len..]).len();
+            let joined_str = std::str::from_utf8(&joined[..a_len + b_len]).unwrap_or("");
+            if self.lookup_word(joined_str).is_some() {
+                let id = self.char_id(a_ch);
+                if id == UNK_ID { BOS_ID } else { id }
+            } else {
+                BOS_ID
             }
-            c1 = c2;
-            c2 = c3;
-        }
-        total
+        } else {
+            BOS_ID
+        };
+        let c3 = self.char_id(first_next);
+        let cond = self.char_log_prob(c1, c2, c3);
+        let uni = self.char_uni_ln(c3).unwrap_or(-14.0);
+        (cond - uni).clamp(-4.0, 4.0)
     }
 
     /// Detects an unattested boundary where multi-char word `u` has a tightly locked final character
@@ -2158,6 +2177,58 @@ fn is_han(c: char) -> bool {
     ('\u{3400}'..='\u{4dbf}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 
+fn single_char(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+    }
+}
+
+fn is_boundary_pmi_function_char(c: char) -> bool {
+    matches!(
+        c,
+        '的' | '了'
+            | '在'
+            | '是'
+            | '我'
+            | '你'
+            | '他'
+            | '她'
+            | '它'
+            | '不'
+            | '没'
+            | '就'
+            | '也'
+            | '都'
+            | '把'
+            | '被'
+            | '给'
+            | '到'
+            | '向'
+            | '从'
+            | '和'
+            | '与'
+            | '或'
+            | '而'
+            | '但'
+            | '着'
+            | '过'
+            | '呢'
+            | '吧'
+            | '吗'
+            | '啊'
+            | '呀'
+            | '啦'
+            | '哦'
+            | '这'
+            | '那'
+            | '哪'
+            | '一'
+            | '个'
+    )
+}
+
 impl WordTransitionModel for HybridLanguageModel {
     fn bonus(&self, previous: &str, next: &str) -> f32 {
         self.transition_score(None, Some(previous), next)
@@ -2185,7 +2256,7 @@ impl WordTransitionModel for HybridLanguageModel {
         } else {
             0.0
         };
-        let char_pmi = self.boundary_char_pmi(p1_str, next);
+        let char_pmi = self.boundary_char_pmi(prev2, p1_str, next);
         if word_pmi != 0.0 {
             (0.65 * word_pmi + 0.35 * char_pmi).clamp(-3.5, 5.0)
         } else {
@@ -2682,5 +2753,96 @@ mod next_word_tests {
             "expected positive backoff excess for 能拉|斯, got {excess}"
         );
         assert_eq!(lm.unattested_tail_char_bigram_backoff_excess("能拉", '好'), 0.0);
+    }
+
+    #[test]
+    fn c1_1_surgical_boundary_char_pmi_uses_prev2_only_for_attested_content_pairs() {
+        // Construct a tiny v2 LM where:
+        // - `本机` is an attested 2-char content word in word vocab; `('本','机','命')` has a
+        //   strong char trigram while `('级','命')` alone would inflate without `prev2='本'`.
+        // - `拿他` is NOT an attested word (and `'他'` is a pronoun/function char), so `prev2='拿'`
+        //   must NOT be injected on `("拿", "他") -> "一"`.
+        let words = vec![
+            ("<unk>".to_owned(), 1e-6_f64, 0.5_f64),
+            ("<s>".to_owned(), 1e-6, 0.5),
+            ("本机".to_owned(), 0.01, 0.5),
+            ("本级".to_owned(), 0.01, 0.5),
+            ("命令行".to_owned(), 0.01, 0.5),
+            ("拿".to_owned(), 0.01, 0.5),
+            ("他".to_owned(), 0.02, 0.5),
+            ("一点".to_owned(), 0.01, 0.5),
+            ("天气".to_owned(), 0.01, 0.5),
+        ];
+        let chars = vec![
+            ('\u{0000}', 1e-6_f64, 0.5_f64),
+            ('\u{0001}', 1e-6, 0.5),
+            ('本', 0.01, 0.5),
+            ('机', 0.01, 0.5),
+            ('级', 0.01, 0.5),
+            ('命', 0.005, 0.5),
+            ('拿', 0.01, 0.5),
+            ('他', 0.02, 0.5),
+            ('一', 0.03, 0.5),
+            ('天', 0.01, 0.5),
+            ('气', 0.01, 0.5),
+            ('死', 0.005, 0.5),
+        ];
+        // ids: 本=2, 机=3, 级=4, 命=5, 拿=6, 他=7, 一=8, 天=9, 气=10, 死=11
+        let bytes = encode_hybrid_lm_v2(HybridLmBuildInputV2 {
+            words,
+            chars,
+            word_bigrams: vec![],
+            word_trigrams: vec![],
+            char_bigrams: vec![
+                (2, 3, 0.30, 0.5),  // 本机
+                (2, 4, 0.30, 0.05), // 本级 (strong backoff penalty when backing off!)
+                (3, 5, 0.05, 0.5),  // 机->命
+                (4, 5, 0.05, 0.5),  // 级->命
+                (6, 7, 0.25, 0.05), // 拿->他 (strong backoff penalty if prev2 were used!)
+                (7, 8, 0.20, 0.5),  // 他->一
+                (9, 10, 0.30, 0.05), // 天->气 (would penalize 每天|气->死 if multi-char prev2 leaked!)
+                (10, 11, 0.20, 0.5), // 气->死
+            ],
+            char_trigrams: vec![
+                (2, 3, 5, 0.40), // 本机 -> 命 strong trigram
+            ],
+        })
+        .expect("encode v2");
+        let lm = HybridLanguageModel::from_bytes(bytes).expect("open v2");
+
+        // Split `本|机 -> 命令行` must match merged `本机 -> 命令行` via surgical prev2='本'.
+        let pmi_split_ji = lm.boundary_char_pmi(Some("本"), "机", "命令行");
+        let pmi_merged_ji = lm.boundary_char_pmi(None, "本机", "命令行");
+        let pmi_split_grade = lm.boundary_char_pmi(Some("本"), "级", "命令行");
+        assert!(
+            (pmi_split_ji - pmi_merged_ji).abs() < 1e-6,
+            "surgical prev2 must align split 本|机 -> 命令行 ({pmi_split_ji}) with merged 本机 -> 命令行 ({pmi_merged_ji})"
+        );
+        assert!(
+            pmi_split_ji > pmi_split_grade + 1.0,
+            "surgical prev2 must let 本|机 -> 命令行 beat 本|级 -> 命令行: ji={pmi_split_ji}, grade={pmi_split_grade}"
+        );
+
+        // Pronoun/non-word pair `拿|他 -> 一点` must NOT suffer prev2 backoff penalty.
+        let pmi_with_na = lm.boundary_char_pmi(Some("拿"), "他", "一点");
+        let pmi_without_na = lm.boundary_char_pmi(Some("<s>"), "他", "一点");
+        assert!(
+            (pmi_with_na - pmi_without_na).abs() < 1e-6,
+            "pronoun/non-word pair must ignore prev2: with_na={pmi_with_na}, without_na={pmi_without_na}"
+        );
+
+        // Multi-char `prev2` whose tail char + `prev1` accidentally matches an attested word
+        // (`每天` + `气` -> `"天气"`) is NOT a 1+1 split and must NOT inject `prev2` backoff.
+        let pmi_multi_p2 = lm.boundary_char_pmi(Some("每天"), "气", "死了");
+        let pmi_bos_qi = lm.boundary_char_pmi(Some("<s>"), "气", "死了");
+        assert!(
+            (pmi_multi_p2 - pmi_bos_qi).abs() < 1e-6,
+            "multi-char prev2 must not hallucinate cross-word 2-char pair: multi={pmi_multi_p2}, bos={pmi_bos_qi}"
+        );
+
+        // Unseen `prev2` char must map cleanly without panic or UNK distortion.
+        let pmi_unk = lm.boundary_char_pmi(Some("魑"), "机", "命令行");
+        let pmi_bos = lm.boundary_char_pmi(Some("<s>"), "机", "命令行");
+        assert!((pmi_unk - pmi_bos).abs() < 1e-6);
     }
 }

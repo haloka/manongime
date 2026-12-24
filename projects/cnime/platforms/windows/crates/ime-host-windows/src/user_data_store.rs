@@ -243,6 +243,15 @@ impl UserDataStore {
     }
 
     /// Learning only; written by the next [`Self::flush`].
+    pub fn record_subword_choice(
+        &mut self,
+        stable_id: u64,
+        time_bucket: u32,
+    ) -> io::Result<LearningOutcome> {
+        Ok(self.learn(|data| data.record_subword_choice(stable_id, time_bucket, false)))
+    }
+
+    /// Learning only; written by the next [`Self::flush`].
     pub fn record_composed_term(
         &mut self,
         time_bucket: u32,
@@ -442,6 +451,14 @@ impl ime_desktop_engine::UserDataBackend for UserDataStore {
         time_bucket: u32,
     ) -> io::Result<LearningOutcome> {
         Self::record_candidate_choice(self, stable_id, with_context, time_bucket)
+    }
+
+    fn record_subword_choice(
+        &mut self,
+        stable_id: u64,
+        time_bucket: u32,
+    ) -> io::Result<LearningOutcome> {
+        Self::record_subword_choice(self, stable_id, time_bucket)
     }
 }
 

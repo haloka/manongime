@@ -57,6 +57,9 @@ pub struct EngineWeights {
     pub exact_yield_margin: f32,
     pub exact_yield_fluency_per_syl: f32,
     pub right_context_margin: f32,
+    pub same_frame_rival_margin: f32,
+    pub subword_slot_cap: f32,
+    pub subword_sentence_cap: f32,
 }
 
 impl Default for EngineWeights {
@@ -82,6 +85,9 @@ impl Default for EngineWeights {
             exact_yield_margin: 6.0,
             exact_yield_fluency_per_syl: -5.5,
             right_context_margin: 5.0,
+            same_frame_rival_margin: 0.85,
+            subword_slot_cap: 0.95,
+            subword_sentence_cap: 1.40,
         }
     }
 }
@@ -125,6 +131,7 @@ pub(crate) struct RankedCandidate {
     pub(crate) struct_bonus: f32,
     pub(crate) neural_score: f32,
     pub(crate) user_score: f32,
+    pub(crate) subword_user_score: f32,
     pub(crate) final_score: f32,
     pub(crate) is_personal: bool,
     pub(crate) has_whole_entry: bool,
@@ -1131,6 +1138,7 @@ fn rank_single_syllable(
             struct_bonus,
             neural_score: 0.0,
             user_score: user_boost,
+            subword_user_score: 0.0,
             final_score: stage1,
             is_personal: req.personal_term_ids.contains(&cand.stable_id),
             has_whole_entry: whole_entry(cand),
@@ -3292,6 +3300,268 @@ fn soft_exact_lexicon_margin(soft_weight: f32) -> f32 {
     2.0 + 1.5 * ((1.0 - s) / 0.65)
 }
 
+fn is_non_content_function_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了'
+            | '在'
+            | '是'
+            | '我'
+            | '你'
+            | '他'
+            | '她'
+            | '它'
+            | '不'
+            | '没'
+            | '就'
+            | '也'
+            | '都'
+            | '把'
+            | '被'
+            | '给'
+            | '到'
+            | '向'
+            | '从'
+            | '和'
+            | '与'
+            | '或'
+            | '而'
+            | '但'
+            | '着'
+            | '过'
+            | '呢'
+            | '吧'
+            | '吗'
+            | '啊'
+            | '呀'
+            | '啦'
+            | '哦'
+            | '这'
+            | '那'
+            | '哪'
+            | '一'
+    )
+}
+
+/// Returns `true` when `(term, reading)` is a 2-character, 2-syllable Han content word
+/// eligible for bounded subword personalization (excluding pronouns, modal/structural particles,
+/// demonstratives, and closed-class function words).
+#[must_use]
+pub fn is_subword_personalizable_2c(term: &str, reading: &str) -> bool {
+    let mut chars = term.chars();
+    let (Some(c0), Some(c1), None) = (chars.next(), chars.next(), chars.next()) else {
+        return false;
+    };
+    if !han(c0) || !han(c1) || reading.split_ascii_whitespace().count() != 2 {
+        return false;
+    }
+    let is_pronoun_or_particle = |c: char| {
+        matches!(
+            c,
+            '的' | '地'
+                | '得'
+                | '了'
+                | '着'
+                | '过'
+                | '呢'
+                | '吧'
+                | '吗'
+                | '啊'
+                | '呀'
+                | '啦'
+                | '哦'
+                | '嘛'
+                | '哈'
+                | '哇'
+                | '哟'
+                | '我'
+                | '你'
+                | '您'
+                | '他'
+                | '她'
+                | '它'
+                | '咱'
+                | '谁'
+                | '们'
+        )
+    };
+    if is_pronoun_or_particle(c0) || is_pronoun_or_particle(c1) {
+        return false;
+    }
+    if is_non_content_function_char(c0) && is_non_content_function_char(c1) {
+        return false;
+    }
+    if matches!(c0, '这' | '那' | '哪') {
+        return false;
+    }
+    if c0 == '一'
+        && matches!(
+            c1,
+            '个' | '些'
+                | '下'
+                | '点'
+                | '种'
+                | '次'
+                | '直'
+                | '样'
+                | '定'
+                | '起'
+                | '般'
+                | '会'
+                | '共'
+                | '切'
+        )
+    {
+        return false;
+    }
+    !matches!(
+        term,
+        "因为"
+            | "所以"
+            | "但是"
+            | "如果"
+            | "虽然"
+            | "还是"
+            | "已经"
+            | "怎么"
+            | "什么"
+            | "可以"
+            | "能够"
+            | "应该"
+            | "需要"
+            | "可能"
+            | "然后"
+            | "而且"
+            | "或者"
+            | "以及"
+            | "关于"
+            | "对于"
+            | "通过"
+            | "根据"
+            | "按照"
+            | "为了"
+            | "除了"
+            | "只要"
+            | "只有"
+            | "不过"
+            | "其实"
+            | "只是"
+            | "甚至"
+            | "于是"
+            | "因此"
+            | "否则"
+            | "另外"
+            | "此外"
+            | "比如"
+            | "例如"
+            | "还有"
+            | "并且"
+            | "自己"
+            | "大家"
+            | "别人"
+            | "人家"
+    )
+}
+
+fn merges_bound_singletons_into_trusted_2c(
+    merged: &Candidate,
+    split: &Candidate,
+    lexicon: &Lexicon,
+) -> io::Result<bool> {
+    if merged.term != split.term
+        || merged.pinyin != split.pinyin
+        || merged.terms.len() >= split.terms.len()
+        || merged.terms.len() != merged.term_pinyin.len()
+        || split.terms.len() != split.term_pinyin.len()
+        || merged.lexical_coverage.covered_syllables
+            < split.lexical_coverage.covered_syllables + 2
+    {
+        return Ok(false);
+    }
+    let mut split_idx = 0_usize;
+    let mut merged_pair_count = 0_usize;
+    for (m_term, m_py) in merged.terms.iter().zip(&merged.term_pinyin) {
+        if split_idx >= split.terms.len() {
+            return Ok(false);
+        }
+        if split.terms[split_idx] == *m_term && split.term_pinyin[split_idx] == *m_py {
+            split_idx += 1;
+            continue;
+        }
+        if split_idx + 1 >= split.terms.len() {
+            return Ok(false);
+        }
+        let mut chars = m_term.chars();
+        let (Some(c0), Some(c1), None) = (chars.next(), chars.next(), chars.next()) else {
+            return Ok(false);
+        };
+        if split.terms[split_idx].chars().count() != 1
+            || split.terms[split_idx + 1].chars().count() != 1
+            || split.term_pinyin[split_idx].split_ascii_whitespace().count() != 1
+            || split.term_pinyin[split_idx + 1]
+                .split_ascii_whitespace()
+                .count()
+                != 1
+        {
+            return Ok(false);
+        }
+        let mut joined_term =
+            String::with_capacity(split.terms[split_idx].len() + split.terms[split_idx + 1].len());
+        joined_term.push_str(&split.terms[split_idx]);
+        joined_term.push_str(&split.terms[split_idx + 1]);
+        if joined_term != *m_term {
+            return Ok(false);
+        }
+        let mut joined_py = String::with_capacity(
+            split.term_pinyin[split_idx].len() + 1 + split.term_pinyin[split_idx + 1].len(),
+        );
+        joined_py.push_str(&split.term_pinyin[split_idx]);
+        joined_py.push(' ');
+        joined_py.push_str(&split.term_pinyin[split_idx + 1]);
+        if joined_py != *m_py {
+            return Ok(false);
+        }
+        if is_non_content_function_char(c0) || is_non_content_function_char(c1) {
+            return Ok(false);
+        }
+        if !is_bound_han(c0) && !is_bound_han(c1) {
+            return Ok(false);
+        }
+        if !lexicon
+            .trusted_term_weight(m_term, m_py)?
+            .is_some_and(|w| w >= 5_000.0)
+        {
+            return Ok(false);
+        }
+        merged_pair_count += 1;
+        split_idx += 2;
+    }
+    Ok(split_idx == split.terms.len() && merged_pair_count > 0)
+}
+
+/// When `a` and `b` have identical segmentation length and differ in strictly one `>= 2`-syllable
+/// slot, returns that differing slot's syllable count; otherwise `None`.
+fn single_differing_multi_syllable_slot_syls(a: &Candidate, b: &Candidate) -> Option<usize> {
+    if a.terms.len() != b.terms.len()
+        || a.terms.len() != a.term_pinyin.len()
+        || b.terms.len() != b.term_pinyin.len()
+    {
+        return None;
+    }
+    let mut diff_slot = None;
+    for (idx, (ta, tb)) in a.terms.iter().zip(&b.terms).enumerate() {
+        if ta != tb {
+            if diff_slot.is_some() {
+                return None;
+            }
+            diff_slot = Some(idx);
+        }
+    }
+    let idx = diff_slot?;
+    let syls = a.term_pinyin[idx].split_ascii_whitespace().count();
+    (syls >= 2).then_some(syls)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_pool_cand(
     lexicon: &Lexicon,
@@ -3352,6 +3622,15 @@ fn insert_pool_cand(
             && (cand.pinyin.split_ascii_whitespace().count() <= 2
                 || pool[existing_idx].0.terms.iter().all(|t| t.chars().count() == 1)
                 || lex_score >= pool[existing_idx].3);
+        let cand_merges_bound = !pool[existing_idx].4
+            && !cand_is_whole
+            && (pool[existing_idx].3 - lex_score).abs() <= 2.5
+            && merges_bound_singletons_into_trusted_2c(&cand, &pool[existing_idx].0, lexicon)?;
+        let existing_merges_bound = !pool[existing_idx].4
+            && !cand_is_whole
+            && !cand_merges_bound
+            && (lex_score - pool[existing_idx].3).abs() <= 2.5
+            && merges_bound_singletons_into_trusted_2c(&pool[existing_idx].0, &cand, lexicon)?;
         let same_py_multi = !pool[existing_idx].4
             && !cand_is_whole
             && existing_syls >= 7
@@ -3368,22 +3647,24 @@ fn insert_pool_cand(
             && lex_score - pool[existing_idx].3 <= 4.5;
         let allow_replace_repr = if protect_existing_whole {
             false
-        } else if cand_reclaims_whole || cand_higher_cov {
+        } else if cand_reclaims_whole || cand_merges_bound || cand_higher_cov {
             true
-        } else if existing_higher_cov {
+        } else if existing_merges_bound || existing_higher_cov {
             false
         } else {
             lex_score > pool[existing_idx].3
         };
         if allow_replace_repr {
-            let merged_lex = if cand_higher_cov {
+            let merged_lex = if cand_merges_bound {
+                lex_score
+            } else if cand_higher_cov {
                 lex_score.max(pool[existing_idx].3)
             } else {
                 lex_score
             };
             pool[existing_idx] = (cand, keep_source, keep_rank, merged_lex, cand_is_whole);
         } else {
-            if existing_higher_cov {
+            if existing_higher_cov && !existing_merges_bound {
                 pool[existing_idx].3 = pool[existing_idx].3.max(lex_score);
             }
             pool[existing_idx].1 = keep_source;
@@ -5072,7 +5353,7 @@ fn stage1_collect_and_score(
                     continue;
                 }
                 let alt_limit = if dense_pool {
-                    6
+                    if slot == 0 && expected_syls == 2 { 8 } else { 6 }
                 } else if expected_syls >= 2 {
                     8
                 } else {
@@ -6601,6 +6882,7 @@ fn stage1_collect_and_score(
             struct_bonus,
             neural_score: 0.0,
             user_score: 0.0,
+            subword_user_score: 0.0,
             final_score: stage1,
             is_personal,
             has_whole_entry,
@@ -6692,6 +6974,14 @@ fn stage2_score_contextual(
     let held_by_dictionary =
         req.baseline.kind == CandidateResolutionKind::Exact && !effective_ctx && syllables < 3;
 
+    let subword_scores = compute_bounded_subword_scores(
+        req,
+        candidates,
+        syllables,
+        held_by_dictionary,
+        stage1_hints,
+    );
+
     for (idx, rc) in candidates.iter_mut().enumerate() {
         let user_boost = if let Some(ud) = req.user_data {
             let g = ud.candidate_boost(rc.candidate.stable_id, false);
@@ -6707,7 +6997,9 @@ fn stage2_score_contextual(
         } else {
             0.0
         };
+        let subword_boost = subword_scores.get(idx).copied().unwrap_or(0.0);
         rc.user_score = user_boost;
+        rc.subword_user_score = subword_boost;
         let pron_pen = stage1_hints
             .pron_mismatch_penalties
             .get(idx)
@@ -6718,9 +7010,136 @@ fn stage2_score_contextual(
         } else {
             rc.stage1_score + effective_neural_weight * rc.neural_score
         };
-        rc.final_score =
-            base_score + req.weights.user_weight * user_boost - ephemeral_penalty(req, rc.candidate.stable_id);
+        rc.final_score = base_score + req.weights.user_weight * user_boost + subword_boost
+            - ephemeral_penalty(req, rc.candidate.stable_id);
     }
+}
+
+fn compute_bounded_subword_scores(
+    req: &EngineRequest<'_>,
+    candidates: &[RankedCandidate],
+    syllables: usize,
+    held_by_dictionary: bool,
+    stage1_hints: &Stage1Hints,
+) -> Vec<f32> {
+    let mut scores = vec![0.0_f32; candidates.len()];
+    let slot_cap = req.weights.subword_slot_cap;
+    let sent_cap = req.weights.subword_sentence_cap;
+    if slot_cap <= 0.0 || sent_cap <= 0.0 {
+        return scores;
+    }
+
+    let Some(ud) = req.user_data else {
+        return scores;
+    };
+    if !ud.learning_enabled()
+        || held_by_dictionary
+        || req.baseline.kind != CandidateResolutionKind::Decoded
+        || syllables < 3
+    {
+        return scores;
+    }
+
+    let is_pron_chimera =
+        |idx: usize| stage1_hints.pron_chimeras.get(idx).copied().unwrap_or(false);
+
+    let mut trusted_cache: HashMap<(&str, &str), bool> = HashMap::new();
+    let mut cand_slots: Vec<Vec<(usize, &str, &str)>> = vec![Vec::new(); candidates.len()];
+    let mut span_rivals: HashMap<(usize, &str), Vec<&str>> = HashMap::new();
+
+    for (idx, rc) in candidates.iter().enumerate() {
+        if rc.candidate.terms.len() < 2
+            || rc.candidate.terms.len() != rc.candidate.term_pinyin.len()
+            || rc.chimera_penalized
+            || rc.unknown_chars
+            || is_pron_chimera(idx)
+            || rc.covered_syllables * 4 < syllables * 3
+        {
+            continue;
+        }
+        let mut syl_offset = 0_usize;
+        for (term, reading) in rc.candidate.terms.iter().zip(&rc.candidate.term_pinyin) {
+            let n_syl = reading.split_ascii_whitespace().count();
+            if n_syl == 2 && is_subword_personalizable_2c(term, reading) {
+                let is_trusted = *trusted_cache
+                    .entry((term.as_str(), reading.as_str()))
+                    .or_insert_with(|| {
+                        req.lexicon
+                            .trusted_term_weight(term, reading)
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    });
+                if is_trusted {
+                    cand_slots[idx].push((syl_offset, reading.as_str(), term.as_str()));
+                    let group = span_rivals
+                        .entry((syl_offset, reading.as_str()))
+                        .or_default();
+                    if !group.contains(&term.as_str()) {
+                        group.push(term.as_str());
+                    }
+                }
+            }
+            syl_offset = syl_offset.saturating_add(n_syl);
+        }
+    }
+
+    let mut eff_counts: HashMap<(&str, &str), f32> = HashMap::new();
+    for (&(_span_start, reading), terms) in &span_rivals {
+        if terms.len() < 2 {
+            continue;
+        }
+        for &term in terms {
+            eff_counts.entry((term, reading)).or_insert_with(|| {
+                let sub_id = ime_lexicon::stable_candidate_id(term, reading);
+                let c_ctx = ud.candidate_choice_count(sub_id, true, req.time_bucket, false);
+                let c_no_ctx = ud.candidate_choice_count(sub_id, false, req.time_bucket, false);
+                let c_sub = ud.subword_choice_count(sub_id, req.time_bucket, false);
+                c_ctx + 0.90 * c_no_ctx + 0.90 * c_sub
+            });
+        }
+    }
+
+    if eff_counts.is_empty() {
+        return scores;
+    }
+
+    const SUBWORD_ALPHA: f32 = 0.55;
+    for (idx, slots) in cand_slots.iter().enumerate() {
+        if slots.is_empty() {
+            continue;
+        }
+        let mut total_boost = 0.0_f32;
+        for &(span_start, reading, term) in slots {
+            let Some(rivals) = span_rivals.get(&(span_start, reading)) else {
+                continue;
+            };
+            if rivals.len() < 2 {
+                continue;
+            }
+            let n_t = eff_counts.get(&(term, reading)).copied().unwrap_or(0.0);
+            if n_t < 1.75 {
+                continue;
+            }
+            let mut n_rival = 0.0_f32;
+            for &other in rivals {
+                if other != term {
+                    let c = eff_counts.get(&(other, reading)).copied().unwrap_or(0.0);
+                    if c > n_rival {
+                        n_rival = c;
+                    }
+                }
+            }
+            if n_t >= 1.5 * n_rival + 0.75 {
+                let b_k = (SUBWORD_ALPHA * ((n_t + 1.0) / (n_rival + 1.0)).ln())
+                    .clamp(0.0, slot_cap);
+                total_boost += b_k;
+            }
+        }
+        scores[idx] = total_boost.min(sent_cap);
+    }
+
+    scores
 }
 
 fn is_trusted_whole(whole_trusted: &HashMap<String, bool>, term: &str) -> bool {
@@ -6967,6 +7386,8 @@ fn select_top_candidate_with_soft_carry_and_hints(
         let rank0_trusted = is_trusted_whole(whole_trusted, &rank0.candidate.term);
         let lead = cand.final_score - rank0.final_score;
         let neural_delta = cand.neural_score - rank0.neural_score;
+        let char_lp_delta = cand.char_lp - rank0.char_lp;
+        let subword_user_delta = cand.subword_user_score - rank0.subword_user_score;
         let rank0_modal_tail = rank0
             .candidate
             .term
@@ -7056,6 +7477,30 @@ fn select_top_candidate_with_soft_carry_and_hints(
             && rank0.spoken_total_bonus == 0.0
         {
             required = required.min(0.55);
+        }
+        if !exact_res
+            && !protect_rank0_modal
+            && !cand.chimera_penalized
+            && rank0_construction == 0.0
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && cand.candidate.term_pinyin == rank0.candidate.term_pinyin
+            && let Some(diff_slot_syls) =
+                single_differing_multi_syllable_slot_syls(&cand.candidate, &rank0.candidate)
+        {
+            if cand.covered_syllables == syllables
+                && rank0.covered_syllables == syllables
+                && neural_delta > 0.35
+                && char_lp_delta >= -0.50
+            {
+                required = required.min(req.weights.same_frame_rival_margin);
+            }
+            if diff_slot_syls == 2
+                && subword_user_delta > 0.25
+                && cand.covered_syllables * 4 >= syllables * 3
+                && cand.covered_syllables >= rank0.covered_syllables
+            {
+                required = required.min(0.25);
+            }
         }
         // S3.2 / C2: Fair arbitration between sibling candidates sharing the same monotonic
         // construction frame (>= 3.2 covers F2b `把` disposal as well as F1a~F1d / F2a / F2d).
@@ -10973,6 +11418,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -30.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -49.116,
                 is_personal: false,
                 has_whole_entry: false,
@@ -10991,6 +11437,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -27.5, // neural_delta = +2.5
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -48.041, // lead = +1.075 (< 1.6)
                 is_personal: false,
                 has_whole_entry: false,
@@ -11057,6 +11504,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -20.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -29.848,
                 is_personal: false,
                 has_whole_entry: false,
@@ -11075,6 +11523,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -18.0, // neural_delta = +2.0 >= 1.8
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -29.796, // lead = +0.052 >= 0.04
                 is_personal: false,
                 has_whole_entry: false,
@@ -11344,6 +11793,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -30.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -49.116,
                 is_personal: false,
                 has_whole_entry: false,
@@ -11362,6 +11812,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -27.5, // neural_delta = +2.5
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -47.552, // lead = +1.564 (< 1.60)
                 is_personal: false,
                 has_whole_entry: false,
@@ -11430,6 +11881,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -20.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -30.0,
                 is_personal: false,
                 has_whole_entry: false,
@@ -11448,6 +11900,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -17.5,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -28.6, // lead = +1.40 (< 1.60)
                 is_personal: false,
                 has_whole_entry: false,
@@ -11842,6 +12295,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -25.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -41.797,
                 is_personal: false,
                 has_whole_entry: false,
@@ -11860,6 +12314,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -23.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -41.603, // lead = +0.194
                 is_personal: false,
                 has_whole_entry: false,
@@ -11977,6 +12432,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -25.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -49.106,
                 is_personal: false,
                 has_whole_entry: false,
@@ -11995,6 +12451,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -23.5,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -47.738, // lead = +1.368 >= 0.50
                 is_personal: false,
                 has_whole_entry: false,
@@ -12407,6 +12864,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -30.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -49.116,
                 is_personal: false,
                 has_whole_entry: false,
@@ -12425,6 +12883,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -27.5, // neural_delta = +2.5 >= 1.8
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -47.552, // lead = +1.564
                 is_personal: false,
                 has_whole_entry: false,
@@ -12500,6 +12959,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -25.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -49.50,
                 is_personal: false,
                 has_whole_entry: false,
@@ -12518,6 +12978,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: -23.0, // neural_delta = +2.0 >= 1.8
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -49.20, // lead = +0.30 (< 0.45)
                 is_personal: false,
                 has_whole_entry: false,
@@ -13260,6 +13721,7 @@ mod tests {
             struct_bonus: 0.0,
             neural_score: 0.0,
             user_score: 0.0,
+            subword_user_score: 0.0,
             final_score: s1,
             is_personal: false,
             has_whole_entry: false,
@@ -15726,6 +16188,7 @@ mod tests {
             struct_bonus: 0.0,
             neural_score: 0.0,
             user_score: 0.0,
+            subword_user_score: 0.0,
             final_score: 10.0,
             is_personal: false,
             has_whole_entry: false,
@@ -15770,6 +16233,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: 0.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: score,
                 is_personal: false,
                 has_whole_entry: false,
@@ -16238,6 +16702,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: 0.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: -5.0,
                 is_personal: false,
                 has_whole_entry: true,
@@ -16256,6 +16721,7 @@ mod tests {
                 struct_bonus: 0.0,
                 neural_score: 0.0,
                 user_score: 0.0,
+            subword_user_score: 0.0,
                 final_score: 2.0,
                 is_personal: false,
                 has_whole_entry: false,
@@ -16737,6 +17203,637 @@ mod tests {
             pool[0].0.terms,
             vec!["新", "输入法"],
             "stronger multi-word decomposition must replace low-weight 4-syl placeholder"
+        );
+    }
+
+    #[test]
+    fn c1_2_bound_singleton_merge_uses_true_merged_lex_and_protects_free_pairs() {
+        let lex_bytes = ime_lexicon::encode_layered(&[
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "本".into(),
+                    pinyin: "ben".into(),
+                    weight: 400_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "级".into(),
+                    pinyin: "ji".into(),
+                    weight: 200_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "本级".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 7_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "命令行".into(),
+                    pinyin: "ming ling hang".into(),
+                    weight: 120_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "对".into(),
+                    pinyin: "dui".into(),
+                    weight: 400_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "有".into(),
+                    pinyin: "you".into(),
+                    weight: 500_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "对有".into(),
+                    pinyin: "dui you".into(),
+                    weight: 7_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "决定".into(),
+                    pinyin: "jue ding".into(),
+                    weight: 300_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+        ])
+        .unwrap();
+        let lex = Lexicon::from_bytes(lex_bytes).unwrap();
+
+        // Bound pair `本|级` merges into trusted 2-char `本级` with true merged lexical score
+        // (must NOT borrow split `本|级`'s inflated single-char score).
+        let split_benji = Candidate {
+            stable_id: 101,
+            term: "本级命令行".into(),
+            pinyin: "ben ji ming ling hang".into(),
+            weight: 28.0,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 3,
+                total_syllables: 5,
+            },
+            terms: vec!["本".into(), "级".into(), "命令行".into()],
+            term_pinyin: vec!["ben".into(), "ji".into(), "ming ling hang".into()],
+        };
+        let merged_benji = Candidate {
+            stable_id: 101,
+            term: "本级命令行".into(),
+            pinyin: "ben ji ming ling hang".into(),
+            weight: 18.0,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 5,
+                total_syllables: 5,
+            },
+            terms: vec!["本级".into(), "命令行".into()],
+            term_pinyin: vec!["ben ji".into(), "ming ling hang".into()],
+        };
+        let mut pool = Vec::new();
+        let mut idx_map = HashMap::new();
+        let mut wc = HashMap::new();
+        insert_pool_cand(
+            &lex,
+            "benjiminglinghang",
+            5,
+            &mut pool,
+            &mut idx_map,
+            &mut wc,
+            split_benji.clone(),
+            CandidateSource::Primary,
+            Some(0),
+        )
+        .unwrap();
+        let split_lex = pool[0].3;
+        insert_pool_cand(
+            &lex,
+            "benjiminglinghang",
+            5,
+            &mut pool,
+            &mut idx_map,
+            &mut wc,
+            merged_benji.clone(),
+            CandidateSource::Recall,
+            None,
+        )
+        .unwrap();
+        let expected_merged_lex = lex
+            .path_lexical_score(&merged_benji.terms, &merged_benji.term_pinyin, 5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pool[0].0.terms, vec!["本级", "命令行"]);
+        assert!(
+            (pool[0].3 - expected_merged_lex).abs() < 1e-4,
+            "must use true merged_lex={expected_merged_lex}, not inflated split_lex={split_lex} (got {})",
+            pool[0].3
+        );
+        assert_eq!(pool[0].2, Some(0));
+
+        // Reverse insertion order (`merged` first, `split` second) must yield the exact same
+        // canonical merged representation and true `merged_lex` (never borrowing `split_lex`).
+        let mut pool_rev = Vec::new();
+        let mut idx_map_rev = HashMap::new();
+        let mut wc_rev = HashMap::new();
+        insert_pool_cand(
+            &lex,
+            "benjiminglinghang",
+            5,
+            &mut pool_rev,
+            &mut idx_map_rev,
+            &mut wc_rev,
+            merged_benji.clone(),
+            CandidateSource::Recall,
+            None,
+        )
+        .unwrap();
+        insert_pool_cand(
+            &lex,
+            "benjiminglinghang",
+            5,
+            &mut pool_rev,
+            &mut idx_map_rev,
+            &mut wc_rev,
+            split_benji.clone(),
+            CandidateSource::Primary,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(pool_rev[0].0.terms, vec!["本级", "命令行"]);
+        assert!(
+            (pool_rev[0].3 - expected_merged_lex).abs() < 1e-4,
+            "reverse order must also keep true merged_lex={expected_merged_lex}, got {}",
+            pool_rev[0].3
+        );
+        assert_eq!(pool_rev[0].2, Some(0));
+
+        // Non-bound free pair `对|有` (A1/A2 guard): `merges_bound_singletons_into_trusted_2c`
+        // must return `false`, keeping `对|有` from masquerading as a bound 2-char merge.
+        let split_duiyou = Candidate {
+            stable_id: 102,
+            term: "对有决定".into(),
+            pinyin: "dui you jue ding".into(),
+            weight: 26.0,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 2,
+                total_syllables: 4,
+            },
+            terms: vec!["对".into(), "有".into(), "决定".into()],
+            term_pinyin: vec!["dui".into(), "you".into(), "jue ding".into()],
+        };
+        let merged_duiyou = Candidate {
+            stable_id: 102,
+            term: "对有决定".into(),
+            pinyin: "dui you jue ding".into(),
+            weight: 16.0,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 4,
+                total_syllables: 4,
+            },
+            terms: vec!["对有".into(), "决定".into()],
+            term_pinyin: vec!["dui you".into(), "jue ding".into()],
+        };
+        assert!(
+            !merges_bound_singletons_into_trusted_2c(&merged_duiyou, &split_duiyou, &lex).unwrap(),
+            "free pair 对|有 must NOT trigger bound-singleton merge"
+        );
+    }
+
+    #[test]
+    fn s4_bounded_subword_personalization_guardrails_and_counter_context() {
+        let lex_bytes = ime_lexicon::encode_layered(&[
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "本机".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 22_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "本级".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 22_500.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "本季".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 4_000.0,
+                },
+                role: LexiconLayerRole::RecallOnly,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "命令行".into(),
+                    pinyin: "ming ling hang".into(),
+                    weight: 120_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "版本".into(),
+                    pinyin: "ban ben".into(),
+                    weight: 200_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "人民政府".into(),
+                    pinyin: "ren min zheng fu".into(),
+                    weight: 250_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "我的".into(),
+                    pinyin: "wo de".into(),
+                    weight: 900_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: SourceEntry {
+                    term: "卧底".into(),
+                    pinyin: "wo di".into(),
+                    weight: 50_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+        ])
+        .unwrap();
+        let lex = Lexicon::from_bytes(lex_bytes).unwrap();
+        let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("本机".into(), 0.02, 0.5),
+                ("本级".into(), 0.02, 0.5),
+                ("本季".into(), 0.01, 0.5),
+                ("命令行".into(), 0.03, 0.5),
+                ("版本".into(), 0.03, 0.5),
+                ("上报".into(), 0.03, 0.5),
+                ("人民政府".into(), 0.03, 0.5),
+            ],
+            chars: vec![
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('本', 0.04, 0.5),
+                ('机', 0.04, 0.5),
+                ('级', 0.04, 0.5),
+                ('季', 0.02, 0.5),
+                ('命', 0.03, 0.5),
+                ('令', 0.03, 0.5),
+                ('行', 0.03, 0.5),
+                ('版', 0.03, 0.5),
+                ('本', 0.04, 0.5),
+                ('上', 0.05, 0.5),
+                ('报', 0.04, 0.5),
+                ('人', 0.06, 0.5),
+                ('民', 0.05, 0.5),
+                ('政', 0.04, 0.5),
+                ('府', 0.04, 0.5),
+            ],
+            word_bigrams: vec![
+                // Strong counter-context: 上报 -> 本级 -> 人民政府
+                (7, 3, 0.70, 0.2),
+                (3, 8, 0.75, 0.2),
+                (2, 8, 0.002, 0.5),
+            ],
+            word_trigrams: vec![(7, 3, 8, 0.85)],
+            char_bigrams: vec![
+                (2, 3, 0.30, 0.4),
+                (2, 4, 0.30, 0.4),
+                (3, 6, 0.25, 0.4),
+                (4, 6, 0.25, 0.4),
+                (6, 7, 0.50, 0.3),
+                (7, 8, 0.50, 0.3),
+                (8, 9, 0.30, 0.4),
+                (9, 2, 0.45, 0.3),
+                (11, 12, 0.60, 0.2),
+                (12, 2, 0.50, 0.3),
+                (4, 13, 0.65, 0.2),
+                (3, 13, 0.01, 0.6),
+                (13, 14, 0.70, 0.2),
+                (14, 15, 0.65, 0.2),
+                (15, 16, 0.70, 0.2),
+            ],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+        let personal = HashSet::new();
+
+        // Function/pronoun filter sanity check.
+        assert!(is_subword_personalizable_2c("本机", "ben ji"));
+        assert!(is_subword_personalizable_2c("本级", "ben ji"));
+        assert!(!is_subword_personalizable_2c("我的", "wo de"));
+        assert!(!is_subword_personalizable_2c("因为", "yin wei"));
+        assert!(!is_subword_personalizable_2c("这个", "zhe ge"));
+        assert!(!is_subword_personalizable_2c("一个", "yi ge"));
+
+        let mk_sent = |id: u64, head: &str, role: LexiconLayerRole, tail: (&str, &str)| Candidate {
+            stable_id: id,
+            term: format!("{head}{}", tail.0),
+            pinyin: format!("ben ji {}", tail.1),
+            weight: 10.0,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: role,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 2 + tail.1.split_ascii_whitespace().count(),
+                total_syllables: 2 + tail.1.split_ascii_whitespace().count(),
+            },
+            terms: vec![head.into(), tail.0.into()],
+            term_pinyin: vec!["ben ji".into(), tail.1.into()],
+        };
+
+        let c_benji_grade = Candidate {
+            stable_id: 201,
+            term: "本级命令行版本".into(),
+            pinyin: "ben ji ming ling hang ban ben".into(),
+            weight: 10.2,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 7,
+                total_syllables: 7,
+            },
+            terms: vec!["本级".into(), "命令行".into(), "版本".into()],
+            term_pinyin: vec!["ben ji".into(), "ming ling hang".into(), "ban ben".into()],
+        };
+        let c_benji_host = Candidate {
+            stable_id: 202,
+            term: "本机命令行版本".into(),
+            pinyin: "ben ji ming ling hang ban ben".into(),
+            weight: 10.0,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 7,
+                total_syllables: 7,
+            },
+            terms: vec!["本机".into(), "命令行".into(), "版本".into()],
+            term_pinyin: vec!["ben ji".into(), "ming ling hang".into(), "ban ben".into()],
+        };
+        let c_benji_season_ro = Candidate {
+            stable_id: 203,
+            term: "本季命令行版本".into(),
+            pinyin: "ben ji ming ling hang ban ben".into(),
+            weight: 9.0,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::RecallOnly,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 7,
+                total_syllables: 7,
+            },
+            terms: vec!["本季".into(), "命令行".into(), "版本".into()],
+            term_pinyin: vec!["ben ji".into(), "ming ling hang".into(), "ban ben".into()],
+        };
+
+        let base = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "benjiminglinghangbanben".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![
+                c_benji_grade.clone(),
+                c_benji_host.clone(),
+                c_benji_season_ro.clone(),
+            ],
+        };
+        let rows = vec![
+            (c_benji_grade.clone(), "benjiminglinghangbanben".len()),
+            (c_benji_host.clone(), "benjiminglinghangbanben".len()),
+            (c_benji_season_ro.clone(), "benjiminglinghangbanben".len()),
+        ];
+
+        let mk_ranked = |cand: &Candidate, rank: Option<usize>| RankedCandidate {
+            candidate: cand.clone(),
+            source: CandidateSource::Primary,
+            primary_rank: rank,
+            lexical_score: 0.0,
+            char_lp: 0.0,
+            unknown_chars: false,
+            covered_syllables: cand.lexical_coverage.covered_syllables,
+            stage1_score: 0.0,
+            struct_bonus: 0.0,
+            neural_score: 0.0,
+            user_score: 0.0,
+            subword_user_score: 0.0,
+            final_score: 0.0,
+            is_personal: false,
+            has_whole_entry: false,
+            chimera_penalized: false,
+            spoken_total_bonus: 0.0,
+        };
+        let ranked_pool = vec![
+            mk_ranked(&c_benji_grade, Some(0)),
+            mk_ranked(&c_benji_host, Some(1)),
+            mk_ranked(&c_benji_season_ro, Some(2)),
+        ];
+
+        let id_host = ime_lexicon::stable_candidate_id("本机", "ben ji");
+        let id_grade = ime_lexicon::stable_candidate_id("本级", "ben ji");
+        let id_season = ime_lexicon::stable_candidate_id("本季", "ben ji");
+        let hints = Stage1Hints::default();
+
+        // Guardrail 1: Cold-start zero-drift (empty UserData == None).
+        let empty_ud = ime_user_data::UserData::default();
+        let req_none = base_request(&lex, &lm, &personal, "benjiminglinghangbanben", &base, &rows);
+        let mut req_empty = base_request(&lex, &lm, &personal, "benjiminglinghangbanben", &base, &rows);
+        req_empty.user_data = Some(&empty_ud);
+        req_empty.time_bucket = 100;
+        assert_eq!(
+            compute_bounded_subword_scores(&req_empty, &ranked_pool, 7, false, &hints),
+            vec![0.0, 0.0, 0.0]
+        );
+        let out_none = rank_and_format(req_none).unwrap();
+        let out_empty = rank_and_format(req_empty).unwrap();
+        assert_eq!(out_none[0].0.term, out_empty[0].0.term);
+        assert_eq!(out_none[0].0.term, "本级命令行版本", "cold-start baseline starts at 本级");
+
+        // Guardrail 2: Single-slip immunity (1 choice in M3a OR M3b strictly == 0.000).
+        let mut ud_one_slip = ime_user_data::UserData::default();
+        ud_one_slip.record_subword_choice(id_host, 100, false);
+        let mut req_slip = base_request(&lex, &lm, &personal, "benjiminglinghangbanben", &base, &rows);
+        req_slip.user_data = Some(&ud_one_slip);
+        req_slip.time_bucket = 100;
+        assert_eq!(
+            compute_bounded_subword_scores(&req_slip, &ranked_pool, 7, false, &hints),
+            vec![0.0, 0.0, 0.0],
+            "single M3b slip must yield 0.000"
+        );
+        let mut ud_one_m3a = ime_user_data::UserData::default();
+        ud_one_m3a.record_candidate_choice(id_host, true, 100, false);
+        let mut req_slip_m3a =
+            base_request(&lex, &lm, &personal, "benjiminglinghangbanben", &base, &rows);
+        req_slip_m3a.user_data = Some(&ud_one_m3a);
+        req_slip_m3a.time_bucket = 100;
+        assert_eq!(
+            compute_bounded_subword_scores(&req_slip_m3a, &ranked_pool, 7, false, &hints),
+            vec![0.0, 0.0, 0.0],
+            "single M3a slip must yield 0.000"
+        );
+
+        // Guardrail 2b + 6: 2 deliberate choices activate bounded boost on Trusted `本机`
+        // and flip near-tie same-frame rival, while RecallOnly `本季` remains 0.0 even with 10 clicks.
+        let mut ud_two = ime_user_data::UserData::default();
+        ud_two.record_subword_choice(id_host, 100, false);
+        ud_two.record_subword_choice(id_host, 100, false);
+        for _ in 0..10 {
+            ud_two.record_subword_choice(id_season, 100, false);
+        }
+        let mut req_two = base_request(&lex, &lm, &personal, "benjiminglinghangbanben", &base, &rows);
+        req_two.user_data = Some(&ud_two);
+        req_two.time_bucket = 100;
+        let scores_two = compute_bounded_subword_scores(&req_two, &ranked_pool, 7, false, &hints);
+        assert_eq!(scores_two[0], 0.0);
+        assert!(
+            (scores_two[1] - 0.55 * (2.8_f32).ln()).abs() < 1e-4,
+            "expected ~0.566 on 2 choices, got {}",
+            scores_two[1]
+        );
+        assert_eq!(scores_two[2], 0.0, "RecallOnly 2-char word must never be boosted");
+        let out_two = rank_and_format(req_two).unwrap();
+        assert_eq!(
+            out_two[0].0.term, "本机命令行版本",
+            "2 deliberate subword choices should promote near-tie same-frame 本机命令行版本"
+        );
+
+        // Guardrail 4: Dual-high-freq anti-oscillation (`6 vs 5` -> 0.000 for both).
+        let mut ud_dual = ime_user_data::UserData::default();
+        for _ in 0..6 {
+            ud_dual.record_candidate_choice(id_host, true, 100, false);
+        }
+        for _ in 0..5 {
+            ud_dual.record_candidate_choice(id_grade, true, 100, false);
+        }
+        let mut req_dual =
+            base_request(&lex, &lm, &personal, "benjiminglinghangbanben", &base, &rows);
+        req_dual.user_data = Some(&ud_dual);
+        req_dual.time_bucket = 100;
+        assert_eq!(
+            compute_bounded_subword_scores(&req_dual, &ranked_pool, 7, false, &hints),
+            vec![0.0, 0.0, 0.0],
+            "dual high-freq 6 vs 5 must zero out to prevent oscillation"
+        );
+
+        // Guardrail 5: Strong counter-context un-overridable even after 20x learning of `本机`.
+        let mut ud_heavy = ime_user_data::UserData::default();
+        for _ in 0..20 {
+            ud_heavy.record_subword_choice(id_host, 100, false);
+            ud_heavy.record_candidate_choice(id_host, false, 100, false);
+        }
+        let c_gov_grade = mk_sent(301, "本级", LexiconLayerRole::Trusted, ("人民政府", "ren min zheng fu"));
+        let c_gov_host = mk_sent(302, "本机", LexiconLayerRole::Trusted, ("人民政府", "ren min zheng fu"));
+        let base_gov = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "benjirenminzhengfu".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![c_gov_grade.clone(), c_gov_host.clone()],
+        };
+        let rows_gov = vec![
+            (c_gov_grade.clone(), "benjirenminzhengfu".len()),
+            (c_gov_host.clone(), "benjirenminzhengfu".len()),
+        ];
+        let mut req_gov = base_request(&lex, &lm, &personal, "benjirenminzhengfu", &base_gov, &rows_gov);
+        req_gov.context = "上报";
+        req_gov.user_data = Some(&ud_heavy);
+        req_gov.time_bucket = 100;
+        let gov_ranked = vec![mk_ranked(&c_gov_grade, Some(0)), mk_ranked(&c_gov_host, Some(1))];
+        let gov_scores = compute_bounded_subword_scores(&req_gov, &gov_ranked, 6, false, &hints);
+        assert!(
+            (gov_scores[1] - req_gov.weights.subword_slot_cap).abs() < 1e-4,
+            "20x learning must stay strictly capped at subword_slot_cap=0.95, got {}",
+            gov_scores[1]
+        );
+        let out_gov = rank_and_format(req_gov).unwrap();
+        assert_eq!(
+            out_gov[0].0.term, "本级人民政府",
+            "20x learning of 本机 must NEVER overturn strong counter-context 上报+本级人民政府"
+        );
+
+        // Android / no-neural static threshold check (A7): with `neural: None` and `user_data: None`,
+        // `same_frame_rival_margin` must NOT relax static promotion_margin.
+        let mut c0 = mk_ranked(&c_benji_grade, Some(0));
+        let mut c1 = mk_ranked(&c_benji_host, Some(1));
+        c0.final_score = -10.0;
+        c1.final_score = -9.0; // +1.00 lead: above same_frame_rival_margin (0.85) but below promotion_margin (1.6)
+        c0.neural_score = 0.0;
+        c1.neural_score = 0.0; // Android neural=None
+        let req_android = base_request(&lex, &lm, &personal, "benjiminglinghangbanben", &base, &rows);
+        let picked = select_top_candidate_with_soft_carry_and_hints(
+            &req_android,
+            &[c0, c1],
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            7,
+            &StructuredContextSlots::default(),
+            &hints,
+        );
+        assert_eq!(
+            picked, 0,
+            "without neural confirmation (Android neural=None) or subword personalization, +1.00 lead must not flip rank0"
+        );
+
+        // Differing 3-syllable slot with a shared 2-char slot must NOT trigger the 0.25
+        // subword_user_delta relaxation even if `subword_user_delta > 0.25`.
+        let mut c3_a = mk_ranked(&c_benji_host, Some(0));
+        let mut c3_b = mk_ranked(&c_benji_host, Some(1));
+        c3_a.candidate.term = "本机命令行版本".into();
+        c3_a.candidate.terms = vec!["本机".into(), "命令行".into(), "版本".into()];
+        c3_b.candidate.term = "本机命领行版本".into();
+        c3_b.candidate.terms = vec!["本机".into(), "命领行".into(), "版本".into()];
+        c3_a.final_score = -10.0;
+        c3_b.final_score = -9.5; // +0.50 lead: would flip under 0.25 margin, must NOT flip under 1.60
+        c3_a.subword_user_score = 0.0;
+        c3_b.subword_user_score = 0.55;
+        let picked_3syl = select_top_candidate_with_soft_carry_and_hints(
+            &req_android,
+            &[c3_a, c3_b],
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            7,
+            &StructuredContextSlots::default(),
+            &hints,
+        );
+        assert_eq!(
+            picked_3syl, 0,
+            "3-syllable differing slot must not relax promotion margin via 2-char subword_user_delta"
         );
     }
 }

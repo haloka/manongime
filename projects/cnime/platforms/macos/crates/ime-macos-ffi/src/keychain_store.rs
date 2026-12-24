@@ -876,6 +876,20 @@ impl UserDataBackend for KeychainUserDataStore {
         }
         Ok(out)
     }
+
+    fn record_subword_choice(
+        &mut self,
+        stable_id: u64,
+        time_bucket: u32,
+    ) -> io::Result<LearningOutcome> {
+        let out = self
+            .data
+            .record_subword_choice(stable_id, time_bucket, false);
+        if out == LearningOutcome::Updated {
+            self.dirty = true;
+        }
+        Ok(out)
+    }
 }
 
 /// Fail-closed `CredentialsStore` used in `DegradedFallback` and `PreviewOnly` modes so P2P/Hub

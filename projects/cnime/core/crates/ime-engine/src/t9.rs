@@ -233,6 +233,7 @@ fn score_t9_pool(
             struct_bonus: syl_prior_term + whole_entry_bonus - grammar_pen,
             neural_score: 0.0,
             user_score: 0.0,
+            subword_user_score: 0.0,
             final_score: stage1,
             is_personal,
             has_whole_entry,

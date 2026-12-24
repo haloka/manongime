@@ -915,6 +915,65 @@ impl UserData {
             })
     }
 
+    /// Counts one committed single-slot 2-char subword correction inside a multi-word composition
+    /// under an isolated namespace (`CNIME|subword-choice|v1|`) so it never pollutes direct
+    /// whole-word `CNIME|choice|v1|` homepage locks while retaining `VERSION = 4` snapshot
+    /// compatibility, 90-day half-life decay, CRDT `GCounter` mergeability, and `clear_learned()`.
+    pub fn record_subword_choice(
+        &mut self,
+        stable_id: u64,
+        current_bucket: u32,
+        private: bool,
+    ) -> LearningOutcome {
+        if private {
+            return LearningOutcome::SuppressedPrivate;
+        }
+        if !self.learning_enabled {
+            return LearningOutcome::SuppressedDisabled;
+        }
+        if stable_id == 0 {
+            return LearningOutcome::UnknownEntry;
+        }
+        let key = subword_choice_key(stable_id);
+        let entry = self
+            .contextual_entries
+            .entry(key)
+            .or_insert(ContextualEntry {
+                key,
+                weight: 0.0,
+                last_used_bucket: current_bucket,
+                updates: 0,
+                update_counts: GCounter::default(),
+                weight_ver: ManualAdjustmentVersion::default(),
+            });
+        entry.update_counts.set_legacy_if_empty(entry.updates);
+        entry.updates = entry
+            .update_counts
+            .increment(self.node_id, MAX_SELECTION_COUNT);
+        entry.last_used_bucket = entry.last_used_bucket.max(current_bucket);
+        self.prune_contextual();
+        LearningOutcome::Updated
+    }
+
+    /// The 90-day half-life decayed count of single-slot subword corrections for `stable_id`.
+    #[must_use]
+    pub fn subword_choice_count(
+        &self,
+        stable_id: u64,
+        current_bucket: u32,
+        private: bool,
+    ) -> f32 {
+        if private || !self.learning_enabled {
+            return 0.0;
+        }
+        self.contextual_entries
+            .get(&subword_choice_key(stable_id))
+            .map_or(0.0, |entry| {
+                let elapsed = current_bucket.saturating_sub(entry.last_used_bucket) as f32;
+                entry.updates as f32 * 2.0_f32.powf(-elapsed / CHOICE_HALF_LIFE_DAYS)
+            })
+    }
+
     #[must_use]
     pub fn contextual_candidate_boost(
         &self,
@@ -3002,6 +3061,12 @@ fn choice_key(stable_id: u64, with_context: bool) -> u64 {
     fnv1a(&bytes)
 }
 
+fn subword_choice_key(stable_id: u64) -> u64 {
+    let mut bytes = b"CNIME|subword-choice|v1|".to_vec();
+    bytes.extend_from_slice(&stable_id.to_le_bytes());
+    fnv1a(&bytes)
+}
+
 fn compact_contextual_pinyin(raw_pinyin: &str) -> Option<std::borrow::Cow<'_, str>> {
     if raw_pinyin.is_empty() || raw_pinyin.len() > MAX_PINYIN_BYTES {
         return None;
@@ -3952,5 +4017,106 @@ mod tests {
         // One subsequent observation must NOT immediately resurrect the deleted term.
         user.record_new_term_evidence(106, "语境丁", text, pinyin, true, false);
         assert!(!user.terms.contains_key(&id));
+    }
+
+    #[test]
+    fn subword_choice_namespace_isolation_decay_clear_and_safe001() {
+        let mut data = UserData::default();
+        let sub_id = 0x1234_5678_9abc_def0_u64;
+
+        // SAFE-001: private context suppresses write and reads 0.0.
+        assert_eq!(
+            data.record_subword_choice(sub_id, 100, true),
+            LearningOutcome::SuppressedPrivate
+        );
+        assert_eq!(data.subword_choice_count(sub_id, 100, false), 0.0);
+
+        // Disabled learning suppresses write.
+        data.set_learning_enabled(false);
+        assert_eq!(
+            data.record_subword_choice(sub_id, 100, false),
+            LearningOutcome::SuppressedDisabled
+        );
+        data.set_learning_enabled(true);
+
+        // Normal writes increment ONLY the isolated `CNIME|subword-choice|v1|` namespace
+        // and never pollute `CNIME|choice|v1|` (with or without context).
+        assert_eq!(
+            data.record_subword_choice(sub_id, 100, false),
+            LearningOutcome::Updated
+        );
+        assert_eq!(
+            data.record_subword_choice(sub_id, 100, false),
+            LearningOutcome::Updated
+        );
+        assert!((data.subword_choice_count(sub_id, 100, false) - 2.0).abs() < 1e-4);
+        assert_eq!(data.subword_choice_count(sub_id, 100, true), 0.0);
+        assert_eq!(data.candidate_choice_count(sub_id, false, 100, false), 0.0);
+        assert_eq!(data.candidate_choice_count(sub_id, true, 100, false), 0.0);
+
+        // Snapshot encode/decode keeps VERSION = 4 and round-trips subword counts.
+        let encoded = data.encode_snapshot().unwrap();
+        let decoded = UserData::decode_snapshot(&encoded).unwrap();
+        assert!((decoded.subword_choice_count(sub_id, 100, false) - 2.0).abs() < 1e-4);
+
+        // 90-day exponential half-life decay: +90 -> 1.0, +270 -> 0.25.
+        let at_90 = decoded.subword_choice_count(sub_id, 190, false);
+        let at_270 = decoded.subword_choice_count(sub_id, 370, false);
+        assert!((at_90 - 1.0).abs() < 1e-3, "expected ~1.0 at +90d, got {at_90}");
+        assert!((at_270 - 0.25).abs() < 1e-3, "expected ~0.25 at +270d, got {at_270}");
+
+        // clear_learned() wipes subword choices with zero residue.
+        data.clear_learned();
+        assert_eq!(data.subword_choice_count(sub_id, 100, false), 0.0);
+    }
+
+    #[test]
+    fn subword_choice_crdt_merge_is_commutative_and_idempotent() {
+        let mut node_a = UserData::default();
+        let mut node_b = UserData::default();
+        node_a.set_node_id(derive_node_id(b"subword-node-a"));
+        node_b.set_node_id(derive_node_id(b"subword-node-b"));
+        let id_shared = 0xaaaa_1111_u64;
+        let id_only_a = 0xbbbb_2222_u64;
+        let id_only_b = 0xcccc_3333_u64;
+
+        for _ in 0..3 {
+            assert_eq!(
+                node_a.record_subword_choice(id_shared, 200, false),
+                LearningOutcome::Updated
+            );
+        }
+        assert_eq!(
+            node_a.record_subword_choice(id_only_a, 200, false),
+            LearningOutcome::Updated
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                node_b.record_subword_choice(id_shared, 200, false),
+                LearningOutcome::Updated
+            );
+        }
+        assert_eq!(
+            node_b.record_subword_choice(id_only_b, 200, false),
+            LearningOutcome::Updated
+        );
+
+        let chunks_a = node_a.export_sync_chunks(0, 64 * 1024).unwrap();
+        let chunks_b = node_b.export_sync_chunks(0, 64 * 1024).unwrap();
+
+        assert!(node_a.apply_sync_chunks(&chunks_b).unwrap());
+        assert!(node_b.apply_sync_chunks(&chunks_a).unwrap());
+        // Idempotency: re-applying yields false and identical counts.
+        assert!(!node_a.apply_sync_chunks(&chunks_b).unwrap());
+        assert!(!node_b.apply_sync_chunks(&chunks_a).unwrap());
+
+        for (id, expected) in [(id_shared, 5.0_f32), (id_only_a, 1.0), (id_only_b, 1.0)] {
+            let ca = node_a.subword_choice_count(id, 200, false);
+            let cb = node_b.subword_choice_count(id, 200, false);
+            assert!(
+                (ca - expected).abs() < 1e-4 && (cb - expected).abs() < 1e-4,
+                "CRDT mismatch for id={id:#x}: a={ca}, b={cb}, expected={expected}"
+            );
+        }
     }
 }

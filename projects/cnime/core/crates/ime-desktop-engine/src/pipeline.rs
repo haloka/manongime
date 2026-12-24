@@ -93,6 +93,11 @@ pub trait UserDataBackend {
         with_context: bool,
         time_bucket: u32,
     ) -> io::Result<LearningOutcome>;
+    fn record_subword_choice(
+        &mut self,
+        stable_id: u64,
+        time_bucket: u32,
+    ) -> io::Result<LearningOutcome>;
 }
 
 /// Pure in-memory `UserDataBackend` for headless engine sessions and tests.
@@ -275,6 +280,20 @@ impl UserDataBackend for InMemoryUserDataBackend {
         let out = self
             .data
             .record_candidate_choice(stable_id, with_context, time_bucket, false);
+        if out == LearningOutcome::Updated {
+            self.dirty = true;
+        }
+        Ok(out)
+    }
+
+    fn record_subword_choice(
+        &mut self,
+        stable_id: u64,
+        time_bucket: u32,
+    ) -> io::Result<LearningOutcome> {
+        let out = self
+            .data
+            .record_subword_choice(stable_id, time_bucket, false);
         if out == LearningOutcome::Updated {
             self.dirty = true;
         }
@@ -545,6 +564,7 @@ pub struct ObservedDecode {
     surface_recency_promoted: bool,
     recall_ledger: CandidateRecallLedger,
     composed_sub_terms: Vec<(u64, Vec<ComposedTerm>)>,
+    trusted_subword_overrides: Vec<(u64, u64)>,
 }
 
 pub struct PersonalizationState {
@@ -812,6 +832,8 @@ pub struct CandidateFeedbackWrite {
     choice: Option<ChoiceFeedback>,
     /// The composition's earlier multi-character parts (see [`CompositionChain`]).
     partial_choices: Vec<(u64, ChoiceFeedback)>,
+    /// Optional single-slot 2-char `Trusted` content subword ID chosen over the rejected top path (M3b).
+    subword_choice_id: Option<u64>,
     commit: CommitToken,
     reply: mpsc::SyncSender<CandidateFeedbackOutcome>,
 }
@@ -855,6 +877,7 @@ pub struct SelectionFeedback {
     is_complete: bool,
     contextual: Option<ContextualFeedback>,
     choice: ChoiceFeedback,
+    subword_choice_id: Option<u64>,
 }
 
 pub const MAX_CHOICE_RIVALS: usize = 16;
@@ -867,6 +890,99 @@ pub struct ContextualFeedback {
     selected_pinyin: String,
     selected_is_composed_path: bool,
     rejected_top_text: Option<String>,
+}
+
+/// Extracts the `(selected_term, reading)` of the single differing 2-character content-word slot
+/// when a user manually overrides a multi-word Top-1 sentence with a same-segmentation rival
+/// (`M3b`). Returns `None` unless both paths share identical `normalized_pinyin` and
+/// `term_pinyin` and differ in strictly one 2-char personalizable content-word slot.
+fn extract_single_slot_subword_choice<'a>(
+    selected_path: &'a crate::candidate_path::StructuredCandidatePath,
+    rejected_top_path: &crate::candidate_path::StructuredCandidatePath,
+) -> Option<(&'a str, &'a str)> {
+    if selected_path.normalized_pinyin != rejected_top_path.normalized_pinyin
+        || selected_path.term_pinyin != rejected_top_path.term_pinyin
+        || selected_path.terms.len() != rejected_top_path.terms.len()
+        || selected_path.terms.len() < 2
+        || selected_path.terms.len() != selected_path.term_pinyin.len()
+    {
+        return None;
+    }
+    let mut diff_index: Option<usize> = None;
+    for (idx, (sel_term, rej_term)) in selected_path
+        .terms
+        .iter()
+        .zip(&rejected_top_path.terms)
+        .enumerate()
+    {
+        if sel_term != rej_term {
+            if diff_index.is_some() {
+                return None;
+            }
+            diff_index = Some(idx);
+        }
+    }
+    let idx = diff_index?;
+    let sel_term = selected_path.terms[idx].as_str();
+    let rej_term = rejected_top_path.terms[idx].as_str();
+    let reading = selected_path.term_pinyin[idx].as_str();
+    if !ime_engine::is_subword_personalizable_2c(sel_term, reading)
+        || rej_term.chars().count() != 2
+    {
+        return None;
+    }
+    Some((sel_term, reading))
+}
+
+/// Precomputes lexicon-verified `Trusted` single-slot 2-char subword override IDs (`M3b`) for
+/// non-Top-1 complete candidates at decode observation time, when `&Lexicon` is in scope.
+/// Multi-word decoded `Candidate` paths always carry sentence-level `LexiconLayerRole::Trusted`,
+/// so verifying the differing 2-char slot directly via `lexicon.trusted_term_weight` prevents
+/// `RecallOnly` or unattested 2-char subwords from ever entering `CNIME|subword-choice|v1|`.
+fn collect_trusted_subword_overrides(
+    lexicon: &Lexicon,
+    raw_pinyin: &str,
+    observed_candidates: &[ObservedCandidate],
+    recall_ledger: &CandidateRecallLedger,
+) -> Vec<(u64, u64)> {
+    let Some(rejected_top) = observed_candidates.first() else {
+        return Vec::new();
+    };
+    if rejected_top.consumed_input_bytes != raw_pinyin.len() {
+        return Vec::new();
+    }
+    let Some(rejected_top_path) = recall_ledger.selected(rejected_top.stable_id) else {
+        return Vec::new();
+    };
+    let mut overrides = Vec::new();
+    for candidate in observed_candidates.iter().skip(1) {
+        if candidate.shown_rank <= 1 || candidate.consumed_input_bytes != raw_pinyin.len() {
+            continue;
+        }
+        let Some(selected_path) = recall_ledger.selected(candidate.stable_id) else {
+            continue;
+        };
+        if selected_path.correction.count != 0 || !selected_path.source_role.is_trusted() {
+            continue;
+        }
+        let Some((sel_term, reading)) =
+            extract_single_slot_subword_choice(selected_path, rejected_top_path)
+        else {
+            continue;
+        };
+        if lexicon
+            .trusted_term_weight(sel_term, reading)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            overrides.push((
+                candidate.stable_id,
+                ime_lexicon::stable_candidate_id(sel_term, reading),
+            ));
+        }
+    }
+    overrides
 }
 
 impl PersonalizationState {
@@ -1242,6 +1358,12 @@ impl PersonalizationState {
                                 outcome = LearningOutcome::Updated;
                             }
                         }
+                        if let Some(sub_id) = request.subword_choice_id
+                            && store.record_subword_choice(sub_id, time_bucket)?
+                                == LearningOutcome::Updated
+                        {
+                            outcome = LearningOutcome::Updated;
+                        }
                         Ok(outcome)
                     });
                     let kept_first = request
@@ -1351,7 +1473,7 @@ impl PersonalizationState {
         sensitive_base_only: bool,
     ) -> (Arc<UserData>, HashMap<u64, f32>) {
         if sensitive_base_only {
-            return (self.snapshot(), HashMap::new());
+            return (Arc::new(UserData::default()), HashMap::new());
         }
         let current_epoch = self.learning_epoch.load(Ordering::Acquire);
         let now = Instant::now();
@@ -1753,7 +1875,7 @@ impl PersonalizationState {
             context_id,
             composition_generation,
         };
-        let (record_selection, contextual, choice) =
+        let (record_selection, contextual, choice, subword_choice_id) =
             if chain.is_empty()
                 && self.take_observed_classics_selection(
                     session_nonce,
@@ -1770,6 +1892,7 @@ impl PersonalizationState {
                         rivals: Vec::new(),
                         correction: true,
                     }),
+                    None,
                 )
             } else {
                 match self.contextual_feedback(commit, learning_epoch, stable_id) {
@@ -1788,9 +1911,10 @@ impl PersonalizationState {
                         selection.choice.correction,
                         selection.contextual,
                         Some(selection.choice),
+                        selection.subword_choice_id,
                     ),
                     // A part is no ranking evidence of its own; the word the parts built still is.
-                    Err(_) if !chain.is_empty() => (false, None, None),
+                    Err(_) if !chain.is_empty() => (false, None, None, None),
                     Err(_)
                         if chain.is_empty()
                             && self.take_observed_symbol_selection(
@@ -1808,6 +1932,7 @@ impl PersonalizationState {
                                 rivals: Vec::new(),
                                 correction: true,
                             }),
+                            None,
                         )
                     }
                     Err(outcome) => return outcome,
@@ -1823,6 +1948,7 @@ impl PersonalizationState {
                     composed: chain.terms,
                     choice,
                     partial_choices: chain.partial_choices,
+                    subword_choice_id,
                     commit,
                     reply,
                 },
@@ -2106,6 +2232,7 @@ impl PersonalizationState {
                 is_complete,
                 contextual: None,
                 choice,
+                subword_choice_id: None,
             });
         }
         let rejected_top = decode
@@ -2116,6 +2243,18 @@ impl PersonalizationState {
             .recall_ledger
             .selected(stable_id)
             .ok_or(CandidateFeedbackOutcome::UnknownCandidate)?;
+        let subword_choice_id = if selected.shown_rank > 1
+            && rejected_top.consumed_input_bytes == decode.raw_pinyin.len()
+            && selected_path.correction.count == 0
+            && selected_path.source_role.is_trusted()
+        {
+            decode
+                .trusted_subword_overrides
+                .iter()
+                .find_map(|&(cand_id, sub_id)| (cand_id == stable_id).then_some(sub_id))
+        } else {
+            None
+        };
         let feedback = (!decode.document_context.is_empty()).then(|| ContextualFeedback {
             context: decode.document_context.clone(),
             semantic_tokens: decode.context_semantic_tokens.clone(),
@@ -2133,6 +2272,7 @@ impl PersonalizationState {
             is_complete: true,
             contextual: feedback,
             choice,
+            subword_choice_id,
         })
     }
 
@@ -6947,6 +7087,12 @@ fn decode_view_with_classics(
                             &recall_ledger,
                         )
                     };
+                    let trusted_subword_overrides = collect_trusted_subword_overrides(
+                        lexicon,
+                        &payload.raw_pinyin,
+                        &observed_candidates,
+                        &recall_ledger,
+                    );
                     observed = Some(ObservedDecode {
                         composition_generation: frame.header.generation,
                         learning_epoch: personalization.learning_epoch.load(Ordering::Acquire),
@@ -7001,6 +7147,7 @@ fn decode_view_with_classics(
                         candidates: observed_candidates,
                         recall_ledger,
                         composed_sub_terms,
+                        trusted_subword_overrides,
                     });
                 }
                 selection_phase!("observe");
@@ -8776,6 +8923,7 @@ mod tests {
             surface_recency_promoted: false,
             recall_ledger: ledger,
             composed_sub_terms: Vec::new(),
+            trusted_subword_overrides: Vec::new(),
         };
 
         let make_literal = |with_observed: bool| {
@@ -8895,5 +9043,247 @@ mod tests {
         preserve_literal_english_second_row(&mut view_sensitive, &lit_sensitive, 5, 5);
         assert_eq!(view_sensitive.response.candidates[1].text, "Kafka");
         assert!(view_sensitive.observed.is_none());
+    }
+
+    #[test]
+    fn s4_subword_feedback_retract_and_safe001_fail_closed() {
+        let lex_bytes = ime_lexicon::encode_layered(&[
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "本级".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 22_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "本机".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 22_500.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "笨鸡".into(),
+                    pinyin: "ben ji".into(),
+                    weight: 400.0,
+                },
+                role: LexiconLayerRole::RecallOnly,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "命令行".into(),
+                    pinyin: "ming ling hang".into(),
+                    weight: 120_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+            ime_lexicon::LayeredSourceEntry {
+                entry: ime_lexicon::SourceEntry {
+                    term: "版本".into(),
+                    pinyin: "ban ben".into(),
+                    weight: 200_000.0,
+                },
+                role: LexiconLayerRole::Trusted,
+            },
+        ])
+        .expect("encode layered lexicon");
+        let lex = Lexicon::from_bytes(lex_bytes).expect("open lexicon");
+
+        let state = PersonalizationState::open_in_memory(true).expect("open in-memory");
+        let raw = "benjiminglinghangbanben";
+        let full_bytes = raw.len();
+        let grade_id = ime_lexicon::stable_candidate_id(
+            "本级命令行版本",
+            "ben ji ming ling hang ban ben",
+        );
+        let host_id = ime_lexicon::stable_candidate_id(
+            "本机命令行版本",
+            "ben ji ming ling hang ban ben",
+        );
+        let recall_only_sent_id = ime_lexicon::stable_candidate_id(
+            "笨鸡命令行版本",
+            "ben ji ming ling hang ban ben",
+        );
+        let sub_host_id = ime_lexicon::stable_candidate_id("本机", "ben ji");
+        let sub_recall_only_id = ime_lexicon::stable_candidate_id("笨鸡", "ben ji");
+
+        let mk_cand = |id: u64, head: &str| Candidate {
+            stable_id: id,
+            term: format!("{head}命令行版本"),
+            pinyin: "ben ji ming ling hang ban ben".into(),
+            weight: 12.0,
+            score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            // Multi-word decoded paths always carry sentence-level Trusted even when a slot is RecallOnly.
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 7,
+                total_syllables: 7,
+            },
+            terms: vec![head.into(), "命令行".into(), "版本".into()],
+            term_pinyin: vec![
+                "ben ji".into(),
+                "ming ling hang".into(),
+                "ban ben".into(),
+            ],
+        };
+
+        let mk_decode = |generation: u64, doc_ctx: &str| {
+            let c0 = mk_cand(grade_id, "本级");
+            let c1 = mk_cand(host_id, "本机");
+            let c2 = mk_cand(recall_only_sent_id, "笨鸡");
+            let ledger = CandidateRecallLedger::from_decoder_candidates(
+                raw,
+                &[c0, c1, c2],
+                full_bytes,
+                CandidateCorrectionPath {
+                    kind: "none".into(),
+                    cost: 0,
+                    count: 0,
+                },
+            );
+            let candidates = vec![
+                ObservedCandidate {
+                    stable_id: grade_id,
+                    text: "本级命令行版本".into(),
+                    consumed_input_bytes: full_bytes,
+                    before_nextword_rank: 1,
+                    before_personalization_rank: 1,
+                    shown_rank: 1,
+                },
+                ObservedCandidate {
+                    stable_id: host_id,
+                    text: "本机命令行版本".into(),
+                    consumed_input_bytes: full_bytes,
+                    before_nextword_rank: 2,
+                    before_personalization_rank: 2,
+                    shown_rank: 2,
+                },
+                ObservedCandidate {
+                    stable_id: recall_only_sent_id,
+                    text: "笨鸡命令行版本".into(),
+                    consumed_input_bytes: full_bytes,
+                    before_nextword_rank: 3,
+                    before_personalization_rank: 3,
+                    shown_rank: 3,
+                },
+            ];
+            let trusted_subword_overrides =
+                collect_trusted_subword_overrides(&lex, raw, &candidates, &ledger);
+            ObservedDecode {
+                composition_generation: generation,
+                learning_epoch: 0,
+                feedback_recorded: false,
+                observation_recorded: false,
+                primary_auto_rerank_paused: false,
+                reranked_top1: String::new(),
+                session_nonce: 77,
+                context_id: 99,
+                engine_generation: "test".into(),
+                raw_pinyin: raw.to_owned(),
+                converted_prefix: String::new(),
+                left_context_chars: doc_ctx.chars().count(),
+                document_context: doc_ctx.to_owned(),
+                context_semantic_tokens: Vec::new(),
+                context_source: String::new(),
+                context_snapshot_chars: 0,
+                context_immediate_chars: 0,
+                context_recent_clause_chars: 0,
+                context_model_suffix_chars: 0,
+                context_character_backoff_chars: 0,
+                context_topic_feature_count: 0,
+                context_content_epoch_current: false,
+                context_feature_schema: String::new(),
+                context_normalized_clause_chars: 0,
+                context_unit_count: 0,
+                context_ascii_runs: 0,
+                context_numeric_runs: 0,
+                context_sentence_boundary_found: false,
+                contextual_full_candidate_count: 0,
+                decode_elapsed_us: 0,
+                head_boundary_shadow_ranking: Vec::new(),
+                head_boundary_promoted: false,
+                resolution: "decoded".into(),
+                correction: "none".into(),
+                candidates,
+                decoder_top1: "本级命令行版本".into(),
+                before_nextword_top1: "本级命令行版本".into(),
+                before_personalization_top1: "本级命令行版本".into(),
+                shown_top1: "本级命令行版本".into(),
+                composition_promoted: false,
+                exact_context_promoted: false,
+                nextword_promoted: false,
+                personalization_changed_top1: false,
+                surface_recency_promoted: false,
+                recall_ledger: ledger,
+                composed_sub_terms: Vec::new(),
+                trusted_subword_overrides,
+            }
+        };
+
+        // 0. RecallOnly subword slot (`笨鸡`) must NEVER be recorded into `CNIME|subword-choice|v1|`
+        //    even though its multi-word sentence carries sentence-level `LexiconLayerRole::Trusted`.
+        state.observe_decode(mk_decode(0, "测试"));
+        let ro_outcome = state.record_candidate_selection(77, 99, 0, recall_only_sent_id);
+        assert_eq!(ro_outcome, CandidateFeedbackOutcome::Updated);
+        let bucket = current_learning_time_bucket();
+        assert_eq!(
+            state
+                .snapshot()
+                .subword_choice_count(sub_recall_only_id, bucket, false),
+            0.0,
+            "RecallOnly differing 2-char slot must NOT write CNIME|subword-choice|v1|"
+        );
+
+        // 1. Observe decode with left context and manually select rank #2 (`本机命令行版本`).
+        state.observe_decode(mk_decode(1, "查看"));
+        let outcome = state.record_candidate_selection(77, 99, 1, host_id);
+        assert_eq!(outcome, CandidateFeedbackOutcome::Updated);
+
+        let snap_after = state.snapshot();
+        assert!(
+            (snap_after.subword_choice_count(sub_host_id, bucket, false) - 1.0).abs() < 1e-4,
+            "manual single-slot override must increment isolated CNIME|subword-choice|v1|"
+        );
+        // Must NOT pollute single-word `CNIME|choice|v1|`.
+        assert_eq!(
+            snap_after.candidate_choice_count(sub_host_id, false, bucket, false),
+            0.0
+        );
+        assert_eq!(
+            snap_after.candidate_choice_count(sub_host_id, true, bucket, false),
+            0.0
+        );
+
+        // 2. SAFE-001 Fail-Closed: `sensitive_base_only == true` returns empty `UserData::default()`.
+        let (sensitive_ud, sensitive_penalties) =
+            state.decode_snapshot(77, 99, 2, raw, "查看", true);
+        assert_eq!(
+            sensitive_ud.subword_choice_count(sub_host_id, bucket, false),
+            0.0,
+            "SAFE-001 must return fail-closed empty UserData under sensitive_base_only"
+        );
+        assert!(sensitive_penalties.is_empty());
+
+        // 3. Guardrail 3 (30s backspace retype atomic retract):
+        //    First, `decode_snapshot` for the retyped generation returns pre-commit snapshot (0.0).
+        let (retyped_ud, _) = state.decode_snapshot(77, 99, 2, raw, "查看", false);
+        assert_eq!(
+            retyped_ud.subword_choice_count(sub_host_id, bucket, false),
+            0.0,
+            "retype within 30s must rank against pre-commit snapshot"
+        );
+        //    Then observing the retype triggers `PersonalizationWrite::Retract` and rolls back
+        //    `CNIME|subword-choice|v1|` in the backing store.
+        state.observe_decode(mk_decode(2, "查看"));
+        state.flush().expect("flush after retract");
+        let snap_retracted = state.snapshot();
+        assert_eq!(
+            snap_retracted.subword_choice_count(sub_host_id, bucket, false),
+            0.0,
+            "30s retype retract must roll back CNIME|subword-choice|v1|"
+        );
     }
 }

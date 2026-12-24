@@ -4667,7 +4667,8 @@ impl MobileImeSession {
             return false;
         }
 
-        let (is_trusted_dict_entry, rejected_matches_reading) = self
+        let with_ctx = !left_context.is_empty();
+        let (is_trusted_dict_entry, rejected_matches_reading, is_lexicon_non_default, bucket_rival_ids) = self
             .assets
             .lock()
             .ok()
@@ -4680,6 +4681,26 @@ impl MobileImeSession {
                     rows.iter()
                         .any(|c| c.term == candidate_text && c.source_role.is_trusted())
                 });
+                // Without left context there is no contextual promotion, so selecting a reading's
+                // non-default trusted entry implies an explicit non-default pick; with left context
+                // and `rejected_top_text == None`, the candidate may already be our contextual
+                // default Top-1 (e.g. `史记高祖 + benji -> 本纪`), so never treat it as an override.
+                let non_default = !with_ctx
+                    && rows.as_ref().is_some_and(|rows| {
+                        rows.iter()
+                            .find(|c| c.source_role.is_trusted())
+                            .is_some_and(|top| top.term != candidate_text)
+                    });
+                let rival_ids: Vec<u64> = rows
+                    .as_ref()
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|c| c.term != candidate_text)
+                            .take(16)
+                            .map(|c| stable_candidate_id(&c.term, &effective_pinyin))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let rejected_ok = match rejected_top_text.as_deref() {
                     Some(rejected) if !rejected.is_empty() && rejected != candidate_text => {
                         if rows.as_ref().is_some_and(|r| r.iter().any(|c| c.term == rejected)) {
@@ -4690,9 +4711,9 @@ impl MobileImeSession {
                     }
                     _ => false,
                 };
-                (trusted, rejected_ok)
+                (trusted, rejected_ok, non_default, rival_ids)
             })
-            .unwrap_or((false, false));
+            .unwrap_or((false, false, false, Vec::new()));
 
         let stable_id = stable_candidate_id(&candidate_text, &effective_pinyin);
         let bucket = current_learning_time_bucket();
@@ -4710,10 +4731,37 @@ impl MobileImeSession {
         {
             updated = true;
         }
-        if guard
-            .data
-            .record_candidate_choice(stable_id, !left_context.is_empty(), bucket, false)
-            == LearningOutcome::Updated
+        let rejected_top_id = rejected_top_text
+            .as_deref()
+            .filter(|r| !r.is_empty() && *r != candidate_text)
+            .map(|r| stable_candidate_id(r, &effective_pinyin));
+        // Align with desktop competitive-choice contract (docs/126 / Option 3 A7):
+        // record `CNIME|choice|v1|` only on an actual re-selection, a context-free non-default
+        // lexicon choice, or where this reading bucket already has competing choice counts —
+        // never echo-chamber unconditional default Top-1 accepts (including contextual defaults).
+        let choice_competes = rejected_matches_reading
+            || is_lexicon_non_default
+            || guard
+                .data
+                .candidate_choice_count(stable_id, with_ctx, bucket, false)
+                > 0.0
+            || rejected_top_id.is_some_and(|rid| {
+                guard
+                    .data
+                    .candidate_choice_count(rid, with_ctx, bucket, false)
+                    > 0.0
+            })
+            || bucket_rival_ids.iter().any(|&rid| {
+                guard
+                    .data
+                    .candidate_choice_count(rid, with_ctx, bucket, false)
+                    > 0.0
+            });
+        if choice_competes
+            && guard
+                .data
+                .record_candidate_choice(stable_id, with_ctx, bucket, false)
+                == LearningOutcome::Updated
         {
             updated = true;
         }
@@ -11836,6 +11884,111 @@ mod tests {
                     cand.term, cand.pinyin, cand.terms, tail, unk, lex, pen, pri, clp, pmi, tot
                 );
             }
+        }
+    }
+
+    #[test]
+    fn android_record_selection_competitive_choice_contract_a7() {
+        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
+        let default_id = stable_candidate_id("码农", "ma nong");
+        let alt_id = stable_candidate_id("马农", "ma nong");
+        let bucket = current_learning_time_bucket();
+
+        // Unconditional default Top-1 accept (`rejected_top_text = None`) with no prior
+        // competition must NOT write `CNIME|choice|v1|` (prevents Android M3a default echo-chamber).
+        for _ in 0..3 {
+            assert!(session.record_selection(
+                InputFieldClass::Normal,
+                "manong".to_owned(),
+                "码农".to_owned(),
+                "ma nong".to_owned(),
+                String::new(),
+                None,
+            ));
+        }
+        {
+            let guard = session.user_data.read().unwrap();
+            assert_eq!(
+                guard.data.candidate_choice_count(default_id, false, bucket, false),
+                0.0,
+                "unconditional default accept must not increment CNIME|choice|v1|"
+            );
+        }
+
+        // Accepting a contextually-promoted default Top-1 (`left_context != ""`,
+        // `rejected_top_text = None`) for a statically non-default word must NOT increment
+        // `CNIME|choice|v1|` when no prior competition exists in that context class.
+        assert!(session.record_selection(
+            InputFieldClass::Normal,
+            "manong".to_owned(),
+            "马农".to_owned(),
+            "ma nong".to_owned(),
+            "骑马的".to_owned(),
+            None,
+        ));
+        {
+            let guard = session.user_data.read().unwrap();
+            assert_eq!(
+                guard.data.candidate_choice_count(alt_id, true, bucket, false),
+                0.0,
+                "contextual default accept must not increment CNIME|choice|v1|"
+            );
+        }
+
+        // Manual override (`rejected_top_text = Some("码农")`) DOES increment `CNIME|choice|v1|`.
+        assert!(session.record_selection(
+            InputFieldClass::Normal,
+            "manong".to_owned(),
+            "马农".to_owned(),
+            "ma nong".to_owned(),
+            String::new(),
+            Some("码农".to_owned()),
+        ));
+        {
+            let guard = session.user_data.read().unwrap();
+            assert!(
+                (guard.data.candidate_choice_count(alt_id, false, bucket, false) - 1.0).abs()
+                    < 1e-4,
+                "real manual override must increment CNIME|choice|v1|"
+            );
+        }
+
+        // Once rival `马农` has competing choice count in `ma nong`, subsequently accepting
+        // default `码农` (`rejected_top_text = None`) MUST also increment `码农` so dual-high-freq
+        // anti-oscillation matches desktop `pipeline.rs`.
+        assert!(session.record_selection(
+            InputFieldClass::Normal,
+            "manong".to_owned(),
+            "码农".to_owned(),
+            "ma nong".to_owned(),
+            String::new(),
+            None,
+        ));
+        {
+            let guard = session.user_data.read().unwrap();
+            assert!(
+                (guard.data.candidate_choice_count(default_id, false, bucket, false) - 1.0).abs()
+                    < 1e-4,
+                "default accept in an already-competing bucket must track rival count for anti-oscillation"
+            );
+        }
+
+        // SAFE-001: Password input class suppresses all selection recording.
+        assert!(!session.record_selection(
+            InputFieldClass::Password,
+            "manong".to_owned(),
+            "马农".to_owned(),
+            "ma nong".to_owned(),
+            String::new(),
+            Some("码农".to_owned()),
+        ));
+        {
+            let guard = session.user_data.read().unwrap();
+            assert!(
+                (guard.data.candidate_choice_count(alt_id, false, bucket, false) - 1.0).abs()
+                    < 1e-4,
+                "Password field must leave CNIME|choice|v1| untouched"
+            );
         }
     }
 }

@@ -2574,6 +2574,21 @@ impl Lexicon {
         Ok(weight)
     }
 
+    /// The largest weight of `term` among `Trusted` dictionary entries of `reading`, or `None`
+    /// when `term` has no `Trusted` entry for `reading`.
+    pub fn trusted_term_weight(&self, term: &str, reading: &str) -> io::Result<Option<f32>> {
+        let Some(hit) = self.find_key_hit(reading, usize::MAX)? else {
+            return Ok(None);
+        };
+        let mut weight = None::<f32>;
+        for entry in self.hit_entries(&hit, usize::MAX)? {
+            if entry.term == term && entry.trusted_for_correction {
+                weight = Some(weight.map_or(entry.weight, |old: f32| old.max(entry.weight)));
+            }
+        }
+        Ok(weight)
+    }
+
     /// [`Self::path_lexical_score`] with a caller-supplied entry-weight lookup, so a caller that
     /// scores many paths sharing words can reuse weights it already read. `weight` must return
     /// what [`Self::term_weight`] returns.

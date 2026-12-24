@@ -9,8 +9,11 @@ use super::*;
 const MAX_SINGLE_TOKEN_SPANS: usize = 8;
 const MAX_PAIR_TOKEN_SPANS: usize = 6;
 const MIN_READABLE_PINYIN_ISLAND_SYLLABLES: usize = 2;
-const MIXED_ISLAND_TOP_K: usize = 8;
-const MIXED_ISLAND_BEAM_WIDTH: usize = 16;
+const MIXED_ISLAND_TOP_K: usize = 16;
+const MIXED_ISLAND_BEAM_WIDTH: usize = 24;
+/// Maximum score gap (in island score nats) for keeping a second close Chinese-island
+/// homophone candidate (e.g. `泡在`/`跑在`, `做缓存`/`作缓存`, `些后端`/`写后端`).
+const MIXED_ISLAND_SECOND_ALT_MARGIN: f32 = 2.0;
 /// Full-pinyin readings of the whole input consulted for syllable boundaries.
 const MAX_RAW_READINGS: usize = 16;
 
@@ -431,6 +434,9 @@ impl GeneratedMixedCandidate {
                         && self.token.priority >= 64
                         && self.token.key.len() >= 4)))
             || (self.token.tier == EnglishTokenTier::Strong && self.token.key.len() >= 4)
+            || (self.token.tier == EnglishTokenTier::Technical
+                && self.token.priority >= 64
+                && self.token.key.len() >= 4)
     }
 }
 
@@ -520,7 +526,7 @@ pub struct MixedEnglishRequest<'a> {
     converted_prefix: String,
     lm_scorer: Option<MixedLanguageScorer<'a>>,
     exact: BTreeMap<String, bool>,
-    islands: BTreeMap<IslandCacheKey, Option<(Candidate, f32)>>,
+    islands: BTreeMap<IslandCacheKey, Vec<(Candidate, f32)>>,
     generated: Vec<(String, String, String, Vec<GeneratedMixedCandidate>)>,
     readings: Option<(String, Option<Vec<BTreeSet<usize>>>)>,
 }
@@ -602,7 +608,7 @@ impl<'a> MixedEnglishRequest<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn island_with_policy(
+    fn island_top2_with_policy(
         &mut self,
         raw: &str,
         min_syllables: usize,
@@ -611,7 +617,7 @@ impl<'a> MixedEnglishRequest<'a> {
         left_token: Option<&str>,
         right_token: Option<&str>,
         associations: &EnglishTokenAssociations,
-    ) -> io::Result<Option<(Candidate, f32)>> {
+    ) -> io::Result<Vec<(Candidate, f32)>> {
         let key = IslandCacheKey {
             raw: raw.to_owned(),
             min_syllables,
@@ -623,7 +629,7 @@ impl<'a> MixedEnglishRequest<'a> {
         if let Some(value) = self.islands.get(&key) {
             return Ok(value.clone());
         }
-        let value = resolve_chinese_island(
+        let value = resolve_chinese_island_top2(
             self.lexicon,
             raw,
             min_syllables,
@@ -638,6 +644,31 @@ impl<'a> MixedEnglishRequest<'a> {
             self.islands.insert(key, value.clone());
         }
         Ok(value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn island_with_policy(
+        &mut self,
+        raw: &str,
+        min_syllables: usize,
+        require_coverage: bool,
+        left_context: &str,
+        left_token: Option<&str>,
+        right_token: Option<&str>,
+        associations: &EnglishTokenAssociations,
+    ) -> io::Result<Option<(Candidate, f32)>> {
+        Ok(self
+            .island_top2_with_policy(
+                raw,
+                min_syllables,
+                require_coverage,
+                left_context,
+                left_token,
+                right_token,
+                associations,
+            )?
+            .into_iter()
+            .next())
     }
 
     #[cfg(test)]
@@ -655,9 +686,9 @@ impl<'a> MixedEnglishRequest<'a> {
             right_token: None,
         };
         if let Some(value) = self.islands.get(&key) {
-            return Ok(value.as_ref().map(|(c, _)| c.clone()));
+            return Ok(value.first().map(|(c, _)| c.clone()));
         }
-        let value = resolve_chinese_island(
+        let value = resolve_chinese_island_top2(
             self.lexicon,
             raw,
             MIN_READABLE_PINYIN_ISLAND_SYLLABLES,
@@ -671,7 +702,7 @@ impl<'a> MixedEnglishRequest<'a> {
         if self.islands.len() < 48 {
             self.islands.insert(key, value.clone());
         }
-        Ok(value.map(|(c, _)| c))
+        Ok(value.into_iter().next().map(|(c, _)| c))
     }
 
     pub fn merge(
@@ -876,19 +907,41 @@ fn merge_mixed_english_cached(
 
     let readings = request.readings(raw_input)?;
     let readable_as_exact_pinyin = readings.is_some();
-    let active_zero_edit_completion = resolution.is_some_and(|res| {
+    let active_zero_edit_completion =
+        resolution.is_some_and(|res| strong_chinese_word_completion(res, raw_input.len()));
+    let weak_completion_base = resolution.is_some_and(|res| {
         res.kind == CandidateResolutionKind::Completion
-            && res.correction_count == 0
-            && res.consumed_input_bytes == raw_input.len()
+            && !strong_chinese_word_completion(res, raw_input.len())
     });
     let single_edit_full_chinese = resolution.is_some_and(|res| {
         res.correction_count == 1
             && res.consumed_input_bytes == raw_input.len()
             && res.kind != CandidateResolutionKind::Completion
+            && res.candidates.first().is_some_and(|top| {
+                if res.kind == CandidateResolutionKind::Exact {
+                    top.source_role.is_trusted()
+                } else {
+                    top.lexical_coverage.total_syllables > 0
+                        && top.lexical_coverage.covered_syllables
+                            == top.lexical_coverage.total_syllables
+                }
+            })
     });
+    let weak_single_edit_base = resolution.is_some_and(|res| {
+        res.correction_count == 1
+            && res.consumed_input_bytes == raw_input.len()
+            && res.kind != CandidateResolutionKind::Completion
+    }) && !single_edit_full_chinese;
+    let multi_edit_base = resolution.is_some_and(|res| res.correction_count >= 2);
     let existing_has_full_consumption = candidates
         .first()
         .is_some_and(|choice| choice.consumed_input_bytes == raw_input.len());
+    let existing_top_is_low_coverage_chinese = candidates.first().is_some_and(|choice| {
+        choice.consumed_input_bytes == raw_input.len()
+            && choice.candidate.lexical_coverage.total_syllables >= 3
+            && choice.candidate.lexical_coverage.covered_syllables * 2
+                < choice.candidate.lexical_coverage.total_syllables
+    });
 
     let mut inserted = 0;
     let mut blocks_mixed_abbreviation = false;
@@ -896,9 +949,21 @@ fn merge_mixed_english_cached(
     let mut deferred_prefixes = Vec::<ProductDecodeCandidate>::new();
 
     for item in generated {
-        // An unfinished 0-edit Chinese word completion (`chaos` -> 超市, `wangs` -> 网上) must
-        // not flicker to an uncorroborated lowercase English reading mid-keystroke.
-        if active_zero_edit_completion && !item.cased_continuation && !item.context_repeated {
+        let is_standalone_token =
+            item.second_token.is_none() && item.token_start == 0 && item.token_end == raw_input.len();
+        let high_confidence_token = item.token.tier == EnglishTokenTier::Strong
+            || (item.token.tier == EnglishTokenTier::Technical && item.token.priority >= 64);
+        // An unfinished 0-edit high-confidence Trusted whole-word Chinese completion
+        // (`chaos` -> 超市, `wangs` -> 网上) must not flicker to an uncorroborated lowercase Core
+        // English reading mid-keystroke; standalone `len >= 4` high-confidence tokens (`main` over
+        // `卖弄`) stay reachable at `#2` without taking `#1` from the strong Chinese completion.
+        let keep_secondary_on_strong_completion =
+            active_zero_edit_completion && is_standalone_token && item.token.key.len() >= 4 && high_confidence_token;
+        if active_zero_edit_completion
+            && !item.cased_continuation
+            && !item.context_repeated
+            && !keep_secondary_on_strong_completion
+        {
             continue;
         }
         if candidates.iter().any(|current| {
@@ -912,21 +977,48 @@ fn merge_mixed_english_cached(
             continue;
         }
         // Regime B: when the whole input already reads as 0-edit Chinese pinyin and the editor
-        // context does not contain the token, only a Strong policy token aligned with syllable
-        // boundaries of such a reading may compete (进入AI时代, 使用API接口; docs/115).
+        // context does not contain the token, embedded tokens keep strict syllable-boundary Strong
+        // gating (`进入AI时代`, `使用API接口`), while standalone Strong (`len >= 3`, e.g. `API`,
+        // `SEO`, `OpenAI`, `Gemini`; `ai` len=2 stays excluded) or `Technical(>=70, len >= 5)`
+        // tokens compete only when Chinese has neither a 0-edit Exact whole word nor a
+        // non-completion full-covered multi-syllable Chinese phrase.
         if readable_as_exact_pinyin
             && !item.cased_continuation
             && !item.context_repeated
             && let Some(readings) = readings.as_ref()
         {
-            let aligned = item.second_token.is_none()
-                && item.token_start > 0
-                && item.token_end < raw_input.len()
-                && readings.iter().any(|boundaries| {
-                    boundaries.contains(&item.token_start) && boundaries.contains(&item.token_end)
+            if is_standalone_token {
+                let exact_whole_chinese = resolution.is_some_and(|res| {
+                    res.kind == CandidateResolutionKind::Exact && res.correction_count == 0
                 });
-            if item.token.tier != EnglishTokenTier::Strong || !aligned {
-                continue;
+                let is_completion = resolution
+                    .is_some_and(|res| res.kind == CandidateResolutionKind::Completion);
+                let full_covered_chinese = !is_completion
+                    && candidates.first().is_some_and(|top| {
+                        top.consumed_input_bytes == raw_input.len()
+                            && top.candidate.lexical_coverage.total_syllables >= 2
+                            && top.candidate.lexical_coverage.covered_syllables
+                                == top.candidate.lexical_coverage.total_syllables
+                    });
+                let standalone_admitted_tier = (item.token.tier == EnglishTokenTier::Strong
+                    && item.token.key.len() >= 3)
+                    || (item.token.tier == EnglishTokenTier::Technical
+                        && item.token.priority >= 70
+                        && item.token.key.len() >= 5);
+                if exact_whole_chinese || full_covered_chinese || !standalone_admitted_tier {
+                    continue;
+                }
+            } else {
+                let aligned = item.second_token.is_none()
+                    && item.token_start > 0
+                    && item.token_end < raw_input.len()
+                    && readings.iter().any(|boundaries| {
+                        boundaries.contains(&item.token_start)
+                            && boundaries.contains(&item.token_end)
+                    });
+                if item.token.tier != EnglishTokenTier::Strong || !aligned {
+                    continue;
+                }
             }
         }
 
@@ -937,22 +1029,53 @@ fn merge_mixed_english_cached(
             continue;
         }
 
-        let is_standalone_token =
-            item.second_token.is_none() && item.token_start == 0 && item.token_end == raw_input.len();
         let existing_whole_count = candidates
             .iter()
             .filter(|c| c.consumed_input_bytes == raw_input.len())
             .count();
+        let weak_readable_standalone = is_standalone_token && readable_as_exact_pinyin;
+
+        let standalone_promote_over_broken = is_standalone_token
+            && !readable_as_exact_pinyin
+            && (high_confidence_token || item.token.key.len() >= 4)
+            && (!existing_has_full_consumption
+                || multi_edit_base
+                || weak_completion_base
+                || weak_single_edit_base);
 
         let base_index = if item.cased_continuation || item.context_repeated {
             0
+        } else if keep_secondary_on_strong_completion {
+            1.min(candidates.len())
+        } else if standalone_promote_over_broken
+            || (!readable_as_exact_pinyin
+                && high_confidence_token
+                && (!existing_has_full_consumption
+                    || multi_edit_base
+                    || weak_completion_base
+                    || weak_single_edit_base
+                    || existing_top_is_low_coverage_chinese))
+        {
+            0
+        } else if weak_readable_standalone {
+            if item.token.tier == EnglishTokenTier::Strong
+                || candidates
+                    .first()
+                    .is_some_and(|c| c.candidate.lexical_coverage.covered_syllables == 0)
+            {
+                0
+            } else {
+                1.min(candidates.len())
+            }
         } else if is_standalone_token && !candidates.is_empty() {
-            // Standalone whole-input words (`docker`, `python`, `rust`, `chatgpt`) keep any
-            // existing Chinese primary/typo/abbreviation Top-3 rows ahead of them (`docs/155`),
-            // while placing the cased English token on page 1 (or #1 when NoCandidates like `github`).
+            // Protect full-consumption Chinese abbreviations (`js` -> 就是) while keeping
+            // standalone `len >= 4` high-confidence tokens (`Node`, `code`, `Kafka`) at `#2`
+            // behind a 1-edit Chinese typo repair.
             let is_abbr = resolution
                 .is_some_and(|r| crate::product_candidates::is_abbreviation_input(raw_input, r));
-            if existing_whole_count >= 2 || is_abbr {
+            if single_edit_full_chinese && high_confidence_token && item.token.key.len() >= 4 {
+                1.min(candidates.len())
+            } else if existing_whole_count >= 2 || is_abbr {
                 3.min(candidates.len())
             } else {
                 1.min(candidates.len())
@@ -962,13 +1085,13 @@ fn merge_mixed_english_cached(
             2
         } else if !readable_as_exact_pinyin {
             // Regime A: the raw input cannot be segmented as 0-edit pure Chinese pinyin.
-            // If no existing row consumes the full input (only partial prefix characters like `把`),
-            // or the existing full row needed >=2 typo edits (`docker` -> `多次而`), any Strong or
-            // Technical(>=64) complete mixed interpretation leads at index 0.
-            let multi_edit_base = resolution.is_some_and(|res| res.correction_count >= 2);
-            if (!existing_has_full_consumption || multi_edit_base || item.adjacency_corroborated)
-                && (item.token.tier == EnglishTokenTier::Strong
-                    || (item.token.tier == EnglishTokenTier::Technical && item.token.priority >= 64))
+            if (!existing_has_full_consumption
+                || multi_edit_base
+                || weak_completion_base
+                || weak_single_edit_base
+                || existing_top_is_low_coverage_chinese
+                || item.adjacency_corroborated)
+                && (high_confidence_token || item.token.key.len() >= 5)
             {
                 0
             } else {
@@ -1019,6 +1142,31 @@ fn merge_mixed_english_cached(
         promoted_top1: candidates.first().map(|choice| choice.candidate.stable_id) != original_top1,
         blocks_mixed_abbreviation,
     })
+}
+
+fn strong_chinese_word_completion(res: &CandidateResolution, raw_len: usize) -> bool {
+    if res.kind != CandidateResolutionKind::Completion
+        || res.correction_count != 0
+        || res.consumed_input_bytes != raw_len
+    {
+        return false;
+    }
+    let Some(top) = res.candidates.first() else {
+        return false;
+    };
+    if top.source_role != LexiconLayerRole::Trusted {
+        return false;
+    }
+    if top.terms.len() > 1
+        || top.lexical_coverage.total_syllables < 2
+        || top.lexical_coverage.covered_syllables != top.lexical_coverage.total_syllables
+    {
+        return false;
+    }
+    match top.score_kind {
+        ime_lexicon::CandidateScoreKind::LexiconFrequency => top.weight >= 10_000.0,
+        ime_lexicon::CandidateScoreKind::DecoderLogScore => top.base_log_score() >= 5.2,
+    }
 }
 
 fn trailing_ascii_letters(prefix: &str) -> &str {
@@ -1078,8 +1226,17 @@ fn generate_mixed_english_candidates(
 
         // Standalone `<EN>` (`0..n`).
         if left_raw.is_empty() && right_raw.is_empty() {
-            if (readable_as_exact_pinyin || matched.token.key.len() < 3) && !matched.context_repeated
-            {
+            let standalone_allowed = matched.context_repeated
+                || (!readable_as_exact_pinyin
+                    && (matched.token.key.len() >= 3
+                        || matched.token.tier == EnglishTokenTier::Strong))
+                || (readable_as_exact_pinyin
+                    && ((matched.token.tier == EnglishTokenTier::Strong
+                        && matched.token.key.len() >= 3)
+                        || (matched.token.tier == EnglishTokenTier::Technical
+                            && matched.token.priority >= 70
+                            && matched.token.key.len() >= 5)));
+            if !standalone_allowed {
                 continue;
             }
             if !surfaces.insert(matched.token.surface.clone()) {
@@ -1138,10 +1295,10 @@ fn generate_mixed_english_candidates(
             continue;
         }
 
-        let left_resolved = if left_raw.is_empty() {
-            None
+        let left_candidates = if left_raw.is_empty() {
+            Vec::new()
         } else {
-            let Some(res) = request.island_with_policy(
+            let res = request.island_top2_with_policy(
                 left_raw,
                 min_syllables,
                 require_coverage,
@@ -1149,17 +1306,18 @@ fn generate_mixed_english_candidates(
                 None,
                 Some(matched.token.key.as_str()),
                 associations,
-            )?
-            else {
+            )?;
+            if res.is_empty() {
                 continue;
-            };
-            Some(res)
+            }
+            res
         };
+        let left_resolved = left_candidates.first().cloned();
 
-        let right_resolved = if right_raw.is_empty() {
-            None
+        let right_candidates = if right_raw.is_empty() {
+            Vec::new()
         } else {
-            let Some(res) = request.island_with_policy(
+            let res = request.island_top2_with_policy(
                 right_raw,
                 min_syllables,
                 require_coverage,
@@ -1167,12 +1325,13 @@ fn generate_mixed_english_candidates(
                 Some(matched.token.key.as_str()),
                 None,
                 associations,
-            )?
-            else {
+            )?;
+            if res.is_empty() {
                 continue;
-            };
-            Some(res)
+            }
+            res
         };
+        let right_resolved = right_candidates.first().cloned();
 
         // Preserve docs/115 protection on readable pure-Chinese inputs (`bisaidapingshang` ->
         // 比赛大屏上, not 比萨ID阿屏上).
@@ -1319,6 +1478,109 @@ fn generate_mixed_english_candidates(
             token: matched.token.clone(),
             second_token: None,
         });
+
+        // For non-exact-pinyin inputs with a high-confidence English token, also surface at most
+        // one close secondary Chinese-island homophone candidate so #2 preserves legitimate
+        // near-ties (e.g. `泡在`/`跑在`, `做缓存`/`作缓存`, `些后端`/`写后端`).
+        let high_conf_token = matched.token.tier == EnglishTokenTier::Strong
+            || (matched.token.tier == EnglishTokenTier::Technical && matched.token.priority >= 64);
+        if !readable_as_exact_pinyin && high_conf_token && generated.len() < 3 {
+            let alt_pair = match (left_candidates.get(1), right_candidates.get(1)) {
+                (Some(l_alt), Some(r_alt)) => {
+                    let l_drop = left_resolved
+                        .as_ref()
+                        .map_or(f32::INFINITY, |(_, s)| s - l_alt.1);
+                    let r_drop = right_resolved
+                        .as_ref()
+                        .map_or(f32::INFINITY, |(_, s)| s - r_alt.1);
+                    if l_drop <= r_drop {
+                        Some((Some(l_alt.clone()), right_resolved.clone()))
+                    } else {
+                        Some((left_resolved.clone(), Some(r_alt.clone())))
+                    }
+                }
+                (Some(l_alt), None) => Some((Some(l_alt.clone()), right_resolved.clone())),
+                (None, Some(r_alt)) => Some((left_resolved.clone(), Some(r_alt.clone()))),
+                (None, None) => None,
+            };
+            if let Some((alt_left, alt_right)) = alt_pair {
+                let alt_left_term = alt_left.as_ref().map_or("", |(c, _)| c.term.as_str());
+                let alt_right_term = alt_right.as_ref().map_or("", |(c, _)| c.term.as_str());
+                let alt_surface = format!("{alt_left_term}{}{alt_right_term}", matched.token.surface);
+                if surfaces.insert(alt_surface.clone()) {
+                    let alt_reading = format!(
+                        "mixed:{}:{}-{}:{}",
+                        raw_input, matched.start, matched.end, matched.token.key
+                    );
+                    let alt_left_syls = alt_left
+                        .as_ref()
+                        .map_or(0, |(c, _)| c.pinyin.split_ascii_whitespace().count());
+                    let alt_right_syls = alt_right
+                        .as_ref()
+                        .map_or(0, |(c, _)| c.pinyin.split_ascii_whitespace().count());
+                    let alt_covered = alt_left
+                        .as_ref()
+                        .map_or(0, |(c, _)| c.lexical_coverage.covered_syllables)
+                        .saturating_add(
+                            alt_right
+                                .as_ref()
+                                .map_or(0, |(c, _)| c.lexical_coverage.covered_syllables),
+                        );
+                    let alt_total = alt_left_syls.saturating_add(alt_right_syls).saturating_add(1);
+                    let alt_adj = boundary_adjacency_score(
+                        &matched.token.key,
+                        alt_left.as_ref().map(|(c, _)| c.term.as_str()),
+                        alt_right.as_ref().map(|(c, _)| c.term.as_str()),
+                    );
+                    let alt_weight = (alt_left.as_ref().map_or(0.0, |(_, s)| *s)
+                        + alt_right.as_ref().map_or(0.0, |(_, s)| *s)
+                        + f32::from(matched.token.priority) / 10.0
+                        + alt_adj.max(0.0) * 0.5)
+                        .min(weight - 0.01);
+                    let mut alt_terms = Vec::with_capacity(3);
+                    let mut alt_term_pinyin = Vec::with_capacity(3);
+                    if let Some((lc, _)) = &alt_left {
+                        alt_terms.push(lc.term.clone());
+                        alt_term_pinyin.push(lc.pinyin.clone());
+                    }
+                    alt_terms.push(matched.token.surface.clone());
+                    alt_term_pinyin.push(format!("<ascii:{}>", matched.token.key));
+                    if let Some((rc, _)) = &alt_right {
+                        alt_terms.push(rc.term.clone());
+                        alt_term_pinyin.push(rc.pinyin.clone());
+                    }
+                    let alt_candidate = Candidate {
+                        stable_id: stable_candidate_id(&alt_surface, &alt_reading),
+                        term: alt_surface,
+                        pinyin: alt_reading,
+                        weight: alt_weight,
+                        score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+                        source_role: LexiconLayerRole::RecallOnly,
+                        lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                            covered_syllables: alt_covered,
+                            total_syllables: alt_total,
+                        },
+                        terms: alt_terms,
+                        term_pinyin: alt_term_pinyin,
+                    };
+                    generated.push(GeneratedMixedCandidate {
+                        choice: ProductDecodeCandidate {
+                            candidate: alt_candidate,
+                            consumed_input_bytes: raw_input.len(),
+                            subtitle: None,
+                        },
+                        prefix_choice: None,
+                        context_repeated: matched.context_repeated,
+                        cased_continuation: false,
+                        adjacency_corroborated: alt_adj >= 1.5,
+                        token_start: matched.start,
+                        token_end: matched.end,
+                        token: matched.token.clone(),
+                        second_token: None,
+                    });
+                }
+            }
+        }
         if generated.len() >= 3 {
             break;
         }
@@ -1729,24 +1991,34 @@ fn collect_token_matches(
                 let admitted = if context_repeated {
                     true
                 } else if readable_as_exact_pinyin {
-                    // Regime B: keep existing conservative recall rules.
-                    start >= 2
-                        && n.saturating_sub(end) >= 2
-                        && (token.tier == EnglishTokenTier::Strong
+                    // Regime B: keep existing conservative recall rules, plus standalone Strong
+                    // (`len >= 3`, e.g. `API`/`SEO`/`OpenAI`/`Gemini`) or `Technical(>=70, len>=5)`
+                    // tokens (gated against strong Chinese in merge).
+                    let standalone_high_tier_on_readable = start == 0
+                        && end == n
+                        && ((token.tier == EnglishTokenTier::Strong && n >= 3)
                             || (token.tier == EnglishTokenTier::Technical
-                                && token.priority >= 70)
-                            || general_structural_recall)
+                                && token.priority >= 70
+                                && n >= 5));
+                    standalone_high_tier_on_readable
+                        || (start >= 2
+                            && n.saturating_sub(end) >= 2
+                            && (token.tier == EnglishTokenTier::Strong
+                                || (token.tier == EnglishTokenTier::Technical
+                                    && token.priority >= 70)
+                                || general_structural_recall))
                 } else {
                     // Regime A: input is not segmentable as 0-edit pure Chinese pinyin.
                     match token.tier {
                         EnglishTokenTier::Strong => true,
                         EnglishTokenTier::Technical => {
                             (token.priority >= 64 && token.key.len() >= 3)
+                                || (start == 0 && end == n && token.key.len() >= 4)
                                 || general_structural_recall
                         }
                         EnglishTokenTier::Core => {
                             general_structural_recall
-                                || (start == 0 && end == n && token.key.len() >= 5)
+                                || (start == 0 && end == n && token.key.len() >= 4)
                         }
                     }
                 };
@@ -1808,7 +2080,7 @@ fn is_exact_pinyin_island(lexicon: &Lexicon, raw: &str) -> io::Result<bool> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_chinese_island(
+fn resolve_chinese_island_top2(
     lexicon: &Lexicon,
     raw: &str,
     min_syllables: usize,
@@ -1818,7 +2090,7 @@ fn resolve_chinese_island(
     right_token: Option<&str>,
     associations: Option<&EnglishTokenAssociations>,
     lm_scorer: Option<MixedLanguageScorer<'_>>,
-) -> io::Result<Option<(Candidate, f32)>> {
+) -> io::Result<Vec<(Candidate, f32)>> {
     let mut decoder = IncrementalDecoder::default();
     let Some(resolution) = decoder.resolve_with_policy(
         lexicon,
@@ -1828,13 +2100,13 @@ fn resolve_chinese_island(
         TolerancePolicy::default(),
     )?
     else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     if resolution.consumed_input_bytes != raw.len()
         || resolution.correction_count != 0
         || resolution.kind == CandidateResolutionKind::Completion
     {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let coherent = resolution
         .candidates
@@ -1855,7 +2127,7 @@ fn resolve_chinese_island(
         })
         .collect::<Vec<_>>();
     if coherent.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let lm_history = if left_token.is_none() {
@@ -1893,6 +2165,8 @@ fn resolve_chinese_island(
                     .and_then(|ch| crate::ascii_adjacency::after_token_score(key, ch))
             })
             .unwrap_or(0.0);
+        let uncovered_multi = (2..=4).contains(&total)
+            && candidate.lexical_coverage.covered_syllables < total;
         let standalone = if total == 1 {
             let entry_weight_ln = match candidate.score_kind {
                 ime_lexicon::CandidateScoreKind::LexiconFrequency => {
@@ -1903,16 +2177,38 @@ fn resolve_chinese_island(
             candidate.term.chars().next().map_or(0.0, |ch| {
                 crate::standalone_characters::standalone_non_particle_bonus(ch, entry_weight_ln)
             })
+        } else if uncovered_multi
+            && candidate.terms.len() >= 2
+            && candidate.terms.len() == candidate.term_pinyin.len()
+            && candidate.terms[0].chars().count() == 1
+        {
+            // When a 2..=4-syllable mixed island starts with a standalone single-char head
+            // (e.g. `写|后端`, `做|缓存`), reward empirically measured standalone heads
+            // (docs/145) over bound/non-standalone homophones (`些|后端`, `作|缓存`).
+            let first_ch = candidate.terms[0].chars().next();
+            let first_w_ln = lexicon
+                .term_weight(&candidate.terms[0], &candidate.term_pinyin[0])
+                .ok()
+                .flatten()
+                .map(|w| w.max(0.0001).ln());
+            match (first_ch, first_w_ln) {
+                (Some(ch), Some(w_ln)) => {
+                    crate::standalone_characters::standalone_non_particle_bonus(ch, w_ln)
+                }
+                _ => 0.0,
+            }
         } else {
             0.0
         };
-        let lm_lp = if total == 1 {
+        let lm_lp = if total == 1 || uncovered_multi {
             lm_scorer.and_then(|scorer| scorer(lm_history, &candidate.term))
         } else {
             None
         };
         let lex_component = if lm_lp.is_some() && total == 1 {
             0.65 * base_ln
+        } else if lm_lp.is_some() && uncovered_multi {
+            0.70 * base_ln
         } else {
             base_ln
         };
@@ -1923,17 +2219,36 @@ fn resolve_chinese_island(
             + 0.65 * lm_lp.unwrap_or(0.0)
     };
 
-    let mut best: Option<(Candidate, f32)> = None;
-    for candidate in coherent {
-        let sc = score_candidate(&candidate);
-        if best
-            .as_ref()
-            .is_none_or(|(_, best_sc)| sc.total_cmp(best_sc).is_gt())
+    let mut scored = coherent
+        .into_iter()
+        .map(|candidate| {
+            let sc = score_candidate(&candidate);
+            (candidate, sc)
+        })
+        .collect::<Vec<_>>();
+    scored.sort_by(|(lc, ls), (rc, rs)| {
+        rs.total_cmp(ls).then_with(|| lc.term.cmp(&rc.term))
+    });
+    let mut out = Vec::with_capacity(2);
+    if let Some((best, best_sc)) = scored.first().cloned() {
+        let best_covered = best.lexical_coverage.covered_syllables;
+        let best_total = best.lexical_coverage.total_syllables;
+        let best_term = best.term.clone();
+        out.push((best, best_sc));
+        // Only emit a close secondary alternative for multi-syllable islands (`>= 2` syllables)
+        // so single-syllable function words (`把`/`吧`, `用`/`永`) stay single-best and never
+        // crowd out prefix candidates like `把GitHub`.
+        if best_total >= 2
+            && let Some((alt, alt_sc)) = scored.into_iter().skip(1).find(|(cand, sc)| {
+                cand.term != best_term
+                    && *sc >= best_sc - MIXED_ISLAND_SECOND_ALT_MARGIN
+                    && cand.lexical_coverage.covered_syllables >= best_covered
+            })
         {
-            best = Some((candidate, sc));
+            out.push((alt, alt_sc));
         }
     }
-    Ok(best)
+    Ok(out)
 }
 
 fn context_contains_ascii_token(context: &str, expected: &str) -> bool {
@@ -2638,6 +2953,46 @@ mod tests {
             .unwrap();
         assert_eq!(xie_cands[0].candidate.term, "写SQL");
 
+        // LM also disambiguates uncovered single-char verb inside 2..=4-syllable mixed island
+        // (`yongnodexiehouduan` -> `用Node写后端` over `用Node些后端`).
+        let node_tokens = EnglishTokenLexicon::parse("node\tNode\ttechnical\t72\textended\n").unwrap();
+        let node_lex_entries = [
+            ("用", "yong", 11_000_000.0),
+            ("写", "xie", 605_136.0),
+            ("些", "xie", 3_752_128.0),
+            ("后端", "hou duan", 24_710.0),
+        ]
+        .into_iter()
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.to_owned(),
+            pinyin: pinyin.to_owned(),
+            weight,
+        })
+        .collect::<Vec<_>>();
+        let node_lex = Lexicon::from_bytes(ime_lexicon::encode(&node_lex_entries).unwrap()).unwrap();
+        let node_scorer = |_history: &str, text: &str| -> Option<f32> {
+            match text {
+                "写后端" => Some(-7.5),
+                "些后端" => Some(-16.0),
+                _ => Some(-9.0),
+            }
+        };
+        let mut req_node_mix =
+            MixedEnglishRequest::with_context(&node_lex, "", "", Some(&node_scorer));
+        let mut node_mix_cands = vec![partial_choice("用", "yongnodexiehouduan", 4)];
+        merge_mixed_english_cached(
+            &node_tokens,
+            &assoc,
+            &mut req_node_mix,
+            "yongnodexiehouduan",
+            "",
+            None,
+            8,
+            &mut node_mix_cands,
+        )
+        .unwrap();
+        assert_eq!(node_mix_cands[0].candidate.term, "用Node写后端");
+
         // Unfinished Mandarin syllable prefix at tail (`woai`) is not turned into trailing `AI`.
         let mut woai = vec![chinese_choice("我爱", "woai")];
         let res_woai =
@@ -2671,5 +3026,688 @@ mod tests {
         .unwrap();
         assert_eq!(res_comp.inserted, 0);
         assert_eq!(comp_cands[0].candidate.term, "超市");
+    }
+
+    #[test]
+    fn developer_english_four_fixes_and_chinese_anti_hijack_guards() {
+        let tokens = EnglishTokenLexicon::parse(concat!(
+            "ai\tAI\tstrong\t100\tpolicy\n",
+            "api\tAPI\tstrong\t98\tpolicy\n",
+            "linux\tLinux\tstrong\t94\tpolicy\n",
+            "redis\tRedis\tstrong\t92\tpolicy\n",
+            "rust\tRust\tstrong\t90\tpolicy\n",
+            "macos\tmacOS\ttechnical\t68\textended\n",
+            "python\tPython\tstrong\t94\tpolicy\n",
+            "claude\tClaude\tstrong\t92\tpolicy\n",
+            "json\tJSON\tstrong\t94\tpolicy\n",
+            "deepseek\tDeepSeek\tstrong\t94\tpolicy\n",
+            "docker\tDocker\tstrong\t92\tpolicy\n",
+            "android\tAndroid\tstrong\t92\tpolicy\n",
+            "iphone\tiPhone\tstrong\t92\tpolicy\n",
+            "ui\tUI\tstrong\t88\tpolicy\n",
+            "ux\tUX\tstrong\t88\tpolicy\n",
+            "os\tOS\tstrong\t88\tpolicy\n",
+            "js\tJS\tstrong\t88\tpolicy\n",
+            "openai\tOpenAI\tstrong\t96\tpolicy\n",
+            "gemini\tGemini\tstrong\t90\tpolicy\n",
+            "kafka\tKafka\ttechnical\t74\textended\n",
+            "main\tmain\ttechnical\t68\textended\n",
+            "code\tcode\ttechnical\t68\textended\n",
+            "node\tNode\ttechnical\t72\textended\n",
+            "chaos\tchaos\tcore\t30\tcore\n",
+            "shanghai\tShanghai\tstrong\t90\tpolicy\n",
+        ))
+        .unwrap();
+        let assoc = test_associations();
+        let lex_entries = [
+            ("啊", "a", 500_000.0),
+            ("皮", "pi", 100_000.0),
+            ("爱", "ai", 10_000.0),
+            ("哦", "o", 50_000.0),
+            ("喷", "pen", 50_000.0),
+            ("歌", "ge", 50_000.0),
+            ("迷你", "mi ni", 50_000.0),
+            ("上海", "shang hai", 400_000.0),
+            ("如", "ru", 100_000.0),
+            ("吗", "ma", 100_000.0),
+            ("跑", "pao", 100_000.0),
+            ("把", "ba", 3_800_000.0),
+        ]
+        .into_iter()
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.to_owned(),
+            pinyin: pinyin.to_owned(),
+            weight,
+        })
+        .collect::<Vec<_>>();
+        let lexicon = Lexicon::from_bytes(ime_lexicon::encode(&lex_entries).unwrap()).unwrap();
+
+        let make_cand = |term: &str,
+                         pinyin: &str,
+                         weight: f32,
+                         score_kind: ime_lexicon::CandidateScoreKind,
+                         role: LexiconLayerRole,
+                         terms: Vec<&str>,
+                         covered: usize,
+                         total: usize,
+                         consumed: usize| {
+            ProductDecodeCandidate {
+                candidate: Candidate {
+                    stable_id: stable_candidate_id(term, pinyin),
+                    term: term.to_owned(),
+                    pinyin: pinyin.to_owned(),
+                    weight,
+                    score_kind,
+                    source_role: role,
+                    lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                        covered_syllables: covered,
+                        total_syllables: total,
+                    },
+                    terms: terms.into_iter().map(str::to_owned).collect(),
+                    term_pinyin: vec![pinyin.to_owned()],
+                },
+                consumed_input_bytes: consumed,
+                subtitle: None,
+            }
+        };
+
+        // 1. Weak completion yield: `api` (RecallOnly < 10k), `linux` (0-coverage multi-term), `redis` (multi-term).
+        for (raw, expected, weak_cand) in [
+            (
+                "api",
+                "API",
+                make_cand(
+                    "阿漂",
+                    "a piao",
+                    6_099.0,
+                    ime_lexicon::CandidateScoreKind::LexiconFrequency,
+                    LexiconLayerRole::RecallOnly,
+                    vec!["阿漂"],
+                    2,
+                    2,
+                    3,
+                ),
+            ),
+            (
+                "linux",
+                "Linux",
+                make_cand(
+                    "里怒下",
+                    "li nu xia",
+                    -8.0,
+                    ime_lexicon::CandidateScoreKind::DecoderLogScore,
+                    LexiconLayerRole::Trusted,
+                    vec!["里", "怒", "下"],
+                    0,
+                    3,
+                    5,
+                ),
+            ),
+            (
+                "redis",
+                "Redis",
+                make_cand(
+                    "热地是",
+                    "re di shi",
+                    -6.5,
+                    ime_lexicon::CandidateScoreKind::DecoderLogScore,
+                    LexiconLayerRole::Trusted,
+                    vec!["热", "地", "是"],
+                    0,
+                    3,
+                    5,
+                ),
+            ),
+        ] {
+            let res = CandidateResolution {
+                kind: CandidateResolutionKind::Completion,
+                consumed_input_bytes: raw.len(),
+                correction_cost: 0,
+                correction_count: 0,
+                correction: None,
+                candidates: vec![weak_cand.candidate.clone()],
+            };
+            let mut req = MixedEnglishRequest::new(&lexicon);
+            let mut cands = vec![weak_cand];
+            merge_mixed_english_cached(&tokens, &assoc, &mut req, raw, "", Some(&res), 8, &mut cands)
+                .unwrap();
+            assert_eq!(cands[0].candidate.term, expected, "{raw} must promote {expected} to #1");
+        }
+
+        // 2. Partial Chinese consumption & >=2-edit garbage bases yield to high-confidence English.
+        for (raw, expected, consumed) in [
+            ("rust", "Rust", 2),
+            ("macos", "macOS", 2),
+            ("python", "Python", 3),
+            ("claude", "Claude", 3),
+            ("json", "JSON", 2),
+            ("os", "OS", 1),
+        ] {
+            let mut req = MixedEnglishRequest::new(&lexicon);
+            let mut cands = vec![partial_choice("如", raw, consumed)];
+            merge_mixed_english_cached(&tokens, &assoc, &mut req, raw, "", None, 8, &mut cands)
+                .unwrap();
+            assert_eq!(cands[0].candidate.term, expected, "{raw} must promote {expected} to #1");
+        }
+
+        for (raw, expected) in [
+            ("deepseek", "DeepSeek"),
+            ("docker", "Docker"),
+            ("android", "Android"),
+            ("iphone", "iPhone"),
+        ] {
+            let garbage = chinese_choice("多次儿", raw);
+            let res = CandidateResolution {
+                kind: CandidateResolutionKind::Decoded,
+                consumed_input_bytes: raw.len(),
+                correction_cost: 220,
+                correction_count: 2,
+                correction: None,
+                candidates: vec![garbage.candidate.clone()],
+            };
+            let mut req = MixedEnglishRequest::new(&lexicon);
+            let mut cands = vec![garbage];
+            merge_mixed_english_cached(&tokens, &assoc, &mut req, raw, "", Some(&res), 8, &mut cands)
+                .unwrap();
+            assert_eq!(cands[0].candidate.term, expected, ">=2-edit {raw} must promote {expected} to #1");
+        }
+
+        // 3. 2-letter non-pinyin Strong tokens (`ui`, `ux`) produce #1 even when Chinese is empty.
+        for (raw, expected) in [("ui", "UI"), ("ux", "UX")] {
+            let mut req = MixedEnglishRequest::new(&lexicon);
+            let mut cands = Vec::new();
+            let merged =
+                merge_mixed_english_cached(&tokens, &assoc, &mut req, raw, "", None, 8, &mut cands)
+                    .unwrap();
+            assert_eq!(merged.inserted, 1);
+            assert_eq!(cands[0].candidate.term, expected);
+        }
+
+        // 4. >=5-letter readable-pinyin Strong tokens (`openai`, `gemini`) beat uncovered junk,
+        //    while 0-edit Exact whole Chinese (`shanghai` -> `上海`) blocks English hijack.
+        let openai_junk = make_cand(
+            "哦喷爱",
+            "o pen ai",
+            -9.0,
+            ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            LexiconLayerRole::Trusted,
+            vec!["哦", "喷", "爱"],
+            0,
+            3,
+            6,
+        );
+        let openai_res = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: 6,
+            correction_cost: 0,
+            correction_count: 0,
+            correction: None,
+            candidates: vec![openai_junk.candidate.clone()],
+        };
+        let mut req_oa = MixedEnglishRequest::new(&lexicon);
+        let mut oa_cands = vec![openai_junk];
+        merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req_oa,
+            "openai",
+            "",
+            Some(&openai_res),
+            8,
+            &mut oa_cands,
+        )
+        .unwrap();
+        assert_eq!(oa_cands[0].candidate.term, "OpenAI");
+
+        let gemini_junk = make_cand(
+            "歌迷你",
+            "ge mi ni",
+            -6.0,
+            ime_lexicon::CandidateScoreKind::DecoderLogScore,
+            LexiconLayerRole::Trusted,
+            vec!["歌", "迷你"],
+            2,
+            3,
+            6,
+        );
+        let gemini_res = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: 6,
+            correction_cost: 0,
+            correction_count: 0,
+            correction: None,
+            candidates: vec![gemini_junk.candidate.clone()],
+        };
+        let mut req_gm = MixedEnglishRequest::new(&lexicon);
+        let mut gm_cands = vec![gemini_junk];
+        merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req_gm,
+            "gemini",
+            "",
+            Some(&gemini_res),
+            8,
+            &mut gm_cands,
+        )
+        .unwrap();
+        assert_eq!(gm_cands[0].candidate.term, "Gemini");
+
+        let shanghai_exact = make_cand(
+            "上海",
+            "shang hai",
+            400_000.0,
+            ime_lexicon::CandidateScoreKind::LexiconFrequency,
+            LexiconLayerRole::Trusted,
+            vec!["上海"],
+            2,
+            2,
+            8,
+        );
+        let shanghai_res = CandidateResolution {
+            kind: CandidateResolutionKind::Exact,
+            consumed_input_bytes: 8,
+            correction_cost: 0,
+            correction_count: 0,
+            correction: None,
+            candidates: vec![shanghai_exact.candidate.clone()],
+        };
+        let mut req_sh = MixedEnglishRequest::new(&lexicon);
+        let mut sh_cands = vec![shanghai_exact];
+        let sh_merged = merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req_sh,
+            "shanghai",
+            "",
+            Some(&shanghai_res),
+            8,
+            &mut sh_cands,
+        )
+        .unwrap();
+        assert_eq!(sh_merged.inserted, 0);
+        assert_eq!(sh_cands[0].candidate.term, "上海");
+
+        // 5. Anti-hijack guards: `ai -> 爱`, `js -> 就是`, `node -> 1.你的 / 2.Node`,
+        //    and `SensitiveBaseOnly` empty context must not promote `ai` without context repeat.
+        let mut req_ai = MixedEnglishRequest::new(&lexicon);
+        let mut ai_cands = vec![chinese_choice("爱", "ai")];
+        let ai_merged = merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req_ai,
+            "ai",
+            "",
+            None,
+            8,
+            &mut ai_cands,
+        )
+        .unwrap();
+        assert_eq!(ai_merged.inserted, 0);
+        assert_eq!(ai_cands[0].candidate.term, "爱");
+
+        let js_word = make_cand(
+            "就是",
+            "jiu shi",
+            800_000.0,
+            ime_lexicon::CandidateScoreKind::LexiconFrequency,
+            LexiconLayerRole::Trusted,
+            vec!["就是"],
+            2,
+            2,
+            2,
+        );
+        let js_res = CandidateResolution {
+            kind: CandidateResolutionKind::Exact,
+            consumed_input_bytes: 2,
+            correction_cost: 0,
+            correction_count: 0,
+            correction: None,
+            candidates: vec![js_word.candidate.clone()],
+        };
+        let mut req_js = MixedEnglishRequest::new(&lexicon);
+        let mut js_cands = vec![js_word];
+        merge_mixed_english_cached(&tokens, &assoc, &mut req_js, "js", "", Some(&js_res), 8, &mut js_cands)
+            .unwrap();
+        assert_eq!(js_cands[0].candidate.term, "就是");
+
+        let node_typo = make_cand(
+            "你的",
+            "ni de",
+            900_000.0,
+            ime_lexicon::CandidateScoreKind::LexiconFrequency,
+            LexiconLayerRole::Trusted,
+            vec!["你的"],
+            2,
+            2,
+            4,
+        );
+        let node_typo2 = make_cand(
+            "你得",
+            "ni de",
+            200_000.0,
+            ime_lexicon::CandidateScoreKind::LexiconFrequency,
+            LexiconLayerRole::Trusted,
+            vec!["你得"],
+            2,
+            2,
+            4,
+        );
+        let node_res = CandidateResolution {
+            kind: CandidateResolutionKind::Exact,
+            consumed_input_bytes: 4,
+            correction_cost: 100,
+            correction_count: 1,
+            correction: None,
+            candidates: vec![node_typo.candidate.clone(), node_typo2.candidate.clone()],
+        };
+        let mut req_node = MixedEnglishRequest::new(&lexicon);
+        let mut node_cands = vec![node_typo, node_typo2];
+        merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req_node,
+            "node",
+            "",
+            Some(&node_res),
+            8,
+            &mut node_cands,
+        )
+        .unwrap();
+        assert_eq!(node_cands[0].candidate.term, "你的");
+        assert_eq!(node_cands[1].candidate.term, "Node");
+
+        // Strong Trusted completion (`main -> 卖弄 w=16455`) keeps `#1 卖弄` and puts `main` at `#2`.
+        let main_comp = make_cand(
+            "卖弄",
+            "mai nong",
+            16_455.0,
+            ime_lexicon::CandidateScoreKind::LexiconFrequency,
+            LexiconLayerRole::Trusted,
+            vec!["卖弄"],
+            2,
+            2,
+            4,
+        );
+        let main_res = CandidateResolution {
+            kind: CandidateResolutionKind::Completion,
+            consumed_input_bytes: 4,
+            correction_cost: 0,
+            correction_count: 0,
+            correction: None,
+            candidates: vec![main_comp.candidate.clone()],
+        };
+        let mut req_main = MixedEnglishRequest::new(&lexicon);
+        let mut main_cands = vec![main_comp];
+        merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req_main,
+            "main",
+            "",
+            Some(&main_res),
+            8,
+            &mut main_cands,
+        )
+        .unwrap();
+        assert_eq!(main_cands[0].candidate.term, "卖弄");
+        assert_eq!(main_cands[1].candidate.term, "main");
+    }
+
+    #[test]
+    fn mixed_island_top2_preserves_close_homophones_and_wide_top_k_finds_xiehouduan() {
+        let entries = [
+            ("泡在", "pao zai", 28_400.0),
+            ("跑在", "pao zai", 9_800.0),
+            ("上", "shang", 500_000.0),
+            ("用", "yong", 400_000.0),
+            ("做", "zuo", 500_000.0),
+            ("作", "zuo", 450_000.0),
+            ("缓存", "huan cun", 50_000.0),
+            ("些", "xie", 3_750_000.0),
+            ("写", "xie", 605_000.0),
+            ("后端", "hou duan", 40_000.0),
+            // Eight `hou duan` distractors that previously pushed `写后端` out of top-8.
+            ("后段", "hou duan", 38_000.0),
+            ("候端", "hou duan", 37_000.0),
+            ("厚端", "hou duan", 36_000.0),
+            ("侯端", "hou duan", 35_000.0),
+            ("猴端", "hou duan", 34_000.0),
+            ("喉端", "hou duan", 33_000.0),
+            ("后短", "hou duan", 32_000.0),
+            ("后断", "hou duan", 31_000.0),
+        ]
+        .into_iter()
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.to_owned(),
+            pinyin: pinyin.to_owned(),
+            weight,
+        })
+        .collect::<Vec<_>>();
+        let lexicon = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let tokens = EnglishTokenLexicon::parse(
+            "linux\tLinux\tstrong\t90\tpolicy\nnode\tNode\tstrong\t88\tpolicy\nredis\tRedis\tstrong\t90\tpolicy\n",
+        )
+        .unwrap();
+        let assoc = test_associations();
+
+        // 1. `paozailinuxshang`: both `泡在Linux上` and `跑在Linux上` land in Top-2.
+        let mut req1 = MixedEnglishRequest::new(&lexicon);
+        let mut c1 = Vec::new();
+        merge_mixed_english_cached(&tokens, &assoc, &mut req1, "paozailinuxshang", "", None, 8, &mut c1)
+            .unwrap();
+        let top2_1: Vec<&str> = c1.iter().take(2).map(|c| c.candidate.term.as_str()).collect();
+        assert!(top2_1.contains(&"泡在Linux上"), "top2={top2_1:?}");
+        assert!(top2_1.contains(&"跑在Linux上"), "top2={top2_1:?}");
+
+        // 2. `yongrediszuohuancun`: both `用Redis做缓存` and `用Redis作缓存` land in Top-2.
+        let mut req2 = MixedEnglishRequest::new(&lexicon);
+        let mut c2 = Vec::new();
+        merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req2,
+            "yongrediszuohuancun",
+            "",
+            None,
+            8,
+            &mut c2,
+        )
+        .unwrap();
+        let top2_2: Vec<&str> = c2.iter().take(2).map(|c| c.candidate.term.as_str()).collect();
+        assert!(top2_2.contains(&"用Redis做缓存"), "top2={top2_2:?}");
+        assert!(top2_2.contains(&"用Redis作缓存"), "top2={top2_2:?}");
+
+        // 3. `yongnodexiehouduan`: wider TOP_K=16 recovers `写后端` past 8 `些+...` distractors.
+        let scorer = |_: &str, text: &str| -> Option<f32> {
+            if text == "写后端" {
+                Some(-5.0)
+            } else {
+                Some(-9.0)
+            }
+        };
+        let mut req3 = MixedEnglishRequest::with_context(&lexicon, "", "", Some(&scorer));
+        let mut c3 = Vec::new();
+        merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req3,
+            "yongnodexiehouduan",
+            "",
+            None,
+            8,
+            &mut c3,
+        )
+        .unwrap();
+        let top2_3: Vec<&str> = c3.iter().take(2).map(|c| c.candidate.term.as_str()).collect();
+        assert!(top2_3.contains(&"用Node写后端"), "top2={top2_3:?}");
+    }
+
+    #[test]
+    fn standalone_core_and_office_tokens_promote_over_partial_or_zero_coverage_chinese() {
+        let entries = vec![
+            ("饿", "e", 80_000.0),
+            ("我", "wo", 500_000.0),
+            ("热", "re", 80_000.0),
+            ("你的", "ni de", 500_000.0),
+            ("用", "yong", 300_000.0),
+            ("打开", "da kai", 200_000.0),
+        ]
+        .into_iter()
+        .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
+            term: term.to_owned(),
+            pinyin: pinyin.to_owned(),
+            weight,
+        })
+        .collect::<Vec<_>>();
+        let lexicon = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
+        let tokens = EnglishTokenLexicon::parse(
+            "excel\tExcel\tstrong\t88\tpolicy\n\
+             word\tWord\ttechnical\t76\textended\n\
+             node\tNode\ttechnical\t72\textended\n\
+             proxy\tproxy\tcore\t30\tcore\n",
+        )
+        .unwrap();
+        let assoc = test_associations();
+
+        // 1. Standalone Core `len >= 4` (`proxy`) beats partial 1-byte Chinese fallback.
+        let mut req1 = MixedEnglishRequest::new(&lexicon);
+        let mut c1 = vec![ProductDecodeCandidate {
+            candidate: Candidate {
+                stable_id: 1,
+                term: "饿".to_owned(),
+                pinyin: "e".to_owned(),
+                weight: 80_000.0,
+                score_kind: ime_lexicon::CandidateScoreKind::LexiconFrequency,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: 0,
+                    total_syllables: 1,
+                },
+                terms: vec!["饿".to_owned()],
+                term_pinyin: vec!["e".to_owned()],
+            },
+            consumed_input_bytes: 1,
+            subtitle: None,
+        }];
+        merge_mixed_english_cached(&tokens, &assoc, &mut req1, "proxy", "", None, 8, &mut c1)
+            .unwrap();
+        assert_eq!(c1[0].candidate.term, "proxy");
+
+        // 2. Standalone `word` beats 1-edit zero-coverage gibberish (`我|热`), while `node` stays
+        //    at `#2` behind a 1-edit Trusted Exact Chinese word (`你的`).
+        let word_res = CandidateResolution {
+            consumed_input_bytes: 4,
+            candidates: vec![Candidate {
+                stable_id: 2,
+                term: "我热".to_owned(),
+                pinyin: "wo re".to_owned(),
+                weight: 10.0,
+                score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: 0,
+                    total_syllables: 2,
+                },
+                terms: vec!["我".to_owned(), "热".to_owned()],
+                term_pinyin: vec!["wo".to_owned(), "re".to_owned()],
+            }],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 90,
+            correction_count: 1,
+        };
+        let mut req2 = MixedEnglishRequest::new(&lexicon);
+        let mut c2 = vec![ProductDecodeCandidate {
+            candidate: word_res.candidates[0].clone(),
+            consumed_input_bytes: 4,
+            subtitle: None,
+        }];
+        merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req2,
+            "word",
+            "",
+            Some(&word_res),
+            8,
+            &mut c2,
+        )
+        .unwrap();
+        assert_eq!(c2[0].candidate.term, "Word");
+
+        let node_res = CandidateResolution {
+            consumed_input_bytes: 4,
+            candidates: vec![Candidate {
+                stable_id: 3,
+                term: "你的".to_owned(),
+                pinyin: "ni de".to_owned(),
+                weight: 500_000.0,
+                score_kind: ime_lexicon::CandidateScoreKind::LexiconFrequency,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: 2,
+                    total_syllables: 2,
+                },
+                terms: vec!["你的".to_owned()],
+                term_pinyin: vec!["ni de".to_owned()],
+            }],
+            kind: CandidateResolutionKind::Exact,
+            correction: None,
+            correction_cost: 90,
+            correction_count: 1,
+        };
+        let mut req3 = MixedEnglishRequest::new(&lexicon);
+        let mut c3 = vec![ProductDecodeCandidate {
+            candidate: node_res.candidates[0].clone(),
+            consumed_input_bytes: 4,
+            subtitle: None,
+        }];
+        merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req3,
+            "node",
+            "",
+            Some(&node_res),
+            8,
+            &mut c3,
+        )
+        .unwrap();
+        assert_eq!(c3[0].candidate.term, "你的");
+        assert_eq!(c3[1].candidate.term, "Node");
+
+        // 3. Embedded `<ZH>+<EN>+<ZH>` (`yongexceldakai`) promotes to `#1` over low-coverage Chinese.
+        let mut req4 = MixedEnglishRequest::new(&lexicon);
+        let mut c4 = vec![ProductDecodeCandidate {
+            candidate: Candidate {
+                stable_id: 4,
+                term: "用二相册里打开".to_owned(),
+                pinyin: "yong e x c l da kai".to_owned(),
+                weight: 12.0,
+                score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: 2,
+                    total_syllables: 7,
+                },
+                terms: vec!["用".into(), "二".into(), "相".into(), "册".into(), "里".into(), "打开".into()],
+                term_pinyin: vec!["yong".into(), "e".into(), "x".into(), "c".into(), "l".into(), "da kai".into()],
+            },
+            consumed_input_bytes: 14,
+            subtitle: None,
+        }];
+        merge_mixed_english_cached(
+            &tokens,
+            &assoc,
+            &mut req4,
+            "yongexceldakai",
+            "",
+            None,
+            8,
+            &mut c4,
+        )
+        .unwrap();
+        assert_eq!(c4[0].candidate.term, "用Excel打开");
     }
 }

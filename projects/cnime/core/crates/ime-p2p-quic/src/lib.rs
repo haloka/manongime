@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod hub;
 pub mod mdns;
 pub mod pairing;
+pub mod relay_ws;
 pub mod selection;
 pub mod stun_mux;
 pub mod stun_probe;
@@ -18,10 +19,20 @@ pub use crypto::{
 };
 pub use hub::{
     DEFAULT_STUN_PROBE_HOST, HubClient, HubError, HubLinkPollResult, HubLinkSession,
-    HubPeerEntry, HubPeersSnapshot, PunchSignal, format_uuid, parse_uuid_bytes,
-    validate_hub_verify_url,
+    HubPeerEntry, HubPeersSnapshot, MAX_RELAY_MAX_FRAME_BYTES, MIN_RELAY_MAX_FRAME_BYTES,
+    PunchSignal, RELAY_SESSION_ID_LEN, RELAY_WS_PATH_PREFIX, RelayOpenResponse, format_uuid,
+    is_valid_relay_session_id, is_valid_relay_ws_path, parse_uuid_bytes, validate_hub_verify_url,
 };
-pub use stun_mux::{P2pStunMuxHandle, P2pStunMuxSocket, PUNCH_PACKET_BYTES, encode_punch_packet};
+pub use relay_ws::{
+    MAX_RELAY_DATAGRAM_BYTES, RELAY_IDLE_PING_INTERVAL, RELAY_PONG_TIMEOUT, RELAY_READY_TIMEOUT,
+    RelayError, RelayWsConn, open_relay_async,
+};
+pub use stun_mux::{
+    MAX_RELAY_SLOTS_PER_SOCKET, MAX_RELAY_SLOT_RX_FRAMES, MAX_RELAY_SLOT_TX_FRAMES,
+    P2pStunMuxHandle, P2pStunMuxSocket, PUNCH_BURST_DELAYS_MS, PUNCH_PACKET_BYTES, RelaySlotGuard,
+    RelayStatsSnapshot, VIRTUAL_RELAY_PORT, encode_punch_packet, is_virtual_relay_addr,
+    is_virtual_relay_ip, spawn_relay_bridge,
+};
 pub use mdns::{
     MDNS_ROTATION_SECS, MDNS_SERVICE_TYPE, compute_mdns_tag16, compute_mdns_tag16_from_secret,
     match_mdns_tag16,
@@ -37,7 +48,7 @@ pub use pairing::{
 pub use selection::{
     BATTERY_PENALTY_MS, COLLAB_TIER_THRESHOLD_MS, ComputePeerProbe, FAST_LAN_SHORTCIRCUIT_MS,
     FAST_TIER_THRESHOLD_MS, FusionOutcome, FusionTier, NO_NEURAL_PENALTY_MS,
-    fuse_remote_candidates, select_best_compute_peer,
+    fuse_remote_candidates, fuse_remote_candidates_stable, select_best_compute_peer,
 };
 pub use stun_probe::{
     STUN_REQ_BYTES, STUN_RESP_BYTES, StunError, decode_probe_response, encode_probe_request,
@@ -50,7 +61,8 @@ pub use transport::{
     AcceptedPeer, CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_EMPTY_KIND,
     CLIPBOARD_LATEST_KIND, CLIPBOARD_RECENT_TTL, CLIPBOARD_SYNC_KIND, CNIME_P2P_ALPN,
     ClipboardSyncAckV1, ClipboardSyncItemV1, ClipboardSyncLatestReqV1,
-    DEFAULT_RETRY_IN_FLIGHT_THRESHOLD, MAX_CLIPBOARD_ENVELOPE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
+    DEFAULT_CLIENT_KEEP_ALIVE, DEFAULT_RETRY_IN_FLIGHT_THRESHOLD, MAX_CLIPBOARD_ENVELOPE_BYTES,
+    MAX_CLIPBOARD_TEXT_BYTES,
     MAX_DATAGRAM_FRAME_BYTES, MAX_PROBE_ENVELOPE_BYTES, MAX_QUARANTINED_CONNECTIONS,
     MAX_SESSION_TICKET_AGE, PROBE_PING_KIND, PROBE_PONG_KIND, P2pClient, P2pServer, PairingWindow,
     PeerAuth, ProbePingV1, ProbePongV1, QuarantinePermit, SECP384R1_MLKEM1024,
@@ -1320,5 +1332,420 @@ mod tests {
         // by wrapping an inner SPKI sequence with 0x81 0x0B.
         let fake_non_minimal = [0x30_u8, 0x81, 0x05, 0x30, 0x00, 0x30, 0x00, 0x03];
         assert!(extract_mldsa87_pubkey_from_cert(&fake_non_minimal).is_err());
+    }
+
+    #[test]
+    fn hub_punch_signal_compat_and_open_relay_validation() {
+        use std::net::TcpListener;
+
+        let legacy_json = r#"{
+            "from_device_id": "11111111-2222-3333-4444-555555555555",
+            "lan_addrs": ["192.168.1.2:41890"],
+            "ipv6_addrs": [],
+            "stun_ipv4": "203.0.113.1:41890"
+        }"#;
+        let legacy: PunchSignal = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.relay_session_id, None);
+
+        let sid = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_";
+        let relay_json = format!(
+            r#"{{
+                "from_device_id": "11111111-2222-3333-4444-555555555555",
+                "relay_session_id": "{sid}"
+            }}"#
+        );
+        let with_relay: PunchSignal = serde_json::from_str(&relay_json).unwrap();
+        assert_eq!(with_relay.relay_session_id.as_deref(), Some(sid));
+
+        assert!(is_valid_relay_session_id(sid));
+        assert!(!is_valid_relay_session_id("too-short"));
+        assert!(!is_valid_relay_session_id(&format!("{}=", &sid[..42])));
+        assert!(is_valid_relay_ws_path(&format!("{RELAY_WS_PATH_PREFIX}{sid}")));
+        assert!(!is_valid_relay_ws_path(&format!("{RELAY_WS_PATH_PREFIX}{sid}&extra=1")));
+        assert!(!is_valid_relay_ws_path(&format!("{RELAY_WS_PATH_PREFIX}{sid}\r\nX: 1")));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = std::thread::spawn(move || {
+            let responses = [
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "session_id": sid,
+                        "ws_path": format!("{RELAY_WS_PATH_PREFIX}{sid}"),
+                        "expires_at": "2026-12-22T03:10:00Z",
+                        "max_frame_bytes": 2048,
+                        "pair_timeout_s": 10,
+                        "idle_timeout_s": 60,
+                        "max_lifetime_s": 1800
+                    })
+                    .to_string(),
+                ),
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "session_id": "bad-id",
+                        "ws_path": "/api/v1/ime/relay?session=bad-id",
+                        "max_frame_bytes": 2048,
+                        "pair_timeout_s": 10,
+                        "idle_timeout_s": 60,
+                        "max_lifetime_s": 1800
+                    })
+                    .to_string(),
+                ),
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "session_id": sid,
+                        "ws_path": "https://evil.example.com/relay",
+                        "max_frame_bytes": 2048,
+                        "pair_timeout_s": 10,
+                        "idle_timeout_s": 60,
+                        "max_lifetime_s": 1800
+                    })
+                    .to_string(),
+                ),
+                ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_owned()),
+                ("403 Forbidden", r#"{"error":"target_not_compute"}"#.to_owned()),
+                ("404 Not Found", r#"{"error":"peer_offline"}"#.to_owned()),
+                ("405 Method Not Allowed", r#"{"error":"method_not_allowed"}"#.to_owned()),
+                ("429 Too Many Requests", r#"{"error":"rate_limited"}"#.to_owned()),
+                ("503 Service Unavailable", r#"{"error":"relay_busy"}"#.to_owned()),
+            ];
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_mock_http_request(&mut stream);
+                assert!(req.starts_with("POST /api/v1/ime/relay/open "));
+                write_mock_http_response(&mut stream, status, &body);
+            }
+        });
+
+        let client = HubClient::new_with_timeout(&format!("{base_url}/"), Duration::from_secs(3)).unwrap();
+        assert_eq!(client.base_url(), base_url);
+        let tok = [0x33; DEVICE_TOKEN_BYTES];
+        let target = [0x77; 16];
+
+        let ok = client.open_relay(&tok, &target).unwrap();
+        assert_eq!(ok.session_id, sid);
+        assert_eq!(ok.max_frame_bytes, 2048);
+        let dbg = format!("{ok:?}");
+        assert!(!dbg.contains(sid));
+        assert!(dbg.contains("<redacted>"));
+
+        assert!(client.open_relay(&tok, &target).is_err());
+        assert!(client.open_relay(&tok, &target).is_err());
+
+        assert!(client.open_relay(&tok, &target).unwrap_err().is_unauthorized());
+        for _ in 0..5 {
+            let err = client.open_relay(&tok, &target).unwrap_err();
+            assert!(!err.is_unauthorized(), "non-401 error must not trigger unauthorized: {err}");
+        }
+        srv.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn pqc_quic_end_to_end_over_relay_ws_skips_retry_and_cleans_slots() {
+        use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as B64;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio::sync::watch;
+
+        fn ws_accept(key: &str) -> String {
+            let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+            ctx.update(key.as_bytes());
+            ctx.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            B64.encode(ctx.finish().as_ref())
+        }
+
+        fn make_srv_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(payload.len() + 4);
+            out.push(0x80 | opcode);
+            if payload.len() <= 125 {
+                out.push(payload.len() as u8);
+            } else {
+                out.push(126);
+                out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            }
+            out.extend_from_slice(payload);
+            out
+        }
+
+        async fn read_cli_frame(s: &mut tokio::net::tcp::OwnedReadHalf) -> Option<(u8, Vec<u8>)> {
+            let mut hdr = [0_u8; 2];
+            if s.read_exact(&mut hdr).await.is_err() {
+                return None;
+            }
+            let opcode = hdr[0] & 0x0F;
+            let len = match hdr[1] & 0x7F {
+                126 => {
+                    let mut ext = [0_u8; 2];
+                    s.read_exact(&mut ext).await.ok()?;
+                    u16::from_be_bytes(ext) as usize
+                }
+                n => n as usize,
+            };
+            let mut mask = [0_u8; 4];
+            s.read_exact(&mut mask).await.ok()?;
+            let mut data = vec![0_u8; len];
+            s.read_exact(&mut data).await.ok()?;
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            Some((opcode, data))
+        }
+
+        async fn accept_ws_peer(listener: &TcpListener) -> tokio::net::TcpStream {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0_u8; 1024];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut tmp).await.unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let req = String::from_utf8(buf).unwrap();
+            let key = req
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("Sec-WebSocket-Key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            // Coalesce HTTP 101 and ready event in one TCP segment.
+            let mut resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {}\r\n\r\n",
+                ws_accept(&key)
+            )
+            .into_bytes();
+            resp.extend_from_slice(&make_srv_frame(0x01, br#"{"event":"ready"}"#));
+            s.write_all(&resp).await.unwrap();
+            s
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let ws_path = format!("{RELAY_WS_PATH_PREFIX}ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_");
+        let relay_task = tokio::spawn(async move {
+            let a = accept_ws_peer(&listener).await;
+            let b = accept_ws_peer(&listener).await;
+            let (mut ar, mut aw) = a.into_split();
+            let (mut br, mut bw) = b.into_split();
+            let f1 = tokio::spawn(async move {
+                while let Some((op, data)) = read_cli_frame(&mut ar).await {
+                    if op == 0x08 {
+                        let _ = bw.write_all(&make_srv_frame(0x08, &data)).await;
+                        break;
+                    }
+                    if op == 0x02 && bw.write_all(&make_srv_frame(0x02, &data)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let f2 = tokio::spawn(async move {
+                while let Some((op, data)) = read_cli_frame(&mut br).await {
+                    if op == 0x08 {
+                        let _ = aw.write_all(&make_srv_frame(0x08, &data)).await;
+                        break;
+                    }
+                    if op == 0x02 && aw.write_all(&make_srv_frame(0x02, &data)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let _ = tokio::join!(f1, f2);
+        });
+
+        let srv_id = MlDsa87Identity::generate().unwrap();
+        let cli_id = MlDsa87Identity::generate().unwrap();
+        let mut server = P2pServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &srv_id,
+            TrustPolicy::PinnedPubkeys(vec![cli_id.public_key_array()]),
+        )
+        .unwrap();
+        // Force Retry threshold = 0 so only the virtual relay bypass lets it skip Retry.
+        server.set_retry_threshold(0);
+        let client = P2pClient::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &cli_id,
+            TrustPolicy::PinnedPubkeys(vec![srv_id.public_key_array()]),
+        )
+        .unwrap();
+
+        let tok = [0x42; DEVICE_TOKEN_BYTES];
+        let mut srv_ws = RelayWsConn::connect(&hub_url, &ws_path, &tok).await.unwrap();
+        let mut cli_ws = RelayWsConn::connect(&hub_url, &ws_path, &tok).await.unwrap();
+        srv_ws.wait_ready(Duration::from_secs(2)).await.unwrap();
+        cli_ws.wait_ready(Duration::from_secs(2)).await.unwrap();
+
+        let srv_mux = server.stun_mux().clone();
+        let cli_mux = client.stun_mux().clone();
+        let srv_slot = srv_mux.allocate_relay_slot().unwrap();
+        let cli_slot = cli_mux.allocate_relay_slot().unwrap();
+        let cli_vaddr = cli_slot.virtual_addr();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let srv_bridge = spawn_relay_bridge(srv_mux.clone(), srv_slot, srv_ws, cancel_rx.clone());
+        let cli_bridge = spawn_relay_bridge(cli_mux.clone(), cli_slot, cli_ws, cancel_rx);
+
+        let srv_task = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().unwrap();
+            assert!(is_virtual_relay_addr(conn.remote_address()));
+            let req = recv_cnip_datagram(&conn).await.unwrap();
+            assert_eq!(req.payload, b"relay-pqc-ping");
+            let reply = Frame::new(
+                MessageKind::RankResponse,
+                b"relay-pqc-pong".to_vec(),
+                req.header.session_nonce,
+                req.header.request_id,
+                req.header.context_id,
+                req.header.generation,
+            )
+            .unwrap();
+            send_cnip_datagram(&conn, &reply).unwrap();
+
+            // Respond to probe.ping.v1
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let env = read_envelope_frame(&mut recv, MAX_PROBE_ENVELOPE_BYTES)
+                .await
+                .unwrap();
+            assert_eq!(env.kind, PROBE_PING_KIND);
+            let ping: ProbePingV1 = serde_json::from_str(&env.body).unwrap();
+            let pong = ProbePongV1 {
+                client_ts_us: ping.client_ts_us,
+                device_name: "Test-PC".to_owned(),
+                infer_benchmark_ms: 5,
+                on_ac_power: true,
+                has_neural: true,
+                clipboard_sync_enabled: false,
+            };
+            write_envelope_frame(
+                &mut send,
+                &SyncEnvelope {
+                    kind: PROBE_PONG_KIND.to_owned(),
+                    revision: 1,
+                    body: serde_json::to_string(&pong).unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+            send.finish().unwrap();
+
+            let _ = conn.closed().await;
+            server.close();
+        });
+
+        let conn = client.connect(cli_vaddr).await.expect("PQC QUIC over relay WS");
+        assert!(is_virtual_relay_addr(conn.remote_address()));
+        let req = Frame::new(MessageKind::RankRequest, b"relay-pqc-ping".to_vec(), 1, 2, 3, 4)
+            .unwrap();
+        send_cnip_datagram(&conn, &req).unwrap();
+        let resp = recv_cnip_datagram(&conn).await.unwrap();
+        assert_eq!(resp.payload, b"relay-pqc-pong");
+
+        let (_rtt, pong) = probe_peer_rtt(&conn, Duration::from_secs(3)).await.unwrap();
+        assert_eq!(pong.device_name, "Test-PC");
+
+        conn.close(0u32.into(), b"done");
+        client.close();
+        srv_task.await.unwrap();
+
+        cli_mux.close_relay_slot_for_addr(cli_vaddr);
+        srv_mux.close_all_relay_slots();
+        let _ = tokio::time::timeout(Duration::from_secs(2), cli_bridge).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv_bridge).await.unwrap();
+        assert_eq!(cli_mux.active_relay_slots(), 0);
+        assert_eq!(srv_mux.active_relay_slots(), 0);
+        let _ = tokio::time::timeout(Duration::from_secs(2), relay_task).await;
+    }
+
+    #[test]
+    fn hub_report_link_state_posts_whitelisted_payload_and_detects_401() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_bg = Arc::clone(&captured);
+
+        let srv = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut tmp = [0_u8; 1024];
+                let mut expected_total: Option<usize> = None;
+                while raw.len() < 8192 {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            raw.extend_from_slice(&tmp[..n]);
+                            if expected_total.is_none() {
+                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                    let cl = hdr
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            k.trim()
+                                                .eq_ignore_ascii_case("content-length")
+                                                .then(|| v.trim().parse::<usize>().ok())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(0);
+                                    expected_total = Some(pos + 4 + cl);
+                                }
+                            }
+                            if expected_total.is_some_and(|need| raw.len() >= need) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw).to_string();
+                captured_bg.lock().unwrap().push(req);
+                let resp = if idx == 0 {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"unauth\"}}"
+                };
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        });
+
+        let client = HubClient::new_with_timeout(&format!("http://{addr}"), Duration::from_secs(3))
+            .unwrap();
+        let token = [0xAB_u8; DEVICE_TOKEN_BYTES];
+        let target_id = [0x11_u8; 16];
+
+        client
+            .report_link_state(&token, Some(&target_id), "connected", "LAN", 5, "")
+            .expect("200 link-state");
+
+        let err = client
+            .report_link_state(&token, None, "offline", "", 0, "peer_offline")
+            .expect_err("401 must fail");
+        assert!(err.is_unauthorized(), "expected 401 unauthorized, got {err:?}");
+
+        srv.join().unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].starts_with("POST /api/v1/ime/link-state HTTP/1.1"));
+        assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer "));
+        assert!(reqs[0].contains("\"state\":\"connected\""));
+        assert!(reqs[0].contains("\"channel\":\"LAN\""));
+        assert!(reqs[0].contains("\"rtt_ms\":5"));
+        assert!(reqs[0].contains(&format!("\"target_device_id\":\"{}\"", format_uuid(&target_id))));
+        assert!(reqs[1].contains("\"direct_fail_reason\":\"peer_offline\""));
     }
 }

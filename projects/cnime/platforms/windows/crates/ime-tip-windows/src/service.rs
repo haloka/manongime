@@ -64,7 +64,7 @@ use crate::edit_session::{
     erase_terminated_composition, request_candidate_layout_refresh, request_composition_cleanup,
     request_context_scope_probe, request_document_action, request_reconvert_action,
 };
-use crate::emergency_candidate_strip::requires_inproc_topmost_fallback;
+use crate::emergency_candidate_strip::inproc_candidate_fallback_reason;
 use crate::input_settings::InputSettings;
 use crate::ipc_bridge::{IpcBridge, NotificationCallback};
 use crate::ipc_worker::EngineDecodeRequest;
@@ -2270,8 +2270,8 @@ impl TextService {
         &self,
         host_window: Option<HWND>,
     ) -> Option<&'static str> {
-        if requires_inproc_topmost_fallback(host_window) {
-            return Some("elevated_topmost");
+        if let Some(reason) = inproc_candidate_fallback_reason(host_window) {
+            return Some(reason);
         }
         let Ok(state) = self.state.try_borrow() else {
             return Some("state_borrow_busy");

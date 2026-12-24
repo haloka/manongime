@@ -4,13 +4,10 @@ on:
   push:
     tags:
       - 'v*'
-    # Pushes to main build all three packages without publishing: packaging breaks show up before a
-    # tag is spent, and the release caches are saved where tag builds can read them.
-    # (paths-ignore is not evaluated for tag pushes.)
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'projects/cnime-website/**'
+  # Nightly build of main (03:17 JST), never published. Tag builds can only read caches saved on
+  # main, so this run is what keeps them warm; it also catches packaging breaks before a tag does.
+  schedule:
+    - cron: '17 18 * * *'
   workflow_dispatch:
     inputs:
       prerelease:
@@ -45,28 +42,10 @@ jobs:
           fi
           printf 'release_tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
-  # CI already runs the full suite on main; tags get their own gate, in parallel with the builds.
-  test-windows:
-    if: github.ref_type == 'tag'
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Restore CI Cargo cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: projects/cnime
-          shared-key: cnime-windows
-          save-if: false
-
-      - name: Run core safety & protocol unit tests
-        working-directory: projects/cnime
-        run: cargo test --locked -p ime-lua -p ime-user-data -p ime-p2p-quic -p ime-p2p-host -p ime-preferences -p ime-ipc-protocol
+  # The full CI suite gates every release, so a tag never depends on CI having finished on main.
+  test:
+    if: github.ref_type == 'tag' || github.event_name == 'schedule'
+    uses: ./.github/workflows/ci.yml
 
   build-windows:
     needs: prepare
@@ -199,7 +178,8 @@ jobs:
           Copy-Item -LiteralPath $installerFile.FullName -Destination $finalPath
 
           $hash = (Get-FileHash -LiteralPath $finalPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $($installerFile.Name)" | Set-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Encoding ascii
+          # LF only: with CRLF, `sha256sum -c` looks for a file name ending in a carriage return.
+          "$hash  $($installerFile.Name)`n" | Set-Content -LiteralPath (Join-Path $outDir 'SHA256SUMS.txt') -Encoding ascii -NoNewline
 
       - name: Upload Windows installer and checksums
         uses: actions/upload-artifact@v7
@@ -243,8 +223,8 @@ jobs:
         env:
           P12_B64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           P12_PASS: ${{ secrets.MACOS_CERT_PASSWORD }}
-          # Builds of plain main pushes are never shipped, so do not send them to Apple.
-          NOTARY_KEY_B64: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && secrets.MACOS_NOTARY_KEY_BASE64 || '' }}
+          # Nightly builds are never shipped, so do not send them to Apple.
+          NOTARY_KEY_B64: ${{ github.event_name != 'schedule' && secrets.MACOS_NOTARY_KEY_BASE64 || '' }}
         run: |
           if [ -n "${P12_B64:-}" ] && [ -n "${P12_PASS:-}" ]; then
             KEYCHAIN_PATH="$RUNNER_TEMP/cnime-signing.keychain-db"
@@ -522,7 +502,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/android-release.jks"
 
   publish-release:
-    needs: [prepare, test-windows, build-windows, build-macos, build-android]
+    needs: [prepare, test, build-windows, build-macos, build-android]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15

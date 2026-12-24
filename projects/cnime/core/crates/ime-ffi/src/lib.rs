@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -9,7 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use ime_context::ContextFeaturesV2;
-use ime_engine::{EngineRequest, EngineWeights, T9EngineRequest, rank_and_format, rank_t9_and_format};
+use ime_engine::{
+    EngineRequest, EngineWeights, T9EngineRequest, rank_and_format, rank_t9_candidates,
+};
 use ime_ipc_protocol::{
     Frame, FrameHeader, HEADER_BYTES, MAX_NEXT_WORD_CANDIDATE_CHARS, MAX_NEXT_WORD_CANDIDATES,
     MAX_NEXT_WORD_CONTEXT_CHARS, MAX_NEXT_WORD_CONTEXT_UTF8_BYTES, MAX_NEXT_WORD_DEADLINE_MS,
@@ -22,14 +24,18 @@ use ime_ipc_protocol::{
 use ime_lexicon::hybrid_lm::{HybridLanguageModel, HybridLmBuildInput, encode_hybrid_lm};
 use ime_lexicon::{
     Candidate, CandidateResolution, CandidateScoreKind, DecodedLexicalCoverage,
-    IncrementalDecoder, Lexicon, LexiconLayerRole, SourceEntry, T9Weights, TolerancePolicy,
-    encode, pinyin_matches_raw_input, stable_candidate_id,
+    IncrementalDecoder, Lexicon, LexiconLayerRole, SourceEntry,
+    T9SidebarKind as CoreT9SidebarKind, T9Weights, TolerancePolicy, encode,
+    pinyin_matches_raw_input, stable_candidate_id,
 };
 use ime_lua::{
     LuaCandidate, LuaInputContext, LuaRuleEngine, set_local_utc_offset_minutes,
     validate_proposal_script as validate_lua_proposal,
 };
-use ime_p2p_quic::selection::{FAST_LAN_SHORTCIRCUIT_MS, FusionTier, fuse_remote_candidates};
+use ime_p2p_quic::selection::{
+    COLLAB_TIER_THRESHOLD_MS, FAST_LAN_SHORTCIRCUIT_MS, FusionTier, fuse_remote_candidates,
+    fuse_remote_candidates_stable,
+};
 use ime_p2p_quic::{
     CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_LATEST_KIND, CLIPBOARD_SYNC_KIND,
     ClipboardSyncItemV1, ClipboardSyncLatestReqV1, ComputePeerProbe, DEFAULT_HUB_BASE_URL,
@@ -37,13 +43,16 @@ use ime_p2p_quic::{
     HubLinkPollResult, HubLinkSession, HubPeerEntry, MAX_CLIPBOARD_ENVELOPE_BYTES,
     MAX_CLIPBOARD_TEXT_BYTES, MAX_DATAGRAM_FRAME_BYTES, MAX_PAIRING_ENVELOPE_BYTES,
     MAX_PROBE_ENVELOPE_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MlDsa87Identity,
-    P2pClient, P2pConnection, P2pRecvStream, PairAckV2, PairRequestV2, PlatformKind,
-    QrPairingTicket, SHA384_BYTES, ServerTrustState, SyncEnvelope, TransportError, TrustPolicy,
-    TrustedPeer, compute_pair_request_proof, decode_mdns_secret_b64, decode_proof_b64,
-    derive_sas_code, encode_hex, encode_proof_b64, export_pairing_ekm, extract_peer_mldsa87_pubkey,
-    format_sas_grouped, format_uuid, generate_device_id, match_mdns_tag16, probe_peer_rtt,
-    read_envelope_frame, recv_cnip_datagram, sanitize_device_name, select_best_compute_peer,
-    send_cnip_datagram, sha384_bytes, verify_pair_ack_proof, write_envelope_frame,
+    P2pClient, P2pConnection, P2pRecvStream, P2pStunMuxHandle, PairAckV2, PairRequestV2,
+    PlatformKind, QrPairingTicket, RELAY_READY_TIMEOUT, RelayError, RelayWsConn, SHA384_BYTES,
+    ServerTrustState, SyncEnvelope, TransportError, TrustPolicy, TrustedPeer,
+    compute_pair_request_proof, decode_mdns_secret_b64, decode_proof_b64, derive_sas_code,
+    encode_hex, encode_proof_b64, export_pairing_ekm, extract_peer_mldsa87_pubkey,
+    format_sas_grouped, format_uuid, generate_device_id, is_virtual_relay_addr,
+    is_virtual_relay_ip, match_mdns_tag16, open_relay_async, parse_uuid_bytes, probe_peer_rtt,
+    read_envelope_frame,
+    recv_cnip_datagram, sanitize_device_name, select_best_compute_peer, send_cnip_datagram,
+    sha384_bytes, spawn_relay_bridge, verify_pair_ack_proof, write_envelope_frame,
     write_envelope_frame_with_limit,
 };
 use ime_user_data::{LearningOutcome, TermOrigin, UserData};
@@ -80,6 +89,13 @@ pub enum RunMode {
     PcGeek,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum T9SidebarKind {
+    FullSyllable,
+    DigraphInitial,
+    SingleInitial,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiCandidate {
     pub text: String,
@@ -90,6 +106,12 @@ pub struct FfiCandidate {
     /// Bytes of the cleaned input (`a`-`z` and `'`) this candidate converts; 0 means the whole input.
     /// Picking a candidate that converts only a prefix leaves the rest of the pinyin composing.
     pub consumed_bytes: u32,
+    /// True only for T9 tail-completion predictions that assume extra unpressed digits.
+    /// Always false for exact T9 matches, 26-key decoding, local rules, and remote rerank results.
+    pub is_tail_completion: bool,
+    /// Optional local final score scaled by 1000 (`(score * 1000.0).round() as i32`) so Kotlin can
+    /// pass real local score gaps into `request_remote_rerank_stable`; `None` for non-scored rows.
+    pub score_milli: Option<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -125,6 +147,10 @@ pub struct DevicePerformanceReport {
 pub struct FusedCandidateList {
     pub locked_first: bool,
     pub used_remote: bool,
+    /// True only on genuine remote transport/timeout failures (non-`FrameTooLarge` send failure,
+    /// wait timeout, waiter dropped on disconnect, or `elapsed_ms > COLLAB_TIER_THRESHOLD_MS`).
+    /// Always false for `Password`/`LocalOnly`, skipped/oversized requests, offline peer, or cancels.
+    pub timed_out: bool,
     pub candidates: Vec<FfiCandidate>,
 }
 
@@ -138,6 +164,7 @@ pub struct LocalDecodeResult {
 pub struct T9SidebarItem {
     pub syllable: String,
     pub consumed_digits: u8,
+    pub kind: T9SidebarKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -146,6 +173,12 @@ pub struct T9DecodeResult {
     pub normalized_pinyin: String,
     pub sidebar: Vec<T9SidebarItem>,
     pub candidates: Vec<FfiCandidate>,
+    /// Number of exact full-input candidates (not tail completion, consumed_bytes == 0).
+    pub exact_candidate_count: u32,
+    /// Raw byte length of `digits` (including trailing `'`) matched by full-input decoding.
+    pub matched_digits_bytes: u32,
+    /// True when exact full-input candidates span >= 2 distinct syllable readings.
+    pub has_ambiguous_readings: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -1224,11 +1257,18 @@ const MAX_SYNC_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 const SYNC_EXPORT_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_SYNC_CHUNKS_RECV: usize = 2_048;
 const MAX_LUA_PROPOSAL_BYTES: usize = 64 * 1024;
-const P2P_COOLDOWN_SECS: u64 = 60;
+const P2P_COOLDOWN_BACKOFF_SECS: [u64; 4] = [5, 15, 30, 60];
 const HUB_PEERS_CACHE_SECS: u64 = 60;
 const P2P_LAN_RACE_BUDGET_MS: u64 = 1_500;
-const P2P_WAN_RACE_BUDGET_MS: u64 = 3_500;
+const P2P_WAN_RACE_BUDGET_MS: u64 = 7_000;
 const P2P_LAN_HEADSTART_MS: u64 = 200;
+const P2P_RELAY_HEADSTART_MS: u64 = 1_200;
+const HUB_GET_PEERS_TIMEOUT_MS: u64 = 1_500;
+const STUN_PROBE_TIMEOUT_MS: u64 = 1_000;
+const PUNCH_DIAL_DELAY_MS: u64 = 120;
+const RELAY_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+const RELAY_WAIT_READY_TIMEOUT: Duration = Duration::from_secs(4);
 
 #[derive(Serialize, Deserialize)]
 struct UserDataSyncChunkV2 {
@@ -1293,7 +1333,89 @@ fn truncate_left_context_tail(raw: &str, max_chars: usize, max_bytes: usize) -> 
 }
 
 const MAX_INCOMING_CLIPBOARD_QUEUE: usize = 16;
+const MAX_DATAGRAM_WAITERS: usize = 16;
 static MOBILE_CLIP_ITEM_SEQ: AtomicU64 = AtomicU64::new(1);
+static DATAGRAM_WAITER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+type DatagramWaiterKey = (u8, u64);
+type DatagramWaiterMap =
+    Arc<Mutex<HashMap<DatagramWaiterKey, (u64, tokio::sync::oneshot::Sender<Frame>)>>>;
+
+enum DatagramWaitError {
+    Timeout,
+    Cancelled,
+    Closed,
+}
+
+enum DatagramOutcome {
+    Received {
+        frame: Frame,
+        elapsed_ms: u32,
+        cancel_rx: tokio::sync::watch::Receiver<u64>,
+        start_cancel_gen: u64,
+    },
+    TimedOut,
+    NotSentOrCancelled,
+}
+
+fn spawn_datagram_rx_router(
+    runtime: &tokio::runtime::Runtime,
+    conn: P2pConnection,
+    waiters: DatagramWaiterMap,
+) -> tokio::task::JoinHandle<()> {
+    runtime.spawn(async move {
+        loop {
+            match recv_cnip_datagram(&conn).await {
+                Ok(frame) => {
+                    let key = (frame.header.kind as u8, frame.header.generation);
+                    let entry = waiters.lock().ok().and_then(|mut map| map.remove(&key));
+                    if let Some((_, tx)) = entry {
+                        let _ = tx.send(frame);
+                    }
+                }
+                Err(_) => {
+                    if let Ok(mut map) = waiters.lock() {
+                        map.clear();
+                    }
+                    break;
+                }
+            }
+        }
+    })
+}
+
+fn score_to_milli(score: f32) -> Option<i32> {
+    if !score.is_finite() {
+        return None;
+    }
+    let scaled = (f64::from(score) * 1000.0).round();
+    Some(scaled.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+}
+
+fn term_matches_reading(lexicon: &Lexicon, term: &str, reading: &str) -> bool {
+    let chars: Vec<char> = term.chars().collect();
+    let syls: Vec<&str> = reading.split_ascii_whitespace().collect();
+    if chars.is_empty() || chars.len() != syls.len() {
+        return false;
+    }
+    if lexicon.term_weight(term, reading).ok().flatten().is_some() {
+        return true;
+    }
+    let mut single = [0_u8; 4];
+    chars.iter().zip(syls.iter()).all(|(&ch, &syl)| {
+        let s = ch.encode_utf8(&mut single);
+        lexicon.term_weight(s, syl).ok().flatten().is_some()
+    })
+}
+
+#[derive(Clone)]
+struct CandidateRow {
+    text: String,
+    pinyin: String,
+    consumed: usize,
+    is_tail_completion: bool,
+    score_milli: Option<i32>,
+}
 
 fn spawn_incoming_bi_listener(
     runtime: &tokio::runtime::Runtime,
@@ -1422,7 +1544,7 @@ const DRIFT_TIMEOUT_THRESHOLD: u32 = 3;
 const DRIFT_REELECT_COOLDOWN_SECS: u64 = 30;
 
 fn is_punch_candidate_ip_allowed(ip: IpAddr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+    if is_virtual_relay_ip(ip) || ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
     match ip {
@@ -1468,9 +1590,67 @@ fn collect_local_punch_addrs(v4_port: u16, v6_port: Option<u16>) -> (Vec<String>
     (lan, ipv6)
 }
 
+struct ActiveRelayResources {
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    bridge_handle: tokio::task::JoinHandle<Result<(), RelayError>>,
+    mux: P2pStunMuxHandle,
+    virtual_addr: SocketAddr,
+    closed: bool,
+}
+
+impl ActiveRelayResources {
+    fn shutdown(&mut self) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let _ = self.cancel_tx.send(true);
+        self.mux.close_relay_slot_for_addr(self.virtual_addr);
+        self.bridge_handle.abort();
+    }
+}
+
+impl Drop for ActiveRelayResources {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+async fn wait_flag_or_timeout(rx: &mut tokio::sync::watch::Receiver<bool>, dur: Duration) {
+    if *rx.borrow() {
+        return;
+    }
+    let wait_true = async {
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(dur, wait_true).await;
+}
+
+async fn wait_cancel_gen(rx: &mut tokio::sync::watch::Receiver<u64>, start_gen: u64) {
+    while *rx.borrow_and_update() == start_gen {
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+fn close_probed_candidates(candidates: Vec<ProbedCandidate>, reason: &[u8]) {
+    for mut cand in candidates {
+        cand.conn.close(0u32.into(), reason);
+        if let Some(mut relay) = cand.relay.take() {
+            relay.shutdown();
+        }
+    }
+}
+
 #[derive(Clone)]
 struct DialTarget {
     device_id: Option<[u8; 16]>,
+    relay_target: Option<[u8; 16]>,
     fallback_name: String,
     lan_addrs: Vec<SocketAddr>,
     ipv6_addrs: Vec<SocketAddr>,
@@ -1483,6 +1663,8 @@ struct ProbedCandidate {
     conn: P2pConnection,
     probe: ComputePeerProbe,
     info: ActivePeerInfoFfi,
+    relay: Option<ActiveRelayResources>,
+    telemetry: Arc<DialAttemptTelemetry>,
 }
 
 async fn connect_via_client(
@@ -1497,6 +1679,15 @@ async fn connect_via_client(
     }
 }
 
+#[derive(Default)]
+struct DialAttemptTelemetry {
+    attempted_lan: AtomicBool,
+    attempted_punch: AtomicBool,
+    stun_probe_failed: AtomicBool,
+    relay_pair_timeout: AtomicBool,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn dial_single_target(
     target: DialTarget,
     client_v4: Arc<P2pClient>,
@@ -1505,18 +1696,29 @@ async fn dial_single_target(
     device_token: Option<[u8; DEVICE_TOKEN_BYTES]>,
     trusted_meta: Arc<Vec<([u8; SHA384_BYTES], [u8; 16], String)>>,
     hub_unauthorized_flag: Arc<AtomicBool>,
+    telemetry: Arc<DialAttemptTelemetry>,
     stun_probe_override: Option<SocketAddr>,
+    mut cancel_rx: tokio::sync::watch::Receiver<u64>,
+    start_cancel_gen: u64,
 ) -> Option<ProbedCandidate> {
     let has_lan = !target.lan_addrs.is_empty();
+    if has_lan {
+        telemetry.attempted_lan.store(true, Ordering::Release);
+    }
+    let has_any_direct = has_lan || !target.ipv6_addrs.is_empty() || target.stun_v4.is_some();
+    let (lan_failed_tx, mut lan_failed_rx) = tokio::sync::watch::channel(false);
+    let (direct_failed_tx, mut direct_failed_rx) = tokio::sync::watch::channel(false);
+
     let lan_addrs = target.lan_addrs.clone();
     let c4_lan = Arc::clone(&client_v4);
     let c6_lan = client_v6.clone();
     let lan_fut = async move {
         for addr in lan_addrs {
             if let Some(conn) = connect_via_client(addr, &c4_lan, c6_lan.as_deref()).await {
-                return Some((conn, "LAN", true));
+                return Some((conn, "LAN", true, None));
             }
         }
+        let _ = lan_failed_tx.send(true);
         None
     };
 
@@ -1524,37 +1726,60 @@ async fn dial_single_target(
     let stun_v4 = target.stun_v4;
     let c4_wan = Arc::clone(&client_v4);
     let c6_wan = client_v6.clone();
+    let hub_for_punch_outer = hub_client.clone();
+    let unauth_for_punch = Arc::clone(&hub_unauthorized_flag);
+    let telemetry_for_punch = Arc::clone(&telemetry);
     let wan_fut = async move {
         if ipv6_addrs.is_empty() && stun_v4.is_none() {
             return None;
         }
         if has_lan {
-            tokio::time::sleep(Duration::from_millis(P2P_LAN_HEADSTART_MS)).await;
+            wait_flag_or_timeout(
+                &mut lan_failed_rx,
+                Duration::from_millis(P2P_LAN_HEADSTART_MS),
+            )
+            .await;
         }
         let c4_v6 = Arc::clone(&c4_wan);
         let c6_v6 = c6_wan.clone();
         let v6_fut = async move {
             for addr6 in ipv6_addrs {
                 if let Some(conn) = connect_via_client(addr6, &c4_v6, c6_v6.as_deref()).await {
-                    return Some((conn, "IPv6", false));
+                    return Some((conn, "IPv6", false, None));
                 }
             }
             None
         };
         let punch_fut = async move {
             let (target_id, pc_v4) = stun_v4?;
-            let hub = hub_client?;
+            let hub = hub_for_punch_outer?;
             let token = Zeroizing::new(device_token?);
+            if unauth_for_punch.load(Ordering::Acquire) {
+                return None;
+            }
             let stun_probe_addr = match stun_probe_override {
-                Some(addr) => addr,
-                None => resolve_stun_probe_addr().await?,
+                Some(addr) => Some(addr),
+                None => resolve_stun_probe_addr().await,
             };
-            let public_v4 = c4_wan
-                .stun_mux()
-                .probe_public_addr(stun_probe_addr, Duration::from_millis(600))
-                .await
-                .ok()?;
-            let pub_str = public_v4.to_string();
+            // On STUN timeout/failure (e.g. UDP 3478 blocked by carrier), degrade to
+            // `stun_ipv4 = None` and still signal the peer & attempt direct connect to `pc_v4`.
+            let public_v4_str = match stun_probe_addr {
+                Some(probe_addr) => c4_wan
+                    .stun_mux()
+                    .probe_public_addr(probe_addr, Duration::from_millis(STUN_PROBE_TIMEOUT_MS))
+                    .await
+                    .ok()
+                    .map(|a| a.to_string()),
+                None => None,
+            };
+            if public_v4_str.is_none() {
+                telemetry_for_punch
+                    .stun_probe_failed
+                    .store(true, Ordering::Release);
+            }
+            if unauth_for_punch.load(Ordering::Acquire) {
+                return None;
+            }
             let v4_port = c4_wan.stun_mux().local_addr().ok().map(|a| a.port()).unwrap_or(0);
             let v6_port = c6_wan
                 .as_ref()
@@ -1567,30 +1792,157 @@ async fn dial_single_target(
                     &target_id,
                     &my_lan,
                     &my_v6,
-                    Some(pub_str.as_str()),
+                    public_v4_str.as_deref(),
                 )
             })
             .await
             .ok()?;
             if let Err(err) = punch_res {
                 if err.is_unauthorized() {
-                    hub_unauthorized_flag.store(true, Ordering::Release);
+                    unauth_for_punch.store(true, Ordering::Release);
                 }
                 return None;
             }
+            telemetry_for_punch
+                .attempted_punch
+                .store(true, Ordering::Release);
             let targets = [pc_v4];
             let burst = c4_wan.stun_mux().send_punch_burst(&targets);
             let dial = async {
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                tokio::time::sleep(Duration::from_millis(PUNCH_DIAL_DELAY_MS)).await;
                 c4_wan.connect(pc_v4).await
             };
-            let (_, res) = tokio::join!(burst, dial);
-            res.ok().map(|conn| (conn, "STUN", false))
+            tokio::pin!(burst);
+            tokio::pin!(dial);
+            let mut burst_done = false;
+            loop {
+                tokio::select! {
+                    res = &mut dial => {
+                        return res.ok().map(|conn| (conn, "STUN", false, None));
+                    }
+                    () = &mut burst, if !burst_done => {
+                        burst_done = true;
+                    }
+                }
+            }
         };
         race_two_tagged(v6_fut, punch_fut).await
     };
 
-    let (conn, channel, is_lan) = race_two_tagged(lan_fut, wan_fut).await?;
+    let direct_fut = async move {
+        let res = race_two_tagged(lan_fut, wan_fut).await;
+        if res.is_none() {
+            let _ = direct_failed_tx.send(true);
+        }
+        res
+    };
+
+    let relay_target = target.relay_target;
+    let c4_relay = Arc::clone(&client_v4);
+    let unauth_for_relay = Arc::clone(&hub_unauthorized_flag);
+    let telemetry_for_relay = Arc::clone(&telemetry);
+    let cancel_rx_relay = cancel_rx.clone();
+    let relay_fut = async move {
+        let target_id = relay_target?;
+        let hub = hub_client?;
+        let token = Zeroizing::new(device_token?);
+        if has_any_direct {
+            wait_flag_or_timeout(
+                &mut direct_failed_rx,
+                Duration::from_millis(P2P_RELAY_HEADSTART_MS),
+            )
+            .await;
+        }
+        if *cancel_rx_relay.borrow() != start_cancel_gen
+            || unauth_for_relay.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let open_res = {
+            let mut cancel_rx_open = cancel_rx_relay.clone();
+            tokio::select! {
+                biased;
+                _ = wait_cancel_gen(&mut cancel_rx_open, start_cancel_gen) => return None,
+                res = open_relay_async(
+                    hub.base_url(),
+                    &token,
+                    &target_id,
+                    RELAY_OPEN_TIMEOUT,
+                ) => res,
+            }
+        };
+        let resp = match open_res {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err.is_unauthorized() {
+                    unauth_for_relay.store(true, Ordering::Release);
+                }
+                return None;
+            }
+        };
+        if *cancel_rx_relay.borrow() != start_cancel_gen
+            || unauth_for_relay.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let mut ws = match RelayWsConn::connect_with_timeout(
+            hub.base_url(),
+            &resp.ws_path,
+            &token,
+            RELAY_CONNECT_TIMEOUT,
+        )
+        .await
+        {
+            Ok(ws) => ws,
+            Err(err) => {
+                if matches!(err, RelayError::HttpStatus(401)) {
+                    unauth_for_relay.store(true, Ordering::Release);
+                }
+                return None;
+            }
+        };
+        if let Err(err) = ws
+            .wait_ready(RELAY_WAIT_READY_TIMEOUT.min(RELAY_READY_TIMEOUT))
+            .await
+        {
+            match err {
+                RelayError::HttpStatus(401) => {
+                    unauth_for_relay.store(true, Ordering::Release);
+                }
+                RelayError::ReadyTimeout => {
+                    telemetry_for_relay
+                        .relay_pair_timeout
+                        .store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if *cancel_rx_relay.borrow() != start_cancel_gen
+            || unauth_for_relay.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let slot = c4_relay.stun_mux().allocate_relay_slot().ok()?;
+        let virtual_addr = slot.virtual_addr();
+        let (relay_cancel_tx, relay_cancel_rx) = tokio::sync::watch::channel(false);
+        let mux = c4_relay.stun_mux().clone();
+        let bridge_handle = spawn_relay_bridge(mux.clone(), slot, ws, relay_cancel_rx);
+        let relay_guard = ActiveRelayResources {
+            cancel_tx: relay_cancel_tx,
+            bridge_handle,
+            mux,
+            virtual_addr,
+            closed: false,
+        };
+        let conn = c4_relay.connect(virtual_addr).await.ok()?;
+        Some((conn, "RELAY", false, Some(relay_guard)))
+    };
+
+    let (conn, channel, is_lan, mut relay_guard) = tokio::select! {
+        _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => return None,
+        res = race_two_tagged(direct_fut, relay_fut) => res?,
+    };
 
     // Resolve peer device_id & fallback name from authenticated ML-DSA-87 leaf cert.
     let (resolved_id, meta_name) = match extract_peer_mldsa87_pubkey(&conn) {
@@ -1610,8 +1962,18 @@ async fn dial_single_target(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| target.fallback_name.clone());
 
+    let probe_res = tokio::select! {
+        _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => {
+            conn.close(0u32.into(), b"wakeup-cancelled");
+            if let Some(mut relay) = relay_guard.take() {
+                relay.shutdown();
+            }
+            return None;
+        }
+        res = probe_peer_rtt(&conn, Duration::from_millis(PROBE_PING_TIMEOUT_MS)) => res,
+    };
     let (rtt_ms, device_name, infer_benchmark_ms, on_ac_power, has_neural, clipboard_sync_enabled) =
-        match probe_peer_rtt(&conn, Duration::from_millis(PROBE_PING_TIMEOUT_MS)).await {
+        match probe_res {
             Ok((rtt, pong)) => {
                 let clean_name = sanitize_device_name(&pong.device_name)
                     .ok()
@@ -1658,7 +2020,13 @@ async fn dial_single_target(
         has_neural,
         clipboard_sync_enabled,
     };
-    Some(ProbedCandidate { conn, probe, info })
+    Some(ProbedCandidate {
+        conn,
+        probe,
+        info,
+        relay: relay_guard,
+        telemetry,
+    })
 }
 
 async fn race_two_tagged<F1, F2, T>(f1: F1, f2: F2) -> Option<T>
@@ -1672,6 +2040,7 @@ where
     tokio::pin!(f2);
     while !(done1 && done2) {
         tokio::select! {
+            biased;
             res = &mut f1, if !done1 => {
                 done1 = true;
                 if let Some(val) = res {
@@ -1718,6 +2087,8 @@ fn select_probed_winner(mut results: Vec<ProbedCandidate>) -> Option<ProbedCandi
     if results.is_empty() {
         return None;
     }
+    // Prefer direct non-relay (and LAN over WAN) candidates whenever effective scores tie.
+    results.sort_by_key(|r| (r.info.channel == "RELAY", !r.info.is_lan));
     let probes: Vec<ComputePeerProbe> = results.iter().map(|r| r.probe.clone()).collect();
     let winner_idx = select_best_compute_peer(&probes)
         .and_then(|best_id| results.iter().position(|r| r.probe.device_id == best_id))
@@ -1725,13 +2096,18 @@ fn select_probed_winner(mut results: Vec<ProbedCandidate>) -> Option<ProbedCandi
             results
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, r)| (r.probe.effective_ms(), r.probe.quic_rtt_ms))
+                .min_by_key(|(_, r)| {
+                    (
+                        r.probe.effective_ms(),
+                        r.probe.quic_rtt_ms,
+                        r.info.channel == "RELAY",
+                        !r.info.is_lan,
+                    )
+                })
                 .map_or(0, |(idx, _)| idx)
         });
     let winner = results.swap_remove(winner_idx);
-    for loser in results {
-        loser.conn.close(0u32.into(), b"not-selected");
-    }
+    close_probed_candidates(results, b"not-selected");
     Some(winner)
 }
 
@@ -1805,7 +2181,9 @@ fn build_dial_targets(
     primary_lan: Option<SocketAddr>,
     extra_lan: &[SocketAddr],
     hub_peers: Option<&[HubPeerEntry]>,
+    hub_relay_available: bool,
 ) -> Vec<DialTarget> {
+    let primary_lan = primary_lan.filter(|a| !is_virtual_relay_addr(*a));
     let mut targets: Vec<DialTarget> = Vec::new();
     let mut seen_lan: HashSet<SocketAddr> = HashSet::new();
     let mut primary_added = primary_lan.is_none();
@@ -1817,25 +2195,28 @@ fn build_dial_targets(
             .lan_addrs
             .iter()
             .filter_map(|s| s.parse::<SocketAddr>().ok())
-            .filter(|a| a.port() != 0)
+            .filter(|a| a.port() != 0 && !is_virtual_relay_addr(*a))
             .collect();
         let v6: Vec<SocketAddr> = entry
             .ipv6_addrs
             .iter()
             .filter_map(|s| s.parse::<SocketAddr>().ok())
-            .filter(SocketAddr::is_ipv6)
+            .filter(|a| a.is_ipv6() && a.port() != 0 && !is_virtual_relay_addr(*a))
             .collect();
         let stun = entry
             .stun_ipv4
             .as_deref()
             .and_then(|s| s.trim().parse::<SocketAddr>().ok())
-            .filter(SocketAddr::is_ipv4)
+            .filter(|a| a.is_ipv4() && a.port() != 0 && !is_virtual_relay_addr(*a))
             .map(|a| (entry.device_id, a));
-        if lan.is_empty() && v6.is_empty() && stun.is_none() {
+        let relay_target =
+            (hub_relay_available && entry.device_id != [0_u8; 16]).then_some(entry.device_id);
+        if lan.is_empty() && v6.is_empty() && stun.is_none() && relay_target.is_none() {
             continue;
         }
         hub_targets.push(DialTarget {
             device_id: Some(entry.device_id),
+            relay_target,
             fallback_name: if entry.device_name.is_empty() {
                 "PC".to_owned()
             } else {
@@ -1876,11 +2257,12 @@ fn build_dial_targets(
         targets.push(t);
     }
 
-    // 3. Add unmatched `primary_lan` (supports offline QR-paired PCs).
+    // 3. Add unmatched `primary_lan` (supports offline QR-paired PCs; never uses relay).
     if let Some(p_addr) = primary_lan {
         if !primary_added && targets.len() < MAX_CONCURRENT_PROBE_PEERS && seen_lan.insert(p_addr) {
             targets.push(DialTarget {
                 device_id: None,
+                relay_target: None,
                 fallback_name: "PC".to_owned(),
                 lan_addrs: vec![p_addr],
                 ipv6_addrs: Vec::new(),
@@ -1896,9 +2278,13 @@ fn build_dial_targets(
         if targets.len() >= MAX_CONCURRENT_PROBE_PEERS {
             break;
         }
+        if is_virtual_relay_addr(addr) {
+            continue;
+        }
         if seen_lan.insert(addr) {
             targets.push(DialTarget {
                 device_id: None,
+                relay_target: None,
                 fallback_name: "PC".to_owned(),
                 lan_addrs: vec![addr],
                 ipv6_addrs: Vec::new(),
@@ -1912,7 +2298,7 @@ fn build_dial_targets(
 }
 
 struct MobileP2pState {
-    runtime: Option<tokio::runtime::Runtime>,
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
     local_device_id_hex: String,
     identity_seed: [u8; MLDSA87_SEED_BYTES],
     revoked_peer_ids: HashSet<[u8; 16]>,
@@ -1929,37 +2315,76 @@ struct MobileP2pState {
     hub_client: Option<HubClient>,
     device_token: Option<[u8; DEVICE_TOKEN_BYTES]>,
     conn: Option<P2pConnection>,
+    active_relay: Option<ActiveRelayResources>,
     active_peer: Option<ActivePeerInfoFfi>,
     consecutive_timeouts: u32,
+    consecutive_dial_failures: u32,
     last_election_at: Option<Instant>,
     cooldown_until: Option<Instant>,
     cached_hub_peers: Option<(Instant, Vec<HubPeerEntry>)>,
+    last_direct_fail_reason: String,
     hub_unauthorized_token_sha384: Arc<Mutex<Option<String>>>,
+    cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
+    rank_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
     pending_lua: Arc<Mutex<Option<PendingLuaProposalFfi>>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
     incoming_clipboard: Arc<Mutex<Vec<ClipboardSyncItemFfi>>>,
     listener_task: Option<tokio::task::JoinHandle<()>>,
+    datagram_rx_task: Option<tokio::task::JoinHandle<()>>,
+    datagram_waiters: DatagramWaiterMap,
 }
 
 impl MobileP2pState {
     fn rt(&self) -> Result<&tokio::runtime::Runtime, FfiError> {
         self.runtime
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| FfiError::Engine("P2P runtime shut down".to_owned()))
+    }
+
+    fn rt_arc(&self) -> Result<Arc<tokio::runtime::Runtime>, FfiError> {
+        self.runtime
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| FfiError::Engine("P2P runtime shut down".to_owned()))
+    }
+
+    fn record_dial_failure(&mut self) {
+        let idx =
+            (self.consecutive_dial_failures as usize).min(P2P_COOLDOWN_BACKOFF_SECS.len() - 1);
+        let secs = P2P_COOLDOWN_BACKOFF_SECS[idx];
+        self.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+        self.consecutive_dial_failures = self.consecutive_dial_failures.saturating_add(1);
+    }
+
+    fn close_all_relay_slots(&self) {
+        self.client_v4.stun_mux().close_all_relay_slots();
+        if let Some(ref c6) = self.client_v6 {
+            c6.stun_mux().close_all_relay_slots();
+        }
     }
 
     fn close_active_conn(&mut self, reason: &[u8]) {
         if let Some(task) = self.listener_task.take() {
             task.abort();
         }
+        if let Some(task) = self.datagram_rx_task.take() {
+            task.abort();
+        }
+        if let Ok(mut map) = self.datagram_waiters.lock() {
+            map.clear();
+        }
         if let Some(conn) = self.conn.take() {
             conn.close(0u32.into(), reason);
+        }
+        if let Some(mut relay) = self.active_relay.take() {
+            relay.shutdown();
         }
         self.active_peer = None;
     }
 
     fn rebind_sockets(&mut self) {
         self.close_active_conn(b"network-changed");
+        self.close_all_relay_slots();
         self.consecutive_timeouts = 0;
         let Ok(identity) = MlDsa87Identity::from_seed(self.identity_seed) else {
             return;
@@ -2020,6 +2445,11 @@ impl MobileP2pState {
 
         let local_pinned = self.local_pinned_pubkeys.clone();
         let local_meta = self.local_trusted_meta.clone();
+        let active_is_relay = self.active_relay.is_some()
+            || self
+                .active_peer
+                .as_ref()
+                .is_some_and(|p| p.channel == "RELAY");
         let active_conn_revoked = if let Ok(mut guard) = self.trust_state.lock() {
             guard.pinned_pubkeys = local_pinned;
             self.conn.as_ref().is_some_and(|c| {
@@ -2031,7 +2461,7 @@ impl MobileP2pState {
             true
         };
         self.trusted_meta = Arc::new(local_meta);
-        if active_conn_revoked {
+        if active_conn_revoked || active_is_relay {
             self.close_active_conn(b"hub-revoked");
         }
     }
@@ -2056,6 +2486,9 @@ impl MobileP2pState {
                 "no LAN peer address or Hub account configured".to_owned(),
             ));
         }
+
+        let mut cancel_rx = self.cancel_tx.subscribe();
+        let start_cancel_gen = *cancel_rx.borrow();
 
         let primary_lan = self.peer_addr;
         let extra_lan = self.extra_lan_addrs.clone();
@@ -2087,17 +2520,22 @@ impl MobileP2pState {
             } else {
                 let remaining = overall_deadline
                     .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(1200));
+                    .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
                 let hub_for_peers = hub.clone();
                 let req_token = Zeroizing::new(token);
                 let rt = self.rt()?;
-                let fetched = rt.block_on(async move {
-                    tokio::time::timeout(
-                        remaining,
-                        tokio::task::spawn_blocking(move || hub_for_peers.get_peers(&req_token)),
-                    )
-                    .await
+                let fetched = rt.block_on(async {
+                    tokio::select! {
+                        _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => None,
+                        res = tokio::time::timeout(
+                            remaining,
+                            tokio::task::spawn_blocking(move || hub_for_peers.get_peers(&req_token)),
+                        ) => Some(res),
+                    }
                 });
+                let Some(fetched) = fetched else {
+                    return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+                };
                 match fetched {
                     Ok(Ok(Ok(snapshot))) => {
                         let reconciled = reconcile_hub_peers(
@@ -2122,8 +2560,15 @@ impl MobileP2pState {
                             self.close_active_conn(b"peer-revoked");
                         }
                         self.trusted_meta = Arc::new(reconciled.trusted_meta);
-                        self.cached_hub_peers =
-                            Some((Instant::now(), reconciled.active_hub_peers.clone()));
+                        let has_online_compute = reconciled
+                            .active_hub_peers
+                            .iter()
+                            .any(|e| e.online && e.can_serve_compute);
+                        self.cached_hub_peers = if has_online_compute {
+                            Some((Instant::now(), reconciled.active_hub_peers.clone()))
+                        } else {
+                            None
+                        };
                         Some(reconciled.active_hub_peers)
                     }
                     Ok(Ok(Err(err))) if err.is_unauthorized() => {
@@ -2138,32 +2583,55 @@ impl MobileP2pState {
             None
         };
 
+        if *cancel_rx.borrow() != start_cancel_gen {
+            return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+        }
+
         // Re-read after `get_peers` so a 401 never dials with a revoked token.
         let hub_client = self.hub_client.clone();
         let device_token = self.device_token;
         let hub_unauthorized_flag = Arc::new(AtomicBool::new(false));
-        let targets = build_dial_targets(primary_lan, &extra_lan, hub_peers.as_deref());
+        let had_online_compute = hub_peers
+            .as_deref()
+            .is_some_and(|peers| peers.iter().any(|p| p.online && p.can_serve_compute));
+        let has_local_lan = primary_lan.is_some() || !extra_lan.is_empty();
+        let hub_relay_available = hub_client.is_some() && device_token.is_some();
+        let targets = build_dial_targets(
+            primary_lan,
+            &extra_lan,
+            hub_peers.as_deref(),
+            hub_relay_available,
+        );
+        let target_telems: Vec<Arc<DialAttemptTelemetry>> = (0..targets.len())
+            .map(|_| Arc::new(DialAttemptTelemetry::default()))
+            .collect();
         let trusted_meta = Arc::clone(&self.trusted_meta);
         let client_v4 = Arc::clone(&self.client_v4);
         let client_v6 = self.client_v6.clone();
         let rt = self.rt()?;
 
-        let winner = rt.block_on({
+        let (winner, was_cancelled) = rt.block_on({
             let hub_unauthorized_flag = Arc::clone(&hub_unauthorized_flag);
+            let target_telems = target_telems.clone();
+            let mut cancel_rx_race = cancel_rx.clone();
             async move {
+                if *cancel_rx_race.borrow() != start_cancel_gen {
+                    return (None, true);
+                }
                 if targets.is_empty() {
-                    return None;
+                    return (None, false);
                 }
                 let total_targets = targets.len();
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<ProbedCandidate>>(total_targets);
                 let mut handles = Vec::with_capacity(total_targets);
-                for target in targets {
+                for (target, telem_i) in targets.into_iter().zip(target_telems.into_iter()) {
                     let tx_i = tx.clone();
                     let c4 = Arc::clone(&client_v4);
                     let c6 = client_v6.clone();
                     let hc = hub_client.clone();
                     let tm = Arc::clone(&trusted_meta);
                     let unauth_i = Arc::clone(&hub_unauthorized_flag);
+                    let cancel_i = cancel_rx_race.clone();
                     handles.push(tokio::spawn(async move {
                         let res = dial_single_target(
                             target,
@@ -2173,7 +2641,10 @@ impl MobileP2pState {
                             device_token,
                             tm,
                             unauth_i,
+                            telem_i,
                             stun_probe_override,
+                            cancel_i,
+                            start_cancel_gen,
                         )
                         .await;
                         let _ = tx_i.send(res).await;
@@ -2184,8 +2655,13 @@ impl MobileP2pState {
                 let mut collected: Vec<ProbedCandidate> = Vec::new();
                 let mut finished = 0_usize;
                 let mut grace_deadline: Option<Instant> = None;
+                let mut cancelled = false;
 
                 while finished < total_targets {
+                    if *cancel_rx_race.borrow() != start_cancel_gen {
+                        cancelled = true;
+                        break;
+                    }
                     let now = Instant::now();
                     let next_deadline = match grace_deadline {
                         Some(g) => g.min(overall_deadline),
@@ -2195,42 +2671,61 @@ impl MobileP2pState {
                         break;
                     }
                     let wait = next_deadline.saturating_duration_since(now);
-                    match tokio::time::timeout(wait, rx.recv()).await {
-                        Ok(Some(Some(cand))) => {
-                            finished += 1;
-                            let is_fast_lan_winner = cand.info.is_lan
-                                && cand.probe.on_ac_power
-                                && cand.probe.has_neural
-                                && cand.probe.effective_ms() <= FAST_LAN_SHORTCIRCUIT_MS;
-                            collected.push(cand);
-                            if total_targets <= 1 || is_fast_lan_winner {
-                                break;
-                            }
-                            if grace_deadline.is_none() {
-                                grace_deadline = Some(
-                                    Instant::now() + Duration::from_millis(MULTI_PEER_GRACE_WINDOW_MS),
-                                );
+                    tokio::select! {
+                        _ = wait_cancel_gen(&mut cancel_rx_race, start_cancel_gen) => {
+                            cancelled = true;
+                            break;
+                        }
+                        recv_res = tokio::time::timeout(wait, rx.recv()) => {
+                            match recv_res {
+                                Ok(Some(Some(cand))) => {
+                                    finished += 1;
+                                    let is_fast_lan_winner = cand.info.is_lan
+                                        && cand.probe.on_ac_power
+                                        && cand.probe.has_neural
+                                        && cand.probe.effective_ms() <= FAST_LAN_SHORTCIRCUIT_MS;
+                                    collected.push(cand);
+                                    if total_targets <= 1 || is_fast_lan_winner {
+                                        break;
+                                    }
+                                    if grace_deadline.is_none() {
+                                        grace_deadline = Some(
+                                            Instant::now() + Duration::from_millis(MULTI_PEER_GRACE_WINDOW_MS),
+                                        );
+                                    }
+                                }
+                                Ok(Some(None)) => {
+                                    finished += 1;
+                                }
+                                Ok(None) | Err(_) => break,
                             }
                         }
-                        Ok(Some(None)) => {
-                            finished += 1;
-                        }
-                        Ok(None) | Err(_) => break,
                     }
                 }
 
-                for h in handles {
+                for h in &handles {
                     h.abort();
                 }
-                // Drain any already-sent results so unselected connections are closed immediately.
+                for h in handles {
+                    let _ = tokio::time::timeout(Duration::from_millis(50), h).await;
+                }
+                // Drain any already-sent results so unselected connections/relays are closed immediately.
                 while let Ok(item) = rx.try_recv() {
                     if let Some(cand) = item {
                         collected.push(cand);
                     }
                 }
-                select_probed_winner(collected)
+                if cancelled || *cancel_rx_race.borrow() != start_cancel_gen {
+                    close_probed_candidates(collected, b"wakeup-cancelled");
+                    return (None, true);
+                }
+                (select_probed_winner(collected), false)
             }
         });
+
+        if was_cancelled {
+            return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+        }
 
         self.last_election_at = Some(Instant::now());
 
@@ -2240,19 +2735,24 @@ impl MobileP2pState {
                 self.handle_hub_unauthorized(&failed);
             }
             match winner {
-                Some(probed) => {
-                    let still_pinned = self
-                        .trust_state
-                        .lock()
-                        .ok()
-                        .is_some_and(|guard| {
-                            extract_peer_mldsa87_pubkey(&probed.conn)
-                                .is_ok_and(|pk| guard.pinned_pubkeys.iter().any(|k| k == &pk))
-                        });
+                Some(mut probed) => {
+                    let is_relay = probed.info.channel == "RELAY";
+                    let still_pinned = !is_relay
+                        && self
+                            .trust_state
+                            .lock()
+                            .ok()
+                            .is_some_and(|guard| {
+                                extract_peer_mldsa87_pubkey(&probed.conn)
+                                    .is_ok_and(|pk| guard.pinned_pubkeys.iter().any(|k| k == &pk))
+                            });
                     if still_pinned {
                         Some(probed)
                     } else {
                         probed.conn.close(0u32.into(), b"hub-revoked");
+                        if let Some(mut relay) = probed.relay.take() {
+                            relay.shutdown();
+                        }
                         None
                     }
                 }
@@ -2262,25 +2762,83 @@ impl MobileP2pState {
             winner
         };
 
+        if *cancel_rx.borrow() != start_cancel_gen {
+            if let Some(mut probed) = winner {
+                probed.conn.close(0u32.into(), b"wakeup-cancelled");
+                if let Some(mut relay) = probed.relay.take() {
+                    relay.shutdown();
+                }
+            }
+            return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+        }
+
         match winner {
             Some(probed) => {
                 self.close_active_conn(b"reelected");
-                let rt = self.rt()?;
+                let conn_waiters: DatagramWaiterMap = Arc::new(Mutex::new(HashMap::new()));
+                let rt = self.rt_arc()?;
                 self.listener_task = Some(spawn_incoming_bi_listener(
-                    rt,
+                    &rt,
                     probed.conn.clone(),
                     Arc::clone(&self.pending_lua),
                     Arc::clone(&self.clipboard_sync_enabled),
                     Arc::clone(&self.incoming_clipboard),
                 ));
+                self.datagram_rx_task = Some(spawn_datagram_rx_router(
+                    &rt,
+                    probed.conn.clone(),
+                    Arc::clone(&conn_waiters),
+                ));
+                self.datagram_waiters = conn_waiters;
                 self.cooldown_until = None;
+                self.consecutive_dial_failures = 0;
                 self.consecutive_timeouts = 0;
+                self.last_direct_fail_reason = if probed.info.channel == "RELAY" {
+                    let t = &probed.telemetry;
+                    if t.stun_probe_failed.load(Ordering::Acquire) {
+                        "stun_blocked"
+                    } else if t.attempted_punch.load(Ordering::Acquire) {
+                        "symmetric_nat"
+                    } else if t.attempted_lan.load(Ordering::Acquire) {
+                        "lan_timeout"
+                    } else {
+                        "ipv6_unavailable"
+                    }
+                    .to_owned()
+                } else {
+                    String::new()
+                };
+                self.active_relay = probed.relay;
                 self.active_peer = Some(probed.info);
                 self.conn = Some(probed.conn.clone());
                 Ok(probed.conn)
             }
             None => {
-                self.cooldown_until = Some(Instant::now() + Duration::from_secs(P2P_COOLDOWN_SECS));
+                // Never retain a stale Hub peer snapshot after a failed dial so the next retry or
+                // user-triggered reconnect immediately queries fresh online endpoints from Hub.
+                self.cached_hub_peers = None;
+                let any_relay_timeout = target_telems
+                    .iter()
+                    .any(|t| t.relay_pair_timeout.load(Ordering::Acquire));
+                let any_stun_failed = target_telems
+                    .iter()
+                    .any(|t| t.stun_probe_failed.load(Ordering::Acquire));
+                let any_punch = target_telems
+                    .iter()
+                    .any(|t| t.attempted_punch.load(Ordering::Acquire));
+                self.last_direct_fail_reason = if !had_online_compute && !has_local_lan {
+                    "peer_offline"
+                } else if any_relay_timeout {
+                    "relay_pair_timeout"
+                } else if any_stun_failed {
+                    "stun_blocked"
+                } else if any_punch {
+                    "symmetric_nat"
+                } else {
+                    "dial_failed"
+                }
+                .to_owned();
+                self.record_dial_failure();
                 Err(FfiError::Engine(
                     "P2P QUIC connect failed or timed out".to_owned(),
                 ))
@@ -2292,6 +2850,7 @@ impl MobileP2pState {
 impl Drop for MobileP2pState {
     fn drop(&mut self) {
         self.close_active_conn(b"drop");
+        self.close_all_relay_slots();
         self.client_v4.close();
         if let Some(c6) = self.client_v6.take() {
             c6.close();
@@ -2301,7 +2860,9 @@ impl Drop for MobileP2pState {
             tok.zeroize();
         }
         if let Some(rt) = self.runtime.take() {
-            rt.shutdown_background();
+            if let Ok(owned) = Arc::try_unwrap(rt) {
+                owned.shutdown_background();
+            }
         }
     }
 }
@@ -2312,6 +2873,8 @@ pub struct MobileImeSession {
     /// Lock ordering: always acquire `assets` before `user_data` if both are needed.
     user_data: RwLock<MobileUserDataState>,
     p2p: Mutex<Option<MobileP2pState>>,
+    p2p_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
+    rank_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
     has_p2p_peer: AtomicBool,
     traditional_output: AtomicBool,
     fuzzy_initials: AtomicBool,
@@ -2346,10 +2909,14 @@ impl MobileImeSession {
         let assets = Stage1Assets::embedded_bootstrap()?;
         let lua =
             LuaRuleEngine::with_default_rules().map_err(|e| FfiError::Engine(e.to_string()))?;
+        let (p2p_cancel_tx, _) = tokio::sync::watch::channel(0_u64);
+        let (rank_cancel_tx, _) = tokio::sync::watch::channel(0_u64);
         Ok(Arc::new(Self {
             assets: Mutex::new(assets),
             user_data: RwLock::new(MobileUserDataState::default()),
             p2p: Mutex::new(None),
+            p2p_cancel_tx: Arc::new(p2p_cancel_tx),
+            rank_cancel_tx: Arc::new(rank_cancel_tx),
             has_p2p_peer: AtomicBool::new(false),
             traditional_output: AtomicBool::new(false),
             fuzzy_initials: AtomicBool::new(false),
@@ -2543,11 +3110,15 @@ impl MobileImeSession {
             }
             None
         } else {
-            Some(
-                trimmed_addr
-                    .parse()
-                    .map_err(|e| FfiError::Engine(format!("invalid peer_addr: {e}")))?,
-            )
+            let parsed: SocketAddr = trimmed_addr
+                .parse()
+                .map_err(|e| FfiError::Engine(format!("invalid peer_addr: {e}")))?;
+            if is_virtual_relay_addr(parsed) {
+                return Err(FfiError::Engine(
+                    "virtual relay address cannot be configured as peer_addr".to_owned(),
+                ));
+            }
+            Some(parsed)
         };
 
         let node_id = ime_user_data::derive_node_id(&blob.device_id);
@@ -2593,12 +3164,13 @@ impl MobileImeSession {
             .device_token
             .and_then(|_| HubClient::new_with_timeout(&hub_base_url, HUB_CLIENT_SHORT_TIMEOUT).ok());
 
+        self.cancel_p2p_wakeup();
         let mut slot = self
             .p2p
             .lock()
             .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
         *slot = Some(MobileP2pState {
-            runtime: Some(runtime),
+            runtime: Some(Arc::new(runtime)),
             local_device_id_hex: encode_hex(&blob.device_id),
             identity_seed: blob.mldsa87_seed,
             revoked_peer_ids,
@@ -2615,16 +3187,23 @@ impl MobileImeSession {
             hub_client,
             device_token: blob.device_token,
             conn: None,
+            active_relay: None,
             active_peer: None,
             consecutive_timeouts: 0,
+            consecutive_dial_failures: 0,
             last_election_at: None,
             cooldown_until: None,
             cached_hub_peers: None,
+            last_direct_fail_reason: String::new(),
             hub_unauthorized_token_sha384: Arc::clone(&self.hub_unauthorized_token_sha384),
+            cancel_tx: Arc::clone(&self.p2p_cancel_tx),
+            rank_cancel_tx: Arc::clone(&self.rank_cancel_tx),
             pending_lua: Arc::clone(&self.pending_lua),
             clipboard_sync_enabled: Arc::clone(&self.clipboard_sync_enabled),
             incoming_clipboard: Arc::clone(&self.incoming_clipboard),
             listener_task: None,
+            datagram_rx_task: None,
+            datagram_waiters: Arc::new(Mutex::new(HashMap::new())),
         });
         self.has_p2p_peer.store(true, Ordering::Release);
         Ok(())
@@ -2635,7 +3214,10 @@ impl MobileImeSession {
             if let Some(state) = slot.as_mut() {
                 for raw in addrs {
                     if let Ok(addr) = raw.trim().parse::<SocketAddr>() {
-                        if Some(addr) != state.peer_addr && !state.extra_lan_addrs.contains(&addr) {
+                        if !is_virtual_relay_addr(addr)
+                            && Some(addr) != state.peer_addr
+                            && !state.extra_lan_addrs.contains(&addr)
+                        {
                             state.extra_lan_addrs.push(addr);
                         }
                     }
@@ -2645,10 +3227,15 @@ impl MobileImeSession {
     }
 
     pub fn active_peer_info(&self) -> Option<ActivePeerInfoFfi> {
-        self.p2p
-            .lock()
-            .ok()
-            .and_then(|slot| slot.as_ref().and_then(|s| s.active_peer.clone()))
+        self.p2p.lock().ok().and_then(|slot| {
+            slot.as_ref().and_then(|s| {
+                s.conn
+                    .as_ref()
+                    .is_some_and(|c| c.close_reason().is_none())
+                    .then(|| s.active_peer.clone())
+                    .flatten()
+            })
+        })
     }
 
     pub fn should_drift_reelect(&self) -> bool {
@@ -2676,6 +3263,7 @@ impl MobileImeSession {
             return false;
         };
         state.consecutive_timeouts = 0;
+        state.consecutive_dial_failures = 0;
         state.cooldown_until = None;
         state.cached_hub_peers = None;
         state.elect_and_connect(true).is_ok()
@@ -2683,6 +3271,20 @@ impl MobileImeSession {
 
     pub fn has_configured_peer(&self) -> bool {
         self.has_p2p_peer.load(Ordering::Acquire)
+    }
+
+    /// Lock-free cancellation signal for any in-flight `wakeup_peer()` / `elect_and_connect()`.
+    /// Safe to call directly from the UI thread (e.g. entering a password field) without waiting
+    /// on the `p2p` mutex.
+    pub fn cancel_p2p_wakeup(&self) {
+        self.p2p_cancel_tx
+            .send_modify(|gen| *gen = gen.wrapping_add(1));
+    }
+
+    /// Lock-free cancellation signal for any in-flight `request_remote_rerank*` wait.
+    pub fn cancel_remote_rerank(&self) {
+        self.rank_cancel_tx
+            .send_modify(|gen| *gen = gen.wrapping_add(1));
     }
 
     pub fn wakeup_peer(&self) -> bool {
@@ -2699,11 +3301,168 @@ impl MobileImeSession {
         state.ensure_connected(false).is_ok()
     }
 
+    /// User-triggered immediate reconnect: bypasses reconnect cooldown backoff, invalidates cached
+    /// Hub peer snapshots, resets consecutive dial failures, and dials immediately.
+    pub fn wakeup_peer_force(&self) -> bool {
+        let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
+        if mode == RunMode::LocalOnly {
+            return false;
+        }
+        let Ok(mut slot) = self.p2p.lock() else {
+            return false;
+        };
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        if state
+            .conn
+            .as_ref()
+            .is_some_and(|existing| existing.close_reason().is_none())
+        {
+            return true;
+        }
+        state.cooldown_until = None;
+        state.consecutive_dial_failures = 0;
+        state.cached_hub_peers = None;
+        state.ensure_connected(true).is_ok()
+    }
+
+    /// Remaining milliseconds in the active P2P reconnect backoff window (0 if ready to dial now).
+    pub fn p2p_reconnect_cooldown_ms(&self) -> u64 {
+        let Ok(slot) = self.p2p.lock() else {
+            return 0;
+        };
+        let Some(state) = slot.as_ref() else {
+            return 0;
+        };
+        state.cooldown_until.map_or(0, |until| {
+            u64::try_from(until.saturating_duration_since(Instant::now()).as_millis())
+                .unwrap_or(u64::MAX)
+        })
+    }
+
+    /// Returns the last whitelisted direct-connect / dial failure reason slug (e.g. `peer_offline`,
+    /// `relay_pair_timeout`, `stun_blocked`, `symmetric_nat`, `lan_timeout`, `dial_failed`).
+    /// Strictly returns empty string on `Password` fields or `RunMode::LocalOnly`.
+    pub fn last_direct_fail_reason(&self, input_class: InputFieldClass) -> String {
+        if input_class == InputFieldClass::Password {
+            return String::new();
+        }
+        let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
+        if mode == RunMode::LocalOnly {
+            return String::new();
+        }
+        let Ok(slot) = self.p2p.lock() else {
+            return String::new();
+        };
+        slot.as_ref()
+            .map(|p2p| p2p.last_direct_fail_reason.clone())
+            .unwrap_or_default()
+    }
+
+    /// Best-effort Phase 2 diagnostic beacon (`POST /api/v1/ime/link-state`) so `imehub` can
+    /// render verified direct P2P links (`LAN`/`IPv6`/`STUN` + RTT) and offline/fallback reasons.
+    /// Strictly enforces `SAFE-001`: returns `false` with ZERO network traffic on `Password`
+    /// fields or `RunMode::LocalOnly`, and drops the `p2p` mutex before performing HTTP I/O.
+    pub fn report_link_state_beacon(
+        &self,
+        input_class: InputFieldClass,
+        state: String,
+        direct_fail_reason: String,
+    ) -> bool {
+        if input_class == InputFieldClass::Password {
+            return false;
+        }
+        let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
+        if mode == RunMode::LocalOnly {
+            return false;
+        }
+        let clean_state = state.trim();
+        if !matches!(
+            clean_state,
+            "connected" | "connecting" | "offline" | "sleeping"
+        ) {
+            return false;
+        }
+
+        let snapshot = {
+            let Ok(mut slot) = self.p2p.lock() else {
+                return false;
+            };
+            let Some(p2p) = slot.as_mut() else {
+                return false;
+            };
+            let Some(raw_token) = p2p.device_token else {
+                return false;
+            };
+            if p2p.hub_client.is_none() {
+                p2p.hub_client =
+                    HubClient::new_with_timeout(&p2p.hub_base_url, HUB_CLIENT_SHORT_TIMEOUT).ok();
+            }
+            let Some(hub) = p2p.hub_client.clone() else {
+                return false;
+            };
+            let active = p2p
+                .conn
+                .as_ref()
+                .is_some_and(|c| c.close_reason().is_none())
+                .then(|| p2p.active_peer.clone())
+                .flatten();
+            let (target_id, channel, rtt_ms) = if clean_state == "connected" {
+                let Some(info) = active.filter(|i| !i.channel.trim().is_empty()) else {
+                    // Never emit a malformed `{state:"connected", channel:""}` beacon if the socket dropped mid-flight.
+                    return false;
+                };
+                let parsed = parse_uuid_bytes(&info.device_id_hex)
+                    .ok()
+                    .filter(|id| *id != [0_u8; 16]);
+                (parsed, info.channel, info.rtt_ms)
+            } else {
+                (None, String::new(), 0)
+            };
+            let trimmed_reason = direct_fail_reason.trim();
+            let reason = if !trimmed_reason.is_empty() {
+                trimmed_reason.to_owned()
+            } else if clean_state == "connected" && channel != "RELAY" {
+                String::new()
+            } else if clean_state == "sleeping" {
+                String::new()
+            } else {
+                p2p.last_direct_fail_reason.clone()
+            };
+            (hub, Zeroizing::new(raw_token), target_id, channel, rtt_ms, reason)
+        };
+
+        let (hub, token, target_id, channel, rtt_ms, reason) = snapshot;
+        match hub.report_link_state(
+            &token,
+            target_id.as_ref(),
+            clean_state,
+            &channel,
+            rtt_ms,
+            &reason,
+        ) {
+            Ok(()) => true,
+            Err(err) => {
+                if err.is_unauthorized() {
+                    if let Ok(mut slot) = self.p2p.lock() {
+                        if let Some(p2p) = slot.as_mut() {
+                            p2p.handle_hub_unauthorized(&token);
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+
     pub fn notify_network_changed(&self) {
         if let Ok(mut slot) = self.p2p.lock() {
             if let Some(state) = slot.as_mut() {
                 state.cooldown_until = None;
+                state.consecutive_dial_failures = 0;
                 state.cached_hub_peers = None;
+                state.last_direct_fail_reason.clear();
                 state.rebind_sockets();
             }
         }
@@ -2998,9 +3757,11 @@ impl MobileImeSession {
     }
 
     pub fn sleep_p2p(&self) {
+        self.cancel_p2p_wakeup();
         if let Ok(mut slot) = self.p2p.lock() {
             if let Some(state) = slot.as_mut() {
                 state.close_active_conn(b"idle-sleep");
+                state.close_all_relay_slots();
             }
         }
     }
@@ -3191,12 +3952,18 @@ impl MobileImeSession {
             .trim()
             .parse()
             .map_err(|e| FfiError::Engine(format!("invalid peer_addr: {e}")))?;
+        if is_virtual_relay_addr(target) {
+            return Err(FfiError::Engine(
+                "virtual relay address cannot be configured as peer_addr".to_owned(),
+            ));
+        }
         let mut slot = self
             .p2p
             .lock()
             .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
         if let Some(state) = slot.as_mut() {
             state.cooldown_until = None;
+            state.consecutive_dial_failures = 0;
             if state.peer_addr != Some(target) {
                 state.close_active_conn(b"addr-refreshed");
                 state.peer_addr = Some(target);
@@ -3206,6 +3973,7 @@ impl MobileImeSession {
     }
 
     pub fn clear_p2p_peer(&self) {
+        self.cancel_p2p_wakeup();
         self.has_p2p_peer.store(false, Ordering::Release);
         if let Ok(mut slot) = self.p2p.lock() {
             *slot = None;
@@ -3272,8 +4040,7 @@ impl MobileImeSession {
         let has_letters = engine_input.bytes().any(|b| b.is_ascii_lowercase());
 
         let mut normalized_pinyin = String::new();
-        // (text, pinyin, consumed input bytes), in display order.
-        let mut base_rows: Vec<(String, String, usize)> = Vec::new();
+        let mut base_rows: Vec<CandidateRow> = Vec::new();
         if has_letters {
             let mut assets = self
                 .assets
@@ -3318,8 +4085,14 @@ impl MobileImeSession {
                         // word (`纵纹`) also exists in the 55 MB lexicon. Preserve `ime-lexicon`'s
                         // corrected + merged exact ordering directly.
                         for cand in &resolution.candidates {
-                            if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
-                                base_rows.push((cand.term.clone(), cand.pinyin.clone(), whole_consumed));
+                            if !base_rows.iter().any(|row| row.text == cand.term) {
+                                base_rows.push(CandidateRow {
+                                    text: cand.term.clone(),
+                                    pinyin: cand.pinyin.clone(),
+                                    consumed: whole_consumed,
+                                    is_tail_completion: false,
+                                    score_milli: score_to_milli(cand.base_log_score() as f32),
+                                });
                             }
                         }
                     } else {
@@ -3379,28 +4152,41 @@ impl MobileImeSession {
                                 }
                             }
                             for (cand, consumed) in formatted {
-                                if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
-                                    base_rows.push((cand.term, cand.pinyin, consumed));
+                                if !base_rows.iter().any(|row| row.text == cand.term) {
+                                    let score_milli = score_to_milli(cand.base_log_score() as f32);
+                                    base_rows.push(CandidateRow {
+                                        text: cand.term,
+                                        pinyin: cand.pinyin,
+                                        consumed,
+                                        is_tail_completion: false,
+                                        score_milli,
+                                    });
                                 }
                             }
                             // When fuzzy pinyin is opted in and exact won Top-1, re-attach any
                             // fuzzy alternatives merged into `resolution.candidates` that
                             // `rank_and_format` filtered out for not strictly matching `engine_input`.
                             if fuzzy_initials || fuzzy_finals {
-                                let fuzzy_alts: Vec<(String, String, usize)> = resolution
+                                let fuzzy_alts: Vec<CandidateRow> = resolution
                                     .candidates
                                     .iter()
                                     .filter(|cand| {
                                         !pinyin_matches_raw_input(&cand.pinyin, engine_input)
-                                            && !base_rows.iter().any(|(text, _, _)| *text == cand.term)
+                                            && !base_rows.iter().any(|row| row.text == cand.term)
                                     })
                                     .take(4)
-                                    .map(|cand| (cand.term.clone(), cand.pinyin.clone(), whole_consumed))
+                                    .map(|cand| CandidateRow {
+                                        text: cand.term.clone(),
+                                        pinyin: cand.pinyin.clone(),
+                                        consumed: whole_consumed,
+                                        is_tail_completion: false,
+                                        score_milli: score_to_milli(cand.base_log_score() as f32),
+                                    })
                                     .collect();
                                 if !fuzzy_alts.is_empty() {
                                     let insert_at = base_rows
                                         .iter()
-                                        .take_while(|(_, _, cons)| *cons == whole_consumed)
+                                        .take_while(|row| row.consumed == whole_consumed)
                                         .count()
                                         .min(3);
                                     for (offset, row) in fuzzy_alts.into_iter().enumerate() {
@@ -3412,8 +4198,15 @@ impl MobileImeSession {
                         }
                         if base_rows.is_empty() {
                             for cand in resolution.candidates {
-                                if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
-                                    base_rows.push((cand.term, cand.pinyin, whole_consumed));
+                                if !base_rows.iter().any(|row| row.text == cand.term) {
+                                    let score_milli = score_to_milli(cand.base_log_score() as f32);
+                                    base_rows.push(CandidateRow {
+                                        text: cand.term,
+                                        pinyin: cand.pinyin,
+                                        consumed: whole_consumed,
+                                        is_tail_completion: false,
+                                        score_milli,
+                                    });
                                 }
                             }
                         }
@@ -3422,10 +4215,16 @@ impl MobileImeSession {
             }
         }
         if base_rows.is_empty() && !raw_pinyin.is_empty() {
-            base_rows.push((raw_pinyin.clone(), String::new(), engine_input.len()));
+            base_rows.push(CandidateRow {
+                text: raw_pinyin.clone(),
+                pinyin: String::new(),
+                consumed: engine_input.len(),
+                is_tail_completion: false,
+                score_milli: None,
+            });
         }
         let candidates = apply_script_display_to_candidates(
-            self.apply_rules_keeping_consumed(
+            self.apply_rules_keeping_consumed_and_tail(
                 &raw_pinyin,
                 &model_left,
                 &base_rows,
@@ -3468,22 +4267,36 @@ impl MobileImeSession {
             })
             .filter(|s| !s.is_empty())
             .collect();
-        let clean_digits: String = digits
-            .bytes()
-            .filter_map(|b| match b {
-                b'2'..=b'9' | b'\'' => Some(char::from(b)),
-                b'1' => Some('\''),
-                _ => None,
-            })
-            .collect();
-        let engine_digits = clean_digits.trim_end_matches('\'');
+        let mut clean_digits = String::with_capacity(digits.len());
+        let mut prev_sep = false;
+        for b in digits.bytes() {
+            match b {
+                b'2'..=b'9' => {
+                    clean_digits.push(char::from(b));
+                    prev_sep = false;
+                }
+                b'\'' | b'1' => {
+                    if !prev_sep {
+                        clean_digits.push('\'');
+                        prev_sep = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Preserve a single trailing `'` so `ime-pinyin::T9Trie` closes the final syllable
+        // and suppresses `TailCompletion` edges, keeping `total_units` 1:1 with `consumed_digits_bytes`.
+        let engine_digits = clean_digits.as_str();
         let has_digits = engine_digits.bytes().any(|b| (b'2'..=b'9').contains(&b));
         let total_units = clean_locked.len() + engine_digits.len();
 
         let mut normalized_pinyin = String::new();
         let mut pinyin_display = String::new();
         let mut sidebar = Vec::<T9SidebarItem>::new();
-        let mut base_rows = Vec::<(String, String, usize)>::new();
+        let mut base_rows = Vec::<CandidateRow>::new();
+        let mut matched_digits_bytes = 0_u32;
+        let mut t9_penalties = BTreeMap::<String, f32>::new();
+        let mut t9_has_zero_pen_exact = false;
 
         if !clean_locked.is_empty() || has_digits {
             let mut assets = self
@@ -3512,12 +4325,18 @@ impl MobileImeSession {
                 16,
                 T9Weights::default(),
             ) {
+                matched_digits_bytes = u32::try_from(t9.consumed_digits_bytes).unwrap_or(u32::MAX);
                 sidebar = t9
                     .sidebar
                     .into_iter()
                     .map(|item| T9SidebarItem {
                         syllable: item.syllable,
                         consumed_digits: item.consumed_digits,
+                        kind: match item.kind {
+                            CoreT9SidebarKind::FullSyllable => T9SidebarKind::FullSyllable,
+                            CoreT9SidebarKind::DigraphInitial => T9SidebarKind::DigraphInitial,
+                            CoreT9SidebarKind::SingleInitial => T9SidebarKind::SingleInitial,
+                        },
                     })
                     .collect();
 
@@ -3528,18 +4347,24 @@ impl MobileImeSession {
                         let personal =
                             merge_user_terms_into_resolution(&active_user, &mut resolution)
                                 .unwrap_or_default();
-                        let personal_first = resolution
+                        let personal_first = resolution.candidates.first().is_some_and(|c| {
+                            !t9.path_is_tail.get(&c.pinyin).copied().unwrap_or(false)
+                                && personal.contains(&c.stable_id)
+                        });
+                        normalized_pinyin = resolution
                             .candidates
-                            .first()
-                            .is_some_and(|c| personal.contains(&c.stable_id));
-                        normalized_pinyin = resolution.candidates[0].pinyin.clone();
+                            .iter()
+                            .find(|c| !t9.path_is_tail.get(&c.pinyin).copied().unwrap_or(false))
+                            .unwrap_or(&resolution.candidates[0])
+                            .pinyin
+                            .clone();
 
                         let baseline_rows: Vec<(Candidate, usize)> = resolution
                             .candidates
                             .iter()
                             .map(|c| (c.clone(), full_units))
                             .collect();
-                        if let Ok(mut formatted) = rank_t9_and_format(T9EngineRequest {
+                        if let Ok(mut formatted) = rank_t9_candidates(T9EngineRequest {
                             lexicon,
                             hybrid_lm: hybrid_lm.as_ref(),
                             neural: None,
@@ -3553,46 +4378,111 @@ impl MobileImeSession {
                             baseline_rows: &baseline_rows,
                             prefix_rows: &t9.prefix_candidates,
                             path_penalties: &t9.path_penalties,
+                            path_priors: &t9.path_priors,
+                            path_is_tail: &t9.path_is_tail,
+                            has_exact_paths: t9.has_exact_paths,
                             full_consumed_units: full_units,
                             limit: lim,
                             weights: EngineWeights::default(),
                             locks_first: personal_first,
                         }) {
-                            if let Some(own_idx) = formatted.iter().position(|(cand, consumed)| {
-                                *consumed == full_units && personal.contains(&cand.stable_id)
-                            }) {
-                                if own_idx > 0 {
-                                    let own = formatted.remove(own_idx);
-                                    formatted.insert(0, own);
+                            let exact_count = formatted
+                                .iter()
+                                .take_while(|row| {
+                                    !row.is_tail_completion && row.consumed_units == full_units
+                                })
+                                .count();
+                            let mut rest = formatted.split_off(exact_count);
+                            if !formatted.is_empty() {
+                                if let Some(own_idx) = formatted
+                                    .iter()
+                                    .position(|row| personal.contains(&row.candidate.stable_id))
+                                {
+                                    if own_idx > 0 {
+                                        let own = formatted.remove(own_idx);
+                                        formatted.insert(0, own);
+                                    }
+                                } else {
+                                    let fallback_py = formatted
+                                        .first()
+                                        .filter(|row| !row.candidate.pinyin.is_empty())
+                                        .map_or_else(
+                                            || normalized_pinyin.replace(' ', ""),
+                                            |row| row.candidate.pinyin.replace(' ', ""),
+                                        );
+                                    let mut exact_tuples: Vec<(Candidate, usize)> = formatted
+                                        .into_iter()
+                                        .map(|row| (row.candidate, row.consumed_units))
+                                        .collect();
+                                    let tokens =
+                                        ContextFeaturesV2::extract(&model_left).units().to_vec();
+                                    apply_mobile_personalization(
+                                        &mut exact_tuples,
+                                        full_units,
+                                        &fallback_py,
+                                        &model_left,
+                                        &tokens,
+                                        &active_user,
+                                        bucket,
+                                    );
+                                    formatted = exact_tuples
+                                        .into_iter()
+                                        .map(|(candidate, consumed_units)| {
+                                            ime_engine::T9RankedCandidate {
+                                                candidate,
+                                                consumed_units,
+                                                is_tail_completion: false,
+                                            }
+                                        })
+                                        .collect();
                                 }
-                            } else {
-                                let tokens =
-                                    ContextFeaturesV2::extract(&model_left).units().to_vec();
-                                apply_mobile_personalization(
-                                    &mut formatted,
-                                    full_units,
-                                    &normalized_pinyin.replace(' ', ""),
-                                    &model_left,
-                                    &tokens,
-                                    &active_user,
-                                    bucket,
-                                );
                             }
-                            if let Some((first, consumed)) = formatted.first() {
-                                if *consumed == full_units && !first.pinyin.is_empty() {
-                                    normalized_pinyin = first.pinyin.clone();
-                                }
+                            formatted.append(&mut rest);
+
+                            if let Some(first_exact) = formatted
+                                .iter()
+                                .find(|row| {
+                                    !row.is_tail_completion
+                                        && row.consumed_units == full_units
+                                        && !row.candidate.pinyin.is_empty()
+                                })
+                                .or_else(|| {
+                                    formatted.first().filter(|row| {
+                                        row.consumed_units == full_units
+                                            && !row.candidate.pinyin.is_empty()
+                                    })
+                                })
+                            {
+                                normalized_pinyin = first_exact.candidate.pinyin.clone();
                             }
-                            for (cand, consumed) in formatted {
-                                if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
-                                    base_rows.push((cand.term, cand.pinyin, consumed));
+                            for row in formatted {
+                                if !base_rows.iter().any(|existing| existing.text == row.candidate.term)
+                                {
+                                    let score_milli =
+                                        score_to_milli(row.candidate.base_log_score() as f32);
+                                    base_rows.push(CandidateRow {
+                                        text: row.candidate.term,
+                                        pinyin: row.candidate.pinyin,
+                                        consumed: row.consumed_units,
+                                        is_tail_completion: row.is_tail_completion,
+                                        score_milli,
+                                    });
                                 }
                             }
                         }
                         if base_rows.is_empty() {
                             for cand in resolution.candidates {
-                                if !base_rows.iter().any(|(text, _, _)| *text == cand.term) {
-                                    base_rows.push((cand.term, cand.pinyin, full_units));
+                                if !base_rows.iter().any(|existing| existing.text == cand.term) {
+                                    let is_tail =
+                                        t9.path_is_tail.get(&cand.pinyin).copied().unwrap_or(false);
+                                    let score_milli = score_to_milli(cand.base_log_score() as f32);
+                                    base_rows.push(CandidateRow {
+                                        text: cand.term,
+                                        pinyin: cand.pinyin,
+                                        consumed: full_units,
+                                        is_tail_completion: is_tail,
+                                        score_milli,
+                                    });
                                 }
                             }
                         }
@@ -3601,7 +4491,7 @@ impl MobileImeSession {
                             let base_disp = normalized_pinyin.replace(' ', "'");
                             pinyin_display = if t9.consumed_digits_bytes < engine_digits.len() {
                                 format!("{base_disp}'{}", &engine_digits[t9.consumed_digits_bytes..])
-                            } else if has_digits && clean_digits.ends_with('\'') {
+                            } else if engine_digits.ends_with('\'') && !base_disp.ends_with('\'') {
                                 format!("{base_disp}'")
                             } else {
                                 base_disp
@@ -3609,6 +4499,11 @@ impl MobileImeSession {
                         }
                     }
                 }
+                t9_has_zero_pen_exact = t9.has_exact_paths
+                    && t9.path_penalties.iter().any(|(k, &p)| {
+                        p <= 0.01 && !t9.path_is_tail.get(k).copied().unwrap_or(false)
+                    });
+                t9_penalties = t9.path_penalties;
             }
         }
 
@@ -3626,7 +4521,13 @@ impl MobileImeSession {
                 clean_digits.replace('\'', "")
             );
             if !fallback.is_empty() {
-                base_rows.push((fallback, String::new(), total_units));
+                base_rows.push(CandidateRow {
+                    text: fallback,
+                    pinyin: String::new(),
+                    consumed: total_units,
+                    is_tail_completion: false,
+                    score_milli: None,
+                });
             }
         }
 
@@ -3636,7 +4537,7 @@ impl MobileImeSession {
             clean_digits.replace('\'', "")
         };
         let candidates = apply_script_display_to_candidates(
-            self.apply_rules_keeping_consumed(
+            self.apply_rules_keeping_consumed_and_tail(
                 &lua_raw,
                 &model_left,
                 &base_rows,
@@ -3644,11 +4545,30 @@ impl MobileImeSession {
             )?,
             traditional,
         );
+        let is_counted_exact = |c: &FfiCandidate| {
+            !c.is_tail_completion
+                && c.consumed_bytes == 0
+                && !c.pinyin.is_empty()
+                && (!t9_has_zero_pen_exact
+                    || t9_penalties.get(&c.pinyin).copied().unwrap_or(0.0) <= 0.01)
+        };
+        let exact_candidate_count =
+            u32::try_from(candidates.iter().filter(|c| is_counted_exact(c)).count())
+                .unwrap_or(u32::MAX);
+        let distinct_exact_readings: HashSet<&str> = candidates
+            .iter()
+            .filter(|c| is_counted_exact(c))
+            .map(|c| c.pinyin.as_str())
+            .collect();
+        let has_ambiguous_readings = distinct_exact_readings.len() >= 2;
         Ok(T9DecodeResult {
             pinyin_display,
             normalized_pinyin,
             sidebar,
             candidates,
+            exact_candidate_count,
+            matched_digits_bytes,
+            has_ambiguous_readings,
         })
     }
 
@@ -3747,20 +4667,32 @@ impl MobileImeSession {
             return false;
         }
 
-        let is_trusted_dict_entry = self
+        let (is_trusted_dict_entry, rejected_matches_reading) = self
             .assets
             .lock()
             .ok()
-            .and_then(|guard| {
-                guard
+            .map(|guard| {
+                let rows = guard
                     .lexicon
                     .query_dictionary_key(&effective_pinyin, 64)
-                    .ok()
+                    .ok();
+                let trusted = rows.as_ref().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|c| c.term == candidate_text && c.source_role.is_trusted())
+                });
+                let rejected_ok = match rejected_top_text.as_deref() {
+                    Some(rejected) if !rejected.is_empty() && rejected != candidate_text => {
+                        if rows.as_ref().is_some_and(|r| r.iter().any(|c| c.term == rejected)) {
+                            true
+                        } else {
+                            term_matches_reading(&guard.lexicon, rejected, &effective_pinyin)
+                        }
+                    }
+                    _ => false,
+                };
+                (trusted, rejected_ok)
             })
-            .is_some_and(|rows| {
-                rows.iter()
-                    .any(|c| c.term == candidate_text && c.source_role.is_trusted())
-            });
+            .unwrap_or((false, false));
 
         let stable_id = stable_candidate_id(&candidate_text, &effective_pinyin);
         let bucket = current_learning_time_bucket();
@@ -3791,19 +4723,21 @@ impl MobileImeSession {
             } else {
                 clean_raw.to_owned()
             };
-            if let Some(rejected) = rejected_top_text
-                .as_deref()
-                .filter(|r| !r.is_empty() && *r != candidate_text)
-            {
-                let _ = guard.data.record_contextual_correction_with_tokens(
-                    bucket,
-                    &left_context,
-                    &semantic_tokens,
-                    &compact_raw,
-                    &candidate_text,
-                    rejected,
-                    false,
-                );
+            if rejected_matches_reading {
+                if let Some(rejected) = rejected_top_text
+                    .as_deref()
+                    .filter(|r| !r.is_empty() && *r != candidate_text)
+                {
+                    let _ = guard.data.record_contextual_correction_with_tokens(
+                        bucket,
+                        &left_context,
+                        &semantic_tokens,
+                        &compact_raw,
+                        &candidate_text,
+                        rejected,
+                        false,
+                    );
+                }
             }
             let is_composed_path =
                 candidate_text.chars().count() >= 2 && !is_trusted_dict_entry;
@@ -3852,6 +4786,9 @@ impl MobileImeSession {
         let Ok(mut guard) = self.user_data.write() else {
             return false;
         };
+        if !guard.data.learning_enabled() {
+            return false;
+        }
         let outcome = guard.data.record_composed_term(
             current_learning_time_bucket(),
             &composed_text,
@@ -4016,22 +4953,6 @@ impl MobileImeSession {
         local_candidates: Vec<String>,
         timeout_ms: u32,
     ) -> Result<FusedCandidateList, FfiError> {
-        let local_fallback = || FusedCandidateList {
-            locked_first: false,
-            used_remote: false,
-            candidates: local_candidates
-                .iter()
-                .map(|text| FfiCandidate {
-                    text: text.clone(),
-                    pinyin: String::new(),
-                    annotation: String::new(),
-                    tag: String::new(),
-                    from_remote: false,
-                    consumed_bytes: 0,
-                })
-                .collect(),
-        };
-
         let Some(req_frame) = self.build_remote_next_word_frame(
             input_class,
             context_epoch,
@@ -4041,68 +4962,33 @@ impl MobileImeSession {
             &local_candidates,
         )?
         else {
-            return Ok(local_fallback());
+            return Ok(Self::plain_local_fallback(&local_candidates, false));
         };
 
-        let budget_ms = u64::from(timeout_ms.clamp(5, 120));
-        let started = Instant::now();
-        let remote_resp: Option<NextWordResponsePayload> = {
-            let Ok(mut slot) = self.p2p.lock() else {
-                return Ok(local_fallback());
-            };
-            let Some(state) = slot.as_mut() else {
-                return Ok(local_fallback());
-            };
-            let conn = match state.conn.as_ref() {
-                Some(existing) if existing.close_reason().is_none() => existing.clone(),
-                _ => return Ok(local_fallback()),
-            };
-            if let Err(err) = send_cnip_datagram(&conn, &req_frame) {
-                if !matches!(err, TransportError::FrameTooLarge { .. }) {
-                    state.close_active_conn(b"datagram-send-err");
-                }
-                return Ok(local_fallback());
+        let (frame, elapsed_ms, cancel_rx, start_cancel_gen) = match self.send_and_await_datagram(
+            &req_frame,
+            MessageKind::NextWordResponse,
+            generation,
+            timeout_ms,
+        ) {
+            DatagramOutcome::Received {
+                frame,
+                elapsed_ms,
+                cancel_rx,
+                start_cancel_gen,
+            } => (frame, elapsed_ms, cancel_rx, start_cancel_gen),
+            DatagramOutcome::TimedOut => {
+                return Ok(Self::plain_local_fallback(&local_candidates, true));
             }
-            let Ok(rt) = state.rt() else {
-                return Ok(local_fallback());
-            };
-            let recv_res = rt.block_on(async {
-                tokio::time::timeout(Duration::from_millis(budget_ms), async {
-                    loop {
-                        let frame = recv_cnip_datagram(&conn).await?;
-                        if frame.header.kind == MessageKind::NextWordResponse
-                            && frame.header.generation == generation
-                        {
-                            let resp = NextWordResponsePayload::decode(&frame.payload)
-                                .map_err(|e| TransportError::Protocol(e.to_string()))?;
-                            return Ok::<_, TransportError>(resp);
-                        }
-                    }
-                })
-                .await
-            });
-            match recv_res {
-                Ok(Ok(resp)) => {
-                    state.consecutive_timeouts = 0;
-                    Some(resp)
-                }
-                _ => {
-                    state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1);
-                    None
-                }
+            DatagramOutcome::NotSentOrCancelled => {
+                return Ok(Self::plain_local_fallback(&local_candidates, false));
             }
         };
-
-        let Some(resp) = remote_resp else {
-            return Ok(local_fallback());
+        let Ok(resp) = NextWordResponsePayload::decode(&frame.payload) else {
+            return Ok(Self::plain_local_fallback(&local_candidates, false));
         };
-        let elapsed_ms = started.elapsed().as_millis() as u32;
-        if let Ok(mut slot) = self.p2p.lock() {
-            if let Some(state) = slot.as_mut() {
-                if let Some(info) = state.active_peer.as_mut() {
-                    info.rtt_ms = elapsed_ms;
-                }
-            }
+        if *cancel_rx.borrow() != start_cancel_gen {
+            return Ok(Self::plain_local_fallback(&local_candidates, false));
         }
         let mut scored: Vec<(f32, String)> = resp
             .entries
@@ -4114,14 +5000,16 @@ impl MobileImeSession {
             })
             .collect();
         if scored.is_empty() {
-            return Ok(local_fallback());
+            return Ok(Self::plain_local_fallback(&local_candidates, false));
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         let ranked_candidates: Vec<String> = scored.into_iter().map(|(_, t)| t).collect();
-        Ok(self.fuse_remote_candidates(
+        Ok(Self::fuse_with_expected_epoch_gen(
             local_candidates,
             ranked_candidates,
             elapsed_ms,
+            context_epoch,
+            generation,
             resp.context_epoch,
             resp.pool_revision,
         ))
@@ -4178,22 +5066,6 @@ impl MobileImeSession {
         local_candidates: Vec<String>,
         timeout_ms: u32,
     ) -> Result<FusedCandidateList, FfiError> {
-        let local_fallback = || FusedCandidateList {
-            locked_first: false,
-            used_remote: false,
-            candidates: local_candidates
-                .iter()
-                .map(|text| FfiCandidate {
-                    text: text.clone(),
-                    pinyin: String::new(),
-                    annotation: String::new(),
-                    tag: String::new(),
-                    from_remote: false,
-                    consumed_bytes: 0,
-                })
-                .collect(),
-        };
-
         let Some(req_bytes) = self.prepare_remote_rank_request(
             input_class,
             context_epoch,
@@ -4203,9 +5075,442 @@ impl MobileImeSession {
             local_candidates.clone(),
         )?
         else {
-            return Ok(local_fallback());
+            return Ok(Self::plain_local_fallback(&local_candidates, false));
+        };
+        let (decoded, elapsed_ms) = match self.execute_remote_rank_frame(
+            &req_bytes,
+            generation,
+            &local_candidates,
+            timeout_ms,
+        )? {
+            Ok(Some(res)) => res,
+            Ok(None) => return Ok(Self::plain_local_fallback(&local_candidates, false)),
+            Err(()) => return Ok(Self::plain_local_fallback(&local_candidates, true)),
+        };
+        Ok(Self::fuse_with_expected_epoch_gen(
+            local_candidates,
+            decoded.ranked_candidates,
+            elapsed_ms,
+            context_epoch,
+            generation,
+            decoded.context_epoch,
+            decoded.generation,
+        ))
+    }
+
+    /// Stable variant of [`Self::request_remote_rerank`] that forwards normalized relative
+    /// `base_scores` (falling back to `-(rank as f32)` if empty, mismatched, or non-finite),
+    /// avoids locking `self.p2p` while waiting, validates the reply strictly against the caller's
+    /// `(context_epoch, generation)`, and locks `local[0]` when `allow_top1_replace` is `false`.
+    /// When `allow_top1_replace == false && remote[0] == local[0]`, `used_remote` remains `true`
+    /// while `candidates[0]` clears `from_remote` / `tag` / `annotation`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_remote_rerank_stable(
+        &self,
+        input_class: InputFieldClass,
+        context_epoch: u64,
+        generation: u64,
+        normalized_pinyin: String,
+        left_context: String,
+        local_candidates: Vec<String>,
+        base_scores: Vec<f32>,
+        allow_top1_replace: bool,
+        timeout_ms: u32,
+    ) -> Result<FusedCandidateList, FfiError> {
+        let Some(req_bytes) = self.prepare_remote_rank_request_with_scores(
+            input_class,
+            context_epoch,
+            generation,
+            normalized_pinyin,
+            left_context,
+            local_candidates.clone(),
+            Some(&base_scores),
+        )?
+        else {
+            return Ok(Self::plain_local_fallback(&local_candidates, false));
+        };
+        let (decoded, elapsed_ms) = match self.execute_remote_rank_frame(
+            &req_bytes,
+            generation,
+            &local_candidates,
+            timeout_ms,
+        )? {
+            Ok(Some(res)) => res,
+            Ok(None) => return Ok(Self::plain_local_fallback(&local_candidates, false)),
+            Err(()) => return Ok(Self::plain_local_fallback(&local_candidates, true)),
+        };
+        let outcome = fuse_remote_candidates_stable(
+            &local_candidates,
+            &decoded.ranked_candidates,
+            elapsed_ms,
+            context_epoch,
+            generation,
+            decoded.context_epoch,
+            decoded.generation,
+            allow_top1_replace,
+        );
+        let locked_first = outcome.tier == FusionTier::CollabLockedFirst;
+        let used_remote = outcome.tier != FusionTier::FallbackLocalOnly;
+        let timed_out = elapsed_ms > COLLAB_TIER_THRESHOLD_MS;
+        let remote_top = decoded.ranked_candidates.first().cloned();
+        let local_top = local_candidates.first().map(String::as_str);
+        let suppress_top1_badge = !allow_top1_replace && remote_top.as_deref() == local_top;
+        Ok(FusedCandidateList {
+            locked_first,
+            used_remote,
+            timed_out,
+            candidates: outcome
+                .candidates
+                .into_iter()
+                .enumerate()
+                .map(|(idx, text)| {
+                    let is_remote_hit = used_remote
+                        && remote_top.as_deref() == Some(text.as_str())
+                        && !(suppress_top1_badge && idx == 0);
+                    FfiCandidate {
+                        text,
+                        pinyin: String::new(),
+                        annotation: if is_remote_hit && locked_first {
+                            "⚡PC".to_owned()
+                        } else {
+                            String::new()
+                        },
+                        tag: if is_remote_hit {
+                            "pc".to_owned()
+                        } else {
+                            String::new()
+                        },
+                        from_remote: is_remote_hit,
+                        consumed_bytes: 0,
+                        is_tail_completion: false,
+                        score_milli: None,
+                    }
+                })
+                .collect(),
+        })
+    }
+
+    /// Runs local Lua candidate rules over stage-1 base candidates (works identically offline and in incognito mode).
+    pub fn apply_local_rules(
+        &self,
+        raw_pinyin: String,
+        left_context: String,
+        base_candidates: Vec<String>,
+    ) -> Result<Vec<FfiCandidate>, FfiError> {
+        let rows: Vec<CandidateRow> = base_candidates
+            .into_iter()
+            .map(|text| CandidateRow {
+                text,
+                pinyin: String::new(),
+                consumed: 0,
+                is_tail_completion: false,
+                score_milli: None,
+            })
+            .collect();
+        self.apply_rules_keeping_consumed_and_tail(&raw_pinyin, &left_context, &rows, 0)
+    }
+
+    /// Encodes a CNIP RankRequest frame when network collaboration is permitted.
+    /// Returns `None` on Password fields (physical cutoff) or when `RunMode::LocalOnly` is active.
+    pub fn prepare_remote_rank_request(
+        &self,
+        input_class: InputFieldClass,
+        context_epoch: u64,
+        generation: u64,
+        normalized_pinyin: String,
+        left_context: String,
+        candidates: Vec<String>,
+    ) -> Result<Option<Vec<u8>>, FfiError> {
+        self.prepare_remote_rank_request_with_scores(
+            input_class,
+            context_epoch,
+            generation,
+            normalized_pinyin,
+            left_context,
+            candidates,
+            None,
+        )
+    }
+
+    /// Merges remote PC candidates into local candidates according to the three-tier anti-jump policy.
+    pub fn fuse_remote_candidates(
+        &self,
+        local_candidates: Vec<String>,
+        remote_candidates: Vec<String>,
+        elapsed_ms: u32,
+        resp_epoch: u64,
+        resp_generation: u64,
+    ) -> FusedCandidateList {
+        let cur_epoch = self.context_epoch.lock().map(|g| *g).unwrap_or(0);
+        let cur_gen = self.generation.lock().map(|g| *g).unwrap_or(0);
+        Self::fuse_with_expected_epoch_gen(
+            local_candidates,
+            remote_candidates,
+            elapsed_ms,
+            cur_epoch,
+            cur_gen,
+            resp_epoch,
+            resp_generation,
+        )
+    }
+}
+
+impl MobileImeSession {
+    fn fuse_with_expected_epoch_gen(
+        local_candidates: Vec<String>,
+        remote_candidates: Vec<String>,
+        elapsed_ms: u32,
+        expected_epoch: u64,
+        expected_generation: u64,
+        resp_epoch: u64,
+        resp_generation: u64,
+    ) -> FusedCandidateList {
+        let outcome = fuse_remote_candidates(
+            &local_candidates,
+            &remote_candidates,
+            elapsed_ms,
+            expected_epoch,
+            expected_generation,
+            resp_epoch,
+            resp_generation,
+        );
+        let locked_first = outcome.tier == FusionTier::CollabLockedFirst;
+        let used_remote = outcome.tier != FusionTier::FallbackLocalOnly;
+        let timed_out = elapsed_ms > COLLAB_TIER_THRESHOLD_MS;
+        let remote_top = remote_candidates.first().cloned();
+        FusedCandidateList {
+            locked_first,
+            used_remote,
+            timed_out,
+            candidates: outcome
+                .candidates
+                .into_iter()
+                .map(|text| {
+                    let is_remote_hit = used_remote && remote_top.as_deref() == Some(text.as_str());
+                    FfiCandidate {
+                        text,
+                        pinyin: String::new(),
+                        annotation: if is_remote_hit && locked_first {
+                            "⚡PC".to_owned()
+                        } else {
+                            String::new()
+                        },
+                        tag: if is_remote_hit {
+                            "pc".to_owned()
+                        } else {
+                            String::new()
+                        },
+                        from_remote: is_remote_hit,
+                        consumed_bytes: 0,
+                        is_tail_completion: false,
+                        score_milli: None,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn plain_local_fallback(local_candidates: &[String], timed_out: bool) -> FusedCandidateList {
+        FusedCandidateList {
+            locked_first: false,
+            used_remote: false,
+            timed_out,
+            candidates: local_candidates
+                .iter()
+                .map(|text| FfiCandidate {
+                    text: text.clone(),
+                    pinyin: String::new(),
+                    annotation: String::new(),
+                    tag: String::new(),
+                    from_remote: false,
+                    consumed_bytes: 0,
+                    is_tail_completion: false,
+                    score_milli: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn send_and_await_datagram(
+        &self,
+        req_frame: &Frame,
+        expected_kind: MessageKind,
+        generation: u64,
+        timeout_ms: u32,
+    ) -> DatagramOutcome {
+        let budget_ms = u64::from(timeout_ms.clamp(5, 120));
+        let started = Instant::now();
+        let waiter_key = (expected_kind as u8, generation);
+        let waiter_seq = DATAGRAM_WAITER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel::<Frame>();
+
+        let (conn, rt, waiters, mut rank_cancel_rx, start_cancel_gen) = {
+            let Ok(slot) = self.p2p.lock() else {
+                return DatagramOutcome::NotSentOrCancelled;
+            };
+            let Some(state) = slot.as_ref() else {
+                return DatagramOutcome::NotSentOrCancelled;
+            };
+            // Never trigger a cold multi-second reconnect on the interactive typing hot path;
+            // reconnects run asynchronously via `wakeup_peer` / `sync_user_data_now`.
+            let conn = match state.conn.as_ref() {
+                Some(existing) if existing.close_reason().is_none() => existing.clone(),
+                _ => return DatagramOutcome::NotSentOrCancelled,
+            };
+            let Ok(rt) = state.rt_arc() else {
+                return DatagramOutcome::NotSentOrCancelled;
+            };
+            let waiters = Arc::clone(&state.datagram_waiters);
+            {
+                let Ok(mut map) = waiters.lock() else {
+                    return DatagramOutcome::NotSentOrCancelled;
+                };
+                map.retain(|_, (_, sender)| !sender.is_closed());
+                if map.len() >= MAX_DATAGRAM_WAITERS {
+                    if let Some(oldest_key) = map.keys().min_by_key(|k| k.1).copied() {
+                        map.remove(&oldest_key);
+                    }
+                }
+                map.insert(waiter_key, (waiter_seq, tx));
+            }
+            let cancel_rx = state.rank_cancel_tx.subscribe();
+            let start_gen = *cancel_rx.borrow();
+            (conn, rt, waiters, cancel_rx, start_gen)
         };
 
+        let remove_my_waiter = || {
+            if let Ok(mut map) = waiters.lock() {
+                if map
+                    .get(&waiter_key)
+                    .is_some_and(|(seq, _)| *seq == waiter_seq)
+                {
+                    map.remove(&waiter_key);
+                }
+            }
+        };
+
+        if let Err(err) = send_cnip_datagram(&conn, req_frame) {
+            remove_my_waiter();
+            if matches!(err, TransportError::FrameTooLarge { .. }) {
+                return DatagramOutcome::NotSentOrCancelled;
+            }
+            let mut same_conn = false;
+            if let Ok(mut slot) = self.p2p.lock() {
+                if let Some(state) = slot.as_mut() {
+                    if state
+                        .conn
+                        .as_ref()
+                        .is_some_and(|c| c.stable_id() == conn.stable_id())
+                    {
+                        same_conn = true;
+                        state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1);
+                        state.close_active_conn(b"datagram-send-err");
+                    }
+                }
+            }
+            return if same_conn {
+                DatagramOutcome::TimedOut
+            } else {
+                DatagramOutcome::NotSentOrCancelled
+            };
+        }
+
+        let recv_res = rt.block_on(async {
+            tokio::select! {
+                _ = wait_cancel_gen(&mut rank_cancel_rx, start_cancel_gen) => Err(DatagramWaitError::Cancelled),
+                res = tokio::time::timeout(Duration::from_millis(budget_ms), rx) => match res {
+                    Ok(Ok(frame)) => Ok(frame),
+                    Ok(Err(_)) => Err(DatagramWaitError::Closed),
+                    Err(_) => Err(DatagramWaitError::Timeout),
+                }
+            }
+        });
+
+        match recv_res {
+            Ok(frame) => {
+                if *rank_cancel_rx.borrow() != start_cancel_gen {
+                    return DatagramOutcome::NotSentOrCancelled;
+                }
+                let elapsed_ms = started.elapsed().as_millis() as u32;
+                if let Ok(mut slot) = self.p2p.lock() {
+                    if let Some(state) = slot.as_mut() {
+                        if state
+                            .conn
+                            .as_ref()
+                            .is_some_and(|c| c.stable_id() == conn.stable_id())
+                        {
+                            if elapsed_ms > COLLAB_TIER_THRESHOLD_MS {
+                                state.consecutive_timeouts =
+                                    state.consecutive_timeouts.saturating_add(1);
+                            } else {
+                                state.consecutive_timeouts = 0;
+                            }
+                            if let Some(info) = state.active_peer.as_mut() {
+                                info.rtt_ms = elapsed_ms;
+                            }
+                        }
+                    }
+                }
+                DatagramOutcome::Received {
+                    frame,
+                    elapsed_ms,
+                    cancel_rx: rank_cancel_rx,
+                    start_cancel_gen,
+                }
+            }
+            Err(wait_err) => {
+                remove_my_waiter();
+                match wait_err {
+                    DatagramWaitError::Cancelled => DatagramOutcome::NotSentOrCancelled,
+                    DatagramWaitError::Closed => {
+                        let mut same_conn = false;
+                        if let Ok(mut slot) = self.p2p.lock() {
+                            if let Some(state) = slot.as_mut() {
+                                if state
+                                    .conn
+                                    .as_ref()
+                                    .is_some_and(|c| c.stable_id() == conn.stable_id())
+                                {
+                                    same_conn = true;
+                                    state.consecutive_timeouts =
+                                        state.consecutive_timeouts.saturating_add(1);
+                                    state.close_active_conn(b"datagram-rx-closed");
+                                }
+                            }
+                        }
+                        if same_conn {
+                            DatagramOutcome::TimedOut
+                        } else {
+                            DatagramOutcome::NotSentOrCancelled
+                        }
+                    }
+                    DatagramWaitError::Timeout => {
+                        if let Ok(mut slot) = self.p2p.lock() {
+                            if let Some(state) = slot.as_mut() {
+                                if state
+                                    .conn
+                                    .as_ref()
+                                    .is_some_and(|c| c.stable_id() == conn.stable_id())
+                                {
+                                    state.consecutive_timeouts =
+                                        state.consecutive_timeouts.saturating_add(1);
+                                }
+                            }
+                        }
+                        DatagramOutcome::TimedOut
+                    }
+                }
+            }
+        }
+    }
+
+    fn execute_remote_rank_frame(
+        &self,
+        req_bytes: &[u8],
+        generation: u64,
+        local_candidates: &[String],
+        timeout_ms: u32,
+    ) -> Result<Result<Option<(DecodedRankResponse, u32)>, ()>, FfiError> {
         let req_frame = {
             let hdr = FrameHeader::decode(&req_bytes[..HEADER_BYTES])
                 .map_err(|e| FfiError::Engine(e.to_string()))?;
@@ -4219,99 +5524,37 @@ impl MobileImeSession {
             )
             .map_err(|e| FfiError::Engine(e.to_string()))?
         };
-
-        let budget_ms = u64::from(timeout_ms.clamp(5, 120));
-        let started = Instant::now();
-        let remote_resp_bytes: Option<Vec<u8>> = {
-            let Ok(mut slot) = self.p2p.lock() else {
-                return Ok(local_fallback());
-            };
-            let Some(state) = slot.as_mut() else {
-                return Ok(local_fallback());
-            };
-            // Never trigger a cold multi-second reconnect on the interactive typing hot path;
-            // reconnects run asynchronously via `wakeup_peer` / `sync_user_data_now`.
-            let conn = match state.conn.as_ref() {
-                Some(existing) if existing.close_reason().is_none() => existing.clone(),
-                _ => return Ok(local_fallback()),
-            };
-            if let Err(err) = send_cnip_datagram(&conn, &req_frame) {
-                if !matches!(err, TransportError::FrameTooLarge { .. }) {
-                    state.close_active_conn(b"datagram-send-err");
-                }
-                return Ok(local_fallback());
-            }
-            let Ok(rt) = state.rt() else {
-                return Ok(local_fallback());
-            };
-            let recv_res = rt.block_on(async {
-                tokio::time::timeout(Duration::from_millis(budget_ms), async {
-                    loop {
-                        let frame = recv_cnip_datagram(&conn).await?;
-                        if frame.header.kind == MessageKind::RankResponse
-                            && frame.header.generation == generation
-                        {
-                            return frame.encode().map_err(|e| {
-                                ime_p2p_quic::TransportError::Protocol(e.to_string())
-                            });
-                        }
-                    }
-                })
-                .await
-            });
-            match recv_res {
-                Ok(Ok(bytes)) => {
-                    state.consecutive_timeouts = 0;
-                    Some(bytes)
-                }
-                _ => {
-                    state.consecutive_timeouts = state.consecutive_timeouts.saturating_add(1);
-                    None
-                }
-            }
+        let (frame, elapsed_ms, cancel_rx, start_cancel_gen) = match self.send_and_await_datagram(
+            &req_frame,
+            MessageKind::RankResponse,
+            generation,
+            timeout_ms,
+        ) {
+            DatagramOutcome::Received {
+                frame,
+                elapsed_ms,
+                cancel_rx,
+                start_cancel_gen,
+            } => (frame, elapsed_ms, cancel_rx, start_cancel_gen),
+            DatagramOutcome::TimedOut => return Ok(Err(())),
+            DatagramOutcome::NotSentOrCancelled => return Ok(Ok(None)),
         };
-
-        let Some(resp_bytes) = remote_resp_bytes else {
-            return Ok(local_fallback());
+        let Ok(resp_bytes) = frame.encode() else {
+            return Ok(Ok(None));
         };
-        let elapsed_ms = started.elapsed().as_millis() as u32;
-        if let Ok(mut slot) = self.p2p.lock() {
-            if let Some(state) = slot.as_mut() {
-                if let Some(info) = state.active_peer.as_mut() {
-                    info.rtt_ms = elapsed_ms;
-                }
-            }
-        }
-        let Ok(decoded) = self.decode_remote_rank_response(resp_bytes, local_candidates.clone())
+        let Ok(decoded) =
+            self.decode_remote_rank_response(resp_bytes, local_candidates.to_vec())
         else {
-            return Ok(local_fallback());
+            return Ok(Ok(None));
         };
-        Ok(self.fuse_remote_candidates(
-            local_candidates,
-            decoded.ranked_candidates,
-            elapsed_ms,
-            decoded.context_epoch,
-            decoded.generation,
-        ))
+        if *cancel_rx.borrow() != start_cancel_gen {
+            return Ok(Ok(None));
+        }
+        Ok(Ok(Some((decoded, elapsed_ms))))
     }
 
-    /// Runs local Lua candidate rules over stage-1 base candidates (works identically offline and in incognito mode).
-    pub fn apply_local_rules(
-        &self,
-        raw_pinyin: String,
-        left_context: String,
-        base_candidates: Vec<String>,
-    ) -> Result<Vec<FfiCandidate>, FfiError> {
-        let rows: Vec<(String, String, usize)> = base_candidates
-            .into_iter()
-            .map(|text| (text, String::new(), 0))
-            .collect();
-        self.apply_rules_keeping_consumed(&raw_pinyin, &left_context, &rows, 0)
-    }
-
-    /// Encodes a CNIP RankRequest frame when network collaboration is permitted.
-    /// Returns `None` on Password fields (physical cutoff) or when `RunMode::LocalOnly` is active.
-    pub fn prepare_remote_rank_request(
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_remote_rank_request_with_scores(
         &self,
         input_class: InputFieldClass,
         context_epoch: u64,
@@ -4319,6 +5562,7 @@ impl MobileImeSession {
         normalized_pinyin: String,
         left_context: String,
         candidates: Vec<String>,
+        base_scores: Option<&[f32]>,
     ) -> Result<Option<Vec<u8>>, FfiError> {
         if input_class == InputFieldClass::Password {
             return Ok(None);
@@ -4358,6 +5602,10 @@ impl MobileImeSession {
             MAX_RANK_CONTEXT_CHARS,
             MAX_RANK_CONTEXT_UTF8_BYTES,
         );
+        let max_valid_score = base_scores
+            .filter(|scores| scores.len() == candidates.len() && !scores.is_empty())
+            .filter(|scores| scores.iter().all(|s| s.is_finite()))
+            .and_then(|scores| scores.iter().copied().reduce(f32::max));
         let mut seen_texts = std::collections::HashSet::new();
         let mut rank_cands = Vec::new();
         for (orig_idx, text) in candidates.into_iter().enumerate() {
@@ -4366,17 +5614,22 @@ impl MobileImeSession {
             }
             let model_text = ime_script_convert::model_context(&text);
             let chars = model_text.chars().count();
-            if chars == 0 || chars > MAX_RANK_CANDIDATE_CHARS || !seen_texts.insert(model_text.clone()) {
+            if chars == 0 || chars > MAX_RANK_CANDIDATE_CHARS || !seen_texts.insert(model_text.clone())
+            {
                 continue;
             }
             let rank = rank_cands.len();
+            let base_score = match (base_scores, max_valid_score) {
+                (Some(scores), Some(max_score)) => (scores[orig_idx] - max_score).clamp(-8.0, 0.0),
+                _ => -(rank as f32),
+            };
             rank_cands.push(RankCandidatePayload {
                 // Bind `stable_id` to the ORIGINAL `candidates` index + 1 so
                 // `decode_remote_rank_response` maps every score back to the exact candidate
                 // even when long/duplicate items were skipped or converted for Simplified scoring.
                 stable_id: (orig_idx as u64) + 1,
                 text: model_text,
-                base_score: -(rank as f32),
+                base_score,
                 base_rank: rank as u8,
                 consumed_input_bytes: consumed_letters,
             });
@@ -4420,60 +5673,6 @@ impl MobileImeSession {
         }
     }
 
-    /// Merges remote PC candidates into local candidates according to the three-tier anti-jump policy.
-    pub fn fuse_remote_candidates(
-        &self,
-        local_candidates: Vec<String>,
-        remote_candidates: Vec<String>,
-        elapsed_ms: u32,
-        resp_epoch: u64,
-        resp_generation: u64,
-    ) -> FusedCandidateList {
-        let cur_epoch = self.context_epoch.lock().map(|g| *g).unwrap_or(0);
-        let cur_gen = self.generation.lock().map(|g| *g).unwrap_or(0);
-        let outcome = fuse_remote_candidates(
-            &local_candidates,
-            &remote_candidates,
-            elapsed_ms,
-            cur_epoch,
-            cur_gen,
-            resp_epoch,
-            resp_generation,
-        );
-        let locked_first = outcome.tier == FusionTier::CollabLockedFirst;
-        let used_remote = outcome.tier != FusionTier::FallbackLocalOnly;
-        let remote_top = remote_candidates.first().cloned();
-        FusedCandidateList {
-            locked_first,
-            used_remote,
-            candidates: outcome
-                .candidates
-                .into_iter()
-                .map(|text| {
-                    let is_remote_hit = used_remote && remote_top.as_deref() == Some(text.as_str());
-                    FfiCandidate {
-                        text,
-                        pinyin: String::new(),
-                        annotation: if is_remote_hit && locked_first {
-                            "⚡PC".to_owned()
-                        } else {
-                            String::new()
-                        },
-                        tag: if is_remote_hit {
-                            "pc".to_owned()
-                        } else {
-                            String::new()
-                        },
-                        from_remote: is_remote_hit,
-                        consumed_bytes: 0,
-                    }
-                })
-                .collect(),
-        }
-    }
-}
-
-impl MobileImeSession {
     fn build_remote_next_word_frame(
         &self,
         input_class: InputFieldClass,
@@ -4579,13 +5778,14 @@ impl MobileImeSession {
         }
     }
 
-    /// Runs the Lua candidate hook and carries each base row's pinyin and consumed byte count through it.
-    /// Rows the hook adds (a date for `rq`, say) convert `whole` bytes.
-    fn apply_rules_keeping_consumed(
+    /// Runs the Lua candidate hook and carries each base row's pinyin, consumed byte count,
+    /// tail-completion flag, and local score through it. Rows the hook adds (a date for `rq`, say)
+    /// convert `whole` bytes with `is_tail_completion = false` and `score_milli = None`.
+    fn apply_rules_keeping_consumed_and_tail(
         &self,
         raw_pinyin: &str,
         left_context: &str,
-        rows: &[(String, String, usize)],
+        rows: &[CandidateRow],
         whole: usize,
     ) -> Result<Vec<FfiCandidate>, FfiError> {
         let lua_guard = self
@@ -4595,8 +5795,8 @@ impl MobileImeSession {
         let ctx = LuaInputContext::now(raw_pinyin.to_owned(), left_context.to_owned());
         let input: Vec<LuaCandidate> = rows
             .iter()
-            .map(|(text, _, _)| LuaCandidate {
-                text: text.clone(),
+            .map(|row| LuaCandidate {
+                text: row.text.clone(),
                 annotation: None,
                 tag: None,
                 pin: false,
@@ -4608,10 +5808,17 @@ impl MobileImeSession {
         Ok(out
             .into_iter()
             .map(|c| {
-                let (pinyin, consumed) = rows
+                let (pinyin, consumed, is_tail_completion, score_milli) = rows
                     .iter()
-                    .find(|(text, _, _)| *text == c.text)
-                    .map_or((String::new(), whole), |(_, py, consumed)| (py.clone(), *consumed));
+                    .find(|row| row.text == c.text)
+                    .map_or((String::new(), whole, false, None), |row| {
+                        (
+                            row.pinyin.clone(),
+                            row.consumed,
+                            row.is_tail_completion,
+                            row.score_milli,
+                        )
+                    });
                 FfiCandidate {
                     // A row that converts the whole input reports 0, so callers need not know the length.
                     consumed_bytes: if consumed >= whole {
@@ -4624,6 +5831,8 @@ impl MobileImeSession {
                     annotation: c.annotation.unwrap_or_default(),
                     tag: c.tag.unwrap_or_default(),
                     from_remote: false,
+                    is_tail_completion,
+                    score_milli,
                 }
             })
             .collect())
@@ -6709,7 +7918,7 @@ mod tests {
         online1.lan_addrs = vec!["192.168.1.10:41890".to_owned()];
         let mut online2 = make_entry([0x52; 16], "Hub2", &evil_pc);
         online2.lan_addrs = vec!["192.168.1.20:41890".to_owned()];
-        let targets = build_dial_targets(Some(stale_p), &stale_e, Some(&[online1, online2]));
+        let targets = build_dial_targets(Some(stale_p), &stale_e, Some(&[online1, online2]), true);
         assert_eq!(targets.len(), 3);
         assert!(targets.iter().any(|t| t.device_id == Some([0x51; 16])));
         assert!(targets.iter().any(|t| t.device_id == Some([0x52; 16])));
@@ -6754,7 +7963,8 @@ mod tests {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
             // Pretend we connected while Hub still listed hub_pc (populate cache to connect first).
-            let cached_entry = make_entry(hub_uuid, "Hub-PC", &hub_pc);
+            let mut cached_entry = make_entry(hub_uuid, "Hub-PC", &hub_pc);
+            cached_entry.lan_addrs = vec![srv_addr.to_string()];
             st.cached_hub_peers = Some((Instant::now(), vec![cached_entry]));
             st.elect_and_connect(true).unwrap()
         };
@@ -7167,5 +8377,3436 @@ mod tests {
             .unwrap();
         assert_eq!(applied[0].text, "ATOMIC");
         assert_eq!(applied[0].tag, "custom");
+    }
+
+    fn test_sha1(data: &[u8]) -> [u8; 20] {
+        let mut h0: u32 = 0x6745_2301;
+        let mut h1: u32 = 0xEFCD_AB89;
+        let mut h2: u32 = 0x98BA_DCFE;
+        let mut h3: u32 = 0x1032_5476;
+        let mut h4: u32 = 0xC3D2_E1F0;
+        let bit_len = (data.len() as u64) * 8;
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0_u32; 80];
+            for (i, word) in chunk.chunks_exact(4).enumerate() {
+                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999_u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1_u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6_u32),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h0 = h0.wrapping_add(a);
+            h1 = h1.wrapping_add(b);
+            h2 = h2.wrapping_add(c);
+            h3 = h3.wrapping_add(d);
+            h4 = h4.wrapping_add(e);
+        }
+        let mut out = [0_u8; 20];
+        out[0..4].copy_from_slice(&h0.to_be_bytes());
+        out[4..8].copy_from_slice(&h1.to_be_bytes());
+        out[8..12].copy_from_slice(&h2.to_be_bytes());
+        out[12..16].copy_from_slice(&h3.to_be_bytes());
+        out[16..20].copy_from_slice(&h4.to_be_bytes());
+        out
+    }
+
+    fn make_relay_test_peer(
+        id: [u8; 16],
+        name: &str,
+        kp: &MlDsa87Identity,
+        hub_only: bool,
+    ) -> TrustedPeer {
+        TrustedPeer {
+            device_id: id,
+            device_name: name.to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: kp.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: kp.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only,
+        }
+    }
+
+    fn make_relay_test_entry(
+        id: [u8; 16],
+        name: &str,
+        kp: &MlDsa87Identity,
+        online: bool,
+        can_serve_compute: bool,
+        lan: Vec<String>,
+        v6: Vec<String>,
+        stun: Option<String>,
+    ) -> HubPeerEntry {
+        let mut tp = make_relay_test_peer(id, name, kp, true);
+        tp.can_serve_compute = can_serve_compute;
+        HubPeerEntry {
+            device_id: id,
+            device_name: name.to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute,
+            online,
+            lan_addrs: lan,
+            ipv6_addrs: v6,
+            stun_ipv4: stun,
+            infer_benchmark_ms: 4,
+            on_ac_power: true,
+            trusted_peer: tp,
+        }
+    }
+
+    fn encode_ws_server_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 4);
+        out.push(0x80 | opcode);
+        if payload.len() <= 125 {
+            out.push(payload.len() as u8);
+        } else {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    async fn read_ws_client_frame<R: tokio::io::AsyncRead + Unpin>(
+        stream: &mut R,
+    ) -> Option<(u8, Vec<u8>)> {
+        use tokio::io::AsyncReadExt as _;
+        let mut hdr = [0_u8; 2];
+        stream.read_exact(&mut hdr).await.ok()?;
+        let opcode = hdr[0] & 0x0F;
+        let masked = (hdr[1] & 0x80) != 0;
+        assert!(masked, "client WS frame must be masked");
+        let len7 = hdr[1] & 0x7F;
+        let len = match len7 {
+            0..=125 => len7 as usize,
+            126 => {
+                let mut ext = [0_u8; 2];
+                stream.read_exact(&mut ext).await.ok()?;
+                u16::from_be_bytes(ext) as usize
+            }
+            _ => return None,
+        };
+        let mut mask = [0_u8; 4];
+        stream.read_exact(&mut mask).await.ok()?;
+        let mut payload = vec![0_u8; len];
+        stream.read_exact(&mut payload).await.ok()?;
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+        Some((opcode, payload))
+    }
+
+    async fn read_async_http_headers(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt as _;
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0_u8; 1024];
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdr = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                let body_start = pos + 4;
+                let content_len = hdr
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("Content-Length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                while buf.len() < body_start + content_len {
+                    let n = stream.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                return (hdr, buf[body_start..].to_vec());
+            }
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return (String::from_utf8_lossy(&buf).into_owned(), Vec::new());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    fn ws_accept_from_request(headers: &str) -> String {
+        let key = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("Sec-WebSocket-Key")
+                    .then(|| v.trim().to_owned())
+            })
+            .expect("Sec-WebSocket-Key header");
+        let combined = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        BASE64_STD.encode(test_sha1(combined.as_bytes()))
+    }
+
+    #[test]
+    fn dial_targets_filter_virtual_relay_addrs_and_keep_relay_only_compute_peer() {
+        assert!(!is_punch_candidate_ip_allowed("198.18.0.1".parse().unwrap()));
+        assert!(!is_punch_candidate_ip_allowed("198.19.255.254".parse().unwrap()));
+        assert!(!is_punch_candidate_ip_allowed("::ffff:198.18.0.5".parse().unwrap()));
+
+        let pc1 = MlDsa87Identity::generate().unwrap();
+        let pc2 = MlDsa87Identity::generate().unwrap();
+        let pc3 = MlDsa87Identity::generate().unwrap();
+        let pc4 = MlDsa87Identity::generate().unwrap();
+
+        let spoofed = make_relay_test_entry(
+            [0x11; 16],
+            "Spoofed-PC",
+            &pc1,
+            true,
+            true,
+            vec![
+                "198.18.0.1:41890".to_owned(),
+                "[::ffff:198.19.1.2]:41890".to_owned(),
+                "192.168.1.10:41890".to_owned(),
+            ],
+            vec![
+                "[::ffff:198.18.2.3]:41890".to_owned(),
+                "[2001:db8::1]:41890".to_owned(),
+            ],
+            Some("198.19.0.5:41890".to_owned()),
+        );
+        let relay_only = make_relay_test_entry(
+            [0x22; 16],
+            "Relay-Only-PC",
+            &pc2,
+            true,
+            true,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let offline = make_relay_test_entry(
+            [0x33; 16],
+            "Offline-PC",
+            &pc3,
+            false,
+            true,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let non_compute = make_relay_test_entry(
+            [0x44; 16],
+            "Phone-Peer",
+            &pc4,
+            true,
+            false,
+            vec!["192.168.1.99:41890".to_owned()],
+            Vec::new(),
+            None,
+        );
+
+        let fake_primary: SocketAddr = "198.18.0.9:41890".parse().unwrap();
+        let fake_extra: SocketAddr = "198.19.0.10:41890".parse().unwrap();
+        let targets = build_dial_targets(
+            Some(fake_primary),
+            &[fake_extra],
+            Some(&[spoofed, relay_only, offline, non_compute]),
+            true,
+        );
+        assert_eq!(targets.len(), 2);
+
+        let t1 = targets.iter().find(|t| t.device_id == Some([0x11; 16])).unwrap();
+        assert_eq!(t1.lan_addrs, vec!["192.168.1.10:41890".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(t1.ipv6_addrs, vec!["[2001:db8::1]:41890".parse::<SocketAddr>().unwrap()]);
+        assert!(t1.stun_v4.is_none());
+        assert_eq!(t1.relay_target, Some([0x11; 16]));
+
+        let t2 = targets.iter().find(|t| t.device_id == Some([0x22; 16])).unwrap();
+        assert!(t2.lan_addrs.is_empty());
+        assert!(t2.ipv6_addrs.is_empty());
+        assert!(t2.stun_v4.is_none());
+        assert_eq!(t2.relay_target, Some([0x22; 16]));
+
+        // When `hub_relay_available == false`, relay-only compute peers are dropped and
+        // remaining Hub peers carry `relay_target == None`.
+        let no_relay_entry = make_relay_test_entry(
+            [0x55; 16],
+            "Relay-Only-Disabled",
+            &pc2,
+            true,
+            true,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let with_lan_entry = make_relay_test_entry(
+            [0x66; 16],
+            "Lan-Only-No-Relay",
+            &pc1,
+            true,
+            true,
+            vec!["192.168.1.11:41890".to_owned()],
+            Vec::new(),
+            None,
+        );
+        let no_relay_targets =
+            build_dial_targets(None, &[], Some(&[no_relay_entry, with_lan_entry]), false);
+        assert_eq!(no_relay_targets.len(), 1);
+        assert_eq!(no_relay_targets[0].device_id, Some([0x66; 16]));
+        assert_eq!(no_relay_targets[0].relay_target, None);
+
+        // Offline QR-only primary_lan never gets a relay_target.
+        let qr_only_addr: SocketAddr = "192.168.1.77:41890".parse().unwrap();
+        let qr_targets = build_dial_targets(Some(qr_only_addr), &[], None, false);
+        assert_eq!(qr_targets.len(), 1);
+        assert_eq!(qr_targets[0].relay_target, None);
+
+        // Session configuration entry points reject 198.18.0.0/15 as well.
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.trusted_peers.push(make_relay_test_peer([0x11; 16], "PC", &pc1, false));
+        let creds = blob.to_json_bytes().unwrap();
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        assert!(session.configure_p2p_peer(creds.clone(), "198.18.0.1:41890".to_owned()).is_err());
+        session.configure_p2p_peer(creds, "127.0.0.1:41890".to_owned()).unwrap();
+        assert!(session.update_peer_addr("198.19.255.1:41890".to_owned()).is_err());
+        session.add_lan_peer_candidates(vec![
+            "198.18.0.2:41890".to_owned(),
+            "[::ffff:198.18.0.3]:41890".to_owned(),
+        ]);
+        let guard = session.p2p.lock().unwrap();
+        assert!(guard.as_ref().unwrap().extra_lan_addrs.is_empty());
+    }
+
+    #[test]
+    fn race_priority_lan_skips_relay_direct_fail_starts_relay_immediately_and_stun_timeout_degrades() {
+        use std::net::{TcpListener, UdpSocket};
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0xAA; 16];
+        let token = [0x42; DEVICE_TOKEN_BYTES];
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let srv_addr = server.local_addr().unwrap();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_bg = Arc::clone(&stop_srv);
+        let accept_task = rt.spawn(async move {
+            while !stop_srv_bg.load(Ordering::Acquire) {
+                if let Ok(Ok(Some(conn))) =
+                    tokio::time::timeout(Duration::from_millis(200), server.accept()).await
+                {
+                    tokio::spawn(async move {
+                        if let Ok(Ok((mut send, mut recv))) =
+                            tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                        {
+                            if let Ok(env) =
+                                read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES)
+                                    .await
+                            {
+                                if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                                    let ping: ime_p2p_quic::ProbePingV1 =
+                                        serde_json::from_str(&env.body).unwrap();
+                                    let pong = ime_p2p_quic::ProbePongV1 {
+                                        client_ts_us: ping.client_ts_us,
+                                        device_name: "LAN-PC".to_owned(),
+                                        infer_benchmark_ms: 3,
+                                        on_ac_power: true,
+                                        has_neural: true,
+                                        clipboard_sync_enabled: false,
+                                    };
+                                    let reply = SyncEnvelope {
+                                        kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                        revision: 1,
+                                        body: serde_json::to_string(&pong).unwrap(),
+                                    };
+                                    let _ = write_envelope_frame_with_limit(
+                                        &mut send,
+                                        &reply,
+                                        ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                                    )
+                                    .await;
+                                    let _ = send.finish();
+                                }
+                            }
+                        }
+                        let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                    });
+                }
+            }
+            server.close();
+        });
+
+        let relay_hits = Arc::new(AtomicU64::new(0));
+        let punch_body = Arc::new(Mutex::new(None::<String>));
+        let hub_done = Arc::new(AtomicBool::new(false));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let relay_hits_srv = Arc::clone(&relay_hits);
+        let punch_body_srv = Arc::clone(&punch_body);
+        let hub_done_srv = Arc::clone(&hub_done);
+        let hub_thread = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !hub_done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let req = read_mock_http_request(&mut stream);
+                        if req.contains("/api/v1/ime/relay/open") {
+                            relay_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            write_mock_http_response(
+                                &mut stream,
+                                "404 Not Found",
+                                r#"{"error":{"code":"peer_offline"}}"#,
+                            );
+                        } else if req.contains("/api/v1/ime/punch") {
+                            let body = req.split_once("\r\n\r\n").map(|(_, b)| b.to_owned()).unwrap_or_default();
+                            *punch_body_srv.lock().unwrap() = Some(body);
+                            write_mock_http_response(&mut stream, "200 OK", r#"{"queued":true}"#);
+                        } else {
+                            write_mock_http_response(&mut stream, "404 Not Found", "{}");
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = hub_url;
+        blob.device_token = Some(token);
+        blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "LAN-PC", &pc_id, true));
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session.configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new()).unwrap();
+
+        // (a) Fast LAN connect must emit ZERO `/relay/open` requests.
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "LAN-PC",
+                    &pc_id,
+                    true,
+                    true,
+                    vec![srv_addr.to_string()],
+                    Vec::new(),
+                    None,
+                )],
+            ));
+            let _ = st.elect_and_connect(true).expect("fast LAN connect");
+            let info = st.active_peer.clone().unwrap();
+            assert_eq!(info.channel, "LAN");
+            assert!(info.is_lan);
+            st.close_active_conn(b"done");
+        }
+        assert_eq!(relay_hits.load(Ordering::Acquire), 0);
+
+        // (b) When all direct paths fail immediately, `/relay/open` starts immediately (< 600ms, well below 1200ms).
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.client_v6 = None;
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "LAN-PC",
+                    &pc_id,
+                    true,
+                    true,
+                    Vec::new(),
+                    vec!["[::1]:41890".to_owned()],
+                    None,
+                )],
+            ));
+            let started = Instant::now();
+            let _ = st.elect_and_connect(true);
+            let elapsed = started.elapsed();
+            assert_eq!(relay_hits.load(Ordering::Acquire), 1);
+            assert!(
+                elapsed < Duration::from_millis(600),
+                "expected immediate relay fallback, took {elapsed:?}"
+            );
+        }
+
+        // (c) Silent STUN probe timeout (1000ms) must NOT abort `punch_fut`; Hub receives empty
+        // `stun_ipv4` and direct connect to `pc_v4` still succeeds with channel == "STUN".
+        let silent_stun = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let silent_stun_addr = silent_stun.local_addr().unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "LAN-PC",
+                    &pc_id,
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(srv_addr.to_string()),
+                )],
+            ));
+            let _ = st
+                .elect_and_connect_with_stun(true, Some(silent_stun_addr))
+                .expect("STUN timeout fallback must still connect direct pc_v4");
+            let info = st.active_peer.clone().unwrap();
+            assert_eq!(info.channel, "STUN");
+            assert!(!info.is_lan);
+            st.close_active_conn(b"done");
+        }
+        let body = punch_body.lock().unwrap().clone().expect("punch request sent");
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.get("stun_ipv4").and_then(|v| v.as_str()), Some(""));
+
+        drop(silent_stun);
+        hub_done.store(true, Ordering::Release);
+        stop_srv.store(true, Ordering::Release);
+        let _ = hub_thread.join();
+        rt.block_on(async {
+            let _ = accept_task.await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn open_relay_only_401_triggers_hub_unauthorized_and_other_statuses_do_not() {
+        use std::net::TcpListener;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0xBB; 16];
+        let token = [0x77; DEVICE_TOKEN_BYTES];
+        let expected_sha = encode_hex(&sha384_bytes(&token));
+        let session_id = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+        assert_eq!(session_id.len(), 43);
+
+        let spawn_status_hub = |open_status: &'static str, ws_status: Option<&'static str>| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let done = Arc::new(AtomicBool::new(false));
+            let done_srv = Arc::clone(&done);
+            let handle = std::thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let req = read_mock_http_request(&mut stream);
+                            if req.contains("/api/v1/ime/relay/open") {
+                                if open_status == "200 OK" {
+                                    let body = format!(
+                                        r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    );
+                                    write_mock_http_response(&mut stream, "200 OK", &body);
+                                } else {
+                                    write_mock_http_response(
+                                        &mut stream,
+                                        open_status,
+                                        r#"{"error":{"code":"err","message":"msg"}}"#,
+                                    );
+                                }
+                            } else if let Some(ws_st) = ws_status {
+                                write_mock_http_response(&mut stream, ws_st, "unauthorized");
+                            } else {
+                                write_mock_http_response(&mut stream, "404 Not Found", "{}");
+                            }
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (base_url, done, handle)
+        };
+
+        for status in [
+            "403 Forbidden",
+            "404 Not Found",
+            "405 Method Not Allowed",
+            "429 Too Many Requests",
+            "503 Service Unavailable",
+        ] {
+            let (hub_url, done, srv) = spawn_status_hub(status, None);
+            let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+            blob.hub_base_url = hub_url;
+            blob.device_token = Some(token);
+            blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
+            let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+            session.configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new()).unwrap();
+            {
+                let mut slot = session.p2p.lock().unwrap();
+                let st = slot.as_mut().unwrap();
+                st.cached_hub_peers = Some((
+                    Instant::now(),
+                    vec![make_relay_test_entry(
+                        pc_uuid,
+                        "PC",
+                        &pc_id,
+                        true,
+                        true,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    )],
+                ));
+                assert!(st.elect_and_connect(true).is_err(), "{status} should fail dial");
+                assert!(st.device_token.is_some(), "{status} must NOT unlink device_token");
+                assert!(st.hub_client.is_some(), "{status} must NOT drop hub_client");
+            }
+            assert!(
+                session.take_hub_unauthorized_token_sha384().is_none(),
+                "{status} must NOT emit unauthorized digest"
+            );
+            done.store(true, Ordering::Release);
+            let _ = srv.join();
+        }
+
+        // 401 on POST /relay/open MUST unlink and emit SHA-384 digest.
+        let (hub_url, done, srv) = spawn_status_hub("401 Unauthorized", None);
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = hub_url;
+        blob.device_token = Some(token);
+        blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session.configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new()).unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "PC",
+                    &pc_id,
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )],
+            ));
+            assert!(st.elect_and_connect(true).is_err());
+            assert!(st.device_token.is_none());
+            assert!(st.hub_client.is_none());
+        }
+        assert_eq!(session.take_hub_unauthorized_token_sha384(), Some(expected_sha.clone()));
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        // 401 on WS upgrade MUST also unlink and emit SHA-384 digest.
+        let (hub_url, done, srv) = spawn_status_hub("200 OK", Some("401 Unauthorized"));
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = hub_url;
+        blob.device_token = Some(token);
+        blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session.configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new()).unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "PC",
+                    &pc_id,
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )],
+            ));
+            assert!(st.elect_and_connect(true).is_err());
+            assert!(st.device_token.is_none());
+            assert!(st.hub_client.is_none());
+        }
+        assert_eq!(session.take_hub_unauthorized_token_sha384(), Some(expected_sha));
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn cooldown_exponential_backoff_and_reset_semantics() {
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.trusted_peers.push(make_relay_test_peer([0xCC; 16], "PC", &pc_id, false));
+        let creds = blob.to_json_bytes().unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let srv_addr = server.local_addr().unwrap();
+        let accept_task = rt.spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), server.accept()).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            server.close();
+        });
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session.configure_p2p_peer(creds.clone(), "[::1]:41890".to_owned()).unwrap();
+        // Force immediate fail via incompatible v6 target with no v6 client.
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            slot.as_mut().unwrap().client_v6 = None;
+        }
+
+        let expected = [5_u64, 15, 30, 60, 60];
+        for (i, &secs) in expected.iter().enumerate() {
+            let rem = {
+                let mut slot = session.p2p.lock().unwrap();
+                let st = slot.as_mut().unwrap();
+                assert!(st.elect_and_connect(true).is_err());
+                assert_eq!(st.consecutive_dial_failures, (i + 1) as u32);
+                st.cooldown_until.unwrap().saturating_duration_since(Instant::now())
+            };
+            assert!(
+                rem > Duration::from_secs(secs - 2) && rem <= Duration::from_secs(secs),
+                "step {i}: expected ~{secs}s cooldown, got {rem:?}"
+            );
+            if i == 0 {
+                // `sleep_p2p()` MUST NOT reset `consecutive_dial_failures` or `cooldown_until`.
+                session.sleep_p2p();
+                let slot = session.p2p.lock().unwrap();
+                let st = slot.as_ref().unwrap();
+                assert_eq!(st.consecutive_dial_failures, 1);
+                assert!(st.cooldown_until.is_some());
+            }
+        }
+
+        // `notify_network_changed()` resets counter and cooldown.
+        session.notify_network_changed();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            assert_eq!(st.consecutive_dial_failures, 0);
+            assert!(st.cooldown_until.is_none());
+            st.client_v6 = None;
+            assert!(st.elect_and_connect(true).is_err());
+            assert_eq!(st.consecutive_dial_failures, 1);
+        }
+
+        // `update_peer_addr()` resets counter and cooldown.
+        session.update_peer_addr("[::1]:41891".to_owned()).unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            assert_eq!(st.consecutive_dial_failures, 0);
+            assert!(st.cooldown_until.is_none());
+            assert!(st.elect_and_connect(true).is_err());
+            assert_eq!(st.consecutive_dial_failures, 1);
+        }
+
+        // `configure_p2p_peer()` resets counter and cooldown.
+        session.configure_p2p_peer(creds, "[::1]:41890".to_owned()).unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.client_v6 = None;
+            assert_eq!(st.consecutive_dial_failures, 0);
+            assert!(st.cooldown_until.is_none());
+            assert!(st.elect_and_connect(true).is_err());
+            assert_eq!(st.consecutive_dial_failures, 1);
+        }
+
+        // Connection success via `drift_reelect_peer()` resets counter and cooldown.
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            slot.as_mut().unwrap().peer_addr = Some(srv_addr);
+        }
+        assert!(session.drift_reelect_peer());
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert_eq!(st.consecutive_dial_failures, 0);
+            assert!(st.cooldown_until.is_none());
+        }
+
+        // `wakeup_peer_force()` bypasses active cooldown and resets failure counter on success.
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.client_v6 = None;
+            st.peer_addr = Some("[::1]:41890".parse().unwrap());
+            st.close_active_conn(b"test-force-reset");
+            assert!(st.elect_and_connect(true).is_err());
+            assert_eq!(st.consecutive_dial_failures, 1);
+            assert!(st.cooldown_until.is_some());
+        }
+        assert!(
+            session.p2p_reconnect_cooldown_ms() > 0,
+            "active cooldown must be reported to UI"
+        );
+        // Normal `wakeup_peer()` must still respect active cooldown even if peer_addr is valid now.
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            slot.as_mut().unwrap().peer_addr = Some(srv_addr);
+        }
+        assert!(
+            !session.wakeup_peer(),
+            "regular wakeup_peer must stay gated during active cooldown"
+        );
+        // Manual `wakeup_peer_force()` bypasses cooldown and connects immediately.
+        assert!(
+            session.wakeup_peer_force(),
+            "wakeup_peer_force must bypass cooldown and connect immediately"
+        );
+        assert_eq!(session.p2p_reconnect_cooldown_ms(), 0);
+
+        session.sleep_p2p();
+        drop(session);
+        rt.block_on(async {
+            let _ = accept_task.await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn offline_hub_snapshot_and_failed_dial_do_not_pin_cached_hub_peers() {
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0x91; 16];
+        let token = [0x77; DEVICE_TOKEN_BYTES];
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let srv_addr = server.local_addr().unwrap();
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let accept_task = rt.spawn(async move {
+            if let Ok(Some(conn)) = server.accept().await {
+                let _ = close_rx.await;
+                conn.close(0u32.into(), b"test-done");
+            }
+            server.close();
+        });
+
+        let pc_online_flag = Arc::new(AtomicBool::new(false));
+        let peers_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let pc_pk_b64 = BASE64_STD.encode(pc_id.public_key_array());
+        let pc_sha_hex = encode_hex(&sha384_bytes(&pc_id.public_key_array()));
+        let pc_id_str = format_uuid(&pc_uuid);
+        let self_id_str = format_uuid(&[0x01; 16]);
+        let online_srv = Arc::clone(&pc_online_flag);
+        let hits_srv = Arc::clone(&peers_hits);
+        let done_srv = Arc::clone(&done);
+        let srv_lan_str = srv_addr.to_string();
+        let hub_thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0_u8; 4096];
+                        let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("/api/v1/ime/peers") {
+                            hits_srv.fetch_add(1, Ordering::AcqRel);
+                            let is_online = online_srv.load(Ordering::Acquire);
+                            let lan_json = if is_online {
+                                format!(r#"["{srv_lan_str}"]"#)
+                            } else {
+                                "[]".to_owned()
+                            };
+                            let body = format!(
+                                r#"{{"self_device_id":"{self_id_str}","peers":[{{"device_id":"{pc_id_str}","device_name":"Hub-PC","platform":"windows","can_serve_compute":true,"mldsa87_pubkey_b64":"{pc_pk_b64}","pubkey_sha384_hex":"{pc_sha_hex}","infer_benchmark_ms":4,"online":{is_online},"lan_addrs":{lan_json},"ipv6_addrs":[],"on_ac_power":true}}]}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = format!("http://{hub_addr}");
+        blob.device_token = Some(token);
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        // First attempt sees PC offline -> must NOT pin cached_hub_peers for 60s.
+        assert!(!session.wakeup_peer());
+        assert_eq!(peers_hits.load(Ordering::Acquire), 1);
+        {
+            let slot = session.p2p.lock().unwrap();
+            assert!(
+                slot.as_ref().unwrap().cached_hub_peers.is_none(),
+                "offline Hub peer list must not be cached for 60s"
+            );
+        }
+
+        // PC comes online immediately afterward -> manual force wakeup fetches fresh /peers & connects!
+        pc_online_flag.store(true, Ordering::Release);
+        assert!(session.wakeup_peer_force());
+        assert_eq!(peers_hits.load(Ordering::Acquire), 2);
+        assert!(session.active_peer_info().is_some());
+
+        done.store(true, Ordering::Release);
+        let _ = close_tx.send(());
+        session.sleep_p2p();
+        drop(session);
+        rt.block_on(async {
+            let _ = accept_task.await;
+        });
+        drop(rt);
+        let _ = hub_thread.join();
+    }
+
+    #[test]
+    fn cancel_p2p_wakeup_aborts_inflight_dial_lock_free_without_touching_conn_or_cooldown() {
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0xDD; 16];
+        let token = [0x88; DEVICE_TOKEN_BYTES];
+        let session_id = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+
+        let hub_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = hub_rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let hub_task = hub_rt.spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let mut stop_rx = stop_rx;
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    Ok((mut stream, _)) = listener.accept() => {
+                        tokio::spawn(async move {
+                            let (hdrs, _) = read_async_http_headers(&mut stream).await;
+                            if hdrs.contains("/api/v1/ime/relay/open") {
+                                let body = format!(
+                                    r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            } else if hdrs.contains("/api/v1/ime/relay?session=") {
+                                let accept = ws_accept_from_request(&hdrs);
+                                let mut resp = format!(
+                                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                                )
+                                .into_bytes();
+                                resp.extend_from_slice(&encode_ws_server_frame(
+                                    0x01,
+                                    br#"{"event":"ready"}"#,
+                                ));
+                                let _ = stream.write_all(&resp).await;
+                                // Stall silently so QUIC handshake waits until cancelled.
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                            } else if hdrs.contains("/api/v1/ime/peers") {
+                                tokio::time::sleep(Duration::from_secs(3)).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = hub_url;
+        blob.device_token = Some(token);
+        blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
+
+        // Case A: cancel an in-flight relay dial after virtual relay slot is allocated.
+        let session = Arc::new(MobileImeSession::new(RunMode::SmartCollaborative).unwrap());
+        session.configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new()).unwrap();
+        let mux_handle = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "PC",
+                    &pc_id,
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )],
+            ));
+            st.client_v4.stun_mux().clone()
+        };
+
+        let s_clone = Arc::clone(&session);
+        let started = Instant::now();
+        let worker = std::thread::spawn(move || s_clone.wakeup_peer());
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while mux_handle.active_relay_slots() == 0 && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(mux_handle.active_relay_slots(), 1, "relay slot should be allocated in-flight");
+
+        let cancel_started = Instant::now();
+        session.cancel_p2p_wakeup();
+        let cancel_elapsed = cancel_started.elapsed();
+        assert!(
+            cancel_elapsed < Duration::from_millis(50),
+            "cancel_p2p_wakeup must be lock-free, took {cancel_elapsed:?}"
+        );
+
+        let woken = worker.join().unwrap();
+        let total_elapsed = started.elapsed();
+        assert!(!woken);
+        assert!(
+            total_elapsed < Duration::from_millis(1_500),
+            "expected cancelled wakeup well before 7s budget, took {total_elapsed:?}"
+        );
+        assert_eq!(mux_handle.active_relay_slots(), 0, "relay slot must be released on cancel");
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert!(st.conn.is_none());
+            assert!(st.cooldown_until.is_none());
+            assert_eq!(st.consecutive_dial_failures, 0);
+        }
+
+        // Case B: cancelling during stalled `get_peers` preserves existing live `self.conn` and cooldown.
+        let pc_server = {
+            let _g = hub_rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_addr = pc_server.local_addr().unwrap();
+        let pc_task = hub_rt.spawn(async move {
+            if let Ok(Ok(Some(conn))) =
+                tokio::time::timeout(Duration::from_secs(3), pc_server.accept()).await
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            }
+            pc_server.close();
+        });
+        let session_b = Arc::new(MobileImeSession::new(RunMode::SmartCollaborative).unwrap());
+        session_b.configure_p2p_peer(blob.to_json_bytes().unwrap(), pc_addr.to_string()).unwrap();
+        let existing_conn = {
+            let mut slot = session_b.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "PC",
+                    &pc_id,
+                    true,
+                    true,
+                    vec![pc_addr.to_string()],
+                    Vec::new(),
+                    None,
+                )],
+            ));
+            st.elect_and_connect(true).unwrap()
+        };
+        assert!(existing_conn.close_reason().is_none());
+        let cancel_tx_b = Arc::clone(&session_b.p2p_cancel_tx);
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            cancel_tx_b.send_modify(|g| *g = g.wrapping_add(1));
+        });
+        let start_b = Instant::now();
+        {
+            let mut slot = session_b.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = None;
+            assert!(st.elect_and_connect(true).is_err());
+            assert!(st.conn.is_some());
+            assert!(st.cooldown_until.is_none());
+            assert_eq!(st.consecutive_dial_failures, 0);
+        }
+        assert!(start_b.elapsed() < Duration::from_millis(1_000));
+        assert!(existing_conn.close_reason().is_none());
+        canceller.join().unwrap();
+
+        session_b.sleep_p2p();
+        drop(session_b);
+        drop(session);
+        let _ = stop_tx.send(true);
+        hub_rt.block_on(async {
+            let _ = hub_task.await;
+            let _ = pc_task.await;
+        });
+        drop(hub_rt);
+    }
+
+    #[test]
+    fn e2e_relay_mock_hub_loopback_ws_pqc_rerank_and_password_cutoff() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+        use tokio::sync::mpsc;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0xEE; 16];
+        let token = [0x91; DEVICE_TOKEN_BYTES];
+        let session_id = "RelayTestSessionId_0123456789abcdefghijklmn";
+        assert_eq!(session_id.len(), 43);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Spawn mock Hub serving POST /relay/open and GET /relay?session=<id> with coalesced `ready`.
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (pc_to_mob_tx, pc_to_mob_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (mob_to_pc_tx, mob_to_pc_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+        let peer_joined_count = Arc::new(AtomicU64::new(0));
+
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx;
+            let peer_joined_count = Arc::clone(&peer_joined_count);
+            let mut pc_rx_slot = Some(mob_to_pc_rx);
+            let mut mob_rx_slot = Some(pc_to_mob_rx);
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = listener.accept() => {
+                            let peer_joined = Arc::clone(&peer_joined_count);
+                            let ready_tx_i = ready_tx.clone();
+                            let mut ready_rx_i = ready_rx.clone();
+                            let p2m = pc_to_mob_tx.clone();
+                            let m2p = mob_to_pc_tx.clone();
+                            let (hdrs, _) = read_async_http_headers(&mut stream).await;
+                            if hdrs.contains("/api/v1/ime/relay/open") {
+                                assert!(
+                                    hdrs.lines().any(|l| l.to_ascii_lowercase().starts_with("authorization: bearer ")),
+                                    "missing bearer token on /relay/open"
+                                );
+                                let body = format!(
+                                    r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                continue;
+                            }
+                            if !hdrs.contains("/api/v1/ime/relay?session=") {
+                                continue;
+                            }
+                            assert!(
+                                !hdrs.lines().any(|l| l.to_ascii_lowercase().starts_with("origin:")),
+                                "relay WS client must NOT send Origin header"
+                            );
+                            let accept = ws_accept_from_request(&hdrs);
+                            let idx = peer_joined.fetch_add(1, Ordering::AcqRel);
+                            let (out_tx, mut in_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
+                                if idx == 0 {
+                                    (p2m, pc_rx_slot.take().unwrap())
+                                } else {
+                                    (m2p, mob_rx_slot.take().unwrap())
+                                };
+                            let mut resp = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            )
+                            .into_bytes();
+                            let coalesce_ready = idx == 1;
+                            if coalesce_ready {
+                                // Coalesce `ready` directly with HTTP 101 to verify sticky-packet handling.
+                                resp.extend_from_slice(&encode_ws_server_frame(
+                                    0x01,
+                                    br#"{"event":"ready"}"#,
+                                ));
+                                let _ = ready_tx_i.send(true);
+                            }
+                            let _ = stream.write_all(&resp).await;
+                            let (mut r_half, mut w_half): (OwnedReadHalf, OwnedWriteHalf) = stream.into_split();
+                            tokio::spawn(async move {
+                                if !coalesce_ready {
+                                    while !*ready_rx_i.borrow_and_update() {
+                                        if ready_rx_i.changed().await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    let frame = encode_ws_server_frame(0x01, br#"{"event":"ready"}"#);
+                                    let _ = w_half.write_all(&frame).await;
+                                }
+                                let writer = tokio::spawn(async move {
+                                    while let Some(pkt) = in_rx.recv().await {
+                                        let frame = encode_ws_server_frame(0x02, &pkt);
+                                        if w_half.write_all(&frame).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                while let Some((op, payload)) = read_ws_client_frame(&mut r_half).await {
+                                    match op {
+                                        0x02 => {
+                                            let _ = out_tx.send(payload).await;
+                                        }
+                                        0x08 => break,
+                                        _ => {}
+                                    }
+                                }
+                                writer.abort();
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        // Bind real PC P2pServer and join the loopback WS relay slot.
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_mux = pc_server.stun_mux().clone();
+        let (pc_relay_cancel_tx, pc_relay_cancel_rx) = tokio::sync::watch::channel(false);
+        let ws_path = format!("/api/v1/ime/relay?session={session_id}");
+        let hub_url_pc = hub_url.clone();
+        let packets_seen = Arc::new(AtomicU64::new(0));
+        let packets_seen_pc = Arc::clone(&packets_seen);
+        let saw_virtual_peer = Arc::new(AtomicBool::new(false));
+        let saw_virtual_peer_pc = Arc::clone(&saw_virtual_peer);
+        let pc_task = rt.spawn(async move {
+            let ws = RelayWsConn::connect_with_timeout(
+                &hub_url_pc,
+                &ws_path,
+                &token,
+                Duration::from_secs(4),
+            )
+            .await
+            .expect("PC WS connect");
+            let slot = pc_mux.allocate_relay_slot().expect("PC relay slot");
+            let bridge = spawn_relay_bridge(pc_mux, slot, ws, pc_relay_cancel_rx);
+            if let Ok(Ok(Some(conn))) =
+                tokio::time::timeout(Duration::from_secs(5), pc_server.accept()).await
+            {
+                saw_virtual_peer_pc.store(
+                    is_virtual_relay_addr(conn.remote_address()),
+                    Ordering::Release,
+                );
+                if let Ok(Ok((mut send, mut recv))) =
+                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                {
+                    if let Ok(env) =
+                        read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await
+                    {
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "Relay-PC".to_owned(),
+                                infer_benchmark_ms: 4,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                            };
+                            let reply = SyncEnvelope {
+                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                revision: 1,
+                                body: serde_json::to_string(&pong).unwrap(),
+                            };
+                            let _ = write_envelope_frame_with_limit(
+                                &mut send,
+                                &reply,
+                                ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                            )
+                            .await;
+                            let _ = send.finish();
+                        }
+                    }
+                }
+                while let Ok(Ok(frame)) =
+                    tokio::time::timeout(Duration::from_secs(3), recv_cnip_datagram(&conn)).await
+                {
+                    if frame.header.kind == MessageKind::RankRequest {
+                        packets_seen_pc.fetch_add(1, Ordering::AcqRel);
+                        let req = RankRequestPayload::decode(&frame.payload).unwrap();
+                        let scores: Vec<ime_ipc_protocol::RankScorePayload> = req
+                            .candidates
+                            .iter()
+                            .rev()
+                            .enumerate()
+                            .map(|(idx, c)| ime_ipc_protocol::RankScorePayload {
+                                stable_id: c.stable_id,
+                                score: 100.0 - idx as f32,
+                            })
+                            .collect();
+                        let resp_payload = RankResponsePayload {
+                            context_epoch: req.context_epoch,
+                            pool_revision: req.pool_revision,
+                            model_id: "cnime-host-pqc".to_owned(),
+                            model_version: "1".to_owned(),
+                            inference_us: 300,
+                            scores,
+                        }
+                        .encode()
+                        .unwrap();
+                        let reply = Frame::new(
+                            MessageKind::RankResponse,
+                            resp_payload,
+                            frame.header.session_nonce,
+                            frame.header.request_id,
+                            frame.header.context_id,
+                            frame.header.generation,
+                        )
+                        .unwrap();
+                        let _ = send_cnip_datagram(&conn, &reply);
+                    }
+                }
+            }
+            bridge.abort();
+            pc_server.close();
+        });
+
+        // Give the PC WS client a moment to bind slot 0 before mobile calls /relay/open & connects.
+        let wait_pc = Instant::now() + Duration::from_secs(2);
+        while peer_joined_count.load(Ordering::Acquire) < 1 && Instant::now() < wait_pc {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(peer_joined_count.load(Ordering::Acquire), 1);
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = hub_url;
+        blob.device_token = Some(token);
+        blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "Relay-PC", &pc_id, true));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session.configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new()).unwrap();
+        let mob_mux = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Relay-PC",
+                    &pc_id,
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )],
+            ));
+            st.client_v4.stun_mux().clone()
+        };
+
+        assert!(session.wakeup_peer(), "mobile must connect via Tier-4 RELAY");
+        let active = session.active_peer_info().expect("active peer info");
+        assert_eq!(active.channel, "RELAY");
+        assert!(!active.is_lan);
+        assert_eq!(active.device_name, "Relay-PC");
+        assert!(saw_virtual_peer.load(Ordering::Acquire));
+        assert_eq!(mob_mux.active_relay_slots(), 1);
+
+        // Normal field PQC neural rerank works end-to-end over RELAY.
+        let epoch = 11_u64;
+        let gen = session.next_generation(epoch);
+        let cands = vec!["马农".to_owned(), "码农".to_owned()];
+        let fused = session
+            .request_remote_rerank(
+                InputFieldClass::Normal,
+                epoch,
+                gen,
+                "ma nong".to_owned(),
+                "当".to_owned(),
+                cands.clone(),
+                120,
+            )
+            .unwrap();
+        assert!(fused.used_remote);
+        assert_eq!(fused.candidates[0].text, "码农");
+        assert_eq!(packets_seen.load(Ordering::Acquire), 1);
+
+        // Password field physically sends zero bytes over RELAY.
+        let gen_pw = session.next_generation(epoch + 1);
+        let pw = session
+            .request_remote_rerank(
+                InputFieldClass::Password,
+                epoch + 1,
+                gen_pw,
+                "mi ma".to_owned(),
+                String::new(),
+                vec!["密码".to_owned(), "米码".to_owned()],
+                120,
+            )
+            .unwrap();
+        assert!(!pw.used_remote);
+        assert_eq!(packets_seen.load(Ordering::Acquire), 1);
+
+        session.sleep_p2p();
+        assert_eq!(mob_mux.active_relay_slots(), 0, "sleep_p2p must release relay slot");
+        drop(session);
+        let _ = pc_relay_cancel_tx.send(true);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn qr_peer_over_relay_closes_and_reclaims_slot_on_hub_401() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+        use tokio::sync::mpsc;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0xF1; 16];
+        let token = [0x5C; DEVICE_TOKEN_BYTES];
+        let expected_sha = encode_hex(&sha384_bytes(&token));
+        let session_id = "QrRelayRevokeTest_0123456789abcdefghijklmno";
+        assert_eq!(session_id.len(), 43);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (pc_to_mob_tx, pc_to_mob_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (mob_to_pc_tx, mob_to_pc_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+        let peer_joined_count = Arc::new(AtomicU64::new(0));
+
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx;
+            let peer_joined_count = Arc::clone(&peer_joined_count);
+            let mut pc_rx_slot = Some(mob_to_pc_rx);
+            let mut mob_rx_slot = Some(pc_to_mob_rx);
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = listener.accept() => {
+                            let peer_joined = Arc::clone(&peer_joined_count);
+                            let ready_tx_i = ready_tx.clone();
+                            let mut ready_rx_i = ready_rx.clone();
+                            let p2m = pc_to_mob_tx.clone();
+                            let m2p = mob_to_pc_tx.clone();
+                            let (hdrs, _) = read_async_http_headers(&mut stream).await;
+                            if hdrs.contains("/api/v1/ime/relay/open") {
+                                let body = format!(
+                                    r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                continue;
+                            }
+                            if !hdrs.contains("/api/v1/ime/relay?session=") {
+                                continue;
+                            }
+                            let accept = ws_accept_from_request(&hdrs);
+                            let idx = peer_joined.fetch_add(1, Ordering::AcqRel);
+                            let (out_tx, mut in_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
+                                if idx == 0 {
+                                    (p2m, pc_rx_slot.take().unwrap())
+                                } else {
+                                    (m2p, mob_rx_slot.take().unwrap())
+                                };
+                            let mut resp = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            )
+                            .into_bytes();
+                            let coalesce_ready = idx == 1;
+                            if coalesce_ready {
+                                resp.extend_from_slice(&encode_ws_server_frame(
+                                    0x01,
+                                    br#"{"event":"ready"}"#,
+                                ));
+                                let _ = ready_tx_i.send(true);
+                            }
+                            let _ = stream.write_all(&resp).await;
+                            let (mut r_half, mut w_half): (OwnedReadHalf, OwnedWriteHalf) = stream.into_split();
+                            tokio::spawn(async move {
+                                if !coalesce_ready {
+                                    while !*ready_rx_i.borrow_and_update() {
+                                        if ready_rx_i.changed().await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    let _ = w_half
+                                        .write_all(&encode_ws_server_frame(0x01, br#"{"event":"ready"}"#))
+                                        .await;
+                                }
+                                let writer = tokio::spawn(async move {
+                                    while let Some(pkt) = in_rx.recv().await {
+                                        if w_half.write_all(&encode_ws_server_frame(0x02, &pkt)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                while let Some((op, payload)) = read_ws_client_frame(&mut r_half).await {
+                                    match op {
+                                        0x02 => {
+                                            let _ = out_tx.send(payload).await;
+                                        }
+                                        0x08 => break,
+                                        _ => {}
+                                    }
+                                }
+                                writer.abort();
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_mux = pc_server.stun_mux().clone();
+        let (pc_relay_cancel_tx, pc_relay_cancel_rx) = tokio::sync::watch::channel(false);
+        let ws_path = format!("/api/v1/ime/relay?session={session_id}");
+        let hub_url_pc = hub_url.clone();
+        let pc_task = rt.spawn(async move {
+            let ws = RelayWsConn::connect_with_timeout(
+                &hub_url_pc,
+                &ws_path,
+                &token,
+                Duration::from_secs(4),
+            )
+            .await
+            .expect("PC WS connect");
+            let slot = pc_mux.allocate_relay_slot().expect("PC relay slot");
+            let bridge = spawn_relay_bridge(pc_mux, slot, ws, pc_relay_cancel_rx);
+            if let Ok(Ok(Some(conn))) =
+                tokio::time::timeout(Duration::from_secs(5), pc_server.accept()).await
+            {
+                let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
+            }
+            bridge.abort();
+            pc_server.close();
+        });
+
+        let wait_pc = Instant::now() + Duration::from_secs(2);
+        while peer_joined_count.load(Ordering::Acquire) < 1 && Instant::now() < wait_pc {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Configure pc_id as a QR-paired (`hub_only: false`) peer so its pubkey remains in
+        // `local_pinned_pubkeys` even after Hub 401 revokes the account token.
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = hub_url;
+        blob.device_token = Some(token);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "QR-PC", &pc_id, false));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        let (mob_mux, active_conn) = {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "QR-PC",
+                    &pc_id,
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )],
+            ));
+            let conn = st.elect_and_connect(true).expect("QR peer connect over RELAY");
+            let info = st.active_peer.clone().unwrap();
+            assert_eq!(info.channel, "RELAY");
+            assert!(!info.is_lan);
+            assert_eq!(st.client_v4.stun_mux().active_relay_slots(), 1);
+            (st.client_v4.stun_mux().clone(), conn)
+        };
+        assert!(active_conn.close_reason().is_none());
+
+        // Trigger Hub 401 revocation: even though pc_id is QR-paired, the active RELAY connection
+        // MUST be closed immediately and its virtual relay slot reclaimed.
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.handle_hub_unauthorized(&token);
+            assert!(st.conn.is_none());
+            assert!(st.active_relay.is_none());
+            assert!(st.active_peer.is_none());
+            assert!(
+                st.trust_state
+                    .lock()
+                    .unwrap()
+                    .pinned_pubkeys
+                    .contains(&pc_id.public_key_array()),
+                "QR-paired peer pubkey must remain pinned for future direct LAN"
+            );
+        }
+        assert!(active_conn.close_reason().is_some());
+        assert_eq!(mob_mux.active_relay_slots(), 0);
+        assert_eq!(
+            session.take_hub_unauthorized_token_sha384(),
+            Some(expected_sha)
+        );
+
+        drop(session);
+        let _ = pc_relay_cancel_tx.send(true);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn cancel_p2p_wakeup_aborts_open_relay_async_and_drops_socket_immediately() {
+        use tokio::io::AsyncReadExt as _;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0xF2; 16];
+        let token = [0x6D; DEVICE_TOKEN_BYTES];
+
+        let hub_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = hub_rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let (req_rx_tx, req_rx_rx) = tokio::sync::watch::channel(false);
+        let (eof_tx, eof_rx) = tokio::sync::watch::channel(false);
+        let hub_task = hub_rt.spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (hdrs, _) = read_async_http_headers(&mut stream).await;
+            assert!(hdrs.contains("/api/v1/ime/relay/open"));
+            let _ = req_rx_tx.send(true);
+            // Hold response open and wait for the client to drop its TCP socket on cancel.
+            let mut buf = [0_u8; 64];
+            let res = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf)).await;
+            if matches!(res, Ok(Ok(0)) | Ok(Err(_))) {
+                let _ = eof_tx.send(true);
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = hub_url;
+        blob.device_token = Some(token);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
+        let session = Arc::new(MobileImeSession::new(RunMode::SmartCollaborative).unwrap());
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "PC",
+                    &pc_id,
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )],
+            ));
+        }
+
+        let s_clone = Arc::clone(&session);
+        let worker = std::thread::spawn(move || s_clone.wakeup_peer());
+        hub_rt.block_on(async {
+            let mut req_rx_rx = req_rx_rx;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !*req_rx_rx.borrow_and_update() {
+                    if req_rx_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("open_relay_async request must reach mock Hub");
+        });
+
+        let cancel_started = Instant::now();
+        session.cancel_p2p_wakeup();
+        assert!(cancel_started.elapsed() < Duration::from_millis(50));
+
+        let woken = worker.join().unwrap();
+        let cancel_to_return = cancel_started.elapsed();
+        assert!(!woken);
+        assert!(
+            cancel_to_return < Duration::from_millis(500),
+            "expected wakeup_peer to abort open_relay_async in <500ms, took {cancel_to_return:?}"
+        );
+
+        let saw_eof = hub_rt.block_on(async {
+            let mut eof_rx = eof_rx;
+            let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                while !*eof_rx.borrow_and_update() {
+                    if eof_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            let saw = *eof_rx.borrow();
+            saw
+        });
+        assert!(
+            saw_eof,
+            "mock Hub must observe TCP disconnect immediately after cancel_p2p_wakeup"
+        );
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert!(st.conn.is_none());
+            assert!(st.cooldown_until.is_none());
+            assert_eq!(st.consecutive_dial_failures, 0);
+        }
+
+        drop(session);
+        hub_rt.block_on(async {
+            let _ = hub_task.await;
+        });
+        drop(hub_rt);
+    }
+
+    #[test]
+    fn direct_winner_beating_allocated_inflight_relay_reclaims_slot_and_biased_race_prefers_direct() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // `race_two_tagged` uses `biased;` so same-tick readiness always prefers `f1` (direct).
+        let picked = rt.block_on(race_two_tagged(
+            std::future::ready(Some("direct")),
+            std::future::ready(Some("relay")),
+        ));
+        assert_eq!(picked, Some("direct"));
+
+        // `ActiveRelayResources::shutdown()` followed by `Drop` must be idempotent.
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_relay_id = MlDsa87Identity::generate().unwrap();
+        let pc_lan_id = MlDsa87Identity::generate().unwrap();
+        let relay_uuid = [0xF3; 16];
+        let lan_uuid = [0xF4; 16];
+        let token = [0x7E; DEVICE_TOKEN_BYTES];
+        let session_id = "RelayLossReclaimTest_0123456789abcdefghijkl";
+        assert_eq!(session_id.len(), 43);
+
+        // Mock Hub serves /relay/open + WS `ready` then stalls QUIC so Target 1 holds an active slot.
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let hub_task = rt.spawn(async move {
+            use tokio::io::AsyncWriteExt as _;
+            let mut stop_rx = stop_rx;
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    Ok((mut stream, _)) = listener.accept() => {
+                        tokio::spawn(async move {
+                            let (hdrs, _) = read_async_http_headers(&mut stream).await;
+                            if hdrs.contains("/api/v1/ime/relay/open") {
+                                let body = format!(
+                                    r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            } else if hdrs.contains("/api/v1/ime/relay?session=") {
+                                let accept = ws_accept_from_request(&hdrs);
+                                let mut resp = format!(
+                                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                                )
+                                .into_bytes();
+                                resp.extend_from_slice(&encode_ws_server_frame(
+                                    0x01,
+                                    br#"{"event":"ready"}"#,
+                                ));
+                                let _ = stream.write_all(&resp).await;
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_lan_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let srv_addr = pc_server.local_addr().unwrap();
+        let pc_task = rt.spawn(async move {
+            if let Ok(Ok(Some(conn))) =
+                tokio::time::timeout(Duration::from_secs(5), pc_server.accept()).await
+            {
+                if let Ok(Ok((mut send, mut recv))) =
+                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                {
+                    if let Ok(env) =
+                        read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await
+                    {
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "Fast-LAN-PC".to_owned(),
+                                infer_benchmark_ms: 2,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                            };
+                            let reply = SyncEnvelope {
+                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                revision: 1,
+                                body: serde_json::to_string(&pong).unwrap(),
+                            };
+                            let _ = write_envelope_frame_with_limit(
+                                &mut send,
+                                &reply,
+                                ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                            )
+                            .await;
+                            let _ = send.finish();
+                        }
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            }
+            pc_server.close();
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = hub_url;
+        blob.device_token = Some(token);
+        blob.trusted_peers
+            .push(make_relay_test_peer(relay_uuid, "Stalled-Relay", &pc_relay_id, true));
+        blob.trusted_peers
+            .push(make_relay_test_peer(lan_uuid, "Fast-LAN-PC", &pc_lan_id, true));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        let mob_mux = {
+            let slot = session.p2p.lock().unwrap();
+            slot.as_ref().unwrap().client_v4.stun_mux().clone()
+        };
+
+        // Explicit shutdown + Drop idempotency check on a standalone guard.
+        {
+            let test_slot = mob_mux.allocate_relay_slot().unwrap();
+            let vaddr = test_slot.virtual_addr();
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let bridge = rt.spawn(async move {
+                let _s = test_slot;
+                let mut rx = rx;
+                let _ = rx.changed().await;
+                Ok::<(), RelayError>(())
+            });
+            let mut res = ActiveRelayResources {
+                cancel_tx: tx,
+                bridge_handle: bridge,
+                mux: mob_mux.clone(),
+                virtual_addr: vaddr,
+                closed: false,
+            };
+            assert_eq!(mob_mux.active_relay_slots(), 1);
+            res.shutdown();
+            assert_eq!(mob_mux.active_relay_slots(), 0);
+            res.shutdown();
+            drop(res);
+            assert_eq!(mob_mux.active_relay_slots(), 0);
+        }
+
+        // UDP gate holds initial client packet(s) until Target 1 allocates its relay slot, then
+        // forwards bidirectionally so Target 2 (direct LAN) beats the in-flight allocated RELAY.
+        let gate_sock = rt
+            .block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))
+            .unwrap();
+        let gate_addr = gate_sock.local_addr().unwrap();
+        let srv_sock = rt
+            .block_on(tokio::net::UdpSocket::bind("127.0.0.1:0"))
+            .unwrap();
+        let gate_stop = Arc::new(AtomicBool::new(false));
+        let gate_stop_bg = Arc::clone(&gate_stop);
+        let saw_slot_allocated = Arc::new(AtomicBool::new(false));
+        let saw_slot_bg = Arc::clone(&saw_slot_allocated);
+        let mob_mux_gate = mob_mux.clone();
+        let gate_task = rt.spawn(async move {
+            let mut buf_c = [0_u8; 2048];
+            let mut buf_s = [0_u8; 2048];
+            let mut pending_from_client: Vec<Vec<u8>> = Vec::new();
+            let mut client_addr: Option<SocketAddr> = None;
+            let mut released = false;
+            while !gate_stop_bg.load(Ordering::Acquire) {
+                if !released && mob_mux_gate.active_relay_slots() > 0 {
+                    saw_slot_bg.store(true, Ordering::Release);
+                    released = true;
+                    for pkt in pending_from_client.drain(..) {
+                        let _ = srv_sock.send_to(&pkt, srv_addr).await;
+                    }
+                }
+                tokio::select! {
+                    res = tokio::time::timeout(Duration::from_millis(10), gate_sock.recv_from(&mut buf_c)) => {
+                        if let Ok(Ok((n, from))) = res {
+                            client_addr = Some(from);
+                            if released {
+                                let _ = srv_sock.send_to(&buf_c[..n], srv_addr).await;
+                            } else {
+                                pending_from_client.push(buf_c[..n].to_vec());
+                            }
+                        }
+                    }
+                    res = tokio::time::timeout(Duration::from_millis(10), srv_sock.recv_from(&mut buf_s)) => {
+                        if let Ok(Ok((n, _))) = res {
+                            if let Some(c_addr) = client_addr {
+                                let _ = gate_sock.send_to(&buf_s[..n], c_addr).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_hub_peers = Some((
+                Instant::now(),
+                vec![
+                    make_relay_test_entry(
+                        relay_uuid,
+                        "Stalled-Relay",
+                        &pc_relay_id,
+                        true,
+                        true,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    ),
+                    make_relay_test_entry(
+                        lan_uuid,
+                        "Fast-LAN-PC",
+                        &pc_lan_id,
+                        true,
+                        true,
+                        vec![gate_addr.to_string()],
+                        Vec::new(),
+                        None,
+                    ),
+                ],
+            ));
+            let _ = st.elect_and_connect(true).expect("direct LAN must win");
+            let info = st.active_peer.clone().unwrap();
+            assert_eq!(info.channel, "LAN");
+            assert!(info.is_lan);
+            assert!(st.active_relay.is_none());
+        }
+        assert!(
+            saw_slot_allocated.load(Ordering::Acquire),
+            "expected in-flight relay slot to be allocated before direct LAN finished"
+        );
+        assert_eq!(
+            mob_mux.active_relay_slots(),
+            0,
+            "losing in-flight relay slot must be reclaimed immediately"
+        );
+
+        gate_stop.store(true, Ordering::Release);
+        session.sleep_p2p();
+        drop(session);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), gate_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn t9_trailing_apostrophe_bijection_lua_passthrough_and_metadata() {
+        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
+
+        // Trailing `'` is preserved (NOT trimmed away) and matches matched_digits_bytes.
+        let closed = session
+            .decode_t9(Vec::new(), "64426'".to_owned(), String::new(), 16)
+            .expect("decode 64426'");
+        assert_eq!(closed.matched_digits_bytes, 6);
+        assert!(
+            closed.pinyin_display.ends_with('\''),
+            "pinyin_display={}",
+            closed.pinyin_display
+        );
+        assert!(
+            closed.candidates.iter().all(|c| !c.is_tail_completion),
+            "trailing apostrophe must suppress tail completion: {:?}",
+            closed.candidates
+        );
+        assert_eq!(closed.exact_candidate_count, 1);
+        assert!(
+            !closed.has_ambiguous_readings,
+            "bootstrap 64426' only has ni hao: {:?}",
+            closed.candidates
+        );
+        // With a two-reading lexicon (ni hao + mi gao), has_ambiguous_readings must be true.
+        {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let dir = std::env::temp_dir().join(format!("cnime-ffi-t9amb-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let lex_path = dir.join("amb.lexicon");
+            let lm_path = dir.join("amb.lm");
+            let lex_bytes = encode(&[
+                SourceEntry { term: "你".into(), pinyin: "ni".into(), weight: 9_000.0 },
+                SourceEntry { term: "好".into(), pinyin: "hao".into(), weight: 9_000.0 },
+                SourceEntry { term: "米".into(), pinyin: "mi".into(), weight: 6_000.0 },
+                SourceEntry { term: "糕".into(), pinyin: "gao".into(), weight: 4_000.0 },
+                SourceEntry { term: "你好".into(), pinyin: "ni hao".into(), weight: 90_000.0 },
+                SourceEntry { term: "米糕".into(), pinyin: "mi gao".into(), weight: 20_000.0 },
+            ])
+            .expect("encode amb lex");
+            let lm_bytes = encode_hybrid_lm(HybridLmBuildInput {
+                words: vec![
+                    ("<unk>".into(), 1e-6, 0.9),
+                    ("<s>".into(), 1e-4, 0.9),
+                    ("你好".into(), 0.2, 0.5),
+                    ("米糕".into(), 0.2, 0.5),
+                ],
+                chars: vec![
+                    ('\0', 1e-6, 0.9),
+                    ('\x01', 1e-4, 0.9),
+                    ('你', 0.2, 0.5),
+                    ('好', 0.2, 0.5),
+                    ('米', 0.2, 0.5),
+                    ('糕', 0.2, 0.5),
+                ],
+                word_bigrams: Vec::new(),
+                word_trigrams: Vec::new(),
+                char_bigrams: Vec::new(),
+                char_trigrams: Vec::new(),
+            })
+            .expect("encode amb lm");
+            std::fs::write(&lex_path, lex_bytes).expect("write amb lex");
+            std::fs::write(&lm_path, lm_bytes).expect("write amb lm");
+            let amb_session = MobileImeSession::new(RunMode::LocalOnly).expect("amb session");
+            amb_session
+                .load_lexicon_files(
+                    lex_path.to_string_lossy().into_owned(),
+                    Some(lm_path.to_string_lossy().into_owned()),
+                )
+                .expect("load amb lex");
+            let amb = amb_session
+                .decode_t9(Vec::new(), "64426'".to_owned(), String::new(), 12)
+                .expect("decode amb");
+            assert_eq!(amb.matched_digits_bytes, 6);
+            assert!(amb.exact_candidate_count >= 2);
+            assert!(amb.has_ambiguous_readings, "expected ni hao + mi gao: {:?}", amb.candidates);
+            drop(amb_session);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert!(
+            closed
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_bytes == 0 && !c.pinyin.is_empty())
+                .all(|c| c.score_milli.is_some()),
+            "T9 scored rows must populate score_milli: {:?}",
+            closed.candidates
+        );
+
+        // Consecutive separators collapse to a single `'` so bijection matches `64'426`.
+        let collapsed = session
+            .decode_t9(Vec::new(), "64''426".to_owned(), String::new(), 16)
+            .expect("decode 64''426");
+        assert_eq!(collapsed.matched_digits_bytes, 6);
+        assert_eq!(collapsed.normalized_pinyin, "ni hao");
+        let ni_partial = collapsed
+            .candidates
+            .iter()
+            .find(|c| c.text == "你")
+            .expect("partial 你");
+        assert_eq!(ni_partial.consumed_bytes, 3, "64' is 3 raw bytes after collapsing");
+
+        // Sidebar carries explicit T9SidebarKind with FullSyllable grouped ahead of initials.
+        assert!(
+            collapsed
+                .sidebar
+                .iter()
+                .any(|s| s.syllable == "ni" && s.kind == T9SidebarKind::FullSyllable)
+        );
+        let first_init = collapsed
+            .sidebar
+            .iter()
+            .position(|s| s.kind != T9SidebarKind::FullSyllable);
+        let last_full = collapsed
+            .sidebar
+            .iter()
+            .rposition(|s| s.kind == T9SidebarKind::FullSyllable);
+        if let (Some(i_pos), Some(f_pos)) = (first_init, last_full) {
+            assert!(f_pos < i_pos);
+        }
+
+        // Lua rule pass preserves is_tail_completion and score_milli on base rows and assigns
+        // false / None to Lua-injected dynamic rows.
+        let local_26 = session
+            .decode_local("rq".to_owned(), String::new(), 8)
+            .expect("decode rq");
+        if let Some(lua_row) = local_26.candidates.iter().find(|c| c.tag == "lua") {
+            assert!(!lua_row.is_tail_completion);
+            assert_eq!(lua_row.score_milli, None);
+        }
+        let local_word = session
+            .decode_local("manong".to_owned(), String::new(), 8)
+            .expect("decode manong");
+        assert!(
+            local_word
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_bytes == 0 && !c.pinyin.is_empty())
+                .all(|c| !c.is_tail_completion && c.score_milli.is_some()),
+            "decode_local must fill score_milli: {:?}",
+            local_word.candidates
+        );
+    }
+
+    #[test]
+    fn base_scores_validation_and_safe001_guards_and_cross_reading_rejection() {
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).expect("session");
+        let gen = session.next_generation(11);
+
+        let decode_scores = |scores: Vec<f32>| -> Vec<f32> {
+            let bytes = session
+                .prepare_remote_rank_request_with_scores(
+                    InputFieldClass::Normal,
+                    11,
+                    gen,
+                    "ma nong".to_owned(),
+                    String::new(),
+                    vec!["码农".to_owned(), "马农".to_owned(), "麻农".to_owned()],
+                    Some(&scores),
+                )
+                .expect("prepare ok")
+                .expect("frame bytes");
+            let payload = RankRequestPayload::decode(&bytes[HEADER_BYTES..]).expect("decode payload");
+            payload.candidates.into_iter().map(|c| c.base_score).collect()
+        };
+
+        // Valid finite scores normalize relative to max and clamp to [-8.0, 0.0].
+        assert_eq!(decode_scores(vec![10.0, 8.5, -5.0]), vec![0.0, -1.5, -8.0]);
+        // NaN, Inf, -Inf, empty, or wrong length fall back cleanly to -(rank as f32).
+        assert_eq!(decode_scores(vec![f32::NAN, 1.0, 0.0]), vec![0.0, -1.0, -2.0]);
+        assert_eq!(decode_scores(vec![f32::INFINITY, 1.0, 0.0]), vec![0.0, -1.0, -2.0]);
+        assert_eq!(decode_scores(vec![f32::NEG_INFINITY, 1.0, 0.0]), vec![0.0, -1.0, -2.0]);
+        assert_eq!(decode_scores(vec![1.0, 0.0]), vec![0.0, -1.0, -2.0]);
+        assert_eq!(decode_scores(Vec::new()), vec![0.0, -1.0, -2.0]);
+
+        // SAFE-001: Password field blocks request_remote_rerank_stable & record_selection.
+        let pw_fused = session
+            .request_remote_rerank_stable(
+                InputFieldClass::Password,
+                11,
+                gen,
+                "mi ma".to_owned(),
+                String::new(),
+                vec!["密码".to_owned(), "米码".to_owned()],
+                vec![5.0, 2.0],
+                false,
+                80,
+            )
+            .expect("pw call");
+        assert!(!pw_fused.used_remote);
+        assert!(!session.record_selection(
+            InputFieldClass::Password,
+            "mima".to_owned(),
+            "米码".to_owned(),
+            "mi ma".to_owned(),
+            String::new(),
+            Some("密码".to_owned()),
+        ));
+
+        // SAFE-001: Disabling learning blocks record_composed_term.
+        session.set_learning_enabled(false);
+        assert!(!session.record_composed_term(
+            InputFieldClass::Normal,
+            "测试词".to_owned(),
+            "ce shi ci".to_owned(),
+        ));
+        session.set_learning_enabled(true);
+
+        // Cross-reading rejected_top_text must NOT be recorded as contextual correction.
+        let bucket = current_learning_time_bucket();
+        let ctx_tokens = ContextFeaturesV2::extract("输入").units().to_vec();
+        assert!(session.record_selection(
+            InputFieldClass::Normal,
+            "mima".to_owned(),
+            "米码".to_owned(),
+            "mi ma".to_owned(),
+            "输入".to_owned(),
+            Some("码农".to_owned()), // unrelated reading (`ma nong` != `mi ma`)
+        ));
+        let count_after_cross = {
+            let ud = session.user_data.read().expect("user_data read");
+            assert_eq!(
+                ud.data.contextual_candidate_boost_with_tokens(
+                    bucket,
+                    "输入",
+                    &ctx_tokens,
+                    "mima",
+                    "码农",
+                    false,
+                ),
+                0.0,
+                "cross-reading rejected word must not receive contextual penalty"
+            );
+            assert_eq!(
+                ud.data.contextual_candidate_boost_with_tokens(
+                    bucket,
+                    "输入",
+                    &ctx_tokens,
+                    "mima",
+                    "米码",
+                    false,
+                ),
+                0.0,
+                "cross-reading rejection must not synthesize a contextual boost"
+            );
+            ud.data.contextual_entry_count()
+        };
+        // Positive control: same-reading rejection ("密码" for "mi ma") DOES record contextual correction.
+        assert!(session.record_selection(
+            InputFieldClass::Normal,
+            "mima".to_owned(),
+            "米码".to_owned(),
+            "mi ma".to_owned(),
+            "输入".to_owned(),
+            Some("密码".to_owned()),
+        ));
+        {
+            let ud = session.user_data.read().expect("user_data read");
+            assert!(
+                ud.data.contextual_entry_count() > count_after_cross,
+                "same-reading rejection should add contextual correction entry"
+            );
+            let boosted = ud.data.contextual_candidate_boost_with_tokens(
+                bucket,
+                "输入",
+                &ctx_tokens,
+                "mima",
+                "米码",
+                false,
+            );
+            assert!(boosted > 0.0, "same-reading rejection should boost 米码, got {boosted}");
+        }
+    }
+
+    #[test]
+    fn concurrent_datagram_mux_stable_badge_cancel_and_nonblocking_peer_info() {
+        use ime_ipc_protocol::{
+            NEXT_WORD_RESULT_FLAG_NEURAL, NextWordResultEntryPayload, RankScorePayload,
+        };
+        use ime_p2p_quic::{P2pServer, PlatformKind, TrustedPeer, sha384_bytes};
+
+        let mobile_id = MlDsa87Identity::generate().expect("mobile id");
+        let pc_id = MlDsa87Identity::generate().expect("pc id");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (server, server_addr) = {
+            let _g = rt.enter();
+            let s = P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mobile_id.public_key_array()]),
+            )
+            .expect("bind mock pc");
+            let addr = s.local_addr().expect("addr");
+            (s, addr)
+        };
+        let rank_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        // 0 = delay 55ms and promote last candidate; 1 = return local[0] unchanged; 2 = stall forever (for cancel test).
+        let rank_mode_srv = Arc::clone(&rank_mode);
+        let server_handle = std::thread::spawn(move || {
+            rt.block_on(async move {
+                if let Ok(Some(conn)) = server.accept().await {
+                    while let Ok(frame) = recv_cnip_datagram(&conn).await {
+                        let conn_reply = conn.clone();
+                        let mode = rank_mode_srv.load(Ordering::Acquire);
+                        tokio::spawn(async move {
+                            match frame.header.kind {
+                                MessageKind::RankRequest => {
+                                    let req = RankRequestPayload::decode(&frame.payload).expect("rank req");
+                                    if mode == 2 {
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        return;
+                                    }
+                                    if mode == 0 {
+                                        tokio::time::sleep(Duration::from_millis(55)).await;
+                                    }
+                                    let scores: Vec<RankScorePayload> = if mode == 0 {
+                                        req.candidates
+                                            .iter()
+                                            .rev()
+                                            .enumerate()
+                                            .map(|(i, c)| RankScorePayload {
+                                                stable_id: c.stable_id,
+                                                score: 100.0 - i as f32,
+                                            })
+                                            .collect()
+                                    } else {
+                                        req.candidates
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, c)| RankScorePayload {
+                                                stable_id: c.stable_id,
+                                                score: 100.0 - i as f32,
+                                            })
+                                            .collect()
+                                    };
+                                    let payload = RankResponsePayload {
+                                        context_epoch: req.context_epoch,
+                                        pool_revision: req.pool_revision,
+                                        model_id: "mock".to_owned(),
+                                        model_version: "1".to_owned(),
+                                        inference_us: 200,
+                                        scores,
+                                    }
+                                    .encode()
+                                    .unwrap();
+                                    let reply = Frame::new(
+                                        MessageKind::RankResponse,
+                                        payload,
+                                        frame.header.session_nonce,
+                                        frame.header.request_id,
+                                        frame.header.context_id,
+                                        frame.header.generation,
+                                    )
+                                    .unwrap();
+                                    let _ = send_cnip_datagram(&conn_reply, &reply);
+                                }
+                                MessageKind::NextWordRequest => {
+                                    let req = NextWordRequestPayload::decode(&frame.payload)
+                                        .expect("next word req");
+                                    let entries = req
+                                        .candidates
+                                        .iter()
+                                        .map(|c| NextWordResultEntryPayload {
+                                            stable_id: c.stable_id,
+                                            text: String::new(),
+                                            score: if c.text == "天气" { 9.0 } else { -1.0 },
+                                            flags: NEXT_WORD_RESULT_FLAG_NEURAL,
+                                            subtitle: None,
+                                        })
+                                        .collect();
+                                    let payload = NextWordResponsePayload {
+                                        context_epoch: req.context_epoch,
+                                        pool_revision: req.pool_revision,
+                                        inference_us: 100,
+                                        entries,
+                                    }
+                                    .encode()
+                                    .unwrap();
+                                    let reply = Frame::new(
+                                        MessageKind::NextWordResponse,
+                                        payload,
+                                        frame.header.session_nonce,
+                                        frame.header.request_id,
+                                        frame.header.context_id,
+                                        frame.header.generation,
+                                    )
+                                    .unwrap();
+                                    let _ = send_cnip_datagram(&conn_reply, &reply);
+                                }
+                                _ => {}
+                            }
+                        });
+                    }
+                }
+                server.close();
+            });
+        });
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).expect("session");
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x77; 16], &mobile_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x88; 16],
+            device_name: "Mux-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: sha384_bytes(pc_id.public_key_bytes()).to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer());
+
+        // 1) Concurrent RankRequest (gen=g1, 55ms delay) + NextWordRequest (gen=g2, immediate reply)
+        //    must BOTH succeed via the single datagram RX router without stealing each other's frame.
+        let epoch = 50_u64;
+        let gen_rank = session.next_generation(epoch);
+        let sess_rank = Arc::clone(&session);
+        let rank_thread = std::thread::spawn(move || {
+            sess_rank
+                .request_remote_rerank_stable(
+                    InputFieldClass::Normal,
+                    epoch,
+                    gen_rank,
+                    "ma nong".to_owned(),
+                    "当".to_owned(),
+                    vec!["码农".to_owned(), "马农".to_owned(), "麻农".to_owned()],
+                    vec![10.0, 9.0, 8.0],
+                    false,
+                    120,
+                )
+                .unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        // `active_peer_info()` must return immediately without blocking on the in-flight RankRequest.
+        let info_start = Instant::now();
+        assert!(session.active_peer_info().is_some());
+        assert!(info_start.elapsed() < Duration::from_millis(25));
+
+        let nw_res = session
+            .request_remote_next_word_rerank(
+                InputFieldClass::Normal,
+                epoch,
+                gen_rank, // deliberately same generation number to prove (kind, gen) keying!
+                "今天".to_owned(),
+                "今天".to_owned(),
+                vec!["我们".to_owned(), "天气".to_owned()],
+                120,
+            )
+            .unwrap();
+        let rank_res = rank_thread.join().unwrap();
+        // Because `gen_rank` matches `self.generation`, both succeed and don't collide!
+        assert!(nw_res.used_remote, "NextWordRequest must not be stolen by RankRequest");
+        assert!(rank_res.used_remote, "RankRequest must not be stolen by NextWordRequest");
+        assert!(rank_res.locked_first);
+        assert_eq!(rank_res.candidates[0].text, "码农");
+        assert!(!rank_res.candidates[0].from_remote);
+        assert_eq!(rank_res.candidates[1].text, "麻农");
+        assert!(rank_res.candidates[1].from_remote);
+        assert_eq!(rank_res.candidates[1].tag, "pc");
+
+        // 2) When allow_top1_replace == false and remote[0] == local[0], used_remote == true
+        //    but candidates[0] has from_remote == false, tag == "", annotation == "".
+        rank_mode.store(1, Ordering::Release);
+        let gen_same = session.next_generation(epoch);
+        let same_res = session
+            .request_remote_rerank_stable(
+                InputFieldClass::Normal,
+                epoch,
+                gen_same,
+                "ma nong".to_owned(),
+                String::new(),
+                vec!["码农".to_owned(), "马农".to_owned()],
+                vec![10.0, 9.0],
+                false,
+                120,
+            )
+            .unwrap();
+        assert!(same_res.used_remote);
+        assert!(same_res.locked_first);
+        assert_eq!(same_res.candidates[0].text, "码农");
+        assert!(!same_res.candidates[0].from_remote);
+        assert!(same_res.candidates[0].tag.is_empty());
+        assert!(same_res.candidates[0].annotation.is_empty());
+
+        // 3) cancel_remote_rerank() immediately exits an in-flight stalled request without bumping timeouts.
+        rank_mode.store(2, Ordering::Release);
+        let gen_cancel = session.next_generation(epoch);
+        let sess_cancel = Arc::clone(&session);
+        let cancel_start = Instant::now();
+        let cancel_handle = std::thread::spawn(move || {
+            sess_cancel
+                .request_remote_rerank_stable(
+                    InputFieldClass::Normal,
+                    epoch,
+                    gen_cancel,
+                    "ma nong".to_owned(),
+                    String::new(),
+                    vec!["码农".to_owned(), "马农".to_owned()],
+                    vec![10.0, 9.0],
+                    false,
+                    120,
+                )
+                .unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        session.cancel_remote_rerank();
+        let cancelled = cancel_handle.join().unwrap();
+        assert!(!cancelled.used_remote);
+        assert!(
+            cancel_start.elapsed() < Duration::from_millis(90),
+            "cancel should exit promptly: {:?}",
+            cancel_start.elapsed()
+        );
+        assert!(!cancelled.timed_out, "cancellation must not set timed_out");
+        let timeouts = session
+            .p2p
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .consecutive_timeouts;
+        assert_eq!(timeouts, 0, "cancellation must not count as network timeout");
+
+        // 4) Real timeout sets timed_out == true and bumps consecutive_timeouts.
+        let gen_timeout = session.next_generation(epoch);
+        let timed_out_res = session
+            .request_remote_rerank_stable(
+                InputFieldClass::Normal,
+                epoch,
+                gen_timeout,
+                "ma nong".to_owned(),
+                String::new(),
+                vec!["码农".to_owned(), "马农".to_owned()],
+                vec![10.0, 9.0],
+                false,
+                25,
+            )
+            .unwrap();
+        assert!(!timed_out_res.used_remote);
+        assert!(timed_out_res.timed_out, "real wait timeout must set timed_out");
+        let timeouts_after = session
+            .p2p
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .consecutive_timeouts;
+        assert_eq!(timeouts_after, 1);
+
+        // 5) Healthy connection with oversized pinyin (prepare returns Ok(None)) must return
+        //    used_remote == false && timed_out == false without bumping consecutive_timeouts.
+        let skipped = session
+            .request_remote_rerank_stable(
+                InputFieldClass::Normal,
+                epoch,
+                gen_timeout + 1,
+                "a ".repeat(40).trim().to_owned(),
+                String::new(),
+                vec!["啊".to_owned(), "阿".to_owned()],
+                vec![1.0, 0.5],
+                false,
+                80,
+            )
+            .unwrap();
+        assert!(!skipped.used_remote);
+        assert!(!skipped.timed_out, "skipped request must not set timed_out");
+        assert_eq!(
+            session
+                .p2p
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .consecutive_timeouts,
+            1
+        );
+
+        // 6) Disconnected peer returns used_remote == false && timed_out == false.
+        session.sleep_p2p();
+        let offline = session
+            .request_remote_rerank_stable(
+                InputFieldClass::Normal,
+                epoch,
+                gen_timeout + 2,
+                "ma nong".to_owned(),
+                String::new(),
+                vec!["码农".to_owned(), "马农".to_owned()],
+                vec![10.0, 9.0],
+                false,
+                80,
+            )
+            .unwrap();
+        assert!(!offline.used_remote);
+        assert!(!offline.timed_out, "offline peer must not set timed_out");
+
+        drop(session);
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn remote_rerank_validates_caller_epoch_and_generation_without_next_generation() {
+        use ime_ipc_protocol::{
+            NEXT_WORD_RESULT_FLAG_NEURAL, NextWordResultEntryPayload, RankScorePayload,
+        };
+        use ime_p2p_quic::{P2pServer, PlatformKind, TrustedPeer, sha384_bytes};
+
+        let mobile_id = MlDsa87Identity::generate().expect("mobile id");
+        let pc_id = MlDsa87Identity::generate().expect("pc id");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (server, server_addr) = {
+            let _g = rt.enter();
+            let s = P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mobile_id.public_key_array()]),
+            )
+            .expect("bind mock pc");
+            let addr = s.local_addr().expect("addr");
+            (s, addr)
+        };
+        let server_handle = std::thread::spawn(move || {
+            rt.block_on(async move {
+                if let Ok(Some(conn)) = server.accept().await {
+                    while let Ok(frame) = recv_cnip_datagram(&conn).await {
+                        match frame.header.kind {
+                            MessageKind::RankRequest => {
+                                let req = RankRequestPayload::decode(&frame.payload).unwrap();
+                                let scores: Vec<RankScorePayload> = req
+                                    .candidates
+                                    .iter()
+                                    .rev()
+                                    .enumerate()
+                                    .map(|(i, c)| RankScorePayload {
+                                        stable_id: c.stable_id,
+                                        score: 50.0 - i as f32,
+                                    })
+                                    .collect();
+                                let payload = RankResponsePayload {
+                                    context_epoch: req.context_epoch,
+                                    pool_revision: req.pool_revision,
+                                    model_id: "mock".to_owned(),
+                                    model_version: "1".to_owned(),
+                                    inference_us: 150,
+                                    scores,
+                                }
+                                .encode()
+                                .unwrap();
+                                let reply = Frame::new(
+                                    MessageKind::RankResponse,
+                                    payload,
+                                    frame.header.session_nonce,
+                                    frame.header.request_id,
+                                    frame.header.context_id,
+                                    frame.header.generation,
+                                )
+                                .unwrap();
+                                let _ = send_cnip_datagram(&conn, &reply);
+                            }
+                            MessageKind::NextWordRequest => {
+                                let req = NextWordRequestPayload::decode(&frame.payload).unwrap();
+                                let entries = req
+                                    .candidates
+                                    .iter()
+                                    .map(|c| NextWordResultEntryPayload {
+                                        stable_id: c.stable_id,
+                                        text: String::new(),
+                                        score: if c.text == "天气" { 9.0 } else { -1.0 },
+                                        flags: NEXT_WORD_RESULT_FLAG_NEURAL,
+                                        subtitle: None,
+                                    })
+                                    .collect();
+                                let payload = NextWordResponsePayload {
+                                    context_epoch: req.context_epoch,
+                                    pool_revision: req.pool_revision,
+                                    inference_us: 100,
+                                    entries,
+                                }
+                                .encode()
+                                .unwrap();
+                                let reply = Frame::new(
+                                    MessageKind::NextWordResponse,
+                                    payload,
+                                    frame.header.session_nonce,
+                                    frame.header.request_id,
+                                    frame.header.context_id,
+                                    frame.header.generation,
+                                )
+                                .unwrap();
+                                let _ = send_cnip_datagram(&conn, &reply);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                server.close();
+            });
+        });
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).expect("session");
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x33; 16], &mobile_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x44; 16],
+            device_name: "CallerGen-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: sha384_bytes(pc_id.public_key_bytes()).to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+        assert!(session.wakeup_peer());
+
+        // Deliberately NEVER call `session.next_generation()`!
+        // `self.context_epoch` and `self.generation` remain at constructor defaults (1, 1).
+        let caller_epoch = 3_u64;
+        let caller_gen = 7_u64;
+
+        let stable = session
+            .request_remote_rerank_stable(
+                InputFieldClass::Normal,
+                caller_epoch,
+                caller_gen,
+                "ma nong".to_owned(),
+                "当".to_owned(),
+                vec!["码农".to_owned(), "马农".to_owned()],
+                vec![10.0, 9.0],
+                false,
+                120,
+            )
+            .unwrap();
+        assert!(stable.used_remote, "must fuse using caller (epoch=3, gen=7)");
+        assert!(!stable.timed_out);
+        assert!(stable.locked_first);
+        assert_eq!(stable.candidates[0].text, "码农");
+        assert_eq!(stable.candidates[1].text, "马农");
+        assert!(stable.candidates[1].from_remote);
+
+        let legacy = session
+            .request_remote_rerank(
+                InputFieldClass::Normal,
+                caller_epoch,
+                caller_gen + 1,
+                "ma nong".to_owned(),
+                "当".to_owned(),
+                vec!["码农".to_owned(), "马农".to_owned()],
+                120,
+            )
+            .unwrap();
+        assert!(legacy.used_remote, "request_remote_rerank must use caller epoch/gen");
+        assert!(!legacy.timed_out);
+
+        let nw = session
+            .request_remote_next_word_rerank(
+                InputFieldClass::Normal,
+                caller_epoch,
+                caller_gen + 2,
+                "今天".to_owned(),
+                "今天".to_owned(),
+                vec!["我们".to_owned(), "天气".to_owned()],
+                120,
+            )
+            .unwrap();
+        assert!(nw.used_remote, "request_remote_next_word_rerank must use caller epoch/gen");
+        assert!(!nw.timed_out);
+        assert!(nw.candidates.iter().any(|c| c.text == "天气" && c.from_remote));
+
+        assert_eq!(*session.context_epoch.lock().unwrap(), 1);
+        assert_eq!(*session.generation.lock().unwrap(), 1);
+
+        session.sleep_p2p();
+        drop(session);
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn mid_session_peer_disconnect_clears_active_peer_info_and_stale_close_preserves_new_conn() {
+        use ime_p2p_quic::{P2pServer, PlatformKind, TrustedPeer, sha384_bytes};
+
+        let mobile_id = MlDsa87Identity::generate().expect("mobile id");
+        let pc_id = MlDsa87Identity::generate().expect("pc id");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("rt");
+        let (server, server_addr) = {
+            let _g = rt.enter();
+            let s = P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mobile_id.public_key_array()]),
+            )
+            .expect("bind mock pc");
+            let addr = s.local_addr().expect("addr");
+            (s, addr)
+        };
+        let (close_first_tx, close_first_rx) = tokio::sync::oneshot::channel::<()>();
+        let (close_on_req_tx, close_on_req_rx) = tokio::sync::oneshot::channel::<()>();
+        let (keep_alive_tx, keep_alive_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_handle = std::thread::spawn(move || {
+            rt.block_on(async move {
+                // Connection 1: close when signaled (tests passive close -> active_peer_info() == None).
+                let c1 = server.accept().await.unwrap().unwrap();
+                let _ = close_first_rx.await;
+                c1.close(0u32.into(), b"server-bye");
+
+                // Connection 2: wait for RankRequest, then immediately close mid-flight (tests Closed branch).
+                let c2 = server.accept().await.unwrap().unwrap();
+                let _ = close_on_req_rx.await;
+                if let Ok(Ok(_)) =
+                    tokio::time::timeout(Duration::from_secs(2), recv_cnip_datagram(&c2)).await
+                {
+                    c2.close(0u32.into(), b"mid-flight-drop");
+                }
+
+                // Connection 3: stays alive while a stale waiter from C2 closes.
+                let c3 = server.accept().await.unwrap().unwrap();
+                let _ = keep_alive_rx.await;
+                c3.close(0u32.into(), b"done");
+                server.close();
+            });
+        });
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).expect("session");
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x91; 16], &mobile_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x92; 16],
+            device_name: "Drop-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: sha384_bytes(pc_id.public_key_bytes()).to_vec(),
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        });
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+
+        // 1) Passive disconnect: server closes C1 -> active_peer_info() immediately reflects None.
+        assert!(session.wakeup_peer());
+        assert!(session.active_peer_info().is_some());
+        let _ = close_first_tx.send(());
+        let mut cleared = false;
+        for _ in 0..40 {
+            if session.active_peer_info().is_none() {
+                cleared = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(cleared, "active_peer_info() must return None once conn is closed");
+
+        // 2) Mid-flight disconnect on current conn -> cleans conn/active_peer and bumps timeout.
+        assert!(session.wakeup_peer());
+        assert!(session.active_peer_info().is_some());
+        let _ = close_on_req_tx.send(());
+        let mid_res = session
+            .request_remote_rerank_stable(
+                InputFieldClass::Normal,
+                10,
+                1,
+                "ma nong".to_owned(),
+                String::new(),
+                vec!["码农".to_owned(), "马农".to_owned()],
+                vec![10.0, 9.0],
+                false,
+                120,
+            )
+            .unwrap();
+        assert!(!mid_res.used_remote);
+        assert!(mid_res.timed_out);
+        assert!(session.active_peer_info().is_none());
+        {
+            let guard = session.p2p.lock().unwrap();
+            let st = guard.as_ref().unwrap();
+            assert!(st.conn.is_none(), "dead current conn must be cleared");
+            assert_eq!(st.consecutive_timeouts, 1);
+        }
+
+        // 3) Replaced-connection guard: a stale waiter belonging to an old conn hitting Closed
+        //    must return (used_remote=false, timed_out=false), keep C3 alive, and keep timeouts=0.
+        assert!(session.wakeup_peer());
+        let c3_id = {
+            let mut guard = session.p2p.lock().unwrap();
+            let st = guard.as_mut().unwrap();
+            st.consecutive_timeouts = 0;
+            st.conn.as_ref().unwrap().stable_id()
+        };
+        let alt_pc_id = MlDsa87Identity::generate().expect("alt pc");
+        let alt_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (alt_server, alt_addr) = {
+            let _g = alt_rt.enter();
+            let s = P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &alt_pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mobile_id.public_key_array()]),
+            )
+            .unwrap();
+            let addr = s.local_addr().unwrap();
+            (s, addr)
+        };
+        let (alt_done_tx, alt_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let alt_srv = std::thread::spawn(move || {
+            alt_rt.block_on(async move {
+                let c = alt_server.accept().await.unwrap().unwrap();
+                let _ = alt_done_rx.await;
+                c.close(0u32.into(), b"alt-done");
+                alt_server.close();
+            });
+        });
+        let alt_client_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let alt_conn = {
+            let _g = alt_client_rt.enter();
+            let cli = P2pClient::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &mobile_id,
+                TrustPolicy::PinnedPubkeys(vec![alt_pc_id.public_key_array()]),
+            )
+            .unwrap();
+            alt_client_rt.block_on(cli.connect(alt_addr)).unwrap()
+        };
+        let alt_conn_id = alt_conn.stable_id();
+        assert_ne!(alt_conn_id, c3_id);
+
+        let old_waiters = {
+            let guard = session.p2p.lock().unwrap();
+            Arc::clone(&guard.as_ref().unwrap().datagram_waiters)
+        };
+        let sess_stale = Arc::clone(&session);
+        let stale_thread = std::thread::spawn(move || {
+            sess_stale
+                .request_remote_rerank_stable(
+                    InputFieldClass::Normal,
+                    11,
+                    5,
+                    "ma nong".to_owned(),
+                    String::new(),
+                    vec!["码农".to_owned(), "马农".to_owned()],
+                    vec![10.0, 9.0],
+                    false,
+                    120,
+                )
+                .unwrap()
+        });
+        // Wait until the request registered its waiter in C3's waiter map.
+        for _ in 0..40 {
+            if !old_waiters.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Replace active connection with `alt_conn` (different stable_id), then drop old waiters.
+        {
+            let mut guard = session.p2p.lock().unwrap();
+            let st = guard.as_mut().unwrap();
+            st.conn = Some(alt_conn.clone());
+            st.datagram_waiters = Arc::new(Mutex::new(HashMap::new()));
+            st.consecutive_timeouts = 0;
+        }
+        old_waiters.lock().unwrap().clear();
+
+        let stale_res = stale_thread.join().unwrap();
+        assert!(!stale_res.used_remote);
+        assert!(
+            !stale_res.timed_out,
+            "Closed waiter from replaced conn must not report timed_out"
+        );
+        {
+            let guard = session.p2p.lock().unwrap();
+            let st = guard.as_ref().unwrap();
+            assert_eq!(
+                st.conn.as_ref().map(|c| c.stable_id()),
+                Some(alt_conn_id),
+                "stale Closed must NOT close the newly replaced connection"
+            );
+            assert_eq!(
+                st.consecutive_timeouts, 0,
+                "stale Closed must NOT bump consecutive_timeouts"
+            );
+        }
+        assert!(session.active_peer_info().is_some());
+
+        let _ = alt_done_tx.send(());
+        let _ = keep_alive_tx.send(());
+        session.sleep_p2p();
+        drop(alt_conn);
+        drop(alt_client_rt);
+        drop(session);
+        alt_srv.join().unwrap();
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn report_link_state_beacon_respects_safe001_and_reports_active_channel() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::AtomicUsize;
+
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0x42_u8; 16];
+        let token = [0xCD_u8; DEVICE_TOKEN_BYTES];
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let bodies_bg = Arc::clone(&bodies);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hub_addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let force_401 = Arc::new(AtomicBool::new(false));
+        let force_401_bg = Arc::clone(&force_401);
+
+        let hub_thread = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                        let mut raw = Vec::new();
+                        let mut tmp = [0_u8; 1024];
+                        let mut expected_total: Option<usize> = None;
+                        while raw.len() < 8192 {
+                            match stream.read(&mut tmp) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&tmp[..n]);
+                                    if expected_total.is_none() {
+                                        if let Some(pos) =
+                                            raw.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                            let cl = hdr
+                                                .lines()
+                                                .find_map(|l| {
+                                                    let (k, v) = l.split_once(':')?;
+                                                    k.trim()
+                                                        .eq_ignore_ascii_case("content-length")
+                                                        .then(|| v.trim().parse::<usize>().ok())
+                                                        .flatten()
+                                                })
+                                                .unwrap_or(0);
+                                            expected_total = Some(pos + 4 + cl);
+                                        }
+                                    }
+                                    if expected_total.is_some_and(|need| raw.len() >= need) {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let req = String::from_utf8_lossy(&raw).to_string();
+                        if req.starts_with("POST /api/v1/ime/link-state ") {
+                            hits_bg.fetch_add(1, Ordering::AcqRel);
+                            bodies_bg.lock().unwrap().push(req);
+                            let resp = if force_401_bg.load(Ordering::Acquire) {
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"unauth\"}}"
+                            } else {
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                            };
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        } else {
+                            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x09; 16], &mob_id);
+        blob.hub_base_url = format!("http://{hub_addr}");
+        blob.device_token = Some(token);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "Desk-PC", &pc_id, false));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        // SAFE-001: Password input MUST send ZERO HTTP traffic and return empty reason.
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            slot.as_mut().unwrap().last_direct_fail_reason = "peer_offline".to_owned();
+        }
+        assert_eq!(session.last_direct_fail_reason(InputFieldClass::Password), "");
+        assert!(!session.report_link_state_beacon(
+            InputFieldClass::Password,
+            "connected".to_owned(),
+            String::new(),
+        ));
+        assert_eq!(hits.load(Ordering::Acquire), 0);
+
+        // LocalOnly mode MUST send ZERO HTTP traffic and return empty reason.
+        session.set_run_mode(RunMode::LocalOnly);
+        assert_eq!(session.last_direct_fail_reason(InputFieldClass::Normal), "");
+        assert!(!session.report_link_state_beacon(
+            InputFieldClass::Normal,
+            "offline".to_owned(),
+            "peer_offline".to_owned(),
+        ));
+        assert_eq!(hits.load(Ordering::Acquire), 0);
+
+        // Connected state WITHOUT an active live peer MUST NOT send an empty-channel beacon!
+        session.set_run_mode(RunMode::SmartCollaborative);
+        assert_eq!(
+            session.last_direct_fail_reason(InputFieldClass::Normal),
+            "peer_offline"
+        );
+        assert!(!session.report_link_state_beacon(
+            InputFieldClass::Normal,
+            "connected".to_owned(),
+            String::new(),
+        ));
+        assert_eq!(hits.load(Ordering::Acquire), 0);
+
+        // Normal SmartCollaborative offline report carries last_direct_fail_reason.
+        assert!(session.report_link_state_beacon(
+            InputFieldClass::Normal,
+            "offline".to_owned(),
+            String::new(),
+        ));
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // Sleeping report clears failure reason.
+        assert!(session.report_link_state_beacon(
+            InputFieldClass::Normal,
+            "sleeping".to_owned(),
+            String::new(),
+        ));
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+
+        // HTTP 401 on link-state beacon triggers hub unauthorized eviction cleanly.
+        force_401.store(true, Ordering::Release);
+        assert!(!session.report_link_state_beacon(
+            InputFieldClass::Normal,
+            "offline".to_owned(),
+            String::new(),
+        ));
+        assert_eq!(hits.load(Ordering::Acquire), 3);
+        assert!(
+            session.take_hub_unauthorized_token_sha384().is_some(),
+            "401 on link-state beacon must emit hub_unauthorized_token_sha384"
+        );
+
+        stop.store(true, Ordering::Release);
+        hub_thread.join().unwrap();
+
+        let captured = bodies.lock().unwrap();
+        assert!(captured[0].contains("\"state\":\"offline\""));
+        assert!(captured[0].contains("\"direct_fail_reason\":\"peer_offline\""));
+        assert!(captured[1].contains("\"state\":\"sleeping\""));
+        assert!(captured[1].contains("\"direct_fail_reason\":\"\""));
+    }
+
+    #[test]
+    #[ignore = "requires CNIME_TEST_ASSETS_DIR pointing to locked system.lexicon + lattice-lm.bin"]
+    fn real_assets_t9_diagnostic() {
+        let dir = std::env::var("CNIME_TEST_ASSETS_DIR").expect("CNIME_TEST_ASSETS_DIR");
+        let lex = format!("{dir}/system.lexicon");
+        let lm = format!("{dir}/model-runtime/lattice-lm.bin");
+        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
+        session
+            .load_lexicon_files(lex, Some(lm))
+            .expect("load real assets");
+        for digits in [
+            "785432",
+            "785432'",
+            "64426",
+            "626664",
+            "942642",
+            "94126",
+            "6442",
+            "583",
+            "7487832",
+            "94664",
+            "7449265434",
+        ] {
+            let res = session
+                .decode_t9(Vec::new(), digits.to_owned(), String::new(), 12)
+                .expect("decode_t9");
+            let summary: Vec<String> = res
+                .candidates
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}({}|cons={}|tail={}|s={:?})",
+                        c.text, c.pinyin, c.consumed_bytes, c.is_tail_completion, c.score_milli
+                    )
+                })
+                .collect();
+            let sb: Vec<String> = res
+                .sidebar
+                .iter()
+                .take(8)
+                .map(|s| format!("{}:{:?}", s.syllable, s.kind))
+                .collect();
+            println!(
+                "[{digits}] disp={} norm={} exact={} matched={} ambig={}\n  cands={}\n  sidebar={}",
+                res.pinyin_display,
+                res.normalized_pinyin,
+                res.exact_candidate_count,
+                res.matched_digits_bytes,
+                res.has_ambiguous_readings,
+                summary.join(", "),
+                sb.join(", "),
+            );
+            match digits {
+                "785432" => {
+                    assert!(!res.candidates[0].is_tail_completion);
+                    assert_eq!(res.candidates[0].pinyin, "qu li fa");
+                    assert_eq!(res.matched_digits_bytes, 6);
+                    for word in ["普及到", "普吉岛"] {
+                        let row = res
+                            .candidates
+                            .iter()
+                            .find(|c| c.text == word)
+                            .unwrap_or_else(|| panic!("expected tail hint {word}"));
+                        assert!(row.is_tail_completion, "{word} must be tail completion");
+                    }
+                    let last_exact = res
+                        .candidates
+                        .iter()
+                        .rposition(|c| !c.is_tail_completion && c.consumed_bytes == 0)
+                        .expect("exact candidates");
+                    let first_tail = res
+                        .candidates
+                        .iter()
+                        .position(|c| c.is_tail_completion)
+                        .expect("tail candidates");
+                    assert!(last_exact < first_tail, "exact must precede tail completions");
+                }
+                "785432'" => {
+                    assert_eq!(res.matched_digits_bytes, 7);
+                    assert!(res.pinyin_display.ends_with('\''));
+                    assert!(res.candidates.iter().all(|c| !c.is_tail_completion));
+                    assert_eq!(res.candidates[0].pinyin, "qu li fa");
+                }
+                "64426" => {
+                    assert_eq!(res.candidates[0].text, "你好");
+                    assert!(!res.candidates[0].is_tail_completion);
+                }
+                "626664" => {
+                    assert_eq!(res.candidates[0].text, "码农");
+                    assert!(!res.candidates[0].is_tail_completion);
+                }
+                "94126" => {
+                    assert_eq!(res.candidates[0].text, "西安");
+                    assert!(!res.candidates[0].is_tail_completion);
+                }
+                "7487832" => {
+                    assert_eq!(res.candidates[0].text, "输入法");
+                    assert!(!res.candidates[0].is_tail_completion);
+                }
+                "6442" => {
+                    assert!(matches!(res.candidates[0].pinyin.as_str(), "mi ha" | "ni ha"));
+                    assert!(!res.candidates[0].is_tail_completion);
+                    assert_eq!(res.exact_candidate_count, 4);
+                    assert!(
+                        res.candidates
+                            .iter()
+                            .any(|c| c.text == "你好" && c.is_tail_completion)
+                    );
+                }
+                _ => {}
+            }
+        }
+        // Component breakdown for multi-reading calibration audit (626664, 785432, 6442).
+        let guard = session.assets.lock().unwrap();
+        let mut dec = ime_lexicon::IncrementalDecoder::default();
+        for digits in ["626664", "785432", "6442"] {
+            let t9 = dec
+                .resolve_t9(&guard.lexicon, &[], digits, 16, 16, T9Weights::default())
+                .unwrap();
+            println!("=== BREAKDOWN [{digits}] has_exact={} ===", t9.has_exact_paths);
+            println!("  penalties={:?}", t9.path_penalties);
+            println!("  priors={:?}", t9.path_priors);
+            println!("  is_tail={:?}", t9.path_is_tail);
+            let min_syls = t9
+                .path_penalties
+                .iter()
+                .filter(|(k, p)| **p <= 0.01 && !t9.path_is_tail.get(*k).copied().unwrap_or(false))
+                .map(|(k, _)| k.split_ascii_whitespace().count())
+                .min()
+                .unwrap_or(1);
+            let (c1, c2) = guard.hybrid_lm.char_context_state("");
+            let (w1, w2) = guard.hybrid_lm.word_context_state("");
+            for cand in t9.recall_candidates.iter().take(12) {
+                let lex = guard
+                    .lexicon
+                    .path_lexical_score(&cand.terms, &cand.term_pinyin, min_syls)
+                    .unwrap()
+                    .unwrap_or(f32::NAN);
+                let pen = t9.path_penalties.get(&cand.pinyin).copied().unwrap_or(0.0);
+                let pri = t9.path_priors.get(&cand.pinyin).copied().unwrap_or(0.0);
+                let tail = t9.path_is_tail.get(&cand.pinyin).copied().unwrap_or(false);
+                let (clp, unk) = guard.hybrid_lm.score_char_with_state(c1, c2, &cand.term);
+                let pmi = guard.hybrid_lm.score_word_pmi_with_state(w1, w2, &cand.terms);
+                let w = EngineWeights::default();
+                let tot = (lex - pen) + w.lm_weight * clp + w.collocation_weight * pmi + pri;
+                println!(
+                    "  {} ({}) terms={:?} tail={} unk={} lex={:.2} pen={:.2} pri={:.2} clp={:.2} pmi={:.2} tot={:.2}",
+                    cand.term, cand.pinyin, cand.terms, tail, unk, lex, pen, pri, clp, pmi, tot
+                );
+            }
+        }
     }
 }

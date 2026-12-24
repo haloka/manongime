@@ -128,11 +128,7 @@ public struct AppearanceTabView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         RoundedRectangle(cornerRadius: 8)
-                            .fill(
-                                effectiveStageDark
-                                    ? Color(red: 0x0C / 255.0, green: 0x10 / 255.0, blue: 0x18 / 255.0)
-                                    : Color(red: 0xEC / 255.0, green: 0xEA / 255.0, blue: 0xE2 / 255.0)
-                            )
+                            .fill(SettingsPalette.previewStage(dark: effectiveStageDark))
                     )
                 }
             }

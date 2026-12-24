@@ -1,5 +1,7 @@
 package link.socie.ime.ui
 
+import uniffi.ime_ffi.T9SidebarKind
+
 enum class KeyKind {
     CHAR, FN, ACCENT, SPACE,
     /** No key face, as for emoji; pressed it gets one. */
@@ -96,6 +98,14 @@ data class KeySpec(
     val menu: Boolean = false,
     val tone: KeyTone = KeyTone.DEFAULT,
     val corner: KeyCorner = KeyCorner.NORMAL,
+    /** Non-solid subtle highlight for an unlocked T9 recommended syllable (distinct from solid LIST_ON). */
+    val subtleHighlight: Boolean = false,
+    /** Lightweight divider drawn above this list row (e.g. between full T9 syllables and initials). */
+    val dividerBefore: Boolean = false,
+    /** Vertical row span in a [KeyboardLayout.columnGrid] layout (1..rows.size - rowIdx). */
+    val rowSpan: Int = 1,
+    /** Direct text committed when flicking upward on this key (e.g. `"1"`..`"9"` on T9 keypad). */
+    val flickUp: String? = null,
 )
 
 data class RowSpec(val keys: List<KeySpec>, val heightDp: Float = 46f, val gapDp: Float = 6f)
@@ -119,6 +129,14 @@ data class KeyboardLayout(
     val mainScrollable: Boolean = true,
     /** A new layout with the same key keeps the old one's scroll position. */
     val scrollKey: String? = null,
+    /** 5-column aligned grid where [side] owns (Col 0, Row 0..scrollRows-1) and all main keys live in FIXED. */
+    val columnGrid: Boolean = false,
+    /** Horizontal gap between the [side] rail and Col 1 of the main keypad. */
+    val sideMainGapDp: Float = 12f,
+    /** Column width weights for Col 1..N when [columnGrid] is true. */
+    val mainColumnWeights: List<Float> = emptyList(),
+    /** Optional compact (landscape) row-height multiplier override (null uses default 0.75f). */
+    val compactRowScale: Float? = null,
 )
 
 data class EnterSpec(val label: String?, val icon: KeyIcon?, val accent: Boolean)
@@ -146,6 +164,7 @@ object Layouts {
     val ZH_PERIOD_CHOICES = listOf("。", "？", "！", "…", "·", "～")
     val EN_COMMA_CHOICES = listOf(",", ".", "?", "!", "'", "\"", ":", ";")
     val EN_PERIOD_CHOICES = listOf(".", "?", "!", "…", "@", "/")
+    val T9_EN_PERIOD_CHOICES = listOf(".", "?", "!", "...", "@", "/")
 
     private val PAIRS = setOf(
         "（）", "《》", "【】", "「」", "『』", "〔〕", "“”", "‘’", "()", "[]", "{}", "<>",
@@ -252,8 +271,17 @@ object Layouts {
         ),
     )
 
-    private val T9_ZH_SIDE_PUNCTS = listOf("，", "。", "？", "！", "、", "：", "；", "…", "～", "（", "）", "“”", "@", ".")
-    private val T9_EN_SIDE_PUNCTS = listOf(",", ".", "?", "!", ":", ";", "'", "\"", "/", "-", "_", "@")
+    private val T9_ZH_SIDE_PUNCTS = listOf("？", "！", "、", "：", "；", "…", "～", "（", "）", "“”", "@", "/", ".")
+    private val T9_EN_SIDE_PUNCTS = listOf("?", "!", ":", ";", "'", "\"", "/", "-", "_", "@")
+    private val T9_NUM_SIDE_SYMS = listOf(
+        "+", "-", "*", "/", "=", ":", "_", "%", "@", "#",
+        ",", "(", ")", "?", "!", ";", "<", ">", "&", "~",
+    )
+    private val T9_COL_WEIGHTS = listOf(1f, 1f, 1f, 0.82f)
+    private const val T9_ROW_DP = 50f
+    private const val T9_SIDE_DP = 54f
+    private const val T9_SIDE_GAP_DP = 8f
+    private const val T9_COMPACT_SCALE = 0.70f
 
     private fun t9DigitKey(digit: Char, letters: String) = KeySpec(
         action = KeyAction.T9Digit(digit),
@@ -263,12 +291,18 @@ object Layouts {
         labelDp = 20f,
         captionDp = 10.5f,
         longPress = listOf(digit.toString()) + letters.lowercase().map { it.toString() },
+        flickUp = digit.toString(),
     )
 
     /**
-     * Chinese 9-key (T9) layout reusing [KeyboardLayout.side] (64 dp scrolling left column):
-     * - Idle: common punctuation list (`scrollKey = "t9_punct"` preserves scroll offset).
-     * - Composing: candidate pinyin prefix syllables & initials for locking left-to-right.
+     * Chinese 9-key (T9) layout using a unified 5-column aligned grid (`columnGrid = true`):
+     * - Left scrolling rail (54 dp, Col 0 Row 0..2):
+     *   - Idle: deduplicated punctuation list (`scrollKey = "t9_punct"`, keeping `@ / .` reachable).
+     *   - Composing: stratified pinyin syllables & initials (`scrollKey = "t9_sidebar"`, never falls
+     *     back to punctuation when empty).
+     * - Main keypad (all 16 keys in `FIXED`): `1..9` with upward flick to direct digits `"1".."9"`,
+     *   right column `⌫` / (`。` or `.` idle, `重输` composing) / 2-row spanning `发送/确定`,
+     *   and aligned bottom row `[符号 | 123 | 码农九宫 (long-press 0) | 中/英]`.
      */
     fun chineseT9(
         enter: EnterSpec,
@@ -276,18 +310,29 @@ object Layouts {
         composing: Boolean,
         sidebar: List<String>,
         sidebarConsumed: List<Int>,
+        sidebarKinds: List<T9SidebarKind> = emptyList(),
     ): KeyboardLayout {
-        val sideRows = if (composing && sidebar.isNotEmpty()) {
+        val sideRows = if (composing) {
+            var seenFull = false
+            var dividerPlaced = false
             sidebar.mapIndexed { i, syl ->
                 val consumed = sidebarConsumed.getOrElse(i) { 0 }
+                val kind = sidebarKinds.getOrElse(i) { T9SidebarKind.FULL_SYLLABLE }
+                val isFull = kind == T9SidebarKind.FULL_SYLLABLE
+                if (isFull) seenFull = true
+                val dividerBefore = !isFull && seenFull && !dividerPlaced
+                if (dividerBefore) dividerPlaced = true
                 RowSpec(
                     listOf(
                         KeySpec(
-                            KeyAction.T9LockSyllable(syl, consumed),
-                            syl,
-                            if (i == 0) KeyKind.LIST_ON else KeyKind.LIST,
+                            action = KeyAction.T9LockSyllable(syl, consumed),
+                            label = syl,
+                            kind = KeyKind.LIST,
                             fill = 1f,
-                            labelDp = 15f,
+                            labelDp = if (isFull) 15f else 13.5f,
+                            mutedLabel = !isFull,
+                            subtleHighlight = i == 0 && isFull,
+                            dividerBefore = dividerBefore,
                         ),
                     ),
                     heightDp = 36f,
@@ -312,59 +357,170 @@ object Layouts {
             fill = 1f,
             labelDp = if (composing) 15f else 20f,
             captionDp = 10.5f,
-            longPress = listOf("1") + (if (halfPunct) EN_COMMA_CHOICES else ZH_COMMA_CHOICES),
+            longPress = if (composing) {
+                listOf("1", "'")
+            } else {
+                listOf("1") + (if (halfPunct) EN_COMMA_CHOICES else ZH_COMMA_CHOICES)
+            },
+            flickUp = "1",
         )
         val rightMidKey = if (composing) {
-            KeySpec(KeyAction.ClearComposition, "重输", KeyKind.FN, units = 1.35f, labelDp = 15f, tone = KeyTone.SKY)
+            KeySpec(KeyAction.ClearComposition, "重输", KeyKind.FN, fill = 1f, labelDp = 15f, tone = KeyTone.SKY)
+        } else if (halfPunct) {
+            KeySpec(
+                KeyAction.Text("."),
+                ".",
+                KeyKind.FN,
+                fill = 1f,
+                labelDp = 24f,
+                longPress = T9_EN_PERIOD_CHOICES,
+                tone = KeyTone.SKY,
+            )
         } else {
             KeySpec(
-                KeyAction.Text("@"),
-                "@",
+                KeyAction.Text("。"),
+                "。",
                 KeyKind.FN,
-                units = 1.35f,
-                labelDp = 18f,
-                longPress = listOf("@", ".", "/", ":", "_", "-"),
+                fill = 1f,
+                labelDp = 24f,
+                longPress = ZH_PERIOD_CHOICES,
                 tone = KeyTone.SKY,
             )
         }
         val row1 = RowSpec(
-            listOf(oneKey, t9DigitKey('2', "ABC"), t9DigitKey('3', "DEF"), backspace(fill = 0f, corner = KeyCorner.TOP_RIGHT).copy(units = 1.35f)),
-            heightDp = 46f,
+            listOf(oneKey, t9DigitKey('2', "ABC"), t9DigitKey('3', "DEF"), backspace(fill = 1f, corner = KeyCorner.TOP_RIGHT)),
+            heightDp = T9_ROW_DP,
             gapDp = 6f,
         )
         val row2 = RowSpec(
             listOf(t9DigitKey('4', "GHI"), t9DigitKey('5', "JKL"), t9DigitKey('6', "MNO"), rightMidKey),
-            heightDp = 46f,
+            heightDp = T9_ROW_DP,
             gapDp = 6f,
         )
         val row3 = RowSpec(
-            listOf(t9DigitKey('7', "PQRS"), t9DigitKey('8', "TUV"), t9DigitKey('9', "WXYZ"), enter(enter, units = 1.35f, corner = KeyCorner.NORMAL)),
-            heightDp = 46f,
+            listOf(
+                t9DigitKey('7', "PQRS"),
+                t9DigitKey('8', "TUV"),
+                t9DigitKey('9', "WXYZ"),
+                enter(enter, units = 0f, fill = 1f, corner = KeyCorner.BOTTOM_RIGHT).copy(rowSpan = 2, labelDp = 16f),
+            ),
+            heightDp = T9_ROW_DP,
             gapDp = 6f,
         )
         val row4 = RowSpec(
             listOf(
-                fn("符号", KeyAction.ShowSymbols, units = 1.4f, tone = KeyTone.APRICOT, corner = KeyCorner.BOTTOM_LEFT),
-                fn("123", KeyAction.ShowNumbers, units = 1.3f, tone = KeyTone.SAGE),
-                space("码农九宫").copy(fill = 1.6f),
-                KeySpec(KeyAction.Text("0"), "0", KeyKind.FN, units = 1.0f, labelDp = 18f),
-                langKey(chinese = true).copy(units = 1.35f, corner = KeyCorner.BOTTOM_RIGHT),
+                fn("符号", KeyAction.ShowSymbols, units = 0f, fill = 1f, tone = KeyTone.APRICOT, corner = KeyCorner.BOTTOM_LEFT),
+                fn("123", KeyAction.ShowNumbers, units = 0f, fill = 0.80f, tone = KeyTone.SAGE),
+                space("码农九宫").copy(fill = 1.40f, longPress = listOf("0")),
+                langKey(chinese = true).copy(units = 0f, fill = 0.80f, corner = KeyCorner.NORMAL),
             ),
-            heightDp = 46f,
+            heightDp = T9_ROW_DP,
             gapDp = 6f,
         )
         return KeyboardLayout(
             rows = listOf(row1, row2, row3, row4),
             scrollRows = 3,
-            viewportHeightDp = GRID_DP,
+            viewportHeightDp = 0f,
             scrollRowGapDp = 8f,
             side = sideRows,
-            sideWidthDp = 64f,
+            sideWidthDp = T9_SIDE_DP,
             sideRowGapDp = 4f,
             mainScrollable = false,
-            scrollKey = if (composing) null else "t9_punct",
+            scrollKey = if (composing) "t9_sidebar" else "t9_punct",
+            columnGrid = true,
+            sideMainGapDp = T9_SIDE_GAP_DP,
+            mainColumnWeights = T9_COL_WEIGHTS,
+            compactRowScale = T9_COMPACT_SCALE,
         )
     }
+
+    /**
+     * T9-matched big-key number pad (`Panel.NUMBERS` when Chinese T9 mode is active).
+     *
+     * Shares exact 5-column geometry with [chineseT9] for zero height jump on `123 ↔ 返回`, keeps
+     * arithmetic/coder symbols in the scrolling left rail, places safe `Space` at R1 C4 (never a
+     * destructive clear-all action), and sets `符号` to [KeyCorner.NORMAL] so pastel corner icon
+     * substitution does not hide its label.
+     */
+    fun t9Numbers(enter: EnterSpec): KeyboardLayout {
+        fun digit(d: String) = KeySpec(KeyAction.Text(d), d, kind = KeyKind.CHAR, fill = 1f, labelDp = 24f)
+        val sideRows = T9_NUM_SIDE_SYMS.map { sym ->
+            RowSpec(
+                listOf(KeySpec(actionForSymbol(sym), sym, KeyKind.LIST, fill = 1f, labelDp = 16f)),
+                heightDp = 36f,
+                gapDp = 0f,
+            )
+        }
+        val row1 = RowSpec(
+            listOf(digit("1"), digit("2"), digit("3"), backspace(fill = 1f, corner = KeyCorner.TOP_RIGHT)),
+            heightDp = T9_ROW_DP,
+            gapDp = 6f,
+        )
+        val row2 = RowSpec(
+            listOf(
+                digit("4"),
+                digit("5"),
+                digit("6"),
+                KeySpec(
+                    action = KeyAction.Space,
+                    label = null,
+                    kind = KeyKind.FN,
+                    fill = 1f,
+                    icon = KeyIcon.SPACE,
+                    tone = KeyTone.DEFAULT,
+                    corner = KeyCorner.NORMAL,
+                ),
+            ),
+            heightDp = T9_ROW_DP,
+            gapDp = 6f,
+        )
+        val row3 = RowSpec(
+            listOf(
+                digit("7"),
+                digit("8"),
+                digit("9"),
+                enter(enter, units = 0f, fill = 1f, corner = KeyCorner.BOTTOM_RIGHT).copy(rowSpan = 2, labelDp = 16f),
+            ),
+            heightDp = T9_ROW_DP,
+            gapDp = 6f,
+        )
+        val row4 = RowSpec(
+            listOf(
+                fn("返回", KeyAction.ShowLetters, units = 0f, fill = 1f, tone = KeyTone.SAGE, corner = KeyCorner.BOTTOM_LEFT),
+                fn("符号", KeyAction.ShowSymbols, units = 0f, fill = 1f, tone = KeyTone.APRICOT, corner = KeyCorner.NORMAL),
+                digit("0"),
+                KeySpec(
+                    action = KeyAction.Text("."),
+                    label = ".",
+                    kind = KeyKind.CHAR,
+                    fill = 1f,
+                    labelDp = 24f,
+                    longPress = listOf(".", ",", ":", "-", "/"),
+                ),
+            ),
+            heightDp = T9_ROW_DP,
+            gapDp = 6f,
+        )
+        return KeyboardLayout(
+            rows = listOf(row1, row2, row3, row4),
+            scrollRows = 3,
+            viewportHeightDp = 0f,
+            scrollRowGapDp = 8f,
+            side = sideRows,
+            sideWidthDp = T9_SIDE_DP,
+            sideRowGapDp = 4f,
+            mainScrollable = false,
+            scrollKey = "t9_num_syms",
+            columnGrid = true,
+            sideMainGapDp = T9_SIDE_GAP_DP,
+            mainColumnWeights = T9_COL_WEIGHTS,
+            compactRowScale = T9_COMPACT_SCALE,
+        )
+    }
+
+    /** Routes `Panel.NUMBERS` to the big-key T9 pad only when Chinese T9 is active. */
+    fun numbersForMode(enter: EnterSpec, t9Active: Boolean): KeyboardLayout =
+        if (t9Active) t9Numbers(enter) else numbers(enter)
 
     /** [accents]: long-press choices per letter (a → ā á ǎ à ä …), after its corner character. */
     fun english(shift: ShiftState, enter: EnterSpec, accents: Map<Char, List<String>> = emptyMap()): KeyboardLayout {

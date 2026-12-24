@@ -43,6 +43,8 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
 
     interface Listener {
         fun onKey(action: KeyAction)
+        /** Fired repeatedly while Backspace is held down (distinct from a single tap). */
+        fun onBackspaceRepeat() { onKey(KeyAction.Backspace) }
         /** A long-press choice or a corner hint, from the key whose action is [from]. */
         fun onKeyText(text: String, from: KeyAction)
         fun onCursorStep(step: Int)
@@ -60,7 +62,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         val touchable get() = spec.kind != KeyKind.HEADER && !spec.isPlaceholder
     }
 
-    private enum class Mode { PRESS, LONG, MENU, SPACE_SWIPE, BACK_CLEAR, SCROLL }
+    private enum class Mode { PRESS, LONG, MENU, SPACE_SWIPE, BACK_CLEAR, SCROLL, FLICK_UP }
 
     private class Touch(val pointerId: Int, var key: Key?, val pane: Int, val downX: Float, val downY: Float) {
         var mode = Mode.PRESS
@@ -88,9 +90,13 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             val prevPressed = pressedKey
             val canPreserveTouch = prevTouch != null &&
                 !heightChanges &&
+                old.columnGrid == value.columnGrid &&
                 old.scrollRows == value.scrollRows &&
-                old.side.isNotEmpty() == value.side.isNotEmpty() &&
-                (prevTouch.mode == Mode.PRESS || prevTouch.mode == Mode.LONG)
+                hasSidePane(old) == hasSidePane(value) &&
+                old.sideWidthDp == value.sideWidthDp &&
+                old.sideMainGapDp == value.sideMainGapDp &&
+                old.mainColumnWeights == value.mainColumnWeights &&
+                (prevTouch.mode == Mode.PRESS || prevTouch.mode == Mode.LONG || prevTouch.mode == Mode.FLICK_UP)
             field = value
             scroller.forceFinished(true)
             if (!keep) {
@@ -104,7 +110,8 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                     k.pane == prevKey.pane &&
                         k.spec.action == prevKey.spec.action &&
                         k.touchable &&
-                        (prevTouch.mode != Mode.LONG || k.spec.longPress == prevKey.spec.longPress)
+                        (prevTouch.mode != Mode.LONG || k.spec.longPress == prevKey.spec.longPress) &&
+                        (prevTouch.mode != Mode.FLICK_UP || k.spec.flickUp == prevKey.spec.flickUp)
                 }
                 if (matched != null) {
                     prevTouch.key = matched
@@ -154,6 +161,8 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private val hintTypeface: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     private val keyPath = Path()
     private val keyRadii = FloatArray(8)
+    private val railClipPath = Path()
+    private val railClipRadii = FloatArray(8)
     private val bounds = Rect()
     private val tmp = RectF()
     private val tmp2 = RectF()
@@ -167,7 +176,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                 mainHandler.removeCallbacks(this)
                 return
             }
-            listener.onKey(KeyAction.Backspace)
+            dispatchBackspaceEvent(listener, isRepeat = true)
             val after = touch
             if (after !== t || after.mode != Mode.PRESS || after.key?.spec?.action != KeyAction.Backspace) {
                 mainHandler.removeCallbacks(this)
@@ -224,6 +233,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
 
     private fun contentHeightPx(l: KeyboardLayout): Float {
         if (l.rows.isEmpty()) return 0f
+        if (l.columnGrid) return dp(ColumnGridGeometry.totalHeightDp(l, compact, heightScale))
         var h = padV * 2
         val fixed = l.rows.drop(l.scrollRows)
         if (l.scrollRows > 0) h += viewportHeight(l) + rowGap
@@ -243,10 +253,45 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         rebuildKeys()
     }
 
+    private fun hasSidePane(l: KeyboardLayout): Boolean = l.side.isNotEmpty() || l.sideWidthDp > 0f
+
     private fun rebuildKeys() {
         keys.clear()
         val w = width.toFloat()
         if (w <= 0f || layout.rows.isEmpty()) return
+        if (layout.columnGrid) {
+            val geom = ColumnGridGeometry.compute(w / density, layout, compact, heightScale)
+            viewportTop = dp(geom.viewportTopDp)
+            viewportBottom = dp(geom.viewportBottomDp)
+            paneLeft[SIDE] = dp(geom.sideLeftDp)
+            paneRight[SIDE] = dp(geom.sideRightDp)
+            paneLeft[MAIN] = dp(geom.mainLeftDp)
+            paneRight[MAIN] = dp(geom.mainRightDp)
+            contentH[SIDE] = dp(geom.sideContentHeightDp)
+            contentH[MAIN] = 0f
+            rowTops = FloatArray(0)
+            for (cell in geom.sideCells) {
+                keys += Key(
+                    cell.spec,
+                    RectF(dp(cell.leftDp), dp(cell.topDp), dp(cell.rightDp), dp(cell.bottomDp)),
+                    SIDE,
+                )
+            }
+            for (cell in geom.mainCells) {
+                keys += Key(
+                    cell.spec,
+                    RectF(dp(cell.leftDp), dp(cell.topDp), dp(cell.rightDp), dp(cell.bottomDp)),
+                    FIXED,
+                )
+            }
+            for (p in 0..1) scroll[p] = scroll[p].coerceIn(0f, maxScroll(p))
+            if (pendingSection >= 0) {
+                val s = pendingSection
+                pendingSection = -1
+                scrollToSection(s)
+            }
+            return
+        }
         val side = dp(4f)
         val avail = w - 2 * side
         val unit = (avail - 9 * dp(6f)) / 10f
@@ -257,7 +302,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             viewportBottom = y + viewportHeight(layout)
             var mainLeft = side
             var mainWidth = avail
-            if (layout.side.isNotEmpty()) {
+            if (hasSidePane(layout)) {
                 val sw = dp(layout.sideWidthDp)
                 paneLeft[SIDE] = side
                 paneRight[SIDE] = side + sw
@@ -267,7 +312,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                     placeRow(row, cy, side, sw, unit, SIDE)
                     cy += rowHeight(row) + gap
                 }
-                contentH[SIDE] = max(0f, cy - gap - y)
+                contentH[SIDE] = if (layout.side.isEmpty()) 0f else max(0f, cy - gap - y)
                 // Room for the divider between the list and the grid.
                 mainLeft = side + sw + dp(12f)
                 mainWidth = avail - sw - dp(12f)
@@ -337,8 +382,18 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     }
 
     private fun paneAt(x: Float, y: Float): Int {
+        if (layout.columnGrid) {
+            return if (hasSidePane(layout) &&
+                x < (paneRight[SIDE] + paneLeft[MAIN]) / 2f &&
+                y < viewportBottom + rowGap / 2f
+            ) {
+                SIDE
+            } else {
+                FIXED
+            }
+        }
         if (layout.scrollRows == 0 || y >= viewportBottom + rowGap / 2f) return FIXED
-        return if (layout.side.isNotEmpty() && x < (paneRight[SIDE] + paneLeft[MAIN]) / 2f) SIDE else MAIN
+        return if (hasSidePane(layout) && x < (paneRight[SIDE] + paneLeft[MAIN]) / 2f) SIDE else MAIN
     }
 
     private fun keyAt(x: Float, y: Float): Key? {
@@ -418,6 +473,15 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         invalidate()
     }
 
+    /** Back to the top of the side list (e.g. when T9 locked syllable count changes). */
+    fun scrollSideToTop() {
+        if (flingPane == SIDE) scroller.forceFinished(true)
+        if (scroll[SIDE] != 0f) {
+            scroll[SIDE] = 0f
+            invalidate()
+        }
+    }
+
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             setScroll(flingPane, scroller.currY.toFloat(), byUser = true)
@@ -440,7 +504,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     override fun onDraw(canvas: Canvas) {
         canvas.drawColor(theme.board)
         val w = width.toFloat()
-        val railCard = layout.scrollRows > 0 && layout.side.isNotEmpty() && theme.t9RailCardBg != null
+        val railCard = layout.scrollRows > 0 && hasSidePane(layout) && theme.t9RailCardBg != null
         if (railCard) {
             railRect.set(paneLeft[SIDE], viewportTop, paneRight[SIDE], viewportBottom)
             val railR = dp(theme.radiusDp)
@@ -456,6 +520,23 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                 tmp.inset(sw / 2f, sw / 2f)
                 drawKeyShape(canvas, tmp, railCorner, railR, railBoost, strokePaint)
             }
+            val clipInset = if (theme.keyBorder != null) dp(theme.keyBorderWidthDp) else dp(1f)
+            tmp.set(railRect)
+            tmp.inset(clipInset, clipInset)
+            val innerR = max(0f, railR - clipInset)
+            val innerBoost = railBoost?.let { max(0f, it - clipInset) }
+            railClipRadii.fill(innerR)
+            if (innerBoost != null && railCorner != KeyCorner.NORMAL) {
+                when (railCorner) {
+                    KeyCorner.TOP_LEFT -> { railClipRadii[0] = innerBoost; railClipRadii[1] = innerBoost }
+                    KeyCorner.TOP_RIGHT -> { railClipRadii[2] = innerBoost; railClipRadii[3] = innerBoost }
+                    KeyCorner.BOTTOM_RIGHT -> { railClipRadii[4] = innerBoost; railClipRadii[5] = innerBoost }
+                    KeyCorner.BOTTOM_LEFT -> { railClipRadii[6] = innerBoost; railClipRadii[7] = innerBoost }
+                    KeyCorner.NORMAL -> Unit
+                }
+            }
+            railClipPath.reset()
+            railClipPath.addRoundRect(tmp, railClipRadii, Path.Direction.CW)
         }
         for (k in keys) {
             if (k.spec.isPlaceholder) continue
@@ -464,15 +545,9 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                 if (r.bottom < viewportTop || r.top > viewportBottom) continue
                 canvas.save()
                 if (k.pane == SIDE && railCard) {
-                    val pad = dp(3f)
-                    canvas.clipRect(
-                        paneLeft[SIDE] + pad,
-                        viewportTop + pad,
-                        paneRight[SIDE] - pad,
-                        viewportBottom - pad,
-                    )
+                    canvas.clipPath(railClipPath)
                     tmp.set(r)
-                    tmp.inset(dp(3.5f), dp(1f))
+                    tmp.inset(dp(if (layout.columnGrid) ColumnGridGeometry.PASTEL_RAIL_INSET_X_DP else 3.5f), dp(1f))
                     drawKey(canvas, k, RectF(tmp))
                 } else {
                     canvas.clipRect(paneLeft[k.pane] - dp(2f), viewportTop, paneRight[k.pane] + dp(2f), viewportBottom + dp(2f))
@@ -484,13 +559,18 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             }
         }
         if (layout.scrollRows > 0) {
-            if (layout.side.isNotEmpty()) {
+            if (hasSidePane(layout)) {
+                val dividerX = (paneRight[SIDE] + paneLeft[MAIN]) / 2f
                 if (!railCard) {
                     fillPaint.color = theme.sep
-                    val x = (paneRight[SIDE] + paneLeft[MAIN]) / 2f
-                    canvas.drawRect(x - dp(0.5f), viewportTop, x + dp(0.5f), viewportBottom, fillPaint)
+                    canvas.drawRect(dividerX - dp(0.5f), viewportTop, dividerX + dp(0.5f), viewportBottom, fillPaint)
                 }
-                drawThumb(canvas, SIDE, paneRight[SIDE] + dp(1.5f))
+                val thumbX = if (layout.columnGrid) {
+                    dividerX - dp(ColumnGridGeometry.SIDE_THUMB_WIDTH_DP / 2f)
+                } else {
+                    paneRight[SIDE] + dp(1.5f)
+                }
+                drawThumb(canvas, SIDE, thumbX)
             }
             drawThumb(canvas, MAIN, w - dp(3f))
         }
@@ -645,7 +725,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             drawPastelBackspaceIcon(canvas, r, fg)
             return
         }
-        spec.icon?.let { drawIcon(canvas, it, r, fg) }
+        spec.icon?.let { drawIcon(canvas, it, r, fg, if (spec.rowSpan >= 2) 26f else 22f) }
         val centeredHint = t.centeredTopHints && spec.hint != null && spec.label != null && spec.caption == null
         if (centeredHint) {
             drawTopHintAndLabel(canvas, spec, spec.label!!, spec.hint!!, r, fg)
@@ -806,8 +886,12 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         val on = spec.kind == KeyKind.LIST_ON
         val isT9Rail = spec.action !is KeyAction.Block
         val inPastelRail = t.t9RailCardBg != null && isT9Rail
+        if (spec.dividerBefore && isT9Rail) {
+            fillPaint.color = t.sep
+            canvas.drawRect(r.left + dp(8f), r.top - dp(1.5f), r.right - dp(8f), r.top - dp(0.5f), fillPaint)
+        }
+        val pill = dp(if (inPastelRail) 8f else t.pillRadiusDp)
         if (on || pressed) {
-            val pill = dp(if (inPastelRail) 8f else t.pillRadiusDp)
             fillPaint.color = when {
                 on && inPastelRail && t.pastel != null -> t.pastel.skyBg
                 on -> t.pillBg
@@ -822,16 +906,26 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                 tmp.inset(sw / 2f, sw / 2f)
                 canvas.drawRoundRect(tmp, pill, pill, strokePaint)
             }
+        } else if (spec.subtleHighlight && isT9Rail) {
+            // Subtle non-solid outline for unlocked recommended T9 syllable (never confused with solid LIST_ON).
+            val sw = dp(1f)
+            strokePaint.color = t.sep
+            strokePaint.strokeWidth = sw
+            tmp.set(r)
+            tmp.inset(dp(2f), dp(2f))
+            canvas.drawRoundRect(tmp, pill, pill, strokePaint)
         }
         val label = spec.label ?: return
-        textPaint.typeface = if (on && isT9Rail) hintTypeface else Typeface.DEFAULT
+        textPaint.typeface = if ((on || spec.subtleHighlight) && isT9Rail) hintTypeface else Typeface.DEFAULT
         textPaint.textSize = dp(spec.labelDp)
-        val room = r.width() - dp(if (isT9Rail) 8f else 12f)
+        val room = r.width() - dp(if (isT9Rail) ColumnGridGeometry.T9_RAIL_TEXT_MARGIN_DP else 12f)
         val w = textPaint.measureText(label)
         if (w > room && w > 0f) textPaint.textSize *= room / w
         textPaint.color = when {
             on && inPastelRail && t.pastel != null -> t.pastel.skyFg
             on -> t.pillText
+            spec.mutedLabel -> t.muted
+            spec.subtleHighlight && isT9Rail -> t.preedit
             else -> t.text
         }
         val fm = textPaint.fontMetrics
@@ -1020,7 +1114,13 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         textPaint.typeface = Typeface.DEFAULT
         textPaint.textSize = big
         textPaint.color = if (spec.mutedLabel) theme.muted else fg
-        canvas.drawText(label, r.centerX() - labelW / 2f, topY - bigFm.ascent, textPaint)
+        val lx = if (isFullWidthPunctuation(label)) {
+            textPaint.getTextBounds(label, 0, label.length, bounds)
+            r.centerX() - bounds.exactCenterX()
+        } else {
+            r.centerX() - labelW / 2f
+        }
+        canvas.drawText(label, lx, topY - bigFm.ascent, textPaint)
 
         textPaint.typeface = hintTypeface
         textPaint.textSize = cap
@@ -1028,10 +1128,10 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         canvas.drawText(caption, r.centerX() - capW / 2f, topY + bigH + gap - capFm.ascent, textPaint)
     }
 
-    private fun drawIcon(canvas: Canvas, icon: KeyIcon, r: RectF, color: Int) {
+    private fun drawIcon(canvas: Canvas, icon: KeyIcon, r: RectF, color: Int, sizeDp: Float = 22f) {
         val d = icons.getOrPut(icon) { context.getDrawable(iconRes(icon))!!.mutate() }
         d.setTint(color)
-        val s = dp(22f).toInt()
+        val s = dp(sizeDp).toInt()
         val cx = r.centerX().toInt()
         val cy = r.centerY().toInt()
         d.setBounds(cx - s / 2, cy - s / 2, cx + s / 2, cy + s / 2)
@@ -1060,11 +1160,14 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                 touch?.let { finish(it, commit = true) }
-                // A touch that stops a fling only stops it; it types nothing.
-                val stoppedFling = !scroller.isFinished
-                scroller.forceFinished(true)
                 val i = ev.actionIndex
-                start(ev.getPointerId(i), ev.getX(i), ev.getY(i), stoppedFling)
+                val x = ev.getX(i)
+                val y = ev.getY(i)
+                // Only absorb the tap when touching the pane that is actually flinging;
+                // tapping a main keypad key while the side rail is coasting must not swallow the key.
+                val stoppedFling = !scroller.isFinished && paneAt(x, y) == flingPane
+                scroller.forceFinished(true)
+                start(ev.getPointerId(i), x, y, stoppedFling)
             }
             MotionEvent.ACTION_MOVE -> {
                 val t = touch ?: return true
@@ -1106,7 +1209,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         if (key == null) return
         press(key)
         if (key.spec.action == KeyAction.Backspace) {
-            listener.onKey(KeyAction.Backspace)
+            dispatchBackspaceEvent(listener, isRepeat = false)
             repeatCount = 0
             if (touch === t && t.mode == Mode.PRESS && t.key?.spec?.action == KeyAction.Backspace) {
                 mainHandler.postDelayed(repeatRunnable, 400L)
@@ -1128,13 +1231,16 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         pressedKey = key
         if (listener.hapticsEnabled()) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
         if (listener.soundEnabled()) playSoundEffect(SoundEffectConstants.CLICK)
-        val label = key.spec.label
+        showKeyPreview(key, pressPreviewText(key.spec))
+        invalidate()
+    }
+
+    private fun showKeyPreview(key: Key, label: String?) {
         if ((key.spec.kind == KeyKind.CHAR || key.spec.kind == KeyKind.BARE) && label != null) {
             overlay?.showPreview(toOverlay(key), label, key.spec.mono, emoji = key.spec.kind == KeyKind.BARE)
         } else {
             overlay?.hidePreview()
         }
-        invalidate()
     }
 
     private fun clearPressVisuals() {
@@ -1164,6 +1270,14 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                 }
             }
             Mode.BACK_CLEAR -> Unit
+            Mode.FLICK_UP -> {
+                if (key != null && T9FlickGesture.shouldCancelFlick(dy, density, compact)) {
+                    t.mode = Mode.PRESS
+                    // Do not reschedule longPressRunnable so pulling back cannot unexpectedly pop choices.
+                    showKeyPreview(key, pressPreviewText(key.spec))
+                    invalidate()
+                }
+            }
             Mode.PRESS -> when {
                 t.pane >= 0 && (key == null || key.pane >= 0) && abs(dy) > touchSlop && maxScroll(t.pane) > 0f -> {
                     t.mode = Mode.SCROLL
@@ -1181,14 +1295,24 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                         mainHandler.removeCallbacks(repeatRunnable)
                     }
                 }
+                key.spec.flickUp != null && T9FlickGesture.shouldTriggerFlick(dx, dy, touchSlop, density, compact) -> {
+                    t.mode = Mode.FLICK_UP
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (listener.hapticsEnabled()) performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    showKeyPreview(key, key.spec.flickUp)
+                    invalidate()
+                }
+                key.spec.flickUp != null && T9FlickGesture.inUpwardCone(dx, dy, touchSlop) -> {
+                    // Suspend neighbour slide while traveling upward toward the flick-up threshold.
+                    Unit
+                }
                 (key.pane == FIXED || (key.pane == MAIN && maxScroll(MAIN) <= 0f)) &&
-                    key.spec.kind != KeyKind.SEGMENTED && key.spec.action != KeyAction.Space -> {
+                    T9FlickGesture.canSlideFrom(key.spec.action, key.spec.kind) -> {
                     // Sliding onto a neighbouring key types that one instead.
                     val other = keyAt(x, y)
                     if (other != null && other !== key &&
                         (other.pane == FIXED || (other.pane == MAIN && maxScroll(MAIN) <= 0f)) &&
-                        other.spec.kind != KeyKind.SEGMENTED &&
-                        other.spec.action != KeyAction.Backspace && other.spec.action != KeyAction.Space
+                        T9FlickGesture.canSlideInto(other.spec.action, other.spec.kind)
                     ) {
                         t.key = other
                         press(other)
@@ -1264,6 +1388,10 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                 }
             }
             Mode.LONG -> if (chosen != null && key != null) listener.onKeyText(chosen, key.spec.action)
+            Mode.FLICK_UP -> {
+                val flick = key?.spec?.flickUp
+                if (flick != null) listener.onKeyText(flick, key.spec.action)
+            }
             Mode.BACK_CLEAR -> listener.onClearComposition()
             else -> Unit
         }
@@ -1307,9 +1435,21 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
 
     private fun toOverlayY(y: Float): Float = y + overlayOffset().second
 
-    private companion object {
-        const val FIXED = -1
-        const val MAIN = 0
-        const val SIDE = 1
+    companion object {
+        private const val FIXED = -1
+        private const val MAIN = 0
+        private const val SIDE = 1
+
+        /**
+         * Routes initial Backspace press (`isRepeat = false`) to [Listener.onKey] and held repeat
+         * ticks (`isRepeat = true`) to [Listener.onBackspaceRepeat].
+         */
+        internal fun dispatchBackspaceEvent(listener: Listener, isRepeat: Boolean) {
+            if (isRepeat) {
+                listener.onBackspaceRepeat()
+            } else {
+                listener.onKey(KeyAction.Backspace)
+            }
+        }
     }
 }

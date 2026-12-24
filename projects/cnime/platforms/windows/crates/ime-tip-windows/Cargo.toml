@@ -20,6 +20,7 @@ ime-ipc-windows = { path = "../ime-ipc-windows" }
 ime-types = { path = "../../../../core/crates/ime-types" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",

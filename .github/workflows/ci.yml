@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Called by release.yml as the gate for tags.
+  workflow_call:
 
 concurrency:
   group: ci-${{ github.ref }}

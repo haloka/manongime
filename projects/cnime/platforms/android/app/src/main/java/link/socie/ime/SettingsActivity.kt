@@ -46,6 +46,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import link.socie.ime.p2p.MdnsPeerDiscovery
+import link.socie.ime.p2p.PeerChannelLabels
 import link.socie.ime.security.KeystoreClipboardStore
 import link.socie.ime.security.KeystoreCredentialsStore
 import link.socie.ime.security.KeystoreUserDataStore
@@ -150,6 +151,7 @@ class SettingsActivity : Activity() {
     private var themeSeg: SegmentedPillBar? = null
     private var runModeSeg: SegmentedPillBar? = null
     private var runModeHintView: TextView? = null
+    private var clipboardSwitch: TactileSwitchView? = null
     private var traditionalSwitch: TactileSwitchView? = null
     private var fuzzyInitialsSwitch: TactileSwitchView? = null
     private var fuzzyFinalsSwitch: TactileSwitchView? = null
@@ -163,6 +165,14 @@ class SettingsActivity : Activity() {
     private var tryoutOrientationBtn: TextView? = null
     private var refreshTryoutLayout: (() -> Unit)? = null
 
+    private val activePeerSyncListener: () -> Unit = {
+        if (!isFinishing && !isDestroyed) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) refreshCollabSectionsAsync()
+            }
+        }
+    }
+
     private var syncingFromPrefs = false
     private val prefsSyncListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (isFinishing || isDestroyed) return@OnSharedPreferenceChangeListener
@@ -174,7 +184,14 @@ class SettingsActivity : Activity() {
             ImePrefs.KEY_FUZZY_INITIALS,
             ImePrefs.KEY_FUZZY_FINALS,
             ImePrefs.KEY_CUSTOM_PHRASES,
+            ImePrefs.KEY_CLIPBOARD_SYNC,
             -> runOnUiThread { syncControlsFromPrefs() }
+            ImePrefs.KEY_RUN_MODE,
+            ImePrefs.KEY_P2P_RELOAD_SEQ,
+            -> runOnUiThread {
+                syncControlsFromPrefs()
+                refreshCollabSectionsAsync()
+            }
             ImePrefs.KEY_THEME -> runOnUiThread {
                 if (resolveEffectiveDark() != effectiveDark) {
                     recreateWithTab()
@@ -326,6 +343,7 @@ class SettingsActivity : Activity() {
         setContentView(rootShell)
         selectTab(activeTabIndex, resetScroll = false)
         ImePrefs.registerListener(this, prefsSyncListener)
+        ImePrefs.addActivePeerListener(activePeerSyncListener)
     }
 
     private fun configureSystemBars() {
@@ -583,6 +601,11 @@ class SettingsActivity : Activity() {
 
         return page
     }
+
+    private fun closeButton(dlg: Dialog): View =
+        ui.pillButton("×", ButtonStyle.GHOST, compact = true) { dismissDialog(dlg) }.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 20f)
+        }
 
     private fun specRow(title: String, control: View): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -923,10 +946,10 @@ class SettingsActivity : Activity() {
         val ergoCard = ui.card()
         ergoCard.addView(ui.cardHeader("编辑与防误触"))
         val (undoRow, _) = ui.switchRow(
-            title = "误上屏单次退格撤回",
-            subtitle = "选词上屏后按一次退格，原子恢复原拼音或 T9 组词",
-            checked = ImePrefs.undoCommit(this),
-        ) { on -> ImePrefs.setUndoCommit(this, on) }
+            title = "选词上屏后短时退格还原拼音（可选）",
+            subtitle = "默认关闭；开启后 2 秒内轻按退格可还原原拼音（不影响英文双击空格句号退格还原）",
+            checked = ImePrefs.backspaceRestoresPinyin(this),
+        ) { on -> ImePrefs.setBackspaceRestoresPinyin(this, on) }
         ergoCard.addView(undoRow, ui.cardMarginParams(10f))
         ergoCard.addView(ui.divider(8f))
 
@@ -1144,11 +1167,12 @@ class SettingsActivity : Activity() {
         modeCard.addView(hintTv, ui.cardMarginParams(8f))
         modeCard.addView(ui.divider(10f))
 
-        val (clipRow, _) = ui.switchRow(
+        val (clipRow, clipSw) = ui.switchRow(
             title = "跨端剪贴板同步",
             subtitle = "默认关闭 · 仅入加密历史与顶栏胶囊，绝不覆盖系统剪贴板",
             checked = ImePrefs.clipboardSync(this),
         ) { on -> ImePrefs.setClipboardSync(this, on) }
+        clipboardSwitch = clipSw
         modeCard.addView(clipRow)
         page.addView(modeCard, ui.cardMarginParams(12f))
 
@@ -1187,7 +1211,7 @@ class SettingsActivity : Activity() {
 
     private fun runModeDescription(mode: Int): String = when (mode) {
         ImePrefs.RUN_MODE_AUTO -> "按本机内存与微基准自动选择最优解码策略，密码框物理断网。"
-        ImePrefs.RUN_MODE_SMART -> "同局域网连接个人电脑加速长句重排，离线自动回退端侧解码。"
+        ImePrefs.RUN_MODE_SMART -> "局域网优先直连个人电脑加速长句重排；绑定 imehub 后支持跨网 IPv6 / 打洞 / 密文中继，离线自动回退端侧解码。"
         ImePrefs.RUN_MODE_LOCAL -> "完全关闭 P2P 网络，纯本机词库与语言模型零联网运行。"
         else -> "在键盘顶栏显示 ⚡PC 状态与实时重排延迟，便于调试协同链路。"
     }
@@ -1232,7 +1256,7 @@ class SettingsActivity : Activity() {
         val headerCloseBtn = ui.pillButton("收起", ButtonStyle.PRIMARY, compact = true) {
             dismissDialog(dlg)
         }
-        val portraitCloseX = ui.pillButton("×", ButtonStyle.GHOST, compact = true) { dismissDialog(dlg) }
+        val portraitCloseX = closeButton(dlg)
 
         val headRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1476,6 +1500,10 @@ class SettingsActivity : Activity() {
             traditionalSwitch?.setChecked(ImePrefs.traditionalOutput(this), animate = false, notify = false)
             fuzzyInitialsSwitch?.setChecked(ImePrefs.fuzzyInitials(this), animate = false, notify = false)
             fuzzyFinalsSwitch?.setChecked(ImePrefs.fuzzyFinals(this), animate = false, notify = false)
+            val curRunMode = ImePrefs.runModePref(this).coerceIn(0, 3)
+            runModeSeg?.setSelectedIndex(curRunMode, notify = false)
+            runModeHintView?.text = runModeDescription(curRunMode)
+            clipboardSwitch?.setChecked(ImePrefs.clipboardSync(this), animate = false, notify = false)
             updateFuzzyBadge()
             refreshCustomPhrasesSection()
         } finally {
@@ -1496,6 +1524,7 @@ class SettingsActivity : Activity() {
 
     override fun onDestroy() {
         ImePrefs.unregisterListener(this, prefsSyncListener)
+        ImePrefs.removeActivePeerListener(activePeerSyncListener)
         activeHubCancelled?.set(true)
         activePairingCancelled?.set(true)
         activePairingCancelFn?.let { cancelFn ->
@@ -1698,7 +1727,7 @@ class SettingsActivity : Activity() {
                 )
             }
             addView(tCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            addView(ui.pillButton("×", ButtonStyle.GHOST, compact = true) { dismissDialog(dlg) })
+            addView(closeButton(dlg))
         }
         modal.addView(headRow)
         modal.addView(ui.divider(10f))
@@ -2044,37 +2073,76 @@ class SettingsActivity : Activity() {
             val snapshot = CollabSnapshot(peers, currentAddr, hubLinked, pendingLua)
             runOnUiThread {
                 if (isFinishing || isDestroyed || collabRefreshSeq.get() != seq) return@runOnUiThread
-                renderPairedPeers(snapshot.peers, snapshot.currentAddr)
-                renderHubAndLuaSection(snapshot.hubLinked, snapshot.pendingLua)
+                renderPairedPeers(snapshot.peers, snapshot.currentAddr, snapshot.hubLinked)
+                renderHubAndLuaSection(snapshot.hubLinked, snapshot.pendingLua, snapshot.peers.isNotEmpty())
             }
         }
     }
 
-    private fun renderPairedPeers(peers: List<TrustedPeerSummary>, currentAddr: String) {
+    private fun openImeHubTopologyPage() {
+        val parsed = runCatching { Uri.parse(IMEHUB_TOPOLOGY_URL) }.getOrNull()
+        val safeHttps = parsed != null && parsed.scheme.equals("https", ignoreCase = true)
+        if (!safeHttps) {
+            Toast.makeText(this, "拓扑链接协议无效", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, parsed))
+        }.onFailure {
+            Toast.makeText(this, "无法打开浏览器，请手动访问 $IMEHUB_TOPOLOGY_URL", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun renderPairedPeers(peers: List<TrustedPeerSummary>, currentAddr: String, hubLinked: Boolean) {
         if (!::peersContainer.isInitialized) return
         peersContainer.removeAllViews()
 
+        val localOnly = ImePrefs.runModePref(this) == ImePrefs.RUN_MODE_LOCAL
+
         if (peers.isEmpty()) {
             val emptyCard = ui.card()
-            emptyCard.addView(
-                ui.cardHeader(
-                    title = "本机独立运行中",
-                    trailingView = ui.badge("零网络请求", palette.sunkenBg, palette.inkMuted, palette.stroke),
-                ),
-            )
-            emptyCard.addView(
-                ui.label(
-                    "尚未绑定个人电脑。扫码配对后，可在同局域网借助电脑端神经模型加速长句重排，密码框物理断网。",
-                    12.5f,
-                    palette.inkMuted,
-                ).apply { setLineSpacing(ui.dp(2f).toFloat(), 1f) },
-                ui.cardMarginParams(8f),
-            )
+            if (hubLinked) {
+                emptyCard.addView(
+                    ui.cardHeader(
+                        title = "已接入 imehub 跨网账号",
+                        trailingView = ui.badge("等待桌面算力端", palette.okChipBg, palette.okFg, palette.okBorder),
+                    ),
+                )
+                emptyCard.addView(
+                    ui.label(
+                        "当前尚未发现已绑定的 Windows / macOS 算力电脑。请在电脑端设置页点击「登录绑定 / 关联账号」，或点击下方打开网络拓扑排查。",
+                        12.5f,
+                        palette.inkMuted,
+                    ).apply { setLineSpacing(ui.dp(2f).toFloat(), 1f) },
+                    ui.cardMarginParams(8f),
+                )
+                emptyCard.addView(
+                    ui.pillButton("打开网络拓扑与排障 (imehub)", ButtonStyle.SECONDARY, compact = true) {
+                        openImeHubTopologyPage()
+                    },
+                    ui.cardMarginParams(10f),
+                )
+            } else {
+                emptyCard.addView(
+                    ui.cardHeader(
+                        title = "本机独立运行中",
+                        trailingView = ui.badge("零网络请求", palette.sunkenBg, palette.inkMuted, palette.stroke),
+                    ),
+                )
+                emptyCard.addView(
+                    ui.label(
+                        "尚未绑定个人电脑。扫码配对（局域网直连）或登录绑定 imehub（支持跨网 IPv6 / 打洞 / 密文中继）后，即可借助电脑端神经模型加速长句重排，密码框物理断网。",
+                        12.5f,
+                        palette.inkMuted,
+                    ).apply { setLineSpacing(ui.dp(2f).toFloat(), 1f) },
+                    ui.cardMarginParams(8f),
+                )
+            }
             peersContainer.addView(emptyCard)
             return
         }
 
-        val liveActive = ImePrefs.activePeerSnapshot
+        val liveActive = if (localOnly) null else ImePrefs.activePeerSnapshot
 
         peers.forEachIndexed { idx, peer ->
             val activeLive = liveActive?.takeIf { it.deviceIdHex.equals(peer.deviceIdHex, ignoreCase = true) }
@@ -2082,7 +2150,9 @@ class SettingsActivity : Activity() {
             val card = ui.card(
                 fill = if (isLive) palette.okBg else palette.cardBg,
                 stroke = if (isLive) palette.okBorder else palette.stroke,
-            )
+            ).apply {
+                alpha = if (localOnly) 0.65f else 1f
+            }
 
             val headRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -2101,15 +2171,13 @@ class SettingsActivity : Activity() {
                         marginEnd = ui.dp(8f)
                     },
                 )
-                val statusBadge = if (activeLive != null) {
-                    val ch = when (activeLive.channel) {
-                        "LAN" -> "局域网"
-                        "IPv6" -> "IPv6"
-                        else -> "打洞"
+                val statusBadge = when {
+                    localOnly -> ui.badge("仅本机已暂停", palette.sunkenBg, palette.inkMuted, palette.stroke)
+                    activeLive != null -> {
+                        val ch = PeerChannelLabels.settingsChannelBadge(activeLive.channel)
+                        ui.badge("● $ch · ${activeLive.rttMs} ms", palette.okChipBg, palette.okFg, palette.okBorder, mono = true)
                     }
-                    ui.badge("● $ch · ${activeLive.rttMs} ms", palette.okChipBg, palette.okFg, palette.okBorder, mono = true)
-                } else {
-                    ui.badge("${peer.platform} · 已信任", palette.sunkenBg, palette.inkMuted, palette.stroke)
+                    else -> ui.badge("${peer.platform} · 已信任", palette.sunkenBg, palette.inkMuted, palette.stroke)
                 }
                 addView(statusBadge)
             }
@@ -2132,6 +2200,13 @@ class SettingsActivity : Activity() {
                 val modelText = if (activeLive.hasNeural) "${activeLive.inferBenchmarkMs} ms" else "基础模型"
                 val powerText = if (activeLive.onAcPower) "插电满血" else "电池节能"
                 val powerColor = if (activeLive.onAcPower) palette.okFg else palette.warnFg
+                val tierText = when (activeLive.channel) {
+                    "LAN" -> "Tier-1 LAN"
+                    "IPv6" -> "Tier-2 IPv6"
+                    "STUN" -> "Tier-3 STUN"
+                    "RELAY" -> "Tier-4 WSS"
+                    else -> activeLive.channel.ifEmpty { "QUIC" }
+                }
                 statsRow.addView(
                     metricBox("神经重排", modelText),
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = ui.dp(6f) },
@@ -2141,13 +2216,13 @@ class SettingsActivity : Activity() {
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = ui.dp(6f) },
                 )
                 statsRow.addView(
-                    metricBox("通道", "QUIC 0-RTT"),
+                    metricBox("通道", tierText),
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                 )
                 card.addView(statsRow, ui.cardMarginParams(10f))
-            } else if (currentAddr.isNotEmpty()) {
+            } else if (!localOnly && peers.size == 1 && !hubLinked && currentAddr.isNotEmpty()) {
                 card.addView(
-                    ui.label("最近地址：$currentAddr", 11.5f, palette.inkMuted, mono = true),
+                    ui.label("最近局域网地址：$currentAddr", 11.5f, palette.inkMuted, mono = true),
                     ui.cardMarginParams(8f),
                 )
             }
@@ -2155,14 +2230,32 @@ class SettingsActivity : Activity() {
             val actionRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                addView(
-                    ui.pillButton("立即同步词频", ButtonStyle.SECONDARY, compact = true) {
-                        runManualCrdtSync()
-                    },
-                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        marginEnd = ui.dp(8f)
-                    },
-                )
+                if (!localOnly && activeLive == null) {
+                    addView(
+                        ui.pillButton("立即重连", ButtonStyle.SECONDARY, compact = true) {
+                            val triggered = CnimeInputMethodService.triggerForceReconnectOnActiveService()
+                            Toast.makeText(
+                                this@SettingsActivity,
+                                if (triggered) "已发起连接探测…" else "请先切出码农输入法键盘后重连",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        },
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = ui.dp(8f)
+                        },
+                    )
+                } else {
+                    addView(
+                        ui.label(
+                            if (localOnly) "已切至仅本机模式" else "端到端后量子加密已就绪",
+                            11.5f,
+                            palette.inkMuted,
+                        ),
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = ui.dp(8f)
+                        },
+                    )
+                }
                 addView(
                     ui.pillButton("解除绑定", ButtonStyle.GHOST, compact = true) {
                         confirmRemoveTrustedPeer(peer.deviceName, peer.deviceIdHex)
@@ -2221,7 +2314,7 @@ class SettingsActivity : Activity() {
         )
     }
 
-    private fun renderHubAndLuaSection(hubLinked: Boolean, pendingLua: PendingLuaProposalFfi?) {
+    private fun renderHubAndLuaSection(hubLinked: Boolean, pendingLua: PendingLuaProposalFfi?, hasAnyPeer: Boolean) {
         if (!::hubContainer.isInitialized) return
         hubContainer.removeAllViews()
 
@@ -2233,7 +2326,7 @@ class SettingsActivity : Activity() {
                 addView(ui.label("imehub 跨网账号", 14f, palette.ink, bold = true))
                 addView(
                     ui.label(
-                        if (hubLinked) "已绑定 · 支持 IPv6 直连与 UDP 打洞" else "未绑定 · 仅局域网直连",
+                        if (hubLinked) "已绑定 · 支持 IPv6 直连、UDP 打洞与密文中继" else "未绑定 · 仅局域网直连",
                         12f,
                         if (hubLinked) palette.okFg else palette.inkMuted,
                     ),
@@ -2255,6 +2348,15 @@ class SettingsActivity : Activity() {
         hubContainer.addView(hubRow)
 
         if (hubLinked) {
+            hubContainer.addView(
+                ui.pillButton("打开网络拓扑与排障 (imehub)", ButtonStyle.PRIMARY, compact = true) {
+                    openImeHubTopologyPage()
+                },
+                ui.cardMarginParams(10f),
+            )
+        }
+
+        if (hubLinked || hasAnyPeer) {
             val extraRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -2263,16 +2365,18 @@ class SettingsActivity : Activity() {
                         runManualCrdtSync()
                     },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        marginEnd = ui.dp(8f)
+                        if (hubLinked) marginEnd = ui.dp(8f)
                     },
                 )
-                addView(
-                    ui.pillButton("解绑账号", ButtonStyle.GHOST, compact = true) {
-                        confirmUnlinkHubAccount()
-                    },
-                )
+                if (hubLinked) {
+                    addView(
+                        ui.pillButton("解绑账号", ButtonStyle.GHOST, compact = true) {
+                            confirmUnlinkHubAccount()
+                        },
+                    )
+                }
             }
-            hubContainer.addView(extraRow, ui.cardMarginParams(10f))
+            hubContainer.addView(extraRow, ui.cardMarginParams(8f))
         }
 
         if (pendingLua != null) {
@@ -2298,7 +2402,7 @@ class SettingsActivity : Activity() {
         trackDialog(
             AlertDialog.Builder(this)
                 .setTitle("解绑跨网账号")
-                .setMessage("解绑后将停用跨网 IPv6/打洞连接与跨网心跳，已本地配对的局域网设备仍可保留。确定解绑吗？")
+                .setMessage("解绑后将停用跨网 IPv6/打洞/中继连接与跨网心跳，已本地配对的局域网设备仍可保留。确定解绑吗？")
                 .setPositiveButton("解绑") { _, _ ->
                     submitSafe(pairingExecutor) {
                         val res = runCatching {
@@ -2657,10 +2761,11 @@ class SettingsActivity : Activity() {
         private const val TAB_APPEARANCE = 0
         private const val TAB_TYPING = 1
         private const val TAB_LEXICON = 2
-        private const val TAB_COLLAB = 3
+        internal const val TAB_COLLAB = 3
 
         private const val STATE_ACTIVE_TAB = "cnime_settings_active_tab"
-        private const val EXTRA_ACTIVE_TAB = "cnime_settings_extra_tab"
+        internal const val EXTRA_ACTIVE_TAB = "cnime_settings_extra_tab"
+        private const val IMEHUB_TOPOLOGY_URL = "https://imehub.socie.link/devices"
 
         private const val REQ_QR_SCAN = 702
         private const val REQ_EXPORT_BACKUP = 703

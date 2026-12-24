@@ -11,6 +11,7 @@ import ctypes
 import json
 import lzma
 import re
+import math
 import statistics
 import struct
 from collections import Counter
@@ -61,6 +62,21 @@ LEAKED_TERMS = {
 
 AUX_OR_SKIP_HEADS = set("是不有在没无能会可如被把让叫使")
 VHAO_BLOCKED_HEADS = set("见间件兼谢错视识觉")
+DIRECTIONAL_HEADS = set("上下起出进回过来去")
+LEXICALIZED_INHERENT_XHAO_HEADS = set("你我他她它您大美良友和爱喜偏交示讨要正刚幸恰最极太得很真挺超满完够还越更")
+NON_RESULTATIVE_VHAO_HEADS = (
+    set("地得的一了是在有和我就都也不人这那哪谁什怎但只还又再才刚更最很太真好没无非未已曾")
+    | set("门日年山月天时点线面体路车手脚头眼心声气口水火风电书房单号题井警根刊选座桩鞋病兵饼")
+    | set("远高慢烂闪惊哭漏痛疼痒酸甜苦辣咸香臭美丑胖瘦快早晚新旧大小多少长短宽窄厚薄深浅冷热干湿软硬轻重亮暗黑白红绿蓝黄紫灰跟滴低该")
+    | VHAO_BLOCKED_HEADS
+    | AUX_OR_SKIP_HEADS
+) - (LEXICALIZED_INHERENT_XHAO_HEADS - {"得", "大"})
+PURE_ZH_NUM_CHARS = set("零〇一二三四五六七八九十百千万亿两")
+MALFORMED_RADICAL_CHARS = set("艹钅氵扌纟阝讠忄犭饣")
+SINGLE_VULGAR_CHARS = set("屄屌肏婊淫奸")
+STRONG_PROFANITY_RE = re.compile(
+    r"(?:[屄肏屌婊]|喂屎|傻逼|煞笔|妈逼|操你|肏你|草泥马|鸡巴|逼养|日你妈|妈卖批|^(?:我日|我操|日你)$)"
+)
 EXTRA_CHAT_VERBS = set("试看想问听查测跑改算聊说等拍刷新对写修拉发")
 EXTRA_ACTION_V1 = set("补合导迁拷塞填加写改搬挪贴发传推拉切刷删清关修调跑编登看查试拍转丢甩圈踢喊催盯跟过对盘捋核算记寄顶扛止")
 NON_ACTION_V1 = set("是不有在没无能会可如被把让叫使和喝步部布度道间件见兼谢错视识觉路门车手脚头眼心声气口面点线体生水火风山人名事理法")
@@ -191,7 +207,13 @@ class BenchmarkExclusionFilter:
         self.short_spans = tuple(sp for sp in forbidden_spans if len(sp) < 3)
 
     @classmethod
-    def from_root(cls, root: Path | None) -> "BenchmarkExclusionFilter":
+    def from_root(
+        cls,
+        root: Path | None,
+        *,
+        min_span_han: int = 4,
+        strict_4char_dir_markers: tuple[str, ...] = (),
+    ) -> "BenchmarkExclusionFilter":
         if root is None or not root.exists():
             return cls(set(), set(), 0)
         paths: list[Path] = []
@@ -212,6 +234,7 @@ class BenchmarkExclusionFilter:
         exact_sentences: set[str] = set()
         forbidden_spans: set[str] = set()
         for p in paths:
+            eff_min_han = 4 if any(marker in p.parts for marker in strict_4char_dir_markers) else min_span_han
             with p.open("r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     line = line.strip()
@@ -229,18 +252,32 @@ class BenchmarkExclusionFilter:
                         continue
                     if not isinstance(ctx, str):
                         ctx = ""
+                    han_count_tgt = sum(1 for ch in target if "\u4e00" <= ch <= "\u9fff")
                     spans = HAN_RUN_RE.findall(ctx)
-                    tail = spans[-1][-4:] if (spans and ctx.endswith(spans[-1])) else ""
+                    tail = spans[-1][-eff_min_han:] if (spans and ctx.endswith(spans[-1])) else ""
                     tlen = len(target)
                     if tlen >= 4:
-                        forbidden_spans.add(target)
+                        # Only add targets containing >= eff_min_han Han chars (or mixed Han+ASCII >=6 chars) so generic 4-char phrases/ASCII never purge healthy tech lines
+                        if han_count_tgt >= eff_min_han or (han_count_tgt >= 2 and tlen >= 6 and eff_min_han <= 4):
+                            forbidden_spans.add(target)
+                        else:
+                            combined_span = (tail + target) if tail else ""
+                            han_count_comb = sum(1 for ch in combined_span if "\u4e00" <= ch <= "\u9fff")
+                            if tail and han_count_comb >= eff_min_han:
+                                forbidden_spans.add(combined_span)
+                            elif han_count_tgt >= 2:
+                                exact_sentences.add(target)
                     elif 2 <= tlen < 4:
-                        if tail and len(tail) + tlen >= 4:
-                            forbidden_spans.add(tail + target)
-                        elif not tail:
+                        combined_span = (tail + target) if tail else ""
+                        han_count_comb = sum(1 for ch in combined_span if "\u4e00" <= ch <= "\u9fff")
+                        if tail and han_count_comb >= eff_min_han:
+                            forbidden_spans.add(combined_span)
+                        elif not tail and han_count_tgt >= 2:
                             exact_sentences.add(target)
-                    elif tlen == 1 and len(tail) >= 3:
-                        forbidden_spans.add(tail + target)
+                    elif tlen == 1 and len(tail) >= 3 and han_count_tgt == 1:
+                        cand = tail + target
+                        if sum(1 for ch in cand if "\u4e00" <= ch <= "\u9fff") >= eff_min_han:
+                            forbidden_spans.add(cand)
 
         return cls(exact_sentences, forbidden_spans, len(paths))
 
@@ -361,6 +398,59 @@ def phrase_pinyin(term: str, one_char_best_py: dict[str, str]) -> str | None:
     return " ".join(syls)
 
 
+def compute_vhao_parity_threshold(w1_first_syl: float, w1_hao: float) -> float:
+    """Exact 1+1 Viterbi beam-search parity threshold W_{1+1}(s0, hao) = w1*(s0) * w1*(hao) * exp(-20)."""
+    return max(0.0, w1_first_syl) * max(0.0, w1_hao) * math.exp(-20.0)
+
+
+def calibrate_vhao_weight(
+    cur_weight: float,
+    vc: int,
+    w_1p1: float,
+    m_other_trusted: float,
+    is_lexicalized: bool,
+    strong_dev_cooccur: bool = False,
+) -> float:
+    """Three-tier V+好 calibration preventing homophone X号 inversion while preserving lattice edges."""
+    if is_lexicalized:
+        return cur_weight
+    if m_other_trusted < 5_000.0:
+        return min(68_000.0, max(14_000.0, 1.20 * w_1p1 + 300.0 * vc))
+    if strong_dev_cooccur and vc >= 25 and m_other_trusted < 85_000.0:
+        return max(cur_weight, 1.35 * w_1p1) if cur_weight <= 1.45 * w_1p1 else round(1.35 * w_1p1, 4)
+    return min(cur_weight, round(0.45 * m_other_trusted, 4))
+
+
+def is_pure_chinese_numeral_noise(term: str, tok_freqs: dict[str, int] | None = None, dict_terms: set[str] | None = None) -> bool:
+    if len(term) < 3 or not all(ch in PURE_ZH_NUM_CHARS for ch in term):
+        return False
+    if tok_freqs is not None and tok_freqs.get(term, 0) >= 50:
+        return False
+    if dict_terms is not None and term in dict_terms:
+        return False
+    return True
+
+
+def is_malformed_radical_term(term: str) -> bool:
+    return len(term) >= 2 and any(ch in MALFORMED_RADICAL_CHARS for ch in term)
+
+
+def fix_qian_gan_misconversion(py: str, term: str) -> str:
+    """Repair OpenCC t2s 乾->干 mis-conversions whenever syllable is qian."""
+    if "干" not in term or "qian" not in py:
+        return term
+    syls = py.split(" ")
+    if len(syls) != len(term):
+        return term
+    chars = list(term)
+    changed = False
+    for idx, (ch, syl) in enumerate(zip(chars, syls)):
+        if ch == "干" and syl == "qian":
+            chars[idx] = "乾"
+            changed = True
+    return "".join(chars) if changed else term
+
+
 def scan_clean_corpora(
     units_path: Path,
     train_xz_path: Path,
@@ -425,6 +515,8 @@ def scan_clean_corpora(
             for m in V_COMP_RE.finditer(clause):
                 v, suf = m.group(1), m.group(2)
                 if v not in one_char_verbs or v in VHAO_BLOCKED_HEADS:
+                    continue
+                if suf == "好" and v in NON_RESULTATIVE_VHAO_HEADS:
                     continue
                 i, j = m.start(), m.end()
                 if left_ok(clause, i) and right_ok(clause, j):
@@ -766,8 +858,9 @@ def main() -> None:
     one_char_verbs = {
         ch
         for ch in known_simp
-        if ch not in AUX_OR_SKIP_HEADS
-        and ((ch in verb_tagged_1char and res_counts[ch] >= 2) or res_counts[ch] >= 3)
+        if ch not in NON_RESULTATIVE_VHAO_HEADS
+        and ch in verb_tagged_1char
+        and res_counts[ch] >= 2
     }
     pos_action_v1 = {
         ch
@@ -785,9 +878,17 @@ def main() -> None:
     workflow_v2 = syn_v2_verbs | WORKFLOW_V2_SEED
 
     max_exact_w_by_py: dict[str, float] = {}
-    for pinyin, term, weight, _ in entries:
-        if HAN_ONLY_RE.match(term) and weight > max_exact_w_by_py.get(pinyin, 0.0):
-            max_exact_w_by_py[pinyin] = weight
+    one_char_max_w_by_syl: dict[str, float] = {}
+    max_non_hao_trusted_by_py: dict[str, float] = {}
+    for pinyin, term, weight, role in entries:
+        if HAN_ONLY_RE.match(term):
+            if weight > max_exact_w_by_py.get(pinyin, 0.0):
+                max_exact_w_by_py[pinyin] = weight
+            if len(term) == 1 and weight > one_char_max_w_by_syl.get(pinyin, 0.0):
+                one_char_max_w_by_syl[pinyin] = weight
+            if role == "trusted" and not (len(term) == 2 and term[1] == "好"):
+                if weight > max_non_hao_trusted_by_py.get(pinyin, 0.0):
+                    max_non_hao_trusted_by_py[pinyin] = weight
 
     def safe_2syl_weight(py: str, desired: float) -> float:
         m = max_exact_w_by_py.get(py, 0.0)
@@ -879,11 +980,31 @@ def main() -> None:
                 target_floor = max(target_floor, min(60_000.0, 15_000.0 + 1_200.0 * uc))
             if sc >= 5:
                 target_floor = max(target_floor, min(80_000.0, alpha_2 * sc))
-        if len(term) == 2 and term[1] == "好" and term[0] in one_char_verbs and term[0] not in VHAO_BLOCKED_HEADS and vc >= 2:
-            vhao_floor = min(220_000.0, 95_000.0 + 4_000.0 * vc)
-            target_floor = max(target_floor, vhao_floor)
-            if target_floor > weight:
+        vhao_down_capped = False
+        if len(term) == 2 and term[1] == "好" and term[0] in one_char_verbs and term[0] not in NON_RESULTATIVE_VHAO_HEADS and vc >= 2:
+            s0 = pinyin.split(" ")[0]
+            w_1p1 = compute_vhao_parity_threshold(
+                one_char_max_w_by_syl.get(s0, 0.0),
+                one_char_max_w_by_syl.get("hao", 0.0),
+            )
+            m_other = max_non_hao_trusted_by_py.get(pinyin, 0.0)
+            is_lex = tok_freqs.get(term, 0) >= 800
+            vhao_floor = calibrate_vhao_weight(
+                weight,
+                vc,
+                w_1p1,
+                m_other,
+                is_lex,
+                strong_dev_cooccur=(vc >= 25 and uc >= 5 and term[0] not in DIRECTIONAL_HEADS),
+            )
+            if vhao_floor > weight:
+                target_floor = max(target_floor, vhao_floor)
                 vhao_boosted += 1
+            elif vhao_floor < weight and not is_lex:
+                row[2] = vhao_floor
+                calibrated_multi += 1
+                weight = vhao_floor
+                vhao_down_capped = True
 
         # Existing entries in the 6 morphological families with <= 2,500 placeholder weights
         if weight <= 2_500.0:
@@ -901,13 +1022,13 @@ def main() -> None:
                     target_floor = max(target_floor, min(78_000.0, 28_000.0 + 500.0 * pv))
             if pot_counts.get(term, 0) >= 3 and term[0] in action_v1:
                 target_floor = max(target_floor, min(68_000.0, 26_000.0 + 300.0 * pot_counts[term]))
-            if len(term) == 2 and term in CURATED_CHAT_DEV_PHRASES:
+            if len(term) == 2 and term in CURATED_CHAT_DEV_PHRASES and not vhao_down_capped:
                 target_floor = max(target_floor, safe_2syl_weight(pinyin, 45_000.0))
 
         is_colloq_pattern = (
             term in colloquial_counts and colloquial_counts[term] >= 3
         ) or (term in CURATED_CHAT_DEV_PHRASES)
-        if is_colloq_pattern:
+        if is_colloq_pattern and not vhao_down_capped:
             if HIGH_CONFIDENCE_COLLOQUIAL_PATTERNS.match(term) or term in CURATED_CHAT_DEV_PHRASES:
                 base_colloq = min(95_000.0, 32_000.0 + 400.0 * max(cc, qc) + 1_500.0 * uc)
                 if term in ("再试试", "先看看", "试一下"):
@@ -934,14 +1055,32 @@ def main() -> None:
 
     # Inject clean corpus-attested missing V+好 and 6-family chat/dev phrases (strictly docs/93 filtered)
     added_vhao = 0
+    w_hao_1 = one_char_max_w_by_syl.get("hao", 0.0)
     for term, vc in vhao_counts.items():
-        if vc >= 2 and not is_dirty(term) and not excl_filter.matches_new_term(term):
+        if (
+            vc >= 2
+            and term[0] in one_char_verbs
+            and term[0] not in NON_RESULTATIVE_VHAO_HEADS
+            and not is_dirty(term)
+            and not excl_filter.matches_new_term(term)
+        ):
             py = phrase_pinyin(term, one_char_best_py)
             if py and (py, term) not in existing_pairs:
-                w = min(220_000.0, 95_000.0 + 4_000.0 * vc)
-                entries.append([py, term, w, "trusted"])
-                existing_pairs.add((py, term))
-                added_vhao += 1
+                s0 = py.split(" ")[0]
+                w_1p1 = compute_vhao_parity_threshold(one_char_max_w_by_syl.get(s0, 0.0), w_hao_1)
+                m_other = max_non_hao_trusted_by_py.get(py, 0.0)
+                w = calibrate_vhao_weight(
+                    14_000.0,
+                    vc,
+                    w_1p1,
+                    m_other,
+                    is_lexicalized=(tok_freqs.get(term, 0) >= 800),
+                    strong_dev_cooccur=(vc >= 25 and units_counts.get(term, 0) >= 5 and term[0] not in DIRECTIONAL_HEADS),
+                )
+                if w > 0.0:
+                    entries.append([py, term, w, "trusted"])
+                    existing_pairs.add((py, term))
+                    added_vhao += 1
 
     added_colloquial = 0
     inject_map: dict[str, float] = {}

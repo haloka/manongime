@@ -33,6 +33,8 @@ const MIN_PROMOTE_VIEWS: u32 = 2_000;
 const MIN_REPLACE_THIRD_VIEWS: u32 = 5_000;
 /// Any insertion, first or second page (the layer keeps names from 300 monthly views).
 const MIN_INSERT_VIEWS: u32 = 1_000;
+const MIN_EXACT_2SYL_INSERT_VIEWS: u32 = 10_000;
+const MIN_EXACT_3PLUS_INSERT_VIEWS: u32 = 5_000;
 const WORLD_NAME_CONTEXT_MARGIN: f64 = 2.5;
 const WORLD_NAME_WEAK_TOP1_LP_PER_CHAR: f64 = -4.3;
 const WORLD_NAME_NOCTX_FLOOR_OFFSET: f64 = 1.5;
@@ -287,6 +289,8 @@ fn entry_weight(views: u32) -> f32 {
 ///   first page of an everyday word.
 /// - Complete rows pushed past three on the first page move to the start of the second page:
 ///   the composed alternatives docs/146 keeps there and the user's own words stay reachable.
+pub type WorldNameLanguageScorer<'a> = &'a mut dyn FnMut(&str, &str) -> (f64, bool);
+
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
     index: &WorldNamesIndex,
@@ -298,12 +302,47 @@ pub fn apply(
     decision_locked: bool,
     primary_promotion: Promotion,
     learned: impl Fn(&Candidate) -> bool,
-    mut language_scorer: Option<&mut dyn FnMut(&str, &str) -> (f64, bool)>,
+    language_scorer: Option<WorldNameLanguageScorer<'_>>,
     product_limit: usize,
     page_size: usize,
     primary: &mut Vec<ProductDecodeCandidate>,
 ) -> ApplyOutcome {
-    if WORLD_NAMES_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    apply_with_enabled(
+        !WORLD_NAMES_OFF.load(std::sync::atomic::Ordering::Relaxed),
+        index,
+        raw_pinyin,
+        context,
+        baseline_kind,
+        resolution_kind,
+        correction_count,
+        decision_locked,
+        primary_promotion,
+        learned,
+        language_scorer,
+        product_limit,
+        page_size,
+        primary,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_with_enabled(
+    enabled: bool,
+    index: &WorldNamesIndex,
+    raw_pinyin: &str,
+    context: &str,
+    baseline_kind: CandidateResolutionKind,
+    resolution_kind: DecodeResolutionKind,
+    correction_count: usize,
+    decision_locked: bool,
+    primary_promotion: Promotion,
+    learned: impl Fn(&Candidate) -> bool,
+    mut language_scorer: Option<WorldNameLanguageScorer<'_>>,
+    product_limit: usize,
+    page_size: usize,
+    primary: &mut Vec<ProductDecodeCandidate>,
+) -> ApplyOutcome {
+    if !enabled
         || correction_count != 0
         || !matches!(
             resolution_kind,
@@ -430,10 +469,28 @@ pub fn apply(
             ApplyOutcome::Inserted
         }
         CandidateResolutionKind::Exact => {
-            if primary.len() < page_size || page_size >= product_limit {
+            let min_exact_views = if n_syl <= 2 {
+                MIN_EXACT_2SYL_INSERT_VIEWS
+            } else {
+                MIN_EXACT_3PLUS_INSERT_VIEWS
+            };
+            if entry.views < min_exact_views {
                 return ApplyOutcome::None;
             }
-            primary.insert(page_size, cand);
+            let after_last_trusted_complete = primary
+                .iter()
+                .enumerate()
+                .take_while(|(_, c)| c.consumed_input_bytes == raw_len)
+                .filter(|(_, c)| c.candidate.source_role == LexiconLayerRole::Trusted)
+                .map(|(idx, _)| idx + 1)
+                .last()
+                .unwrap_or(0);
+            let insert_pos = page_size.max(after_last_trusted_complete);
+            if primary.len() < page_size || insert_pos >= product_limit {
+                return ApplyOutcome::None;
+            }
+            let pos = insert_pos.min(primary.len());
+            primary.insert(pos, cand);
             primary.truncate(product_limit);
             ApplyOutcome::Inserted
         }
@@ -666,5 +723,220 @@ mod tests {
             ApplyOutcome::Inserted
         );
         assert_eq!(corrected_back[0].candidate.term, "来会员");
+    }
+
+    #[test]
+    fn exact_world_name_respects_tiered_views_and_defers_past_trusted_complete_words() {
+        let idx = WorldNamesIndex::from_bytes(encode_synthetic(&[
+            ("jishi", "祭弑", "ji shi", 3_000),
+            ("mashi", "马氏", "ma shi", 15_000),
+            ("sanziming", "三子名", "san zi ming", 4_999),
+            ("sangaoming", "三高名", "san gao ming", 5_000),
+        ]))
+        .unwrap();
+        let make_trusted = |term: &str, pinyin: &str, consumed: usize| ProductDecodeCandidate {
+            candidate: Candidate {
+                stable_id: stable_candidate_id(term, pinyin),
+                term: term.to_owned(),
+                pinyin: pinyin.to_owned(),
+                weight: 50_000.0,
+                score_kind: CandidateScoreKind::LexiconFrequency,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: DecodedLexicalCoverage {
+                    covered_syllables: 2,
+                    total_syllables: 2,
+                },
+                terms: vec![term.to_owned()],
+                term_pinyin: vec![pinyin.to_owned()],
+            },
+            consumed_input_bytes: consumed,
+            subtitle: None,
+        };
+        let nothing_learned = |_: &Candidate| false;
+
+        // 1. 2-syllable Exact entry below 10_000 views (`祭弑`, views=3_000) must NOT insert at #6.
+        let mut jishi = vec![
+            make_trusted("及时", "ji shi", 5),
+            make_trusted("即使", "ji shi", 5),
+            make_trusted("既是", "ji shi", 5),
+            make_trusted("计时", "ji shi", 5),
+            make_trusted("即时", "ji shi", 5),
+            make_trusted("技师", "ji shi", 5),
+            make_trusted("急事", "ji shi", 5),
+        ];
+        let out_jishi = apply(
+            &idx,
+            "jishi",
+            "",
+            CandidateResolutionKind::Exact,
+            DecodeResolutionKind::Exact,
+            0,
+            false,
+            Promotion::None,
+            nothing_learned,
+            None,
+            12,
+            5,
+            &mut jishi,
+        );
+        assert_eq!(out_jishi, ApplyOutcome::None);
+        assert!(jishi.iter().all(|c| c.candidate.term != "祭弑"));
+
+        // 2. High-view 2-syllable Exact entry (>= 10_000) still defers AFTER all Trusted complete words.
+        let mut mashi = vec![
+            make_trusted("马市", "ma shi", 5),
+            make_trusted("马诗", "ma shi", 5),
+            make_trusted("麻石", "ma shi", 5),
+            make_trusted("码诗", "ma shi", 5),
+            make_trusted("玛石", "ma shi", 5),
+            make_trusted("马师", "ma shi", 5),
+            make_trusted("马石", "ma shi", 5),
+            make_trusted("马", "ma", 2),
+        ];
+        let out_mashi = apply(
+            &idx,
+            "mashi",
+            "",
+            CandidateResolutionKind::Exact,
+            DecodeResolutionKind::Exact,
+            0,
+            false,
+            Promotion::None,
+            nothing_learned,
+            None,
+            12,
+            5,
+            &mut mashi,
+        );
+        assert_eq!(out_mashi, ApplyOutcome::Inserted);
+        assert_eq!(
+            mashi[7].candidate.term, "马氏",
+            "Exact world name must land after all 7 Trusted complete words, never at index 5"
+        );
+
+        // 3. 3-syllable Exact entry requires >= 5_000 views (`4_999` rejected, `5_000` accepted).
+        let mut s_low = vec![
+            make_trusted("三子名一", "san zi ming", 9),
+            make_trusted("三", "san", 3),
+            make_trusted("散", "san", 3),
+            make_trusted("伞", "san", 3),
+            make_trusted("叁", "san", 3),
+            make_trusted("飒", "san", 3),
+        ];
+        assert_eq!(
+            apply(
+                &idx,
+                "sanziming",
+                "",
+                CandidateResolutionKind::Exact,
+                DecodeResolutionKind::Exact,
+                0,
+                false,
+                Promotion::None,
+                nothing_learned,
+                None,
+                10,
+                5,
+                &mut s_low,
+            ),
+            ApplyOutcome::None
+        );
+        let mut s_ok = vec![
+            make_trusted("三高名一", "san gao ming", 10),
+            make_trusted("三", "san", 3),
+            make_trusted("散", "san", 3),
+            make_trusted("伞", "san", 3),
+            make_trusted("叁", "san", 3),
+            make_trusted("飒", "san", 3),
+        ];
+        assert_eq!(
+            apply(
+                &idx,
+                "sangaoming",
+                "",
+                CandidateResolutionKind::Exact,
+                DecodeResolutionKind::Exact,
+                0,
+                false,
+                Promotion::None,
+                nothing_learned,
+                None,
+                10,
+                5,
+                &mut s_ok,
+            ),
+            ApplyOutcome::Inserted
+        );
+        assert_eq!(s_ok[5].candidate.term, "三高名");
+
+        // 4. Interleaved RecallOnly in complete prefix (`[T0, R1, T2..T5]`) must still defer
+        //    past the last Trusted complete row (index 6, not count 5).
+        let make_recall = |term: &str, pinyin: &str, consumed: usize| ProductDecodeCandidate {
+            candidate: Candidate {
+                stable_id: stable_candidate_id(term, pinyin),
+                term: term.to_owned(),
+                pinyin: pinyin.to_owned(),
+                weight: 200.0,
+                score_kind: CandidateScoreKind::LexiconFrequency,
+                source_role: LexiconLayerRole::RecallOnly,
+                lexical_coverage: DecodedLexicalCoverage {
+                    covered_syllables: pinyin.split_ascii_whitespace().count(),
+                    total_syllables: pinyin.split_ascii_whitespace().count(),
+                },
+                terms: vec![term.to_owned()],
+                term_pinyin: vec![pinyin.to_owned()],
+            },
+            consumed_input_bytes: consumed,
+            subtitle: None,
+        };
+        let mut s_interleaved = vec![
+            make_trusted("马市一", "ma shi", 5),
+            make_recall("马石", "ma shi", 5),
+            make_trusted("马市二", "ma shi", 5),
+            make_trusted("马市三", "ma shi", 5),
+            make_trusted("马市四", "ma shi", 5),
+            make_trusted("马市五", "ma shi", 5),
+            make_trusted("马", "ma", 2),
+        ];
+        assert_eq!(
+            apply(
+                &idx,
+                "mashi",
+                "",
+                CandidateResolutionKind::Exact,
+                DecodeResolutionKind::Exact,
+                0,
+                false,
+                Promotion::None,
+                nothing_learned,
+                None,
+                12,
+                5,
+                &mut s_interleaved,
+            ),
+            ApplyOutcome::Inserted
+        );
+        assert_eq!(s_interleaved[5].candidate.term, "马市五");
+        assert_eq!(s_interleaved[6].candidate.term, "马氏");
+
+        // 5. Disabled bypass guard (`enabled = false` / `WORLD_NAMES_OFF`): no global atomic mutation race.
+        let mut s_off = vec![make_trusted("马市", "ma shi", 5); 6];
+        let out_off = apply_with_enabled(
+            false,
+            &idx,
+            "mashi",
+            "",
+            CandidateResolutionKind::Exact,
+            DecodeResolutionKind::Exact,
+            0,
+            false,
+            Promotion::None,
+            nothing_learned,
+            None,
+            12,
+            5,
+            &mut s_off,
+        );
+        assert_eq!(out_off, ApplyOutcome::None);
     }
 }

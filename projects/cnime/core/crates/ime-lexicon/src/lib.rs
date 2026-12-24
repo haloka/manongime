@@ -16,7 +16,7 @@ use std::sync::Arc;
 use ime_pinyin::{PinyinTable, TolerantSegmentation, normalize_reading};
 
 pub use ime_pinyin::{
-    CorrectionKind, PinyinCorrection, T9SidebarItem, T9Weights, TolerancePolicy,
+    CorrectionKind, PinyinCorrection, T9SidebarItem, T9SidebarKind, T9Weights, TolerancePolicy,
     pinyin_is_raw_prefix, pinyin_matches_raw_input, pinyin_to_t9_continuous, pinyin_to_t9_digits,
     raw_consumed_bytes_for_letters,
 };
@@ -1082,7 +1082,10 @@ impl IncrementalDecoder {
                     )));
                 }
             }
-            if word_sized && fragmented_decode {
+            if word_sized
+                && (fragmented_decode
+                    || (top_incomplete_decode && has_adjacent_repeated_vowel(input)))
+            {
                 let tolerant = self.resolve_tolerant(
                     lexicon,
                     input,
@@ -1609,6 +1612,15 @@ impl IncrementalDecoder {
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
             );
         }
+        let min_exact_syllables = if compete_with_exact_segmentation {
+            lexicon
+                .pinyin
+                .segment(input, ime_pinyin::MAX_TOLERANT_PATHS)
+                .ok()
+                .and_then(|segs| segs.iter().map(Vec::len).min())
+        } else {
+            None
+        };
         let general_paths = if compete_with_exact_segmentation {
             lexicon.pinyin.segment_tolerant_competing(input, policy)
         } else {
@@ -1616,6 +1628,11 @@ impl IncrementalDecoder {
         }
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         for path in general_paths {
+            if let Some(min_exact) = min_exact_syllables
+                && !extra_letter_allowed_against_exact(&path, min_exact)
+            {
+                continue;
+            }
             if !paths.contains(&path) {
                 paths.push(path);
             }
@@ -5671,14 +5688,43 @@ fn corrected_beats_exact_with_incomplete(
                 })
                 && exact_top_incomplete
                 && !decoded_exact_has_zero_edit_final_syllable_tail(corrected, exact);
-            corrected.correction_count == 1
-                && (bounded_final_completion
-                    || (corrected_top.weight > 0.0
-                        && corrected_top.weight.ln() - direct_edit_penalty
-                            > exact_top.weight + EXACT_TO_DECODED_MIN_LOG_MARGIN))
+            let is_extra_letter = corrected
+                .correction
+                .as_ref()
+                .is_some_and(|correction| correction.kind == CorrectionKind::ExtraLetter);
+            let beats_by_score = if is_extra_letter {
+                corrected_top.weight > 0.0
+                    && corrected_top.base_log_score() - f64::from(direct_edit_penalty)
+                        > exact_top.base_log_score() + f64::from(EXACT_TO_DECODED_MIN_LOG_MARGIN)
+            } else {
+                corrected_top.weight > 0.0
+                    && corrected_top.weight.ln() - direct_edit_penalty
+                        > exact_top.weight + EXACT_TO_DECODED_MIN_LOG_MARGIN
+            };
+            corrected.correction_count == 1 && (bounded_final_completion || beats_by_score)
         }
         (CandidateResolutionKind::Decoded, CandidateResolutionKind::Decoded) => {
-            corrected_top.weight - edit_penalty
+            let exact_syls = exact_top.pinyin.split_ascii_whitespace().count();
+            let corrected_syls = corrected_top.pinyin.split_ascii_whitespace().count();
+            let vowel_repeat_defragments_salad = corrected.correction_count == 1
+                && corrected.correction.as_ref().is_some_and(|correction| {
+                    correction.kind == CorrectionKind::ExtraLetter
+                        && extra_letter_removed_byte(
+                            &correction.typed,
+                            &correction.corrected_syllable,
+                        )
+                        .is_some_and(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v'))
+                })
+                && corrected_syls < exact_syls
+                && exact_top.lexical_coverage.covered_syllables == 0
+                && corrected_top.lexical_coverage.covered_syllables >= 2;
+            let effective_penalty = if vowel_repeat_defragments_salad {
+                f32::from(corrected.correction_cost) / 100.0
+                    * EXACT_TO_DECODED_EDIT_LOG_PENALTY_PER_100
+            } else {
+                edit_penalty
+            };
+            corrected_top.weight - effective_penalty
                 > exact_top.weight + CORRECTED_DECODED_MIN_LOG_MARGIN
         }
         (CandidateResolutionKind::Exact, CandidateResolutionKind::Exact)
@@ -5688,6 +5734,49 @@ fn corrected_beats_exact_with_incomplete(
         }
         _ => false,
     }
+}
+
+fn has_adjacent_repeated_vowel(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    bytes.windows(2).any(|w| {
+        w[0] == w[1] && matches!(w[0], b'a' | b'e' | b'i' | b'o' | b'u' | b'v')
+    })
+}
+
+fn extra_letter_removed_byte(typed: &str, corrected: &str) -> Option<u8> {
+    let t = typed.as_bytes();
+    let c = corrected.as_bytes();
+    if t.len() != c.len() + 1 {
+        return None;
+    }
+    for i in 0..c.len() {
+        if t[i] != c[i] {
+            return (t[i + 1..] == c[i..]).then_some(t[i]);
+        }
+    }
+    Some(t[c.len()])
+}
+
+/// Protects valid 0-edit double-consonant syllable boundaries (`zhong|gou`, `zhen|neng`,
+/// `fan|nao`) from `ExtraLetter` consonant deletion while preserving vowel-key repeats
+/// (`dibaatiao`, `zheengshici`, `dieershiqitiao`) and any deletion that reduces syllable count.
+fn extra_letter_allowed_against_exact(
+    path: &TolerantSegmentation,
+    min_exact_syllables: usize,
+) -> bool {
+    for corr in path
+        .corrections
+        .iter()
+        .filter(|c| c.kind == CorrectionKind::ExtraLetter)
+    {
+        let reduces_syllables = path.syllables.len() < min_exact_syllables;
+        let removed_is_vowel = extra_letter_removed_byte(&corr.typed, &corr.corrected_syllable)
+            .is_some_and(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v'));
+        if !reduces_syllables && !removed_is_vowel {
+            return false;
+        }
+    }
+    true
 }
 
 fn decoded_exact_has_zero_edit_final_syllable_tail(

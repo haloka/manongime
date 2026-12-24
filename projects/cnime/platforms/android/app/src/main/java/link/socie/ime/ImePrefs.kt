@@ -32,7 +32,7 @@ object ImePrefs {
     const val KEY_HEIGHT_PRESET = "key_height_preset"
     private const val KEY_SOUND = "key_sound"
     private const val KEY_DOUBLE_SPACE_PERIOD = "double_space_period"
-    private const val KEY_UNDO_COMMIT = "undo_commit"
+    const val KEY_UNDO_COMMIT_V2 = "undo_commit_v2"
     const val KEY_INLINE_COMPOSING = "inline_composing"
     const val KEY_TRADITIONAL = "traditional_output"
     const val KEY_FUZZY_INITIALS = "fuzzy_initials"
@@ -77,10 +77,15 @@ object ImePrefs {
     fun setDoubleSpacePeriod(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean(KEY_DOUBLE_SPACE_PERIOD, on).apply()
 
-    fun undoCommit(context: Context): Boolean = prefs(context).getBoolean(KEY_UNDO_COMMIT, true)
+    /** Opt-in (default OFF): short-window single Backspace tap restores committed pinyin. */
+    fun backspaceRestoresPinyin(context: Context): Boolean = prefs(context).getBoolean(KEY_UNDO_COMMIT_V2, false)
 
-    fun setUndoCommit(context: Context, on: Boolean) =
-        prefs(context).edit().putBoolean(KEY_UNDO_COMMIT, on).apply()
+    fun setBackspaceRestoresPinyin(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean(KEY_UNDO_COMMIT_V2, on).apply()
+
+    fun undoCommit(context: Context): Boolean = backspaceRestoresPinyin(context)
+
+    fun setUndoCommit(context: Context, on: Boolean) = setBackspaceRestoresPinyin(context, on)
 
     /** Inline pinyin preview (`InputConnection.setComposingText`) directly inside the editor. */
     fun inlineComposing(context: Context): Boolean = prefs(context).getBoolean(KEY_INLINE_COMPOSING, true)
@@ -130,7 +135,7 @@ object ImePrefs {
                 learning = learning(context),
                 nextWord = nextWord(context),
                 doubleSpacePeriod = doubleSpacePeriod(context),
-                undoCommit = undoCommit(context),
+                undoCommit = backspaceRestoresPinyin(context),
                 inlineComposing = inlineComposing(context),
                 traditionalOutput = traditionalOutput(context),
                 fuzzyInitials = fuzzyInitials(context),
@@ -155,7 +160,7 @@ object ImePrefs {
             learning = learning(context),
             nextWord = nextWord(context),
             doubleSpacePeriod = doubleSpacePeriod(context),
-            undoCommit = undoCommit(context),
+            undoCommit = backspaceRestoresPinyin(context),
             inlineComposing = inlineComposing(context),
             traditionalOutput = traditionalOutput(context),
             fuzzyInitials = fuzzyInitials(context),
@@ -178,7 +183,7 @@ object ImePrefs {
                 .putBoolean(KEY_LEARNING, data.learning)
                 .putBoolean(KEY_NEXT_WORD, data.nextWord)
                 .putBoolean(KEY_DOUBLE_SPACE_PERIOD, data.doubleSpacePeriod)
-                .putBoolean(KEY_UNDO_COMMIT, data.undoCommit)
+                .putBoolean(KEY_UNDO_COMMIT_V2, data.undoCommit)
                 .putBoolean(KEY_INLINE_COMPOSING, data.inlineComposing)
                 .putBoolean(KEY_TRADITIONAL, data.traditionalOutput)
                 .putBoolean(KEY_FUZZY_INITIALS, data.fuzzyInitials)
@@ -309,9 +314,28 @@ object ImePrefs {
     fun unregisterListener(context: Context, listener: SharedPreferences.OnSharedPreferenceChangeListener) =
         prefs(context).unregisterOnSharedPreferenceChangeListener(listener)
 
+    private val activePeerListeners = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
+
     /** Transient in-process telemetry of the currently connected compute PC (never persisted). */
     @Volatile
     var activePeerSnapshot: uniffi.ime_ffi.ActivePeerInfoFfi? = null
+        set(value) {
+            val changed = field != value
+            field = value
+            if (changed) {
+                for (listener in activePeerListeners) {
+                    runCatching { listener() }
+                }
+            }
+        }
+
+    fun addActivePeerListener(listener: () -> Unit) {
+        activePeerListeners.add(listener)
+    }
+
+    fun removeActivePeerListener(listener: () -> Unit) {
+        activePeerListeners.remove(listener)
+    }
 
     private fun prefs(context: Context): SharedPreferences = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 }

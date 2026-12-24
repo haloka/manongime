@@ -4163,6 +4163,26 @@ pub fn typo_repair_view(
     let Some((rep_score, repair, mut view)) = best else {
         return Ok(None);
     };
+    // If the literal decode already promoted a full-input English/mixed token to #1
+    // (e.g. `teams` -> `Teams`, `obsidian` -> `Obsidian`, `yongworddakai` -> `用Word打开`),
+    // only allow typo repair to overwrite it when the repaired reading produces an `Exact`
+    // `Trusted` Chinese dictionary word (e.g. `node` -> `你的`, `kafka` -> `卡卡`), never a
+    // multi-word fragment (`特阿玛`, `用我热打开`) or a `RecallOnly` transliteration (`波斯蒂安`).
+    if literal.response.candidates.first().is_some_and(|c| {
+        usize::from(c.consumed_input_bytes) == raw.len()
+            && c.text.chars().any(|ch| ch.is_ascii_alphabetic())
+    }) {
+        let repaired_is_trusted_exact = view.response.resolution == DecodeResolutionKind::Exact
+            && view.response.candidates.first().is_some_and(|rep_top| {
+                lexicon.query(&repair.corrected, 8).ok().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|e| e.term == rep_top.text && e.source_role.is_trusted())
+                })
+            });
+        if !repaired_is_trusted_exact {
+            return Ok(None);
+        }
+    }
     if literal.is_mixed_abbreviation {
         let Some(lit_text) = literal.response.candidates.iter().find_map(|c| {
             (usize::from(c.consumed_input_bytes) == raw.len()).then(|| c.text.clone())
@@ -4202,6 +4222,12 @@ pub fn typo_repair_view(
     if !retain_non_slang_response_candidates(&mut view.response) {
         return Ok(None);
     }
+    preserve_literal_english_second_row(
+        &mut view,
+        literal,
+        raw.len(),
+        usize::from(payload.max_candidates),
+    );
     if literal_complete {
         // The comparison column keeps what the reranking chain made of the typed input (the
         // lexicon's own repair), as for one repeated key.
@@ -4212,6 +4238,56 @@ pub fn typo_repair_view(
             .map(|preview| repeated_key::rank_in(preview, &view.response.candidates));
     }
     Ok(Some(view))
+}
+
+/// Preserves a full-input English candidate from the literal decode (e.g. `kafka`, `node`, `code`)
+/// at rank #2 when a 1-edit Chinese typo repair rewrites the raw input to pure pinyin (`kaka`,
+/// `nide`, `cuode`), respecting `max_candidates >= 2`, keeping `candidate_subtitles` valid, and
+/// synchronizing `observed` / `recall_ledger` via `observe_shown_rows`.
+fn preserve_literal_english_second_row(
+    view: &mut DecodeView,
+    literal: &DecodeView,
+    raw_len: usize,
+    max_candidates: usize,
+) {
+    if max_candidates < 2 {
+        return;
+    }
+    if let Some(en_cand) = literal
+        .response
+        .candidates
+        .iter()
+        .find(|c| {
+            usize::from(c.consumed_input_bytes) == raw_len
+                && c.consumed_input_bytes <= view.response.consumed_input_bytes
+                && c.text.chars().any(|ch| ch.is_ascii_alphabetic())
+        })
+        .cloned()
+        && !view
+            .response
+            .candidates
+            .iter()
+            .any(|c| c.stable_id == en_cand.stable_id || c.text == en_cand.text)
+    {
+        typo_repair::preserve_literal_second_row(
+            &mut view.response,
+            &en_cand,
+            max_candidates,
+            candidate_page_size(),
+        );
+        if !view.response.candidate_subtitles.is_empty() {
+            let valid_ids: std::collections::HashSet<u64> = view
+                .response
+                .candidates
+                .iter()
+                .map(|c| c.stable_id)
+                .collect();
+            view.response
+                .candidate_subtitles
+                .retain(|(id, _)| valid_ids.contains(id));
+        }
+        observe_shown_rows(view, literal);
+    }
 }
 
 pub const SOFT_TYPO_MIN_INPUT_BYTES: usize = 6;
@@ -8617,5 +8693,207 @@ mod tests {
                 empty_resp
             );
         });
+    }
+
+    #[test]
+    fn preserve_literal_english_second_row_honors_max_candidates_observed_ledger_and_sensitive_mode() {
+        let mk_cand = |id: u64, text: &str, rank: u8, consumed: u16| DecodeCandidatePayload {
+            stable_id: id,
+            text: text.to_owned(),
+            consumed_input_bytes: consumed,
+            base_rank: rank,
+            score: 10.0,
+        };
+        let mk_resp = |consumed: u16, candidates: Vec<DecodeCandidatePayload>| DecodeResponsePayload {
+            status: DecodeStatus::Ready,
+            resolution: DecodeResolutionKind::Exact,
+            correction: DecodeCorrectionKind::None,
+            correction_start: 0,
+            correction_end: 0,
+            corrected_syllable: String::new(),
+            consumed_input_bytes: consumed,
+            context_epoch: 1,
+            context_rank_ticket: 0,
+            elapsed_us: 0,
+            engine_generation_id: [1; 32],
+            lexicon_schema: LEXICON_SCHEMA_VERSION,
+            decoder_schema: DECODER_SCHEMA_VERSION,
+            candidates,
+            rerank_preview: None,
+            candidate_subtitles: Vec::new(),
+        };
+
+        // Simulate `kafka` (5 bytes) repaired to `kaka` (4 bytes): `literal` has `#1 Kafka` (5B),
+        // `repaired` has `#1 卡卡` (mapped back to 5B in response, 4B in `observed.raw_pinyin`).
+        let kafka_id = 777_u64;
+        let kaka_id = 888_u64;
+        let mk_observed = |raw: &str,
+                           cands: Vec<ObservedCandidate>,
+                           ledger: CandidateRecallLedger| ObservedDecode {
+            composition_generation: 1,
+            learning_epoch: 1,
+            feedback_recorded: false,
+            observation_recorded: false,
+            primary_auto_rerank_paused: false,
+            reranked_top1: String::new(),
+            session_nonce: 1,
+            context_id: 1,
+            engine_generation: "test".into(),
+            raw_pinyin: raw.to_owned(),
+            converted_prefix: String::new(),
+            left_context_chars: 0,
+            document_context: String::new(),
+            context_semantic_tokens: Vec::new(),
+            context_source: String::new(),
+            context_snapshot_chars: 0,
+            context_immediate_chars: 0,
+            context_recent_clause_chars: 0,
+            context_model_suffix_chars: 0,
+            context_character_backoff_chars: 0,
+            context_topic_feature_count: 0,
+            context_content_epoch_current: false,
+            context_feature_schema: String::new(),
+            context_normalized_clause_chars: 0,
+            context_unit_count: 0,
+            context_ascii_runs: 0,
+            context_numeric_runs: 0,
+            context_sentence_boundary_found: false,
+            contextual_full_candidate_count: 0,
+            decode_elapsed_us: 0,
+            head_boundary_shadow_ranking: Vec::new(),
+            head_boundary_promoted: false,
+            resolution: "exact".into(),
+            correction: "none".into(),
+            candidates: cands,
+            decoder_top1: String::new(),
+            before_nextword_top1: String::new(),
+            before_personalization_top1: String::new(),
+            shown_top1: String::new(),
+            composition_promoted: false,
+            exact_context_promoted: false,
+            nextword_promoted: false,
+            personalization_changed_top1: false,
+            surface_recency_promoted: false,
+            recall_ledger: ledger,
+            composed_sub_terms: Vec::new(),
+        };
+
+        let make_literal = |with_observed: bool| {
+            let mut lit_ledger = CandidateRecallLedger::from_decoder_candidates(
+                "kafka",
+                &[],
+                5,
+                CandidateCorrectionPath {
+                    kind: "none".into(),
+                    cost: 0,
+                    count: 0,
+                },
+            );
+            let kafka_candidate = Candidate {
+                stable_id: kafka_id,
+                term: "Kafka".into(),
+                pinyin: "mixed:kafka:0-5:kafka".into(),
+                weight: 24.8,
+                score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::RecallOnly,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: 1,
+                    total_syllables: 1,
+                },
+                terms: vec!["Kafka".into()],
+                term_pinyin: vec!["<ascii:kafka>".into()],
+            };
+            lit_ledger.record_product_candidate(&kafka_candidate, 5, 0);
+            DecodeView {
+                response: mk_resp(5, vec![mk_cand(kafka_id, "Kafka", 0, 5)]),
+                observed: with_observed.then(|| {
+                    mk_observed(
+                        "kafka",
+                        vec![ObservedCandidate {
+                            stable_id: kafka_id,
+                            text: "Kafka".into(),
+                            consumed_input_bytes: 5,
+                            before_nextword_rank: 1,
+                            before_personalization_rank: 1,
+                            shown_rank: 1,
+                        }],
+                        lit_ledger,
+                    )
+                }),
+                first_reading: None,
+                is_mixed_abbreviation: false,
+                mixed_abbr_tokens: 0,
+            }
+        };
+
+        let make_repaired = |with_observed: bool| DecodeView {
+            response: mk_resp(
+                5,
+                vec![mk_cand(kaka_id, "卡卡", 0, 5), mk_cand(889, "卡", 1, 2)],
+            ),
+            observed: with_observed.then(|| {
+                mk_observed(
+                    "kaka",
+                    vec![ObservedCandidate {
+                        stable_id: kaka_id,
+                        text: "卡卡".into(),
+                        consumed_input_bytes: 4,
+                        before_nextword_rank: 1,
+                        before_personalization_rank: 1,
+                        shown_rank: 1,
+                    }],
+                    CandidateRecallLedger::from_decoder_candidates(
+                        "kaka",
+                        &[],
+                        4,
+                        CandidateCorrectionPath {
+                            kind: "none".into(),
+                            cost: 0,
+                            count: 0,
+                        },
+                    ),
+                )
+            }),
+            first_reading: None,
+            is_mixed_abbreviation: false,
+            mixed_abbr_tokens: 0,
+        };
+
+        // 1. Normal (`max_candidates = 5`): inserts `Kafka` at #2, adopts into `observed` & `recall_ledger`
+        //    with `consumed_input_bytes == observed.raw_pinyin.len()` (4), and encodes cleanly.
+        let literal = make_literal(true);
+        let mut view = make_repaired(true);
+        preserve_literal_english_second_row(&mut view, &literal, 5, 5);
+        assert_eq!(view.response.candidates[0].text, "卡卡");
+        assert_eq!(view.response.candidates[1].text, "Kafka");
+        assert_eq!(view.response.candidates[1].base_rank, 1);
+        assert!(view.response.encode_for_minor(PROTOCOL_MINOR).is_ok());
+        let obs = view.observed.as_ref().expect("observed kept");
+        let adopted = obs
+            .candidates
+            .iter()
+            .find(|c| c.stable_id == kafka_id)
+            .expect("Kafka adopted into observed");
+        assert_eq!(adopted.consumed_input_bytes, obs.raw_pinyin.len());
+        assert_eq!(adopted.shown_rank, 2);
+        let ledger_path = obs
+            .recall_ledger
+            .selected(kafka_id)
+            .expect("Kafka adopted into recall_ledger");
+        assert_eq!(ledger_path.consumed_input_bytes, obs.raw_pinyin.len());
+
+        // 2. `max_candidates = 1`: must NOT exceed caller's limit or inject a second row.
+        let mut view_one = make_repaired(true);
+        view_one.response.candidates.truncate(1);
+        preserve_literal_english_second_row(&mut view_one, &literal, 5, 1);
+        assert_eq!(view_one.response.candidates.len(), 1);
+        assert_eq!(view_one.response.candidates[0].text, "卡卡");
+
+        // 3. `SensitiveBaseOnly` (`observed: None`): keeps #2 `Kafka` without creating any observation.
+        let mut view_sensitive = make_repaired(false);
+        let lit_sensitive = make_literal(false);
+        preserve_literal_english_second_row(&mut view_sensitive, &lit_sensitive, 5, 5);
+        assert_eq!(view_sensitive.response.candidates[1].text, "Kafka");
+        assert!(view_sensitive.observed.is_none());
     }
 }

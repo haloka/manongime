@@ -296,6 +296,15 @@ fn capture_client(state: &Model, path: &std::path::Path) -> Result<(), Box<dyn s
                         hwndItem: control.hwnd,
                         hDC: dc,
                         rcItem: bounds,
+                        itemState: if unsafe {
+                            windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(control.hwnd)
+                        }
+                        .as_bool()
+                        {
+                            Default::default()
+                        } else {
+                            ODS_DISABLED
+                        },
                         ..Default::default()
                     };
                     draw_control(&PaintSnapshot::from(state), &item);

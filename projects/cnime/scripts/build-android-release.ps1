@@ -118,7 +118,7 @@ if (-not [string]::IsNullOrWhiteSpace($OutputRoot)) {
     $stagedApk = Join-Path $OutputRoot $releaseFileName
     Copy-Item -LiteralPath $apkPath -Destination $stagedApk -Force
     $checksumFile = Join-Path $OutputRoot 'SHA256SUMS-android.txt'
-    "$sha256  $releaseFileName" | Set-Content -LiteralPath $checksumFile -Encoding ascii
+    "$sha256  $releaseFileName`n" | Set-Content -LiteralPath $checksumFile -Encoding ascii -NoNewline
 }
 
 [ordered]@{

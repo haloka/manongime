@@ -54,6 +54,15 @@ public struct ToolbarTabView: View {
         }
     }
 
+    /// The preview resolves 浅色/深色 from the config, so its backdrop has to as well.
+    private var stageDark: Bool {
+        switch store.config.preferences.appearance.theme {
+        case 1: return false
+        case 2: return true
+        default: return colorScheme == .dark
+        }
+    }
+
     private var activePreset: MorphPreset? {
         let tb = store.config.preferences.toolbar
         guard tb.visible else { return nil }
@@ -128,11 +137,7 @@ public struct ToolbarTabView: View {
                 .padding(.vertical, 8)
                 .background(
                     RoundedRectangle(cornerRadius: 8)
-                        .fill(
-                            colorScheme == .dark
-                                ? Color(red: 0x0C / 255.0, green: 0x10 / 255.0, blue: 0x18 / 255.0)
-                                : Color(red: 0xEC / 255.0, green: 0xEA / 255.0, blue: 0xE2 / 255.0)
-                        )
+                        .fill(SettingsPalette.previewStage(dark: stageDark))
                 )
             }
 

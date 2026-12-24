@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
@@ -8,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use ime_desktop_engine::{
@@ -28,13 +29,14 @@ use ime_p2p_quic::{
     MDNS_ROTATION_SECS, MDNS_SECRET_BYTES, MDNS_SERVICE_TYPE, MLDSA87_PUBKEY_BYTES,
     MlDsa87Identity, PAIRING_NONCE_BYTES, PROBE_PING_KIND, PROBE_PONG_KIND,
     P2pConnection, P2pServer, P2pStunMuxHandle, PairAckV2, PairRequestV2, PairingWindow, PeerAuth,
-    PlatformKind, ProbePingV1, ProbePongV1, PunchSignal, QrPairingTicket, SHA384_BYTES,
-    ServerTrustState, SyncEnvelope, TrustPolicy, TrustedPeer, compute_mdns_tag16_from_secret,
-    compute_pair_ack_proof, decode_proof_b64, derive_sas_code, encode_mdns_secret_b64,
-    encode_proof_b64, export_pairing_ekm, format_sas_grouped, format_uuid, generate_mdns_secret,
-    parse_uuid_bytes, read_envelope_frame, recv_cnip_datagram, sanitize_device_name,
-    send_cnip_datagram, sha384_bytes, verify_pair_request_proof, write_envelope_frame,
-    write_envelope_frame_with_limit,
+    PlatformKind, ProbePingV1, ProbePongV1, PunchSignal, QrPairingTicket, RELAY_WS_PATH_PREFIX,
+    RelayError, RelayWsConn, SHA384_BYTES, ServerTrustState, SyncEnvelope, TrustPolicy,
+    TrustedPeer, compute_mdns_tag16_from_secret, compute_pair_ack_proof, decode_proof_b64,
+    derive_sas_code, encode_mdns_secret_b64, encode_proof_b64, export_pairing_ekm,
+    format_sas_grouped, format_uuid, generate_mdns_secret, is_valid_relay_session_id,
+    is_virtual_relay_ip, parse_uuid_bytes, read_envelope_frame, recv_cnip_datagram,
+    sanitize_device_name, send_cnip_datagram, sha384_bytes, spawn_relay_bridge,
+    verify_pair_request_proof, write_envelope_frame, write_envelope_frame_with_limit,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -76,7 +78,16 @@ const MAX_GLOBAL_LUA_VALIDATE_CONCURRENCY: usize = 2;
 const PUNCH_WAIT_COOLDOWN: Duration = Duration::from_millis(500);
 const PUNCH_RATE_WINDOW: Duration = Duration::from_secs(10);
 const MAX_PUNCH_BURSTS_PER_WINDOW: usize = 10;
+const STUN_PROBE_TIMEOUT_MS: u64 = 1_000;
+const MAX_HOST_RELAY_SESSIONS: usize = 4;
+const RELAY_JOIN_RATE_WINDOW: Duration = Duration::from_secs(10);
+const MAX_RELAY_JOINS_PER_WINDOW: usize = 6;
+const RELAY_SEEN_DEDUP_CAP: usize = 64;
+const RELAY_SEEN_DEDUP_TTL: Duration = Duration::from_secs(30);
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const RELAY_FORBIDDEN_CLOSE_GRACE: Duration = Duration::from_millis(20);
 static NEXT_PAIRING_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ACTIVE_RELAY_ID: AtomicU64 = AtomicU64::new(1);
 static LUA_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static NEXT_HUB_POLL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -246,6 +257,62 @@ enum HubLinkUiState {
     Error(String),
 }
 
+struct ActiveHostRelay {
+    id: u64,
+    from_device_id: [u8; 16],
+    peer_pubkey: [u8; MLDSA87_PUBKEY_BYTES],
+    virtual_addr: Option<SocketAddr>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct HostRelayState {
+    active: HashMap<String, ActiveHostRelay>,
+    seen_sessions: VecDeque<(String, Instant)>,
+    recent_joins: VecDeque<Instant>,
+}
+
+impl HostRelayState {
+    fn prune_locked(&mut self, now: Instant) {
+        while self
+            .seen_sessions
+            .front()
+            .is_some_and(|(_, ts)| now.saturating_duration_since(*ts) >= RELAY_SEEN_DEDUP_TTL)
+        {
+            self.seen_sessions.pop_front();
+        }
+        while self
+            .recent_joins
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) >= RELAY_JOIN_RATE_WINDOW)
+        {
+            self.recent_joins.pop_front();
+        }
+    }
+}
+
+struct ActiveRelayGuard {
+    session_id: String,
+    id: u64,
+    relay_state: Arc<Mutex<HostRelayState>>,
+}
+
+impl Drop for ActiveRelayGuard {
+    fn drop(&mut self) {
+        let mut st = self
+            .relay_state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if st
+            .active
+            .get(&self.session_id)
+            .is_some_and(|e| e.id == self.id)
+        {
+            st.active.remove(&self.session_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct HostBridgeContext {
     env: P2pPlatformEnv,
@@ -271,6 +338,9 @@ struct HostBridgeContext {
     clipboard_tx: tokio::sync::broadcast::Sender<ClipboardSyncItemV1>,
     active_conns: Arc<Mutex<Vec<(u64, [u8; MLDSA87_PUBKEY_BYTES], P2pConnection)>>>,
     peer_names: Arc<Mutex<Vec<([u8; MLDSA87_PUBKEY_BYTES], String)>>>,
+    stun_mux_slot: Arc<Mutex<Option<P2pStunMuxHandle>>>,
+    relay_state: Arc<Mutex<HostRelayState>>,
+    relay_epoch_tx: tokio::sync::watch::Sender<u64>,
     infer_sem: Arc<tokio::sync::Semaphore>,
     crdt_sem: Arc<tokio::sync::Semaphore>,
     clip_sem: Arc<tokio::sync::Semaphore>,
@@ -311,19 +381,167 @@ impl HostBridgeContext {
             .map(|(_, name)| name.clone())
     }
 
-    fn disconnect_pubkey(&self, pk: &[u8; MLDSA87_PUBKEY_BYTES]) {
-        let mut conns = self
-            .active_conns
+    fn close_relay_slot_for_addr(&self, addr: SocketAddr) {
+        if !is_virtual_relay_ip(addr.ip()) {
+            return;
+        }
+        let target = normalize_virtual_addr(addr);
+        let cancel_txs: Vec<tokio::sync::watch::Sender<bool>> = {
+            let mut relay = self
+                .relay_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut txs = Vec::new();
+            relay.active.retain(|_, entry| {
+                let matches = entry
+                    .virtual_addr
+                    .is_some_and(|a| normalize_virtual_addr(a) == target);
+                if matches {
+                    txs.push(entry.cancel_tx.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            txs
+        };
+        for tx in cancel_txs {
+            let _ = tx.send(true);
+        }
+        let mux = self
+            .stun_mux_slot
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut i = 0;
-        while i < conns.len() {
-            if &conns[i].1 == pk {
-                let (_, _, conn) = conns.swap_remove(i);
-                conn.close(0u32.into(), b"peer_revoked");
-            } else {
-                i += 1;
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(mux) = mux {
+            mux.close_relay_slot_for_addr(addr);
+        }
+    }
+
+    fn close_conn_and_relay_slot(&self, conn: &P2pConnection, reason: &[u8]) {
+        let remote = conn.remote_address();
+        conn.close(0u32.into(), reason);
+        if is_virtual_relay_ip(remote.ip()) {
+            self.close_relay_slot_for_addr(remote);
+        }
+    }
+
+    fn disconnect_pubkey(&self, pk: &[u8; MLDSA87_PUBKEY_BYTES]) {
+        let mut relay_addrs = Vec::new();
+        {
+            let mut conns = self
+                .active_conns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut i = 0;
+            while i < conns.len() {
+                if &conns[i].1 == pk {
+                    let (_, _, conn) = conns.swap_remove(i);
+                    let remote = conn.remote_address();
+                    if is_virtual_relay_ip(remote.ip()) {
+                        relay_addrs.push(remote);
+                    }
+                    conn.close(0u32.into(), b"peer_revoked");
+                } else {
+                    i += 1;
+                }
             }
+        }
+        let mut cancel_txs = Vec::new();
+        {
+            let mut relay = self
+                .relay_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            relay.active.retain(|_, entry| {
+                if &entry.peer_pubkey == pk {
+                    if let Some(addr) = entry.virtual_addr {
+                        relay_addrs.push(addr);
+                    }
+                    cancel_txs.push(entry.cancel_tx.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for tx in cancel_txs {
+            let _ = tx.send(true);
+        }
+        if !relay_addrs.is_empty() {
+            let mux = self
+                .stun_mux_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(mux) = mux {
+                for addr in relay_addrs {
+                    mux.close_relay_slot_for_addr(addr);
+                }
+            }
+        }
+    }
+
+    fn cancel_relays_for_device(&self, device_id: &[u8; 16]) {
+        let mut relay_addrs = Vec::new();
+        let mut cancel_txs = Vec::new();
+        {
+            let mut relay = self
+                .relay_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            relay.active.retain(|_, entry| {
+                if &entry.from_device_id == device_id {
+                    if let Some(addr) = entry.virtual_addr {
+                        relay_addrs.push(addr);
+                    }
+                    cancel_txs.push(entry.cancel_tx.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for tx in cancel_txs {
+            let _ = tx.send(true);
+        }
+        if !relay_addrs.is_empty() {
+            let mux = self
+                .stun_mux_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(mux) = mux {
+                for addr in relay_addrs {
+                    mux.close_relay_slot_for_addr(addr);
+                }
+            }
+        }
+    }
+
+    fn cancel_all_relays(&self) {
+        self.relay_epoch_tx.send_modify(|g| *g = g.wrapping_add(1));
+        let cancel_txs: Vec<tokio::sync::watch::Sender<bool>> = {
+            let mut relay = self
+                .relay_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            relay
+                .active
+                .drain()
+                .map(|(_, entry)| entry.cancel_tx)
+                .collect()
+        };
+        for tx in cancel_txs {
+            let _ = tx.send(true);
+        }
+        let mux = self
+            .stun_mux_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(mux) = mux {
+            mux.close_all_relay_slots();
         }
     }
 }
@@ -459,6 +677,9 @@ impl P2pHostBridge {
             clipboard_tx: tokio::sync::broadcast::channel(16).0,
             active_conns: Arc::new(Mutex::new(Vec::new())),
             peer_names: Arc::new(Mutex::new(initial_peer_names)),
+            stun_mux_slot: Arc::new(Mutex::new(None)),
+            relay_state: Arc::new(Mutex::new(HostRelayState::default())),
+            relay_epoch_tx: tokio::sync::watch::channel(0_u64).0,
             infer_sem: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_INFER_CONCURRENCY)),
             crdt_sem: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_CRDT_CONCURRENCY)),
             clip_sem: Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_CLIPBOARD_CONCURRENCY)),
@@ -541,19 +762,24 @@ impl P2pHostBridge {
                         }
                     };
                     let is_dual_stack = server.stun_mux().is_dual_stack();
-                    let _ = ready_tx.send(Ok((addr, is_dual_stack)));
 
                     // Hold the shared STUN mux inside an Option cleared immediately on shutdown so
                     // detached Hub worker threads NEVER pin UDP port 41890 after `stop()`.
-                    let stun_mux_slot: Arc<Mutex<Option<P2pStunMuxHandle>>> =
-                        Arc::new(Mutex::new(Some(server.stun_mux().clone())));
+                    // Populate BEFORE signaling `ready_tx` so callers that immediately inspect
+                    // `stun_mux_slot` or call `stop()` after `start()` returns never race.
+                    let mux_handle = server.stun_mux().clone();
+                    if let Some(ref c) = loop_ctx {
+                        *c.stun_mux_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(mux_handle);
+                    }
+                    let _ = ready_tx.send(Ok((addr, is_dual_stack)));
                     let rt_handle = tokio::runtime::Handle::current();
                     if let Some(hub_ctx) = loop_ctx.clone() {
                         spawn_hub_workers(
                             hub_ctx,
                             addr,
                             is_dual_stack,
-                            Arc::clone(&stun_mux_slot),
                             rt_handle,
                             stop_flag_rt,
                         );
@@ -600,9 +826,14 @@ impl P2pHostBridge {
                             }
                         }
                     }
-                    // Drop every UDP socket handle before closing the server so the OS frees the port at once.
-                    {
-                        let mut slot = stun_mux_slot.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Cancel active relays and drop every UDP socket handle before closing the server
+                    // so the OS frees the port at once and no relay task lingers during shutdown.
+                    if let Some(ref c) = loop_ctx {
+                        c.cancel_all_relays();
+                        let mut slot = c
+                            .stun_mux_slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
                         *slot = None;
                     }
                     drop(mdns_advertiser);
@@ -900,6 +1131,7 @@ impl P2pHostBridge {
         self.stop_flag.store(true, Ordering::Release);
         if let Some(ctx) = &self.ctx {
             ctx.clipboard_state.set_enabled(false);
+            ctx.cancel_all_relays();
             {
                 let (lock, cvar) = &*ctx.wake_hub;
                 let mut w = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1461,13 +1693,14 @@ impl P2pSwitch {
         // Lock order: `self.state` -> `creds_lock` -> `trust_state` -> `peer_names` / `active_conns`
         // so Hub sync workers never race against `unpair_phone` updating `trust.pinned_pubkeys`.
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let to_disconnect = {
+        let (to_disconnect, removed_device_ids) = {
             let _g = self.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(mut blob) = self.env.credentials.load(&path)? else {
                 return Ok(false);
             };
             let mut removed_pubkeys = Vec::new();
             let mut removed_entries = Vec::new();
+            let mut removed_device_ids = Vec::new();
             let before = blob.trusted_peers.len();
             blob.trusted_peers.retain(|peer| {
                 let matches = encode_hex(&peer.device_id).eq_ignore_ascii_case(device_id_hex);
@@ -1482,6 +1715,7 @@ impl P2pSwitch {
                     if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(peer.mldsa87_pubkey.as_slice()) {
                         removed_pubkeys.push(pk);
                     }
+                    removed_device_ids.push(peer.device_id);
                     removed_entries.push((peer.device_id, sha));
                 }
                 !matches
@@ -1498,7 +1732,7 @@ impl P2pSwitch {
             blob.mdns_secret = Some(*new_secret);
             self.env.credentials.save(&path, &blob)?;
 
-            if let SwitchState::On(bridge) = &*state
+            let disc = if let SwitchState::On(bridge) = &*state
                 && let Some(ref ctx) = bridge.ctx
             {
                 {
@@ -1512,11 +1746,15 @@ impl P2pSwitch {
                 sync_trust_state_from_creds(ctx, &blob, &removed_pubkeys, &[])
             } else {
                 Vec::new()
-            }
+            };
+            (disc, removed_device_ids)
         };
         if let SwitchState::On(bridge) = &*state
             && let Some(ref ctx) = bridge.ctx
         {
+            for id in &removed_device_ids {
+                ctx.cancel_relays_for_device(id);
+            }
             for pk in &to_disconnect {
                 ctx.disconnect_pubkey(pk);
             }
@@ -1898,6 +2136,7 @@ impl P2pSwitch {
         if let SwitchState::On(bridge) = &*state
             && let Some(ref ctx) = bridge.ctx
         {
+            ctx.cancel_all_relays();
             for pk in &to_disconnect {
                 ctx.disconnect_pubkey(pk);
             }
@@ -1930,6 +2169,18 @@ async fn dispatch_accepted_peer(peer: AcceptedPeer, ctx: Option<HostBridgeContex
     match peer.auth {
         PeerAuth::Pinned => handle_peer_connection(peer.conn, peer.peer_pubkey, ctx).await,
         PeerAuth::Quarantined { nonce, permit } => {
+            let remote = peer.conn.remote_address();
+            if is_virtual_relay_ip(remote.ip()) {
+                drop(permit);
+                peer.conn.close(0u32.into(), b"relay-pairing-forbidden");
+                if let Some(ref c) = ctx {
+                    // Brief scheduling grace lets Quinn emit the encrypted APPLICATION_CLOSE frame
+                    // before tearing down the virtual relay slot so the peer observes the reason.
+                    tokio::time::sleep(RELAY_FORBIDDEN_CLOSE_GRACE).await;
+                    c.close_relay_slot_for_addr(remote);
+                }
+                return;
+            }
             let Some(ctx) = ctx else {
                 drop(permit);
                 peer.conn.close(0u32.into(), b"no-pairing-ctx");
@@ -2291,7 +2542,7 @@ async fn handle_peer_connection(
             let same_pk = list.iter().filter(|(_, pk, _)| pk == &peer_pubkey).count();
             if same_pk >= MAX_CONNS_PER_PUBKEY {
                 drop(list);
-                conn.close(0u32.into(), b"too_many_conns");
+                c.close_conn_and_relay_slot(&conn, b"too_many_conns");
                 return;
             }
             list.push((id, peer_pubkey, conn.clone()));
@@ -2302,7 +2553,7 @@ async fn handle_peer_connection(
         };
         // Re-check pin status immediately after registration to close the revocation TOCTOU window.
         if !c.is_pubkey_pinned(&peer_pubkey) {
-            conn.close(0u32.into(), b"peer_revoked");
+            c.close_conn_and_relay_slot(&conn, b"peer_revoked");
             return;
         }
         Some(guard)
@@ -2320,7 +2571,7 @@ async fn handle_peer_connection(
             if let Some(ref c) = dg_ctx
                 && !c.is_pubkey_pinned(&peer_pubkey)
             {
-                datagram_conn.close(0u32.into(), b"peer_revoked");
+                c.close_conn_and_relay_slot(&datagram_conn, b"peer_revoked");
                 break;
             }
             match frame.header.kind {
@@ -2344,7 +2595,7 @@ async fn handle_peer_connection(
                         if let Some(ref c) = reply_ctx
                             && !c.is_pubkey_pinned(&peer_pubkey)
                         {
-                            reply_conn.close(0u32.into(), b"peer_revoked");
+                            c.close_conn_and_relay_slot(&reply_conn, b"peer_revoked");
                             return;
                         }
                         let Ok(payload) = resp.encode() else {
@@ -2385,7 +2636,7 @@ async fn handle_peer_connection(
                         if let Some(ref c) = reply_ctx
                             && !c.is_pubkey_pinned(&peer_pubkey)
                         {
-                            reply_conn.close(0u32.into(), b"peer_revoked");
+                            c.close_conn_and_relay_slot(&reply_conn, b"peer_revoked");
                             return;
                         }
                         let Ok(payload) = resp.encode() else {
@@ -2416,7 +2667,7 @@ async fn handle_peer_connection(
             if let Some(ref c) = sync_ctx
                 && !c.is_pubkey_pinned(&peer_pubkey)
             {
-                sync_conn.close(0u32.into(), b"peer_revoked");
+                c.close_conn_and_relay_slot(&sync_conn, b"peer_revoked");
                 break;
             }
             let stream_ctx = sync_ctx.clone();
@@ -2444,7 +2695,7 @@ async fn handle_peer_connection(
                 recv = rx.recv() => match recv {
                     Ok(item) => {
                         if !c.is_pubkey_pinned(&peer_pubkey) {
-                            clip_conn.close(0u32.into(), b"peer_revoked");
+                            c.close_conn_and_relay_slot(&clip_conn, b"peer_revoked");
                             break;
                         }
                         if !c.clipboard_state.is_enabled() {
@@ -3057,7 +3308,11 @@ fn collect_local_ips_for_socket(listen_addr: SocketAddr, is_dual_stack: bool) ->
     let allow_v6 = listen_addr.is_ipv6();
     if allow_v4 {
         let v4 = resolve_pairing_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, listen_addr.port())));
-        if v4.is_ipv4() && !v4.ip().is_loopback() && !v4.ip().is_unspecified() {
+        if v4.is_ipv4()
+            && !v4.ip().is_loopback()
+            && !v4.ip().is_unspecified()
+            && !is_virtual_relay_ip(v4.ip())
+        {
             ips.push(v4.ip());
         }
     }
@@ -3066,7 +3321,12 @@ fn collect_local_ips_for_socket(listen_addr: SocketAddr, is_dual_stack: bool) ->
         if let IpAddr::V6(addr6) = v6.ip() {
             let is_ula = (addr6.segments()[0] & 0xfe00) == 0xfc00;
             let is_ll = (addr6.segments()[0] & 0xffc0) == 0xfe80;
-            if !addr6.is_loopback() && !addr6.is_unspecified() && !is_ula && !is_ll {
+            if !addr6.is_loopback()
+                && !addr6.is_unspecified()
+                && !is_ula
+                && !is_ll
+                && !is_virtual_relay_ip(IpAddr::V6(addr6))
+            {
                 ips.push(IpAddr::V6(addr6));
             }
         }
@@ -3325,13 +3585,29 @@ fn sync_trust_state_from_creds(
     to_disconnect
 }
 
+fn normalize_virtual_addr(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(addr, |v4| SocketAddr::new(IpAddr::V4(v4), addr.port())),
+        IpAddr::V4(_) => addr,
+    }
+}
+
+fn hub_token_matches(
+    actual: Option<&[u8; DEVICE_TOKEN_BYTES]>,
+    expected: &[u8; DEVICE_TOKEN_BYTES],
+) -> bool {
+    actual.is_some_and(|tok| verify_slices_are_equal(tok, expected).is_ok())
+}
+
 fn revoke_hub_token_and_hub_peers(ctx: &HostBridgeContext, failed_token: &[u8; DEVICE_TOKEN_BYTES]) {
     let to_disconnect = {
         let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
         let Ok(Some(mut cur)) = ctx.env.credentials.load(&ctx.creds_path) else {
             return;
         };
-        if cur.device_token.as_ref() != Some(failed_token) {
+        if !hub_token_matches(cur.device_token.as_ref(), failed_token) {
             return;
         }
         if let Some(ref mut tok) = cur.device_token {
@@ -3358,6 +3634,7 @@ fn revoke_hub_token_and_hub_peers(ctx: &HostBridgeContext, failed_token: &[u8; D
         }
         sync_trust_state_from_creds(ctx, &cur, &evicted, &[])
     };
+    ctx.cancel_all_relays();
     for pk in &to_disconnect {
         ctx.disconnect_pubkey(pk);
     }
@@ -3374,6 +3651,31 @@ fn allowed_punch_device_ids(blob: &DeviceCredentialsBlob) -> HashSet<[u8; 16]> {
         .collect()
 }
 
+fn allowed_relay_peers(
+    blob: &DeviceCredentialsBlob,
+) -> HashMap<[u8; 16], [u8; MLDSA87_PUBKEY_BYTES]> {
+    blob.trusted_peers
+        .iter()
+        .filter_map(|p| {
+            if p.validate().is_err() || blob.is_peer_revoked(&p.device_id, &p.pubkey_sha384) {
+                return None;
+            }
+            let pk = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(p.mldsa87_pubkey.as_slice()).ok()?;
+            Some((p.device_id, pk))
+        })
+        .collect()
+}
+
+fn has_matching_hub_token(ctx: &HostBridgeContext, token: &[u8; DEVICE_TOKEN_BYTES]) -> bool {
+    let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    ctx.env
+        .credentials
+        .load(&ctx.creds_path)
+        .ok()
+        .flatten()
+        .is_some_and(|b| hub_token_matches(b.device_token.as_ref(), token))
+}
+
 fn is_allowed_punch_target_with_policy(addr: SocketAddr, allow_test_local: bool) -> bool {
     if addr.port() == 0 {
         return false;
@@ -3382,7 +3684,7 @@ fn is_allowed_punch_target_with_policy(addr: SocketAddr, allow_test_local: bool)
         return false;
     }
     let ip = addr.ip();
-    if ip.is_unspecified() || ip.is_multicast() {
+    if ip.is_unspecified() || ip.is_multicast() || is_virtual_relay_ip(ip) {
         return false;
     }
     match ip {
@@ -3500,11 +3802,260 @@ impl Drop for HubWorkerAliveGuard {
     }
 }
 
+async fn wait_watch_true(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_epoch_changed(epoch_rx: &mut tokio::sync::watch::Receiver<u64>, start_epoch: u64) {
+    loop {
+        if *epoch_rx.borrow() != start_epoch {
+            return;
+        }
+        if epoch_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn wait_relay_cancelled(
+    session_cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+    epoch_rx: &mut tokio::sync::watch::Receiver<u64>,
+    start_epoch: u64,
+    slot_closed_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::select! {
+        _ = wait_watch_true(session_cancel_rx) => {}
+        _ = wait_epoch_changed(epoch_rx, start_epoch) => {}
+        _ = wait_watch_true(slot_closed_rx) => {}
+    }
+}
+
+fn apply_relay_signals(
+    ctx: &HostBridgeContext,
+    signals: &[PunchSignal],
+    allowed_peers: &HashMap<[u8; 16], [u8; MLDSA87_PUBKEY_BYTES]>,
+    hub_base_url: &str,
+    token: &[u8; DEVICE_TOKEN_BYTES],
+    rt_handle: &tokio::runtime::Handle,
+    stop_flag: &Arc<AtomicBool>,
+) {
+    if signals.is_empty() || allowed_peers.is_empty() || stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(mux) = ctx
+        .stun_mux_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    else {
+        return;
+    };
+    // Capture relay epoch strictly BEFORE checking the Hub token so a concurrent
+    // unlink/revocation advancing the epoch aborts the entire batch.
+    let start_epoch = *ctx.relay_epoch_tx.borrow();
+    let mut token_verified = false;
+
+    for sig in signals {
+        if stop_flag.load(Ordering::Acquire) || *ctx.relay_epoch_tx.borrow() != start_epoch {
+            return;
+        }
+        let Some(raw_sid) = sig.relay_session_id.as_deref() else {
+            continue;
+        };
+        if raw_sid.trim().is_empty() || !is_valid_relay_session_id(raw_sid) {
+            continue;
+        }
+        let Ok(from_id) = parse_uuid_bytes(sig.from_device_id.trim()) else {
+            continue;
+        };
+        let Some(&peer_pubkey) = allowed_peers.get(&from_id) else {
+            continue;
+        };
+        if !token_verified {
+            if !has_matching_hub_token(ctx, token) {
+                return;
+            }
+            token_verified = true;
+        }
+        if *ctx.relay_epoch_tx.borrow() != start_epoch {
+            return;
+        }
+        if stop_flag.load(Ordering::Acquire) || !ctx.is_pubkey_pinned(&peer_pubkey) {
+            continue;
+        }
+
+        let relay_id = NEXT_ACTIVE_RELAY_ID.fetch_add(1, Ordering::Relaxed);
+        let (session_cancel_tx, mut session_cancel_rx) = tokio::sync::watch::channel(false);
+        let now = Instant::now();
+        let mut epoch_changed = false;
+        let reserved = {
+            let mut st = ctx
+                .relay_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *ctx.relay_epoch_tx.borrow() != start_epoch {
+                epoch_changed = true;
+                false
+            } else {
+                st.prune_locked(now);
+                if st.active.contains_key(raw_sid)
+                    || st.seen_sessions.iter().any(|(s, _)| s == raw_sid)
+                {
+                    false
+                } else if st.active.len() >= MAX_HOST_RELAY_SESSIONS
+                    || st.recent_joins.len() >= MAX_RELAY_JOINS_PER_WINDOW
+                {
+                    break;
+                } else {
+                    while st.seen_sessions.len() >= RELAY_SEEN_DEDUP_CAP {
+                        st.seen_sessions.pop_front();
+                    }
+                    st.seen_sessions.push_back((raw_sid.to_owned(), now));
+                    st.recent_joins.push_back(now);
+                    st.active.insert(
+                        raw_sid.to_owned(),
+                        ActiveHostRelay {
+                            id: relay_id,
+                            from_device_id: from_id,
+                            peer_pubkey,
+                            virtual_addr: None,
+                            cancel_tx: session_cancel_tx.clone(),
+                        },
+                    );
+                    true
+                }
+            }
+        };
+        if epoch_changed {
+            return;
+        }
+        if !reserved {
+            continue;
+        }
+
+        let remove_provisional = |relay_state: &Arc<Mutex<HostRelayState>>, sid: &str, id: u64| {
+            let mut st = relay_state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.active.get(sid).is_some_and(|e| e.id == id) {
+                st.active.remove(sid);
+            }
+        };
+
+        let Ok(slot) = mux.allocate_relay_slot() else {
+            remove_provisional(&ctx.relay_state, raw_sid, relay_id);
+            continue;
+        };
+        let virtual_addr = slot.virtual_addr();
+        let still_registered = {
+            let mut st = ctx
+                .relay_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = st.active.get_mut(raw_sid)
+                && entry.id == relay_id
+            {
+                entry.virtual_addr = Some(virtual_addr);
+                true
+            } else {
+                false
+            }
+        };
+        if !still_registered
+            || *ctx.relay_epoch_tx.borrow() != start_epoch
+            || stop_flag.load(Ordering::Acquire)
+            || !ctx.is_pubkey_pinned(&peer_pubkey)
+        {
+            remove_provisional(&ctx.relay_state, raw_sid, relay_id);
+            let _ = session_cancel_tx.send(true);
+            drop(slot);
+            continue;
+        }
+
+        // Strip unused callbacks so spawned relay tasks never pin `PersonalizationState` or DPAPI handles.
+        let mut relay_ctx = ctx.clone();
+        relay_ctx.crdt_sync = None;
+        relay_ctx.lua_apply = None;
+        relay_ctx.on_node_id = None;
+        let mux_task = mux.clone();
+        let ws_path = format!("{RELAY_WS_PATH_PREFIX}{raw_sid}");
+        let base_url = hub_base_url.to_owned();
+        let token_task = Zeroizing::new(*token);
+        let sid_owned = raw_sid.to_owned();
+        let mut epoch_cancel_rx = ctx.relay_epoch_tx.subscribe();
+        let stop_flag_task = Arc::clone(stop_flag);
+        let session_cancel_tx_task = session_cancel_tx;
+
+        rt_handle.spawn(async move {
+            let _guard = ActiveRelayGuard {
+                session_id: sid_owned,
+                id: relay_id,
+                relay_state: Arc::clone(&relay_ctx.relay_state),
+            };
+            let mut slot_closed_rx = slot.subscribe_closed();
+            let ws = tokio::select! {
+                biased;
+                _ = wait_relay_cancelled(&mut session_cancel_rx, &mut epoch_cancel_rx, start_epoch, &mut slot_closed_rx) => {
+                    drop(slot);
+                    return;
+                }
+                res = RelayWsConn::connect_with_timeout(&base_url, &ws_path, &token_task, RELAY_CONNECT_TIMEOUT) => {
+                    match res {
+                        Ok(ws) => ws,
+                        Err(RelayError::HttpStatus(401)) => {
+                            drop(slot);
+                            let revoke_ctx = relay_ctx.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                revoke_hub_token_and_hub_peers(&revoke_ctx, &token_task);
+                            })
+                            .await;
+                            return;
+                        }
+                        Err(_) => {
+                            drop(slot);
+                            return;
+                        }
+                    }
+                }
+            };
+            drop(token_task);
+            if *session_cancel_rx.borrow()
+                || *epoch_cancel_rx.borrow() != start_epoch
+                || *slot_closed_rx.borrow()
+                || stop_flag_task.load(Ordering::Acquire)
+                || !relay_ctx.is_pubkey_pinned(&peer_pubkey)
+            {
+                drop(slot);
+                return;
+            }
+            let mut bridge_task = spawn_relay_bridge(mux_task.clone(), slot, ws, session_cancel_rx);
+            tokio::select! {
+                biased;
+                _ = &mut bridge_task => {}
+                _ = wait_epoch_changed(&mut epoch_cancel_rx, start_epoch) => {
+                    let _ = session_cancel_tx_task.send(true);
+                    mux_task.close_relay_slot_for_addr(virtual_addr);
+                    if tokio::time::timeout(Duration::from_millis(250), &mut bridge_task)
+                        .await
+                        .is_err()
+                    {
+                        bridge_task.abort();
+                    }
+                }
+            }
+        });
+    }
+}
+
 fn spawn_hub_workers(
     ctx: HostBridgeContext,
     listen_addr: SocketAddr,
     is_dual_stack: bool,
-    stun_mux_slot: Arc<Mutex<Option<P2pStunMuxHandle>>>,
     rt_handle: tokio::runtime::Handle,
     stop_flag: Arc<AtomicBool>,
 ) {
@@ -3513,7 +4064,6 @@ fn spawn_hub_workers(
     let mut hb_ctx = ctx.clone();
     hb_ctx.crdt_sync = None;
     hb_ctx.lua_apply = None;
-    let hb_mux_slot = Arc::clone(&stun_mux_slot);
     let hb_rt = rt_handle.clone();
     let hb_stop = Arc::clone(&stop_flag);
     let hb_alive = HubWorkerAliveGuard::enter(&hb_ctx.hub_workers_alive);
@@ -3531,7 +4081,8 @@ fn spawn_hub_workers(
                     if let Some(raw_token) = blob.device_token {
                         let token = Zeroizing::new(raw_token);
                         let stun_ipv4 = resolve_stun_probe_addr().and_then(|probe| {
-                            let mux = hb_mux_slot
+                            let mux = hb_ctx
+                                .stun_mux_slot
                                 .lock()
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .clone()?;
@@ -3539,7 +4090,10 @@ fn spawn_hub_workers(
                                 return None;
                             }
                             hb_rt
-                                .block_on(mux.probe_public_addr(probe, Duration::from_millis(800)))
+                                .block_on(mux.probe_public_addr(
+                                    probe,
+                                    Duration::from_millis(STUN_PROBE_TIMEOUT_MS),
+                                ))
                                 .ok()
                                 .map(|a| a.to_string())
                         });
@@ -3557,7 +4111,7 @@ fn spawn_hub_workers(
                             ) {
                                 Ok(signals) => {
                                     if !signals.is_empty() && !hb_stop.load(Ordering::Acquire) {
-                                        let allowed_ids = {
+                                        let (allowed_ids, allowed_peers) = {
                                             let _g = hb_ctx
                                                 .creds_lock
                                                 .lock()
@@ -3568,15 +4122,31 @@ fn spawn_hub_workers(
                                                 .load(&hb_ctx.creds_path)
                                                 .ok()
                                                 .flatten()
-                                                .filter(|b| b.device_token.as_ref() == Some(&*token))
-                                                .map(|b| allowed_punch_device_ids(&b))
+                                                .filter(|b| {
+                                                    hub_token_matches(b.device_token.as_ref(), &token)
+                                                })
+                                                .map(|b| {
+                                                    (
+                                                        allowed_punch_device_ids(&b),
+                                                        allowed_relay_peers(&b),
+                                                    )
+                                                })
                                                 .unwrap_or_default()
                                         };
                                         apply_punch_signals(
                                             &signals,
                                             &allowed_ids,
-                                            &hb_mux_slot,
+                                            &hb_ctx.stun_mux_slot,
                                             &hb_rt,
+                                        );
+                                        apply_relay_signals(
+                                            &hb_ctx,
+                                            &signals,
+                                            &allowed_peers,
+                                            &blob.hub_base_url,
+                                            &token,
+                                            &hb_rt,
+                                            &hb_stop,
                                         );
                                     }
                                 }
@@ -3731,6 +4301,16 @@ fn spawn_hub_workers(
                 match client.wait_punch(&token, 25) {
                     Ok(signals) => {
                         if !signals.is_empty() && !stop_flag.load(Ordering::Acquire) {
+                            let has_punch_addrs = signals.iter().any(|sig| {
+                                !sig.stun_ipv4.trim().is_empty()
+                                    || !sig.lan_addrs.is_empty()
+                                    || !sig.ipv6_addrs.is_empty()
+                            });
+                            let has_relay_signals = signals.iter().any(|sig| {
+                                sig.relay_session_id
+                                    .as_deref()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                            });
                             let now = Instant::now();
                             while recent_bursts
                                 .front()
@@ -3738,9 +4318,10 @@ fn spawn_hub_workers(
                             {
                                 recent_bursts.pop_front();
                             }
-                            if recent_bursts.len() < MAX_PUNCH_BURSTS_PER_WINDOW {
-                                recent_bursts.push_back(now);
-                                let allowed_ids = {
+                            let allow_punch =
+                                has_punch_addrs && recent_bursts.len() < MAX_PUNCH_BURSTS_PER_WINDOW;
+                            if allow_punch || has_relay_signals {
+                                let (allowed_ids, allowed_peers) = {
                                     let _g = punch_ctx
                                         .creds_lock
                                         .lock()
@@ -3751,16 +4332,37 @@ fn spawn_hub_workers(
                                         .load(&punch_ctx.creds_path)
                                         .ok()
                                         .flatten()
-                                        .filter(|b| b.device_token.as_ref() == Some(&*token))
-                                        .map(|b| allowed_punch_device_ids(&b))
+                                        .filter(|b| {
+                                            hub_token_matches(b.device_token.as_ref(), &token)
+                                        })
+                                        .map(|b| {
+                                            (
+                                                allowed_punch_device_ids(&b),
+                                                allowed_relay_peers(&b),
+                                            )
+                                        })
                                         .unwrap_or_default()
                                 };
-                                apply_punch_signals(
-                                    &signals,
-                                    &allowed_ids,
-                                    &stun_mux_slot,
-                                    &rt_handle,
-                                );
+                                if allow_punch {
+                                    recent_bursts.push_back(now);
+                                    apply_punch_signals(
+                                        &signals,
+                                        &allowed_ids,
+                                        &punch_ctx.stun_mux_slot,
+                                        &rt_handle,
+                                    );
+                                }
+                                if has_relay_signals {
+                                    apply_relay_signals(
+                                        &punch_ctx,
+                                        &signals,
+                                        &allowed_peers,
+                                        &base_url,
+                                        &token,
+                                        &rt_handle,
+                                        &stop_flag,
+                                    );
+                                }
                             }
                         }
                         let elapsed = call_started.elapsed();
@@ -4346,6 +4948,7 @@ mod tests {
                 lan_addrs: vec!["203.0.113.10:41890".to_owned()],
                 ipv6_addrs: Vec::new(),
                 stun_ipv4: String::new(),
+                relay_session_id: None,
             },
             PunchSignal {
                 from_device_id: format_uuid(&trusted_id),
@@ -4355,6 +4958,8 @@ mod tests {
                     "169.254.1.2:41890".to_owned(),
                     "255.255.255.255:41890".to_owned(),
                     "224.0.0.1:41890".to_owned(),
+                    "198.18.0.1:41890".to_owned(),
+                    "198.19.255.254:41890".to_owned(),
                     "203.0.113.20:0".to_owned(),
                     "203.0.113.20:53".to_owned(),
                     "203.0.113.20:41890".to_owned(),
@@ -4368,10 +4973,13 @@ mod tests {
                     "[::ffff:169.254.1.2]:41890".to_owned(),
                     "[::ffff:255.255.255.255]:41890".to_owned(),
                     "[::ffff:224.0.0.1]:41890".to_owned(),
+                    "[::ffff:198.18.0.1]:41890".to_owned(),
+                    "[::ffff:198.19.255.254]:41890".to_owned(),
                     "[::ffff:203.0.113.20]:41890".to_owned(),
                     "[2001:db8::5]:41890".to_owned(),
                 ],
                 stun_ipv4: "198.51.100.7:50000".to_owned(),
+                relay_session_id: None,
             },
         ];
         let targets = filter_punch_targets(&signals, &allowed, false);
@@ -4384,6 +4992,22 @@ mod tests {
                 "[2001:db8::5]:41890".parse::<SocketAddr>().unwrap(),
             ]
         );
+        for blocked in [
+            "198.18.0.1:41890",
+            "198.19.255.254:41890",
+            "[::ffff:198.18.0.1]:41890",
+            "[::ffff:198.19.255.254]:41890",
+        ] {
+            let addr: SocketAddr = blocked.parse().unwrap();
+            assert!(
+                !is_allowed_punch_target_with_policy(addr, false),
+                "must reject virtual relay address {addr} when allow_test_local=false"
+            );
+            assert!(
+                !is_allowed_punch_target_with_policy(addr, true),
+                "must reject virtual relay address {addr} even when allow_test_local=true"
+            );
+        }
     }
 
     #[test]
@@ -4938,6 +5562,1292 @@ mod tests {
 
         client2.close();
         server2.close();
+        client.close();
+        bridge.stop();
+    }
+
+    fn make_valid_sid(tag: u8) -> String {
+        let mut s = format!("s{tag:02x}");
+        while s.len() < 43 {
+            s.push(if s.len() % 2 == 0 { 'A' } else { '_' });
+        }
+        s.truncate(43);
+        assert!(is_valid_relay_session_id(&s));
+        s
+    }
+
+    fn parse_mock_request_line_and_headers(raw: &str) -> (String, Vec<(String, String)>) {
+        let hdr_end = raw.find("\r\n\r\n").unwrap_or(raw.len());
+        let mut lines = raw[..hdr_end].split("\r\n");
+        let req_line = lines.next().unwrap_or_default().to_owned();
+        let headers = lines
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+            })
+            .collect();
+        (req_line, headers)
+    }
+
+    fn mock_ws_accept_header(ws_key: &str) -> String {
+        use aws_lc_rs::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
+        let mut ctx = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+        ctx.update(ws_key.as_bytes());
+        ctx.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        BASE64_STD.encode(ctx.finish().as_ref())
+    }
+
+    fn write_mock_ws_ready(stream: &mut std::net::TcpStream, ws_key: &str) {
+        let accept = mock_ws_accept_header(ws_key);
+        let ready = br#"{"event":"ready"}"#;
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\
+             \r\n"
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let mut frame = Vec::with_capacity(2 + ready.len());
+        frame.push(0x81);
+        frame.push(ready.len() as u8);
+        frame.extend_from_slice(ready);
+        let _ = stream.write_all(&frame);
+        let _ = stream.flush();
+    }
+
+    fn start_test_bridge_with_store(
+        tag: &str,
+        base_url: String,
+        token: [u8; DEVICE_TOKEN_BYTES],
+        peers: Vec<TrustedPeer>,
+    ) -> (
+        P2pHostBridge,
+        Arc<InMemoryCredentialsStore>,
+        PathBuf,
+    ) {
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-{tag}-{}", std::process::id()));
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &self_id);
+        blob.hub_base_url = base_url;
+        blob.device_token = Some(token);
+        blob.trusted_peers = peers;
+        let creds_path = dir.join(store.credentials_filename());
+        store.save(&creds_path, &blob).unwrap();
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let bridge = P2pHostBridge::start_from_dir_with_env(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        (bridge, store, creds_path)
+    }
+
+    #[tokio::test]
+    async fn dispatch_accepted_peer_rejects_quarantined_over_virtual_relay_ip() {
+        let mut bridge = P2pHostBridge::start_from_dir_with_env(
+            &PathBuf::from("mem-relay-quarantine-test"),
+            "127.0.0.1:0".parse().unwrap(),
+            P2pPlatformEnv::headless(PlatformKind::Windows),
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = bridge.ctx.as_ref().unwrap().clone();
+        let server_seed = ctx
+            .env
+            .credentials
+            .load(&ctx.creds_path)
+            .unwrap()
+            .unwrap()
+            .mldsa87_seed;
+        let server_id = MlDsa87Identity::from_seed(server_seed).unwrap();
+        let _ticket = bridge.begin_pairing_window(Duration::from_secs(30)).unwrap();
+
+        let srv_mux = ctx.stun_mux_slot.lock().unwrap().clone().unwrap();
+        let mut srv_slot = srv_mux.allocate_relay_slot().unwrap();
+        let srv_closed_rx = srv_slot.subscribe_closed();
+        let mut srv_out = srv_slot.take_outbound_rx().unwrap();
+
+        let untrusted_id = MlDsa87Identity::generate().unwrap();
+        let client = P2pClient::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &untrusted_id,
+            TrustPolicy::PinnedPubkeys(vec![server_id.public_key_array()]),
+        )
+        .unwrap();
+        let cli_mux = client.stun_mux().clone();
+        let mut cli_slot = cli_mux.allocate_relay_slot().unwrap();
+        let cli_virt_addr = cli_slot.virtual_addr();
+        let mut cli_out = cli_slot.take_outbound_rx().unwrap();
+        let srv_slot_arc = Arc::new(srv_slot);
+        let cli_slot_arc = Arc::new(cli_slot);
+        let s2c_target = Arc::clone(&cli_slot_arc);
+        let c2s_target = Arc::clone(&srv_slot_arc);
+        let p1 = tokio::spawn(async move {
+            while let Some(pkt) = srv_out.recv().await {
+                let _ = s2c_target.inject_inbound(pkt);
+            }
+        });
+        let p2 = tokio::spawn(async move {
+            while let Some(pkt) = cli_out.recv().await {
+                let _ = c2s_target.inject_inbound(pkt);
+            }
+        });
+
+        let conn = client.connect(cli_virt_addr).await.unwrap();
+        // Verify the client observes the exact encrypted APPLICATION_CLOSE reason
+        // `b"relay-pairing-forbidden"` AND the server immediately releases permit & virtual slot.
+        let bridge_close = tokio::time::timeout(Duration::from_secs(3), conn.closed())
+            .await
+            .expect("client must receive relay-pairing-forbidden promptly");
+        let bridge_close_dbg = format!("{bridge_close:?}");
+        assert!(
+            bridge_close_dbg.contains("ApplicationClosed")
+                && bridge_close_dbg.contains("b\"relay-pairing-forbidden\""),
+            "expected ApplicationClosed with exact reason b\"relay-pairing-forbidden\", got {bridge_close_dbg}"
+        );
+        let mut slot_closed = false;
+        for _ in 0..80 {
+            if *srv_closed_rx.borrow() {
+                slot_closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(slot_closed, "server virtual relay slot must be closed immediately");
+        assert_eq!(
+            ctx.trust_state
+                .lock()
+                .unwrap()
+                .active_pairing
+                .as_ref()
+                .expect("pairing window must remain open")
+                .active_quarantined,
+            0,
+            "quarantine permit must be released"
+        );
+        assert!(
+            matches!(bridge.poll_pairing_state(), PairingPollView::Waiting { .. }),
+            "pairing UI must remain Waiting"
+        );
+        // Also assert exact client-side `ApplicationClosed(b"relay-pairing-forbidden")` directly via
+        // `dispatch_accepted_peer` on a live virtual-slot connection.
+        let direct_srv = P2pServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &server_id,
+            TrustPolicy::DynamicServer(Arc::clone(&ctx.trust_state)),
+        )
+        .unwrap();
+        let d_mux = direct_srv.stun_mux().clone();
+        let mut d_srv_slot = d_mux.allocate_relay_slot().unwrap();
+        let d_srv_closed = d_srv_slot.subscribe_closed();
+        let mut d_srv_out = d_srv_slot.take_outbound_rx().unwrap();
+        let mut d_cli_slot = cli_mux.allocate_relay_slot().unwrap();
+        let d_cli_virt = d_cli_slot.virtual_addr();
+        let mut d_cli_out = d_cli_slot.take_outbound_rx().unwrap();
+        let d_srv_arc = Arc::new(d_srv_slot);
+        let d_cli_arc = Arc::new(d_cli_slot);
+        let ds2c = Arc::clone(&d_cli_arc);
+        let dc2s = Arc::clone(&d_srv_arc);
+        let p3 = tokio::spawn(async move {
+            while let Some(pkt) = d_srv_out.recv().await {
+                let _ = ds2c.inject_inbound(pkt);
+            }
+        });
+        let p4 = tokio::spawn(async move {
+            while let Some(pkt) = d_cli_out.recv().await {
+                let _ = dc2s.inject_inbound(pkt);
+            }
+        });
+        let prev_mux = ctx.stun_mux_slot.lock().unwrap().replace(d_mux.clone());
+        let (peer_res, d_cli_conn_res) = tokio::join!(
+            direct_srv.accept_classified(),
+            client.connect(d_cli_virt),
+        );
+        let d_cli_conn = d_cli_conn_res.unwrap();
+        let accepted = peer_res.unwrap().unwrap();
+        assert!(matches!(accepted.auth, PeerAuth::Quarantined { .. }));
+        let accepted_conn = accepted.conn.clone();
+        dispatch_accepted_peer(accepted, Some(ctx.clone())).await;
+        let peer_close = tokio::time::timeout(Duration::from_secs(2), d_cli_conn.closed())
+            .await
+            .expect("peer must observe ApplicationClosed from dispatch_accepted_peer");
+        let peer_close_dbg = format!("{peer_close:?}");
+        assert!(
+            peer_close_dbg.contains("ApplicationClosed")
+                && peer_close_dbg.contains("b\"relay-pairing-forbidden\""),
+            "expected ApplicationClosed with exact reason b\"relay-pairing-forbidden\", got {peer_close_dbg}"
+        );
+        assert!(
+            format!("{:?}", accepted_conn.close_reason()).contains("LocallyClosed"),
+            "dispatch_accepted_peer must actively close quarantined relay conn, got {:?}",
+            accepted_conn.close_reason()
+        );
+        assert!(*d_srv_closed.borrow(), "dispatch_accepted_peer must close virtual relay slot");
+        assert_eq!(
+            ctx.trust_state
+                .lock()
+                .unwrap()
+                .active_pairing
+                .as_ref()
+                .unwrap()
+                .active_quarantined,
+            0
+        );
+        *ctx.stun_mux_slot.lock().unwrap() = prev_mux;
+
+        p1.abort();
+        p2.abort();
+        p3.abort();
+        p4.abort();
+        drop(srv_slot_arc);
+        drop(cli_slot_arc);
+        drop(d_srv_arc);
+        drop(d_cli_arc);
+        direct_srv.close();
+        client.close();
+        bridge.stop();
+    }
+
+    #[tokio::test]
+    async fn disconnect_pubkey_closes_virtual_relay_connection_and_slot() {
+        let mut bridge = P2pHostBridge::start_from_dir_with_env(
+            &PathBuf::from("mem-relay-disc-pk-test"),
+            "127.0.0.1:0".parse().unwrap(),
+            P2pPlatformEnv::headless(PlatformKind::Windows),
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = bridge.ctx.as_ref().unwrap().clone();
+        let server_seed = ctx
+            .env
+            .credentials
+            .load(&ctx.creds_path)
+            .unwrap()
+            .unwrap()
+            .mldsa87_seed;
+        let server_id = MlDsa87Identity::from_seed(server_seed).unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        ctx.trust_state.lock().unwrap().pinned_pubkeys.push(mob_pk);
+
+        let srv_mux = ctx.stun_mux_slot.lock().unwrap().clone().unwrap();
+        let mut srv_slot = srv_mux.allocate_relay_slot().unwrap();
+        let srv_closed_rx = srv_slot.subscribe_closed();
+        let mut srv_out = srv_slot.take_outbound_rx().unwrap();
+
+        let client = P2pClient::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &mob_id,
+            TrustPolicy::PinnedPubkeys(vec![server_id.public_key_array()]),
+        )
+        .unwrap();
+        let cli_mux = client.stun_mux().clone();
+        let mut cli_slot = cli_mux.allocate_relay_slot().unwrap();
+        let cli_virt_addr = cli_slot.virtual_addr();
+        let mut cli_out = cli_slot.take_outbound_rx().unwrap();
+        let srv_slot_arc = Arc::new(srv_slot);
+        let cli_slot_arc = Arc::new(cli_slot);
+        let s2c_target = Arc::clone(&cli_slot_arc);
+        let c2s_target = Arc::clone(&srv_slot_arc);
+        let p1 = tokio::spawn(async move {
+            while let Some(pkt) = srv_out.recv().await {
+                let _ = s2c_target.inject_inbound(pkt);
+            }
+        });
+        let p2 = tokio::spawn(async move {
+            while let Some(pkt) = cli_out.recv().await {
+                let _ = c2s_target.inject_inbound(pkt);
+            }
+        });
+
+        let conn = client.connect(cli_virt_addr).await.unwrap();
+        let mut srv_conn = None;
+        for _ in 0..40 {
+            if let Some((_, _, c)) = ctx
+                .active_conns
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, pk, _)| pk == &mob_pk)
+            {
+                srv_conn = Some(c.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let srv_conn = srv_conn.expect("pinned relay connection must register in active_conns");
+
+        ctx.disconnect_pubkey(&mob_pk);
+        assert!(
+            *srv_closed_rx.borrow(),
+            "disconnect_pubkey must synchronously close the virtual relay slot"
+        );
+        assert_eq!(srv_mux.active_relay_slots(), 0);
+        assert!(
+            format!("{:?}", srv_conn.close_reason()).contains("LocallyClosed"),
+            "server conn must be actively closed by disconnect_pubkey, got {:?}",
+            srv_conn.close_reason()
+        );
+        assert!(ctx.active_conns.lock().unwrap().is_empty());
+
+        conn.close(0u32.into(), b"done");
+        p1.abort();
+        p2.abort();
+        drop(srv_slot_arc);
+        drop(cli_slot_arc);
+        client.close();
+        bridge.stop();
+    }
+
+    #[test]
+    fn apply_relay_signals_enforces_sender_auth_dedup_concurrency_and_rate_limits() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let ws_paths: Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let ws_paths_srv = Arc::clone(&ws_paths);
+        let release_ws = Arc::new(AtomicBool::new(false));
+        let release_ws_srv = Arc::clone(&release_ws);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut conns = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw = read_mock_http_request(&mut stream);
+                        let (req_line, headers) = parse_mock_request_line_and_headers(&raw);
+                        if req_line.contains("/api/v1/ime/relay?session=") {
+                            let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                            let auth = headers
+                                .iter()
+                                .find(|(k, _)| k == "authorization")
+                                .map(|(_, v)| v.clone());
+                            let origin = headers
+                                .iter()
+                                .find(|(k, _)| k == "origin")
+                                .map(|(_, v)| v.clone());
+                            let ws_key = headers
+                                .iter()
+                                .find(|(k, _)| k == "sec-websocket-key")
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default();
+                            ws_paths_srv.lock().unwrap().push((path, auth, origin));
+                            write_mock_ws_ready(&mut stream, &ws_key);
+                            let rel = Arc::clone(&release_ws_srv);
+                            let done_c = Arc::clone(&done_srv);
+                            conns.push(thread::spawn(move || {
+                                let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                                while !rel.load(Ordering::Acquire) && !done_c.load(Ordering::Acquire)
+                                {
+                                    thread::sleep(Duration::from_millis(15));
+                                }
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            }));
+                        } else if req_line.contains("/api/v1/ime/peers") {
+                            // Keep peer sync neutral (503) so background heartbeat does not evict seeded hub_only peers.
+                            write_mock_http_response(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                r#"{"error":{"code":"unavailable","message":"test"}}"#,
+                            );
+                        } else {
+                            write_mock_http_response(&mut stream, "200 OK", r#"{"punch_signals":[]}"#);
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        let token = [0x42; DEVICE_TOKEN_BYTES];
+        let expected_auth = format!("Bearer {}", BASE64_STD.encode(token));
+        let peer_a_id = MlDsa87Identity::generate().unwrap();
+        let peer_b_id = MlDsa87Identity::generate().unwrap();
+        let revoked_id = MlDsa87Identity::generate().unwrap();
+        let peer_a_uuid = [0x11; 16];
+        let peer_b_uuid = [0x22; 16];
+        let revoked_uuid = [0x33; 16];
+        let unknown_uuid = [0x99; 16];
+        let peer_a = make_hub_peer(peer_a_uuid, "PhoneA", &peer_a_id).trusted_peer;
+        let peer_b = make_hub_peer(peer_b_uuid, "PhoneB", &peer_b_id).trusted_peer;
+
+        let (mut bridge, store, creds_path) =
+            start_test_bridge_with_store("relay-limits", base_url.clone(), token, vec![peer_a, peer_b]);
+        let mut blob = store.load(&creds_path).unwrap().unwrap();
+        blob.record_revoked_peer(revoked_uuid, &revoked_id.fingerprint_sha384());
+        store.save(&creds_path, &blob).unwrap();
+        let allowed_peers = allowed_relay_peers(&blob);
+        let ctx = bridge.ctx.as_ref().unwrap().clone();
+        let mux = ctx.stun_mux_slot.lock().unwrap().clone().unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        // 1. Unknown, revoked, and malformed session IDs are ignored before touching dedup/rate limits.
+        let bad_signals = vec![
+            PunchSignal {
+                from_device_id: format_uuid(&unknown_uuid),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: Vec::new(),
+                stun_ipv4: String::new(),
+                relay_session_id: Some(make_valid_sid(1)),
+            },
+            PunchSignal {
+                from_device_id: format_uuid(&revoked_uuid),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: Vec::new(),
+                stun_ipv4: String::new(),
+                relay_session_id: Some(make_valid_sid(2)),
+            },
+            PunchSignal {
+                from_device_id: format_uuid(&peer_a_uuid),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: Vec::new(),
+                stun_ipv4: String::new(),
+                relay_session_id: Some("short-invalid".to_owned()),
+            },
+        ];
+        apply_relay_signals(&ctx, &bad_signals, &allowed_peers, &base_url, &token, rt.handle(), &stop_flag);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(ws_paths.lock().unwrap().len(), 0);
+
+        // 2. Duplicate sid is deduplicated; 5th concurrent session is rejected by MAX_HOST_RELAY_SESSIONS=4.
+        let dup_sid = make_valid_sid(10);
+        let batch: Vec<PunchSignal> = [
+            (peer_a_uuid, dup_sid.clone()),
+            (peer_a_uuid, dup_sid.clone()),
+            (peer_a_uuid, make_valid_sid(11)),
+            (peer_b_uuid, make_valid_sid(12)),
+            (peer_b_uuid, make_valid_sid(13)),
+            (peer_b_uuid, make_valid_sid(14)), // 5th distinct -> over concurrency cap 4
+        ]
+        .into_iter()
+        .map(|(from, sid)| PunchSignal {
+            from_device_id: format_uuid(&from),
+            lan_addrs: Vec::new(),
+            ipv6_addrs: Vec::new(),
+            stun_ipv4: String::new(),
+            relay_session_id: Some(sid),
+        })
+        .collect();
+        apply_relay_signals(&ctx, &batch, &allowed_peers, &base_url, &token, rt.handle(), &stop_flag);
+        for _ in 0..40 {
+            if ws_paths.lock().unwrap().len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(80));
+        {
+            let seen = ws_paths.lock().unwrap();
+            assert_eq!(seen.len(), 4, "must connect exactly 4 concurrent relays");
+            for (path, auth, origin) in seen.iter() {
+                assert!(path.starts_with(RELAY_WS_PATH_PREFIX));
+                assert_eq!(auth.as_deref(), Some(expected_auth.as_str()));
+                assert!(origin.is_none(), "WS upgrade must not send Origin header");
+            }
+        }
+        assert_eq!(ctx.relay_state.lock().unwrap().active.len(), MAX_HOST_RELAY_SESSIONS);
+        assert_eq!(mux.active_relay_slots(), MAX_HOST_RELAY_SESSIONS);
+
+        // 3. disconnect_pubkey cancels only peer_a's 2 relays; peer_b's 2 relays remain active.
+        ctx.disconnect_pubkey(&peer_a_id.public_key_array());
+        assert_eq!(ctx.relay_state.lock().unwrap().active.len(), 2);
+        for _ in 0..40 {
+            if mux.active_relay_slots() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert_eq!(mux.active_relay_slots(), 2);
+
+        // 4. Rate limit: 4 already joined in window; send 3 more distinct sids -> only 2 more connect (total 6).
+        let extra: Vec<PunchSignal> = [make_valid_sid(15), make_valid_sid(16), make_valid_sid(17)]
+            .into_iter()
+            .map(|sid| PunchSignal {
+                from_device_id: format_uuid(&peer_b_uuid),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: Vec::new(),
+                stun_ipv4: String::new(),
+                relay_session_id: Some(sid),
+            })
+            .collect();
+        apply_relay_signals(&ctx, &extra, &allowed_peers, &base_url, &token, rt.handle(), &stop_flag);
+        for _ in 0..40 {
+            if ws_paths.lock().unwrap().len() >= MAX_RELAY_JOINS_PER_WINDOW {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            ws_paths.lock().unwrap().len(),
+            MAX_RELAY_JOINS_PER_WINDOW,
+            "rate limit must cap joins at 6 per 10s"
+        );
+
+        // 5. Replaying dup_sid after peer_a disconnect must still be deduplicated.
+        apply_relay_signals(
+            &ctx,
+            &[PunchSignal {
+                from_device_id: format_uuid(&peer_a_uuid),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: Vec::new(),
+                stun_ipv4: String::new(),
+                relay_session_id: Some(dup_sid),
+            }],
+            &allowed_peers,
+            &base_url,
+            &token,
+            rt.handle(),
+            &stop_flag,
+        );
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(ws_paths.lock().unwrap().len(), MAX_RELAY_JOINS_PER_WINDOW);
+
+        // 6. stop() cancels all remaining relay tasks and frees every virtual relay slot.
+        release_ws.store(true, Ordering::Release);
+        bridge.stop();
+        assert_eq!(ctx.relay_state.lock().unwrap().active.len(), 0);
+        assert_eq!(mux.active_relay_slots(), 0);
+
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+        drop(rt);
+    }
+
+    #[test]
+    fn hub_heartbeat_and_wait_punch_both_trigger_relay_even_when_punch_window_saturated() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let hb_sid = make_valid_sid(0x21);
+        let wait_sid = make_valid_sid(0x22);
+        let hb_sid_srv = hb_sid.clone();
+        let wait_sid_srv = wait_sid.clone();
+        let peer_uuid = [0x55; 16];
+        let peer_uuid_str = format_uuid(&peer_uuid);
+        let ws_sids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let ws_sids_srv = Arc::clone(&ws_sids);
+        let hb_sent = Arc::new(AtomicBool::new(false));
+        let hb_sent_srv = Arc::clone(&hb_sent);
+        let wait_calls = Arc::new(AtomicU64::new(0));
+        let wait_calls_srv = Arc::clone(&wait_calls);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut ws_threads = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw = read_mock_http_request(&mut stream);
+                        let (req_line, headers) = parse_mock_request_line_and_headers(&raw);
+                        if req_line.contains("/api/v1/ime/relay?session=") {
+                            let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                            let sid = path
+                                .strip_prefix(RELAY_WS_PATH_PREFIX)
+                                .unwrap_or("")
+                                .to_owned();
+                            let ws_key = headers
+                                .iter()
+                                .find(|(k, _)| k == "sec-websocket-key")
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default();
+                            ws_sids_srv.lock().unwrap().push(sid);
+                            write_mock_ws_ready(&mut stream, &ws_key);
+                            let done_c = Arc::clone(&done_srv);
+                            ws_threads.push(thread::spawn(move || {
+                                while !done_c.load(Ordering::Acquire) {
+                                    thread::sleep(Duration::from_millis(15));
+                                }
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            }));
+                        } else if req_line.contains("/api/v1/ime/heartbeat") {
+                            let body = if !hb_sent_srv.swap(true, Ordering::AcqRel) {
+                                format!(
+                                    r#"{{"punch_signals":[{{"from_device_id":"{peer_uuid_str}","relay_session_id":"{hb_sid_srv}"}}]}}"#
+                                )
+                            } else {
+                                r#"{"punch_signals":[]}"#.to_owned()
+                            };
+                            write_mock_http_response(&mut stream, "200 OK", &body);
+                        } else if req_line.contains("/api/v1/ime/punch/wait") {
+                            let n = wait_calls_srv.fetch_add(1, Ordering::Relaxed);
+                            let body = if n < MAX_PUNCH_BURSTS_PER_WINDOW as u64 {
+                                // Saturate `recent_bursts` with pure STUN punch signals.
+                                format!(
+                                    r#"{{"punch_signals":[{{"from_device_id":"{peer_uuid_str}","lan_addrs":["192.0.2.1:41890"]}}]}}"#
+                                )
+                            } else if n == MAX_PUNCH_BURSTS_PER_WINDOW as u64 {
+                                // Deliver duplicate hb_sid AND brand-new wait_sid while punch window is saturated.
+                                format!(
+                                    r#"{{"punch_signals":[{{"from_device_id":"{peer_uuid_str}","relay_session_id":"{hb_sid_srv}"}},{{"from_device_id":"{peer_uuid_str}","relay_session_id":"{wait_sid_srv}"}}]}}"#
+                                )
+                            } else {
+                                r#"{"punch_signals":[]}"#.to_owned()
+                            };
+                            write_mock_http_response(&mut stream, "200 OK", &body);
+                        } else if req_line.contains("/api/v1/ime/peers") {
+                            // Keep peer sync neutral (503) so background heartbeat does not evict seeded hub_only peers.
+                            write_mock_http_response(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                r#"{"error":{"code":"unavailable","message":"test"}}"#,
+                            );
+                        } else {
+                            write_mock_http_response(&mut stream, "200 OK", r#"{"punch_signals":[]}"#);
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in ws_threads {
+                let _ = h.join();
+            }
+        });
+
+        let peer_id = MlDsa87Identity::generate().unwrap();
+        let peer = TrustedPeer {
+            device_id: peer_uuid,
+            device_name: "DualPathPhone".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: peer_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: peer_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        };
+        let (mut bridge, _, _) =
+            start_test_bridge_with_store("relay-dual-entry", base_url, [0x61; DEVICE_TOKEN_BYTES], vec![peer]);
+
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10) {
+            let sids = ws_sids.lock().unwrap();
+            if sids.contains(&hb_sid) && sids.contains(&wait_sid) {
+                break;
+            }
+            drop(sids);
+            thread::sleep(Duration::from_millis(25));
+        }
+        // Allow a short window to verify duplicate hb_sid from wait_punch does not double-connect.
+        thread::sleep(Duration::from_millis(120));
+        let sids = ws_sids.lock().unwrap().clone();
+        assert_eq!(
+            sids.iter().filter(|s| s.as_str() == hb_sid).count(),
+            1,
+            "heartbeat relay_session_id must connect exactly once across both workers, got {sids:?}"
+        );
+        assert_eq!(
+            sids.iter().filter(|s| s.as_str() == wait_sid).count(),
+            1,
+            "wait_punch relay_session_id must connect even when recent_bursts is saturated, got {sids:?}"
+        );
+
+        bridge.stop();
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn relay_ws_401_revokes_token_and_allows_relink_while_other_statuses_preserve_token() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let next_status = Arc::new(Mutex::new("403 Forbidden".to_owned()));
+        let next_status_srv = Arc::clone(&next_status);
+        let relay_hits = Arc::new(AtomicU64::new(0));
+        let relay_hits_srv = Arc::clone(&relay_hits);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut ws_threads = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw = read_mock_http_request(&mut stream);
+                        let (req_line, headers) = parse_mock_request_line_and_headers(&raw);
+                        if req_line.contains("/api/v1/ime/relay?session=") {
+                            relay_hits_srv.fetch_add(1, Ordering::Relaxed);
+                            let status = next_status_srv.lock().unwrap().clone();
+                            if status == "101" {
+                                let ws_key = headers
+                                    .iter()
+                                    .find(|(k, _)| k == "sec-websocket-key")
+                                    .map(|(_, v)| v.clone())
+                                    .unwrap_or_default();
+                                write_mock_ws_ready(&mut stream, &ws_key);
+                                let done_c = Arc::clone(&done_srv);
+                                ws_threads.push(thread::spawn(move || {
+                                    while !done_c.load(Ordering::Acquire) {
+                                        thread::sleep(Duration::from_millis(15));
+                                    }
+                                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                                }));
+                            } else {
+                                write_mock_http_response(
+                                    &mut stream,
+                                    &status,
+                                    r#"{"error":{"code":"err","message":"rejected"}}"#,
+                                );
+                            }
+                        } else if req_line.contains("/api/v1/ime/peers") {
+                            // Keep peer sync neutral (503) so background heartbeat does not evict seeded hub_only peers.
+                            write_mock_http_response(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                r#"{"error":{"code":"unavailable","message":"test"}}"#,
+                            );
+                        } else {
+                            write_mock_http_response(&mut stream, "200 OK", r#"{"punch_signals":[]}"#);
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in ws_threads {
+                let _ = h.join();
+            }
+        });
+
+        let token1 = [0x71; DEVICE_TOKEN_BYTES];
+        let hub_peer_id = MlDsa87Identity::generate().unwrap();
+        let qr_peer_id = MlDsa87Identity::generate().unwrap();
+        let hub_uuid = [0x44; 16];
+        let qr_uuid = [0x45; 16];
+        let hub_peer = make_hub_peer(hub_uuid, "HubPhone", &hub_peer_id).trusted_peer;
+        let qr_peer = TrustedPeer {
+            device_id: qr_uuid,
+            device_name: "QrPhone".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: qr_peer_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: qr_peer_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        };
+        let (mut bridge, store, creds_path) =
+            start_test_bridge_with_store("relay-status", base_url.clone(), token1, vec![hub_peer, qr_peer.clone()]);
+        let ctx = bridge.ctx.as_ref().unwrap().clone();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let allowed_peers = allowed_relay_peers(&store.load(&creds_path).unwrap().unwrap());
+
+        // Non-401 statuses must NEVER revoke device_token or evict hub_only peers.
+        for (idx, status) in [
+            "403 Forbidden",
+            "404 Not Found",
+            "409 Conflict",
+            "429 Too Many Requests",
+            "503 Service Unavailable",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *next_status.lock().unwrap() = status.to_owned();
+            let before_hits = relay_hits.load(Ordering::Relaxed);
+            apply_relay_signals(
+                &ctx,
+                &[PunchSignal {
+                    from_device_id: format_uuid(&hub_uuid),
+                    lan_addrs: Vec::new(),
+                    ipv6_addrs: Vec::new(),
+                    stun_ipv4: String::new(),
+                    relay_session_id: Some(make_valid_sid(0x40 + idx as u8)),
+                }],
+                &allowed_peers,
+                &base_url,
+                &token1,
+                rt.handle(),
+                &stop_flag,
+            );
+            for _ in 0..40 {
+                if relay_hits.load(Ordering::Relaxed) > before_hits
+                    && ctx.relay_state.lock().unwrap().active.is_empty()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            let cur = store.load(&creds_path).unwrap().unwrap();
+            assert_eq!(cur.device_token, Some(token1), "status {status} must not revoke token");
+            assert_eq!(cur.trusted_peers.len(), 2, "status {status} must not evict hub_only peer");
+        }
+
+        // 401 MUST revoke device_token, evict hub_only peer, preserve QR peer, and bump relay_epoch.
+        let epoch_before = *ctx.relay_epoch_tx.borrow();
+        *next_status.lock().unwrap() = "401 Unauthorized".to_owned();
+        apply_relay_signals(
+            &ctx,
+            &[PunchSignal {
+                from_device_id: format_uuid(&hub_uuid),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: Vec::new(),
+                stun_ipv4: String::new(),
+                relay_session_id: Some(make_valid_sid(0x50)),
+            }],
+            &allowed_peers,
+            &base_url,
+            &token1,
+            rt.handle(),
+            &stop_flag,
+        );
+        let mut revoked = false;
+        for _ in 0..40 {
+            let cur = store.load(&creds_path).unwrap().unwrap();
+            if cur.device_token.is_none() {
+                assert_eq!(cur.trusted_peers.len(), 1);
+                assert_eq!(cur.trusted_peers[0].device_id, qr_uuid);
+                revoked = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(revoked, "HTTP 401 from relay WS must revoke Hub token and hub_only peers");
+        assert_ne!(*ctx.relay_epoch_tx.borrow(), epoch_before);
+
+        // Re-linking a new token must still allow new Tier-4 relays without restarting bridge.
+        // Clear the 10s test rate window because the 5 non-401 probes + 1 401 probe already hit 6/6.
+        ctx.relay_state.lock().unwrap().recent_joins.clear();
+        let token2 = [0x88; DEVICE_TOKEN_BYTES];
+        let mut relinked = store.load(&creds_path).unwrap().unwrap();
+        relinked.device_token = Some(token2);
+        store.save(&creds_path, &relinked).unwrap();
+        let qr_allowed = allowed_relay_peers(&relinked);
+        *next_status.lock().unwrap() = "101".to_owned();
+        let before_relink_hits = relay_hits.load(Ordering::Relaxed);
+        apply_relay_signals(
+            &ctx,
+            &[PunchSignal {
+                from_device_id: format_uuid(&qr_uuid),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: Vec::new(),
+                stun_ipv4: String::new(),
+                relay_session_id: Some(make_valid_sid(0x60)),
+            }],
+            &qr_allowed,
+            &base_url,
+            &token2,
+            rt.handle(),
+            &stop_flag,
+        );
+        let mut relink_connected = false;
+        for _ in 0..40 {
+            if relay_hits.load(Ordering::Relaxed) > before_relink_hits
+                && ctx.relay_state.lock().unwrap().active.len() == 1
+            {
+                relink_connected = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(relink_connected, "re-linked Hub token must be able to establish new relays");
+
+        bridge.stop();
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+        drop(rt);
+    }
+
+    struct EpochBumpingCredentialsStore {
+        inner: Arc<InMemoryCredentialsStore>,
+        target_thread: thread::ThreadId,
+        on_load: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl CredentialsStore for EpochBumpingCredentialsStore {
+        fn credentials_filename(&self) -> &str {
+            self.inner.credentials_filename()
+        }
+
+        fn load(&self, path: &Path) -> io::Result<Option<DeviceCredentialsBlob>> {
+            if thread::current().id() == self.target_thread {
+                if let Some(cb) = self.on_load.lock().unwrap().take() {
+                    cb();
+                }
+            }
+            self.inner.load(path)
+        }
+
+        fn load_or_init(&self, path: &Path) -> io::Result<DeviceCredentialsBlob> {
+            self.inner.load_or_init(path)
+        }
+
+        fn save(&self, path: &Path, blob: &DeviceCredentialsBlob) -> io::Result<()> {
+            self.inner.save(path, blob)
+        }
+    }
+
+    #[test]
+    fn apply_relay_signals_aborts_when_epoch_advances_during_token_check() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let ws_hits = Arc::new(AtomicU64::new(0));
+        let ws_hits_srv = Arc::clone(&ws_hits);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw = read_mock_http_request(&mut stream);
+                        if raw.contains("/api/v1/ime/relay?session=") {
+                            ws_hits_srv.fetch_add(1, Ordering::Relaxed);
+                        }
+                        write_mock_http_response(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            r#"{"error":{"code":"unavailable","message":"test"}}"#,
+                        );
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let inner_store = Arc::new(InMemoryCredentialsStore::default());
+        let store = Arc::new(EpochBumpingCredentialsStore {
+            inner: Arc::clone(&inner_store),
+            target_thread: thread::current().id(),
+            on_load: Mutex::new(None),
+        });
+        let dir = PathBuf::from(format!("mem-relay-epoch-toctou-{}", std::process::id()));
+        let token = [0x9A; DEVICE_TOKEN_BYTES];
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let peer_id = MlDsa87Identity::generate().unwrap();
+        let peer_uuid = [0x77; 16];
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &self_id);
+        blob.hub_base_url = base_url.clone();
+        blob.device_token = Some(token);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: peer_uuid,
+            device_name: "ToctouPhone".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: peer_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: peer_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        });
+        let creds_path = dir.join(store.credentials_filename());
+        inner_store.save(&creds_path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge = P2pHostBridge::start_from_dir_with_env(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = bridge.ctx.as_ref().unwrap().clone();
+        let mux = ctx.stun_mux_slot.lock().unwrap().clone().unwrap();
+        let allowed_peers = allowed_relay_peers(&blob);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        // Simulate concurrent `unlink_hub_account` / `cancel_all_relays` advancing the epoch
+        // right inside `has_matching_hub_token` (after `start_epoch` is read, while token check
+        // still observes the old token and returns true).
+        let ctx_bump = ctx.clone();
+        *store.on_load.lock().unwrap() = Some(Box::new(move || {
+            ctx_bump.cancel_all_relays();
+        }));
+        let epoch_before = *ctx.relay_epoch_tx.borrow();
+
+        apply_relay_signals(
+            &ctx,
+            &[PunchSignal {
+                from_device_id: format_uuid(&peer_uuid),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: Vec::new(),
+                stun_ipv4: String::new(),
+                relay_session_id: Some(make_valid_sid(0x70)),
+            }],
+            &allowed_peers,
+            &base_url,
+            &token,
+            rt.handle(),
+            &stop_flag,
+        );
+        thread::sleep(Duration::from_millis(80));
+
+        assert_ne!(*ctx.relay_epoch_tx.borrow(), epoch_before);
+        assert_eq!(ws_hits.load(Ordering::Relaxed), 0);
+        assert!(ctx.relay_state.lock().unwrap().active.is_empty());
+        assert!(ctx.relay_state.lock().unwrap().seen_sessions.is_empty());
+        assert!(ctx.relay_state.lock().unwrap().recent_joins.is_empty());
+        assert_eq!(mux.active_relay_slots(), 0);
+
+        bridge.stop();
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+        drop(rt);
+    }
+
+    #[tokio::test]
+    async fn handle_peer_connection_closes_virtual_relay_slot_on_too_many_conns_and_midstream_revoke()
+    {
+        let mut bridge = P2pHostBridge::start_from_dir_with_env(
+            &PathBuf::from("mem-relay-conn-limit-test"),
+            "127.0.0.1:0".parse().unwrap(),
+            P2pPlatformEnv::headless(PlatformKind::Windows),
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let ctx = bridge.ctx.as_ref().unwrap().clone();
+        let server_seed = ctx
+            .env
+            .credentials
+            .load(&ctx.creds_path)
+            .unwrap()
+            .unwrap()
+            .mldsa87_seed;
+        let server_id = MlDsa87Identity::from_seed(server_seed).unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let mob_pk = mob_id.public_key_array();
+        ctx.trust_state.lock().unwrap().pinned_pubkeys.push(mob_pk);
+
+        let direct_srv = P2pServer::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &server_id,
+            TrustPolicy::DynamicServer(Arc::clone(&ctx.trust_state)),
+        )
+        .unwrap();
+        let d_mux = direct_srv.stun_mux().clone();
+        *ctx.stun_mux_slot.lock().unwrap() = Some(d_mux.clone());
+
+        let client = P2pClient::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &mob_id,
+            TrustPolicy::PinnedPubkeys(vec![server_id.public_key_array()]),
+        )
+        .unwrap();
+        let cli_mux = client.stun_mux().clone();
+
+        async fn connect_via_virtual_slots(
+            srv: &P2pServer,
+            srv_mux: &P2pStunMuxHandle,
+            cli: &P2pClient,
+            cli_mux: &P2pStunMuxHandle,
+        ) -> (
+            AcceptedPeer,
+            P2pConnection,
+            Arc<ime_p2p_quic::RelaySlotGuard>,
+            Arc<ime_p2p_quic::RelaySlotGuard>,
+            tokio::sync::watch::Receiver<bool>,
+            tokio::task::JoinHandle<()>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let mut srv_slot = srv_mux.allocate_relay_slot().unwrap();
+            let srv_closed = srv_slot.subscribe_closed();
+            let mut srv_out = srv_slot.take_outbound_rx().unwrap();
+            let mut cli_slot = cli_mux.allocate_relay_slot().unwrap();
+            let cli_virt = cli_slot.virtual_addr();
+            let mut cli_out = cli_slot.take_outbound_rx().unwrap();
+            let srv_arc = Arc::new(srv_slot);
+            let cli_arc = Arc::new(cli_slot);
+            let s2c = Arc::clone(&cli_arc);
+            let c2s = Arc::clone(&srv_arc);
+            let p1 = tokio::spawn(async move {
+                while let Some(pkt) = srv_out.recv().await {
+                    let _ = s2c.inject_inbound(pkt);
+                }
+            });
+            let p2 = tokio::spawn(async move {
+                while let Some(pkt) = cli_out.recv().await {
+                    let _ = c2s.inject_inbound(pkt);
+                }
+            });
+            let (accepted_res, cli_conn_res) =
+                tokio::join!(srv.accept_classified(), cli.connect(cli_virt));
+            (
+                accepted_res.unwrap().unwrap(),
+                cli_conn_res.unwrap(),
+                srv_arc,
+                cli_arc,
+                srv_closed,
+                p1,
+                p2,
+            )
+        }
+
+        // 1. `too_many_conns`: saturate `active_conns` with MAX_CONNS_PER_PUBKEY entries,
+        //    then connect one more peer over a virtual relay slot and register its ActiveHostRelay.
+        let mut filler_handles = Vec::new();
+        for i in 0..MAX_CONNS_PER_PUBKEY {
+            let (acc, cli_c, sa, ca, _closed, p1, p2) =
+                connect_via_virtual_slots(&direct_srv, &d_mux, &client, &cli_mux).await;
+            ctx.active_conns
+                .lock()
+                .unwrap()
+                .push((10_000 + i as u64, mob_pk, acc.conn));
+            filler_handles.push((cli_c, sa, ca, p1, p2));
+        }
+
+        let (overflow_acc, overflow_cli, ov_srv_arc, ov_cli_arc, ov_closed, ov_p1, ov_p2) =
+            connect_via_virtual_slots(&direct_srv, &d_mux, &client, &cli_mux).await;
+        let ov_remote = overflow_acc.conn.remote_address();
+        let (ov_cancel_tx, ov_cancel_rx) = tokio::sync::watch::channel(false);
+        ctx.relay_state.lock().unwrap().active.insert(
+            make_valid_sid(0x80),
+            ActiveHostRelay {
+                id: 99_001,
+                from_device_id: [0x80; 16],
+                peer_pubkey: mob_pk,
+                virtual_addr: Some(ov_remote),
+                cancel_tx: ov_cancel_tx,
+            },
+        );
+        let ov_srv_conn = overflow_acc.conn.clone();
+        handle_peer_connection(overflow_acc.conn, mob_pk, Some(ctx.clone())).await;
+
+        assert!(format!("{:?}", ov_srv_conn.close_reason()).contains("LocallyClosed"));
+        assert!(*ov_closed.borrow(), "too_many_conns must close virtual relay slot");
+        assert!(*ov_cancel_rx.borrow(), "too_many_conns must cancel ActiveHostRelay");
+        assert!(ctx.relay_state.lock().unwrap().active.is_empty());
+        assert_eq!(d_mux.active_relay_slots(), MAX_CONNS_PER_PUBKEY);
+
+        overflow_cli.close(0u32.into(), b"done");
+        ov_p1.abort();
+        ov_p2.abort();
+        drop(ov_srv_arc);
+        drop(ov_cli_arc);
+        ctx.active_conns.lock().unwrap().clear();
+        for (cli_c, sa, ca, p1, p2) in filler_handles {
+            cli_c.close(0u32.into(), b"done");
+            p1.abort();
+            p2.abort();
+            let _ = p1.await;
+            let _ = p2.await;
+            sa.close();
+            ca.close();
+            drop(sa);
+            drop(ca);
+        }
+        assert_eq!(d_mux.active_relay_slots(), 0);
+
+        // 2. Mid-stream revocation in `datagram_fut`: unpin peer without calling `disconnect_pubkey`,
+        //    send a datagram, and assert the virtual relay slot & ActiveHostRelay close immediately.
+        let (mid_acc, mid_cli, mid_srv_arc, mid_cli_arc, mid_closed, mid_p1, mid_p2) =
+            connect_via_virtual_slots(&direct_srv, &d_mux, &client, &cli_mux).await;
+        let mid_remote = mid_acc.conn.remote_address();
+        let (mid_cancel_tx, mid_cancel_rx) = tokio::sync::watch::channel(false);
+        ctx.relay_state.lock().unwrap().active.insert(
+            make_valid_sid(0x81),
+            ActiveHostRelay {
+                id: 99_002,
+                from_device_id: [0x81; 16],
+                peer_pubkey: mob_pk,
+                virtual_addr: Some(mid_remote),
+                cancel_tx: mid_cancel_tx,
+            },
+        );
+        let mid_task = tokio::spawn(handle_peer_connection(mid_acc.conn, mob_pk, Some(ctx.clone())));
+        for _ in 0..40 {
+            if !ctx.active_conns.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ctx.trust_state.lock().unwrap().pinned_pubkeys.clear();
+        let frame = Frame::new(MessageKind::RankRequest, vec![0_u8; 4], 1, 1, 1, 1).unwrap();
+        let _ = send_cnip_datagram(&mid_cli, &frame);
+        let mut mid_slot_closed = false;
+        for _ in 0..80 {
+            if *mid_closed.borrow() {
+                mid_slot_closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(mid_slot_closed, "mid-stream revoke must close virtual relay slot");
+        assert!(*mid_cancel_rx.borrow(), "mid-stream revoke must cancel ActiveHostRelay");
+        assert!(ctx.relay_state.lock().unwrap().active.is_empty());
+        assert_eq!(d_mux.active_relay_slots(), 0);
+
+        let _ = tokio::time::timeout(Duration::from_secs(2), mid_task).await;
+        mid_cli.close(0u32.into(), b"done");
+        mid_p1.abort();
+        mid_p2.abort();
+        drop(mid_srv_arc);
+        drop(mid_cli_arc);
+        direct_srv.close();
         client.close();
         bridge.stop();
     }

@@ -37,6 +37,10 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import link.socie.ime.p2p.MdnsPeerDiscovery
+import link.socie.ime.p2p.NetworkReconnectCoordinator
+import link.socie.ime.p2p.PeerChannelLabels
+import link.socie.ime.p2p.PeerLinkStateCoordinator
+import link.socie.ime.p2p.RemoteRerankCoordinator
 import link.socie.ime.security.ClipboardEntry
 import link.socie.ime.security.ClipboardSecurityPolicy
 import link.socie.ime.security.HubRevocationRetryCoordinator
@@ -62,13 +66,14 @@ import link.socie.ime.ui.ShiftState
 import link.socie.ime.ui.Skins
 import link.socie.ime.ui.SymbolFamily
 import link.socie.ime.ui.TopBar
+import link.socie.ime.ui.shouldRouteKeyTextToT9Separator
 import uniffi.ime_ffi.ClipboardSyncItemFfi
 import uniffi.ime_ffi.DevicePerformanceReport
-import uniffi.ime_ffi.FusedCandidateList
 import uniffi.ime_ffi.InputFieldClass
 import uniffi.ime_ffi.MobileImeSession
 import uniffi.ime_ffi.PendingLuaProposalFfi
 import uniffi.ime_ffi.RunMode
+import uniffi.ime_ffi.T9SidebarKind
 import uniffi.ime_ffi.convertScriptToSimplified
 import uniffi.ime_ffi.evaluateDevicePerformance
 import uniffi.ime_ffi.isHubAccountLinked
@@ -101,8 +106,15 @@ class CnimeInputMethodService :
         val fromPc: Boolean,
         val extra: Boolean = false,
         val custom: Boolean = false,
+        val isTailCompletion: Boolean = false,
+        val baseScore: Float? = null,
     )
-    private data class LocalMeta(val pinyin: String, val consumed: Int)
+    private data class LocalMeta(
+        val pinyin: String,
+        val consumed: Int,
+        val isTailCompletion: Boolean = false,
+        val baseScore: Float? = null,
+    )
     private data class DecodeOutput(
         val epoch: ULong,
         val generation: ULong,
@@ -110,8 +122,12 @@ class CnimeInputMethodService :
         val isT9: Boolean,
         val normalizedPinyin: String,
         val t9PinyinDisplay: String,
+        val t9LockedSnapshot: List<String>,
+        val t9DigitsSnapshot: String,
+        val t9HasValidDecode: Boolean,
         val t9Sidebar: List<String>,
         val t9SidebarConsumed: List<Int>,
+        val t9SidebarKinds: List<T9SidebarKind>,
         val customMatches: List<CustomPhrase>,
         val extras: List<Cand>,
         val candidates: List<Cand>,
@@ -121,11 +137,16 @@ class CnimeInputMethodService :
     private val mainHandler = Handler(Looper.getMainLooper())
     private val decodeExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val p2pExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val beaconExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "cnime-link-beacon").apply { isDaemon = true }
+    }
+    private val rerankExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val lexiconLoader: ExecutorService = Executors.newSingleThreadExecutor()
     private val userDataExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    @Volatile private var lastBeaconKey: String = ""
+    @Volatile private var lastBeaconAtElapsed: Long = 0L
     private val decodeInputSeq = AtomicLong(0)
     private val decodeDoneSeq = AtomicLong(0)
-    private val latestGeneration = AtomicLong(0)
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
             ImePrefs.KEY_SKIN, ImePrefs.KEY_THEME -> {
@@ -243,6 +264,9 @@ class CnimeInputMethodService :
                 runMode = nextMode
                 session?.setRunMode(nextMode)
                 if (nextMode == RunMode.LOCAL_ONLY) {
+                    remoteRerankCoordinator.cancelPendingAndInFlight()
+                    networkReconnectCoordinator.onLocalOnlyModeEntered()
+                    peerLinkStateCoordinator.onLocalOnlyModeEntered()
                     cancelActiveMdns()
                     val s = session
                     if (s != null) submitSafe(p2pExecutor) { runCatching { s.sleepP2p() } }
@@ -251,7 +275,10 @@ class CnimeInputMethodService :
                     // advances past mdnsCancelledEpoch and allows fresh mDNS discovery.
                     bumpEpoch()
                     resetMdnsCooldown()
-                    if (!isSensitiveInput) triggerLazyPeerWakeup()
+                    if (!isSensitiveInput) {
+                        flushPendingNetworkRebindIfNeeded()
+                        triggerLazyPeerWakeup()
+                    }
                 }
                 refreshLink()
                 renderTopBar()
@@ -319,8 +346,14 @@ class CnimeInputMethodService :
     private var inlineComposingEnabled = true
     private val inlineComposing = InlineComposingTracker()
     @Volatile private var customPhrases: List<CustomPhrase> = emptyList()
-    private val undoCommitBuffer = UndoCommitBuffer()
+    private val autoReplaceUndoBuffer = AutoReplaceUndoBuffer()
+    private val composedUndoBuffer = ComposedUndoBuffer()
     private var lastEnglishSpaceAtElapsed = 0L
+
+    private fun clearAllUndoBuffers() {
+        autoReplaceUndoBuffer.clear()
+        composedUndoBuffer.clear()
+    }
 
     // Symbol panel
     private var family = SymbolFamily.SYMBOL
@@ -345,12 +378,16 @@ class CnimeInputMethodService :
     private var t9JustLocked = false
     private var t9Sidebar: List<String> = emptyList()
     private var t9SidebarConsumed: List<Int> = emptyList()
-    private var t9PinyinDisplay = ""
+    private var t9SidebarKinds: List<T9SidebarKind> = emptyList()
+    private var t9SidebarStale = false
+    private var t9HasValidDecode = false
+    private val t9DisplayState = T9DisplayState()
     private var zhT9 = false
     private val partialText = StringBuilder()
     private val partialPinyins = ArrayList<String>()
     private var normalizedPinyin = ""
     private var candidates: List<Cand> = emptyList()
+    private var pendingRemoteCandidates: Triple<ULong, ULong, List<Cand>>? = null
     private var customMatches: List<CustomPhrase> = emptyList()
     private var extras: List<Cand> = emptyList()
     private var localMeta: Map<String, LocalMeta> = emptyMap()
@@ -370,6 +407,7 @@ class CnimeInputMethodService :
     private val epochCounter = AtomicLong(1L)
     private val epoch: ULong get() = epochCounter.get().toULong()
     private fun bumpEpoch(): ULong = epochCounter.incrementAndGet().toULong()
+    @Volatile private var networkGen: Long = 0L
     private var generation: ULong = 0uL
     private val latencies = ArrayDeque<Long>()
     private var link = TopBar.LinkStatus("本机", TopBar.Tone.OFF)
@@ -378,11 +416,292 @@ class CnimeInputMethodService :
         flushUserDataAsync()
     }
 
+    private val retryCountdownRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (!inputViewVisible || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return
+            val waitingRetry = activePeer == null && peerLinkStateCoordinator.phase == PeerLinkStateCoordinator.Phase.WAITING_RETRY
+            val inBackoff = activePeer != null &&
+                remoteRerankCoordinator.degradeState == RemoteRerankCoordinator.LinkDegradeState.BACKOFF
+            if (!waitingRetry && !inBackoff) return
+            refreshLink()
+            renderTopBar(resetCandidateScroll = false)
+            val stillCounting = (waitingRetry && peerLinkStateCoordinator.remainingRetrySeconds() > 0) ||
+                (inBackoff && remoteRerankCoordinator.backoffRemainingMs(SystemClock.elapsedRealtime()) > 0L)
+            if (stillCounting) {
+                mainHandler.postDelayed(this, 1_000L)
+            }
+        }
+    }
+
+    private fun updateRetryCountdownTimer() {
+        mainHandler.removeCallbacks(retryCountdownRunnable)
+        if (!inputViewVisible || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return
+        val needsTick = (activePeer == null &&
+            peerLinkStateCoordinator.phase == PeerLinkStateCoordinator.Phase.WAITING_RETRY &&
+            peerLinkStateCoordinator.remainingRetrySeconds() > 0) ||
+            (activePeer != null &&
+                remoteRerankCoordinator.degradeState == RemoteRerankCoordinator.LinkDegradeState.BACKOFF &&
+                remoteRerankCoordinator.backoffRemainingMs(SystemClock.elapsedRealtime()) > 0L)
+        if (needsTick) {
+            mainHandler.postDelayed(retryCountdownRunnable, 1_000L)
+        }
+    }
+
     private val sleepRunnable = Runnable {
         // Keyboard hidden for 30 s: release P2P sockets and timers so idle battery draw stays 0.
+        val hadActivePeer = activePeer != null
+        val shouldReportSleep = hadActivePeer && !isSensitiveInput && runMode != RunMode.LOCAL_ONLY
+        mainHandler.removeCallbacks(retryCountdownRunnable)
+        networkReconnectCoordinator.onInputViewHidden()
+        peerLinkStateCoordinator.onInputViewHidden()
         cancelActiveMdns()
+        networkGen += 1L
+        updateActivePeer(null)
+        peerLinkStateCoordinator.syncState()
         val s = session ?: return@Runnable
+        runCatching { s.cancelP2pWakeup() }
         submitSafe(p2pExecutor) { runCatching { s.sleepP2p() } }
+        if (shouldReportSleep) {
+            dispatchLinkStateBeacon(s, state = "sleeping", channel = "", targetId = "", failReason = "", expectedEpoch = epoch, expectedGen = networkGen, expectedSeq = null)
+        }
+    }
+
+    private val peerLinkStateCoordinator by lazy {
+        PeerLinkStateCoordinator(
+            scheduler = object : PeerLinkStateCoordinator.RetryScheduler {
+                override fun postDelayed(delayMs: Long, runnable: Runnable) {
+                    mainHandler.postDelayed(runnable, delayMs)
+                }
+
+                override fun removeCallbacks(runnable: Runnable) {
+                    mainHandler.removeCallbacks(runnable)
+                }
+            },
+            hooks = object : PeerLinkStateCoordinator.Hooks {
+                override fun isInputViewVisible(): Boolean = inputViewVisible
+
+                override fun isSensitiveInput(): Boolean = isSensitiveInput
+
+                override fun isLocalOnlyMode(): Boolean = runMode == RunMode.LOCAL_ONLY
+
+                override fun hasConfiguredPeer(): Boolean =
+                    session?.let { s -> runCatching { s.hasConfiguredPeer() }.getOrDefault(false) } ?: false
+
+                override fun hasActivePeer(): Boolean = activePeer != null
+
+                override fun isRemoteBackoff(): Boolean =
+                    remoteRerankCoordinator.degradeState == RemoteRerankCoordinator.LinkDegradeState.BACKOFF
+
+                override fun cancelInFlightWakeupSync() {
+                    runCatching { session?.cancelP2pWakeup() }
+                }
+
+                override fun dispatchWakeupAsync(seq: Long, force: Boolean) {
+                    dispatchPeerWakeupOnExecutor(seq, force)
+                }
+
+                override fun dispatchBackoffReelectAsync() {
+                    dispatchDriftReelectOnP2pExecutor(force = true)
+                }
+
+                override fun onStateChanged() {
+                    updateRetryCountdownTimer()
+                    refreshLink()
+                    renderTopBar(resetCandidateScroll = false)
+                }
+            },
+            clock = PeerLinkStateCoordinator.Clock { SystemClock.elapsedRealtime() },
+        )
+    }
+
+    private val networkReconnectCoordinator by lazy {
+        NetworkReconnectCoordinator(
+            scheduler = object : NetworkReconnectCoordinator.DebounceScheduler {
+                override fun postDelayed(delayMs: Long, runnable: Runnable) {
+                    mainHandler.postDelayed(runnable, delayMs)
+                }
+
+                override fun removeCallbacks(runnable: Runnable) {
+                    mainHandler.removeCallbacks(runnable)
+                }
+            },
+            hooks = object : NetworkReconnectCoordinator.Hooks {
+                override fun isInputViewVisible(): Boolean = inputViewVisible
+
+                override fun isSensitiveInput(): Boolean = isSensitiveInput
+
+                override fun isLocalOnlyMode(): Boolean = runMode == RunMode.LOCAL_ONLY
+
+                override fun hasConfiguredPeer(): Boolean =
+                    session?.let { s -> runCatching { s.hasConfiguredPeer() }.getOrDefault(false) } ?: false
+
+                override fun currentEpoch(): ULong = epoch
+
+                override fun cancelP2pWakeupSync() {
+                    runCatching { session?.cancelP2pWakeup() }
+                }
+
+                override fun clearLatencySamples() {
+                    latencies.clear()
+                }
+
+                override fun clearActivePeer() {
+                    networkGen += 1L
+                    updateActivePeer(null)
+                    peerLinkStateCoordinator.onPeerLost(scheduleRetryIfVisible = false)
+                }
+
+                override fun refreshTopBar() {
+                    refreshLink()
+                    renderTopBar()
+                }
+
+                override fun runNotifyNetworkChangedAsync(onDoneOnMain: (executed: Boolean) -> Unit) {
+                    val s = session
+                    if (s == null || p2pExecutor.isShutdown) {
+                        onDoneOnMain(false)
+                        return
+                    }
+                    submitSafe(p2pExecutor) {
+                        if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY) {
+                            mainHandler.post { onDoneOnMain(false) }
+                            return@submitSafe
+                        }
+                        runCatching { s.notifyNetworkChanged() }
+                        mainHandler.post { onDoneOnMain(true) }
+                    }
+                }
+
+                override fun triggerLazyPeerWakeup() {
+                    this@CnimeInputMethodService.triggerLazyPeerWakeup()
+                }
+            },
+        )
+    }
+
+    private val remoteRerankCoordinator: RemoteRerankCoordinator by lazy {
+        RemoteRerankCoordinator(
+            scheduler = object : RemoteRerankCoordinator.DebounceScheduler {
+                override fun postDelayed(delayMs: Long, runnable: Runnable) {
+                    mainHandler.postDelayed(runnable, delayMs)
+                }
+
+                override fun removeCallbacks(runnable: Runnable) {
+                    mainHandler.removeCallbacks(runnable)
+                }
+            },
+            clock = RemoteRerankCoordinator.Clock { SystemClock.elapsedRealtime() },
+            hooks = object : RemoteRerankCoordinator.Hooks {
+                override fun isSensitiveInput(): Boolean = isSensitiveInput
+
+                override fun isLocalOnlyMode(): Boolean = runMode == RunMode.LOCAL_ONLY
+
+                override fun isPeerReady(): Boolean = peerReady()
+
+                override fun hasActivePeer(): Boolean = activePeer != null
+
+                override fun currentEpoch(): ULong = epoch
+
+                override fun currentInputClass(): InputFieldClass = fieldClass
+
+                override fun cancelRemoteRerankSync() {
+                    runCatching { session?.cancelRemoteRerank() }
+                }
+
+                override fun executeRerankAsync(
+                    request: RemoteRerankCoordinator.RerankRequest,
+                    onResultOnMain: (RemoteRerankCoordinator.RerankResponse?) -> Unit,
+                ) {
+                    val s = session
+                    if (s == null || rerankExecutor.isShutdown) {
+                        mainHandler.post { onResultOnMain(null) }
+                        return
+                    }
+                    val netGen = networkGen
+                    val peerGen = peerSessionGen
+                    submitSafe(rerankExecutor) {
+                        if (remoteRerankCoordinator.currentGeneration() != request.generation ||
+                            request.epoch != epoch ||
+                            isSensitiveInput ||
+                            runMode == RunMode.LOCAL_ONLY
+                        ) {
+                            return@submitSafe
+                        }
+                        val started = SystemClock.elapsedRealtime()
+                        val fused = runCatching {
+                            s.requestRemoteRerankStable(
+                                request.inputClass,
+                                request.epoch,
+                                request.generation,
+                                request.normalizedPinyin,
+                                request.leftContext,
+                                request.localCandidates,
+                                request.baseScores,
+                                request.allowTop1Replace,
+                                request.timeoutMs,
+                            )
+                        }.getOrNull()
+                        val elapsed = SystemClock.elapsedRealtime() - started
+                        drainHubUnauthorizedIfNeeded(s)
+                        val peerAlive = if (fused != null && fused.usedRemote) {
+                            true
+                        } else {
+                            runCatching { s.activePeerInfo() != null }.getOrDefault(false)
+                        }
+                        val resp = if (fused != null) {
+                            RemoteRerankCoordinator.RerankResponse(
+                                usedRemote = fused.usedRemote,
+                                lockedFirst = fused.lockedFirst,
+                                candidates = fused.candidates.map { c ->
+                                    RemoteRerankCoordinator.RerankCandidateResult(c.text, c.fromRemote)
+                                },
+                                elapsedMs = elapsed,
+                                timedOut = fused.timedOut,
+                                peerConnected = peerAlive,
+                            )
+                        } else {
+                            RemoteRerankCoordinator.RerankResponse(
+                                usedRemote = false,
+                                lockedFirst = false,
+                                candidates = emptyList(),
+                                elapsedMs = elapsed,
+                                timedOut = false,
+                                peerConnected = peerAlive,
+                            )
+                        }
+                        mainHandler.post {
+                            if (netGen != networkGen || peerGen != peerSessionGen) return@post
+                            if (!peerAlive && !isSensitiveInput && activePeer != null) {
+                                updateActivePeer(null)
+                            }
+                            onResultOnMain(resp)
+                        }
+                    }
+                }
+
+                override fun onRemoteRerankApplied(
+                    request: RemoteRerankCoordinator.RerankRequest,
+                    response: RemoteRerankCoordinator.RerankResponse,
+                ) {
+                    onRemoteRerankSuccess(request, response)
+                }
+
+                override fun onPeerOffline() {
+                    peerLinkStateCoordinator.onPeerLost(scheduleRetryIfVisible = true)
+                }
+
+                override fun onRemoteBackoff(consecutiveTimeouts: Int) {
+                    updateRetryCountdownTimer()
+                    refreshLink()
+                    renderTopBar(resetCandidateScroll = false)
+                }
+
+                override fun triggerDriftReelectAsync() {
+                    dispatchDriftReelectOnP2pExecutor(force = false)
+                }
+            },
+            timeoutMs = REMOTE_TIMEOUT_MS,
+        )
     }
 
     private val clearClipboardPillRunnable = Runnable {
@@ -438,11 +757,34 @@ class CnimeInputMethodService :
 
     private fun cutoffP2pAndClipboardForSensitive(curEpoch: ULong) {
         mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
+        mainHandler.removeCallbacks(retryCountdownRunnable)
         dismissClipboardPill()
+        remoteRerankCoordinator.cancelPendingAndInFlight()
+        networkReconnectCoordinator.onSensitiveCutoff()
+        peerLinkStateCoordinator.onSensitiveCutoff()
         cancelActiveMdns(curEpoch)
-        updateActivePeer(null)
         val s = session
         if (s != null) submitSafe(p2pExecutor) { runCatching { s.sleepP2p() } }
+    }
+
+    private fun flushPendingNetworkRebindIfNeeded() {
+        if (networkReconnectCoordinator.isDestroyed || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return
+        if (!networkReconnectCoordinator.consumePendingRebind()) return
+        latencies.clear()
+        networkGen += 1L
+        updateActivePeer(null)
+        val s = session
+        if (s == null || p2pExecutor.isShutdown) {
+            networkReconnectCoordinator.markPendingRebind()
+            return
+        }
+        submitSafe(p2pExecutor) {
+            if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY) {
+                mainHandler.post { networkReconnectCoordinator.markPendingRebind() }
+                return@submitSafe
+            }
+            runCatching { s.notifyNetworkChanged() }
+        }
     }
 
     private fun syncWindowSecureFlag() {
@@ -528,8 +870,13 @@ class CnimeInputMethodService :
             submitSafe(p2pExecutor) {
                 applyP2pCredentialsFromDisk(s)
                 mainHandler.post {
-                    refreshLink()
-                    renderTopBar()
+                    if (inputViewVisible && !isSensitiveInput) {
+                        peerLinkStateCoordinator.onKeyboardShown()
+                    } else {
+                        peerLinkStateCoordinator.syncState()
+                        refreshLink()
+                        renderTopBar()
+                    }
                 }
             }
             registerNetworkChangeCallback()
@@ -574,13 +921,11 @@ class CnimeInputMethodService :
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                val s = session ?: return
-                submitSafe(p2pExecutor) { runCatching { s.notifyNetworkChanged() } }
+                mainHandler.post { networkReconnectCoordinator.onNetworkAvailable() }
             }
 
             override fun onLost(network: Network) {
-                val s = session ?: return
-                submitSafe(p2pExecutor) { runCatching { s.notifyNetworkChanged() } }
+                mainHandler.post { networkReconnectCoordinator.onNetworkLost() }
             }
         }
         if (runCatching { cm.registerDefaultNetworkCallback(cb) }.isSuccess) {
@@ -593,15 +938,22 @@ class CnimeInputMethodService :
         submitSafe(p2pExecutor) {
             applyP2pCredentialsFromDisk(s)
             mainHandler.post {
-                refreshLink()
-                renderTopBar()
-                if (!isSensitiveInput) triggerLazyPeerWakeup()
+                if (!isSensitiveInput) {
+                    peerLinkStateCoordinator.requestWakeup(force = false)
+                } else {
+                    peerLinkStateCoordinator.onSensitiveCutoff()
+                    refreshLink()
+                    renderTopBar()
+                }
             }
         }
     }
 
     override fun onDestroy() {
         if (activeServiceRef?.get() === this) activeServiceRef = null
+        remoteRerankCoordinator.onDestroy()
+        networkReconnectCoordinator.onDestroy()
+        peerLinkStateCoordinator.onDestroy()
         cancelActiveMdns()
         clipboardListener?.let { listener ->
             val cm = getSystemService(ClipboardManager::class.java)
@@ -620,9 +972,13 @@ class CnimeInputMethodService :
         runCatching { userDataExecutor.awaitTermination(500, TimeUnit.MILLISECONDS) }
         decodeExecutor.shutdownNow()
         p2pExecutor.shutdownNow()
+        beaconExecutor.shutdownNow()
+        rerankExecutor.shutdownNow()
         lexiconLoader.shutdownNow()
         runCatching { decodeExecutor.awaitTermination(200, TimeUnit.MILLISECONDS) }
         runCatching { p2pExecutor.awaitTermination(200, TimeUnit.MILLISECONDS) }
+        runCatching { beaconExecutor.awaitTermination(150, TimeUnit.MILLISECONDS) }
+        runCatching { rerankExecutor.awaitTermination(200, TimeUnit.MILLISECONDS) }
         runCatching { lexiconLoader.awaitTermination(200, TimeUnit.MILLISECONDS) }
         val s = session
         session = null
@@ -749,7 +1105,7 @@ class CnimeInputMethodService :
         inlineComposing.reset()
         clearComposition(clearInline = false)
         clearPrediction(clearChain = true)
-        undoCommitBuffer.clear()
+        clearAllUndoBuffers()
         lastEnglishSpaceAtElapsed = 0L
         if (isSensitiveInput) {
             dismissClipboardPill()
@@ -761,15 +1117,21 @@ class CnimeInputMethodService :
         configureForEditor(info)
         applyTheme()
         syncWindowSecureFlag()
-        refreshLink()
-        refreshAutoCaps()
-        render()
+        if (!isSensitiveInput) {
+            flushPendingNetworkRebindIfNeeded()
+        }
         // The keyboard's slide-in (~150-300 ms) is the lazy wake-up window for QUIC 0/1-RTT probing.
         // ADR-01 / P0-2: entering a Password or Incognito field cancels mDNS discovery and cuts active P2P sockets at once.
         if (isSensitiveInput) {
             cutoffP2pAndClipboardForSensitive(curEpoch)
+            refreshLink()
+            refreshAutoCaps()
+            render()
         } else {
-            triggerLazyPeerWakeup()
+            peerLinkStateCoordinator.onKeyboardShown()
+            refreshLink()
+            refreshAutoCaps()
+            render()
             if (ImePrefs.clipboardSync(this)) scheduleClipboardPoll()
         }
     }
@@ -781,6 +1143,9 @@ class CnimeInputMethodService :
         // NEVER reset fieldClass or noPersonalizedLearning here; sticky sensitivity remains active
         // until onStartInput / onStartInputView explicitly binds a non-password, non-incognito editor.
         privacyGuard.onFinishInputView(finishingInput)
+        networkReconnectCoordinator.onInputViewHidden()
+        peerLinkStateCoordinator.onInputViewHidden()
+        mainHandler.removeCallbacks(retryCountdownRunnable)
         mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
         dismissClipboardPill()
         if (inlineComposing.active) {
@@ -789,7 +1154,7 @@ class CnimeInputMethodService :
         }
         clearComposition(clearInline = false)
         clearPrediction(clearChain = true)
-        undoCommitBuffer.clear()
+        clearAllUndoBuffers()
         lastEnglishSpaceAtElapsed = 0L
         expanded = false
         root?.cancelAllTouches()
@@ -849,7 +1214,7 @@ class CnimeInputMethodService :
         ) {
             ownCommitPendingCount -= 1
         } else {
-            undoCommitBuffer.clear()
+            clearAllUndoBuffers()
             lastEnglishSpaceAtElapsed = 0L
             if (predictionCandidates.isNotEmpty() || lastCommittedPrev1.isNotEmpty()) {
                 clearPrediction(clearChain = true)
@@ -938,39 +1303,49 @@ class CnimeInputMethodService :
         }
     }
 
-    private fun render() {
+    private fun render(resetCandidateScroll: Boolean = true) {
         syncWindowSecureFlag()
         val r = root ?: return
         if (panel == Panel.CLIPBOARD && !isPassword) {
             expanded = false
             r.showClipboardPanel(clipboardEntries)
         } else if (expanded && hasComposition()) {
-            r.showPanel(candidateItems(), candidateRuby())
+            r.showPanel(candidateItems(), candidateRuby(), resetScroll = resetCandidateScroll)
         } else {
             expanded = false
             r.showKeys(currentLayout())
         }
-        renderTopBar()
+        renderTopBar(resetCandidateScroll = resetCandidateScroll)
     }
 
     private fun currentLayout(): KeyboardLayout {
         val enter = if (hasComposition()) EnterSpec("确定", null, accent = false) else baseEnter
         return when (panel) {
             Panel.NUMPAD -> Layouts.numberPad(enter)
-            Panel.NUMBERS -> Layouts.numbers(enter)
+            Panel.NUMBERS -> Layouts.numbersForMode(enter, isT9Active)
             Panel.SYMBOLS -> symbolLayout()
             Panel.EDIT -> Layouts.edit(editSelecting, enter)
             Panel.CLIPBOARD -> Layouts.chinese(enter, halfPunct)
             Panel.LETTERS -> when {
                 isPassword -> Layouts.password(shift, enter)
-                isT9Active -> Layouts.chineseT9(enter, halfPunct, hasComposition(), t9Sidebar, t9SidebarConsumed)
+                isT9Active -> Layouts.chineseT9(
+                    enter,
+                    halfPunct,
+                    hasComposition(),
+                    t9Sidebar,
+                    t9SidebarConsumed,
+                    t9SidebarKinds,
+                )
                 lang == Lang.ZH || emojiSearch -> Layouts.chinese(enter, halfPunct)
                 else -> Layouts.english(shift, enter, SymbolData.ACCENTS)
             }
         }
     }
 
-    private fun renderTopBar() {
+    private fun lockedT9ForTopBar(): List<String> =
+        if (isT9Active && t9LockedSyllables.isNotEmpty()) t9LockedSyllables.toList() else emptyList()
+
+    private fun renderTopBar(resetCandidateScroll: Boolean = true) {
         val bar = root?.topBar ?: return
         when {
             isPassword -> bar.showPrivacy()
@@ -980,9 +1355,16 @@ class CnimeInputMethodService :
                 if (!hasComposition()) "打拼音找表情，按「符号」回表情" else pinyinDisplay(),
                 candidateItems(),
                 searchStatus(),
+                resetScroll = resetCandidateScroll,
             )
             hasComposition() && expanded -> bar.showExpandedHead(pinyinDisplay(), link, ruby)
-            hasComposition() -> bar.showComposing(pinyinDisplay(), candidateItems(), link)
+            hasComposition() -> bar.showComposing(
+                pinyinDisplay(),
+                candidateItems(),
+                link,
+                resetScroll = resetCandidateScroll,
+                lockedSyllables = lockedT9ForTopBar(),
+            )
             clipboardPillEntry != null && panel != Panel.CLIPBOARD ->
                 bar.showClipboardPill(formatClipboardPill(clipboardPillEntry!!))
             predictionCandidates.isNotEmpty() && panel == Panel.LETTERS && lang == Lang.ZH ->
@@ -990,7 +1372,7 @@ class CnimeInputMethodService :
             else -> bar.showToolbar(
                 link,
                 halfPunct,
-                if (panel == Panel.LETTERS && lang == Lang.ZH) zhT9 else null,
+                if ((panel == Panel.LETTERS || panel == Panel.NUMBERS) && lang == Lang.ZH) zhT9 else null,
                 traditionalOutput,
                 when (panel) {
                     Panel.CLIPBOARD -> TopBar.ToolbarAction.CLIPBOARD
@@ -1001,8 +1383,38 @@ class CnimeInputMethodService :
         }
     }
 
+    /**
+     * Fast-path preedit refresh used on keystrokes while async decode is running: updates the
+     * optimistic pinyin line, locked T9 chips, and status badge WITHOUT rebuilding `candRow`
+     * with stale candidates from the previous keystroke.
+     */
+    private fun renderTopBarPreeditOnly() {
+        val bar = root?.topBar ?: return
+        when {
+            isPassword -> bar.showPrivacy()
+            panel == Panel.SYMBOLS -> renderSymbolBar(bar)
+            emojiSearch && expanded && hasComposition() -> bar.showExpandedHead(pinyinDisplay(), searchStatus(), ruby = false)
+            emojiSearch -> bar.updateComposingPreedit(
+                if (!hasComposition()) "打拼音找表情，按「符号」回表情" else pinyinDisplay(),
+                searchStatus(),
+            )
+            hasComposition() && expanded -> bar.showExpandedHead(pinyinDisplay(), link, ruby)
+            hasComposition() -> bar.updateComposingPreedit(
+                pinyinDisplay(),
+                link,
+                lockedSyllables = lockedT9ForTopBar(),
+            )
+            else -> renderTopBar()
+        }
+    }
+
     private fun candidateItems() = candidates.map {
-        TopBar.Candidate(it.text, it.fromPc, emoji = it.extra && !it.custom && EmojiData.itemOf(it.text) != null)
+        TopBar.Candidate(
+            text = it.text,
+            fromPc = it.fromPc,
+            emoji = it.extra && !it.custom && EmojiData.itemOf(it.text) != null,
+            isTailCompletion = it.isTailCompletion,
+        )
     }
 
     /** Tone-marked pinyin under each expanded candidate while 注音 is on (中国 → zhōng guó). */
@@ -1029,11 +1441,10 @@ class CnimeInputMethodService :
     private fun syllablesFor(c: Cand): List<String> =
         c.pinyin.ifEmpty { normalizedPinyin }.trim().split(' ').filter { it.isNotEmpty() }
 
-    /** The pinyin as the engine split it (`ta'zai'shi`), or as typed when the split does not cover it all. */
+    /** The pinyin as the engine split it (`ta'zai'shi`), or optimistic T9 display while decode runs. */
     private fun pinyinDisplay(): String {
         if (isT9Active || t9LockedSyllables.isNotEmpty() || t9Digits.isNotEmpty()) {
-            if (t9PinyinDisplay.isNotEmpty()) return t9PinyinDisplay
-            return rawT9Fallback()
+            return t9DisplayState.displayFor(t9LockedSyllables, t9Digits.toString())
         }
         val raw = composing.toString()
         val letters = raw.count { it != '\'' }
@@ -1042,11 +1453,16 @@ class CnimeInputMethodService :
         return raw
     }
 
-    private fun rawT9Fallback(): String {
-        val digitsStr = t9Digits.toString()
-        if (t9LockedSyllables.isEmpty()) return digitsStr
-        val head = t9LockedSyllables.joinToString("'")
-        return if (digitsStr.isEmpty()) "$head'" else "$head'$digitsStr"
+    private fun rawT9Fallback(): String =
+        T9DisplayState.formatRaw(t9LockedSyllables, t9Digits.toString())
+
+    /** Commits decoded T9 letters on Enter/Lang switch when valid, else falls back to raw digits. */
+    private fun t9CommitRawText(): String {
+        if (t9HasValidDecode) {
+            val py = pinyinDisplay().replace("'", "")
+            if (py.any { it in 'a'..'z' }) return py
+        }
+        return rawT9Fallback().replace("'", "")
     }
 
     // ------------------------------------------------------------------ composing
@@ -1099,17 +1515,21 @@ class CnimeInputMethodService :
         t9JustLocked = false
         t9Sidebar = emptyList()
         t9SidebarConsumed = emptyList()
-        t9PinyinDisplay = ""
+        t9SidebarKinds = emptyList()
+        t9SidebarStale = false
+        t9HasValidDecode = false
+        t9DisplayState.clear()
         clearPartialComposition()
         candidates = emptyList()
+        pendingRemoteCandidates = null
         customMatches = emptyList()
         extras = emptyList()
         localMeta = emptyMap()
         normalizedPinyin = ""
         val seq = decodeInputSeq.incrementAndGet()
         decodeDoneSeq.set(seq)
-        generation += 1uL
-        latestGeneration.set(generation.toLong())
+        generation = remoteRerankCoordinator.nextGeneration()
+        remoteRerankCoordinator.cancelPendingAndInFlight()
     }
 
     private fun clearPartialComposition() {
@@ -1144,18 +1564,15 @@ class CnimeInputMethodService :
         }
         syncInlineComposing()
         scheduleDecode()
-        render()
+        if (!expanded) {
+            root?.showKeys(currentLayout())
+        }
+        renderTopBarPreeditOnly()
     }
 
-    private fun allocateNextGeneration(curEpoch: ULong, isEmojiSearch: Boolean): ULong {
-        val nextGen = if (isEmojiSearch) {
-            generation + 1uL
-        } else {
-            session?.let { engine -> runCatching { engine.nextGeneration(curEpoch) }.getOrNull() }
-                ?: (generation + 1uL)
-        }
+    private fun allocateNextGeneration(): ULong {
+        val nextGen = remoteRerankCoordinator.nextGeneration()
         generation = nextGen
-        latestGeneration.set(nextGen.toLong())
         return nextGen
     }
 
@@ -1168,13 +1585,14 @@ class CnimeInputMethodService :
         val pinyinSyms = ImePrefs.pinyinSymbols(this)
         val tradOn = traditionalOutput
         val phraseSnapshot = if (isPwd || isEmoji) emptyList() else customPhrases
-        val nextGen = allocateNextGeneration(curEpoch, isEmoji)
+        val nextGen = allocateNextGeneration()
+        remoteRerankCoordinator.cancelPendingAndInFlight()
+        pendingRemoteCandidates = null
         val raw26 = composing.toString()
         val lockedCopy = t9LockedSyllables.toList()
         val digitsCopy = t9Digits.toString()
         val left = textBeforeCursor()
-        // Preedit updates immediately; invalidate stale T9 display until fresh engine result arrives.
-        t9PinyinDisplay = ""
+        // Keep T9DisplayState intact for optimistic preedit display until fresh engine result lands.
         submitSafe(decodeExecutor) {
             if (decodeInputSeq.get() != seq) return@submitSafe
             val out = computeDecodeOutput(
@@ -1195,13 +1613,14 @@ class CnimeInputMethodService :
         }
     }
 
-    private fun ensureLatestDecodedSync() {
+    private fun ensureLatestDecodedSync(forCommit: Boolean = false) {
         if (!hasComposition()) return
         if (decodeDoneSeq.get() >= decodeInputSeq.get()) return
         val seq = decodeInputSeq.incrementAndGet()
         val curEpoch = epoch
         val isEmoji = emojiSearch
-        val nextGen = allocateNextGeneration(curEpoch, isEmoji)
+        val nextGen = allocateNextGeneration()
+        remoteRerankCoordinator.cancelPendingAndInFlight()
         val out = computeDecodeOutput(
             curEpoch,
             nextGen,
@@ -1216,7 +1635,7 @@ class CnimeInputMethodService :
             t9Digits.toString(),
             textBeforeCursor(),
         )
-        applyDecodeOutput(seq, out)
+        applyDecodeOutput(seq, out, forCommit = forCommit)
     }
 
     private fun computeDecodeOutput(
@@ -1249,24 +1668,56 @@ class CnimeInputMethodService :
             val dispPy = result?.pinyinDisplay.orEmpty()
             val decoded = result?.candidates.orEmpty()
                 .filter { it.text.isNotEmpty() }
-                .map { Cand(it.text, it.pinyin, it.consumedBytes.toInt(), fromPc = false) }
+                .map {
+                    Cand(
+                        text = it.text,
+                        pinyin = it.pinyin,
+                        consumed = it.consumedBytes.toInt(),
+                        fromPc = false,
+                        isTailCompletion = it.isTailCompletion,
+                        baseScore = it.scoreMilli?.let { m -> m / 1000f },
+                    )
+                }
             val fallbackText = lockedCopy.joinToString("") + digitsCopy.replace("'", "")
             val words = decoded.ifEmpty { listOf(Cand(fallbackText, "", 0, fromPc = false)) }
-            val pinyinForExtras = normPy.replace(" ", "")
-            val matchedCustom = if (!isPwd && pinyinForExtras.isNotEmpty()) {
-                CustomPhraseStore.matchExact(phraseList, pinyinForExtras)
+            val exactReadings = decoded
+                .asSequence()
+                .filter { !it.isTailCompletion && it.consumed == 0 && it.pinyin.isNotBlank() }
+                .map { it.pinyin.replace(" ", "").replace("'", "") }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(3)
+                .toList()
+                .ifEmpty {
+                    val fallback = normPy.replace(" ", "").replace("'", "")
+                    if (fallback.isNotEmpty()) listOf(fallback) else emptyList()
+                }
+            val matchedCustom = if (!isPwd && exactReadings.isNotEmpty()) {
+                val seenTexts = LinkedHashSet<String>()
+                val matched = ArrayList<CustomPhrase>()
+                for (reading in exactReadings) {
+                    for (phrase in CustomPhraseStore.matchExact(phraseList, reading)) {
+                        if (seenTexts.add(phrase.text)) matched.add(phrase)
+                    }
+                }
+                matched.sortedBy { it.rank }.take(5)
             } else {
                 emptyList()
             }
-            val nextExtras = if (pinyinForExtras.isNotEmpty()) {
-                symbolExtras(pinyinForExtras, words, isPwd, pinyinSymbolsOn, traditionalOn)
+            val nextExtras = if (exactReadings.isNotEmpty()) {
+                symbolExtrasMulti(exactReadings, words, isPwd, pinyinSymbolsOn, traditionalOn)
             } else {
                 emptyList()
             }
             val finalCands = mergeCustomAndExtras(words, matchedCustom, nextExtras)
-            val meta = words.associate { it.text to LocalMeta(it.pinyin, it.consumed) }
-            val sidebar = result?.sidebar.orEmpty().map { it.syllable }
-            val sidebarCons = result?.sidebar.orEmpty().map { it.consumedDigits.toInt() }
+            val meta = words.associate { it.text to LocalMeta(it.pinyin, it.consumed, it.isTailCompletion, it.baseScore) }
+            val sidebarItems = result?.sidebar.orEmpty()
+            val sidebar = sidebarItems.map { it.syllable }
+            val sidebarCons = sidebarItems.map { it.consumedDigits.toInt() }
+            val sidebarKinds = sidebarItems.map { it.kind }
+            val hasValidDecode = (result?.exactCandidateCount ?: 0u) > 0u ||
+                normPy.any { it in 'a'..'z' } ||
+                dispPy.any { it in 'a'..'z' }
             return DecodeOutput(
                 epoch = curEpoch,
                 generation = nextGen,
@@ -1274,8 +1725,12 @@ class CnimeInputMethodService :
                 isT9 = true,
                 normalizedPinyin = normPy,
                 t9PinyinDisplay = dispPy,
+                t9LockedSnapshot = lockedCopy,
+                t9DigitsSnapshot = digitsCopy,
+                t9HasValidDecode = hasValidDecode,
                 t9Sidebar = sidebar,
                 t9SidebarConsumed = sidebarCons,
+                t9SidebarKinds = sidebarKinds,
                 customMatches = matchedCustom,
                 extras = nextExtras,
                 candidates = finalCands,
@@ -1295,7 +1750,16 @@ class CnimeInputMethodService :
         val normPy = result?.normalizedPinyin.orEmpty()
         val decoded = result?.candidates.orEmpty()
             .filter { it.text.isNotEmpty() }
-            .map { Cand(it.text, it.pinyin, it.consumedBytes.toInt(), fromPc = false) }
+            .map {
+                Cand(
+                    text = it.text,
+                    pinyin = it.pinyin,
+                    consumed = it.consumedBytes.toInt(),
+                    fromPc = false,
+                    isTailCompletion = it.isTailCompletion,
+                    baseScore = it.scoreMilli?.let { m -> m / 1000f },
+                )
+            }
         val words = decoded.ifEmpty { listOf(Cand(raw26.replace("'", ""), "", 0, fromPc = false)) }
         if (isEmojiSearch) {
             val searched = emojiSearchResults(raw26, words, traditionalOn)
@@ -1306,8 +1770,12 @@ class CnimeInputMethodService :
                 isT9 = false,
                 normalizedPinyin = normPy,
                 t9PinyinDisplay = "",
+                t9LockedSnapshot = emptyList(),
+                t9DigitsSnapshot = "",
+                t9HasValidDecode = false,
                 t9Sidebar = emptyList(),
                 t9SidebarConsumed = emptyList(),
+                t9SidebarKinds = emptyList(),
                 customMatches = emptyList(),
                 extras = emptyList(),
                 candidates = searched,
@@ -1317,7 +1785,7 @@ class CnimeInputMethodService :
         val matchedCustom = if (!isPwd) CustomPhraseStore.matchExact(phraseList, raw26) else emptyList()
         val nextExtras = symbolExtras(raw26, words, isPwd, pinyinSymbolsOn, traditionalOn)
         val finalCands = mergeCustomAndExtras(words, matchedCustom, nextExtras)
-        val meta = words.associate { it.text to LocalMeta(it.pinyin, it.consumed) }
+        val meta = words.associate { it.text to LocalMeta(it.pinyin, it.consumed, it.isTailCompletion, it.baseScore) }
         return DecodeOutput(
             epoch = curEpoch,
             generation = nextGen,
@@ -1325,8 +1793,12 @@ class CnimeInputMethodService :
             isT9 = false,
             normalizedPinyin = normPy,
             t9PinyinDisplay = "",
+            t9LockedSnapshot = emptyList(),
+            t9DigitsSnapshot = "",
+            t9HasValidDecode = false,
             t9Sidebar = emptyList(),
             t9SidebarConsumed = emptyList(),
+            t9SidebarKinds = emptyList(),
             customMatches = matchedCustom,
             extras = nextExtras,
             candidates = finalCands,
@@ -1334,22 +1806,27 @@ class CnimeInputMethodService :
         )
     }
 
-    private fun applyDecodeOutput(seq: Long, out: DecodeOutput) {
+    private fun applyDecodeOutput(seq: Long, out: DecodeOutput, forCommit: Boolean = false) {
         if (decodeDoneSeq.get() < seq) decodeDoneSeq.set(seq)
         if (seq != decodeInputSeq.get() || out.epoch != epoch || !hasComposition()) return
+        pendingRemoteCandidates = null
         normalizedPinyin = out.normalizedPinyin
         if (out.isT9) {
-            t9PinyinDisplay = out.t9PinyinDisplay
+            t9DisplayState.onDecodeResult(out.t9LockedSnapshot, out.t9DigitsSnapshot, out.t9PinyinDisplay)
             t9Sidebar = out.t9Sidebar
             t9SidebarConsumed = out.t9SidebarConsumed
+            t9SidebarKinds = out.t9SidebarKinds
+            t9SidebarStale = false
+            t9HasValidDecode = out.t9HasValidDecode
         }
         customMatches = out.customMatches
         extras = out.extras
         candidates = out.candidates
         localMeta = out.localMeta
+        if (forCommit) return
         syncInlineComposing()
-        render()
-        if (!emojiSearch) requestRemoteRerank(out.left)
+        render(resetCandidateScroll = true)
+        if (!emojiSearch) requestRemoteRerank(out.left, out.epoch, out.generation)
     }
 
     /**
@@ -1396,19 +1873,36 @@ class CnimeInputMethodService :
         isPwd: Boolean,
         pinyinSymbolsOn: Boolean,
         traditionalOn: Boolean,
+    ): List<Cand> = symbolExtrasMulti(
+        readings = listOf(raw.replace("'", "")),
+        words = words,
+        isPwd = isPwd,
+        pinyinSymbolsOn = pinyinSymbolsOn,
+        traditionalOn = traditionalOn,
+    )
+
+    private fun symbolExtrasMulti(
+        readings: List<String>,
+        words: List<Cand>,
+        isPwd: Boolean,
+        pinyinSymbolsOn: Boolean,
+        traditionalOn: Boolean,
     ): List<Cand> {
         if (isPwd || !pinyinSymbolsOn) return emptyList()
         val found = LinkedHashSet<String>()
-        SymbolData.PINYIN_SYMBOLS[raw.replace("'", "")]?.let { found += it }
-        for (w in words.take(2)) {
-            if (w.consumed == 0) {
-                val lookup = if (traditionalOn) {
-                    runCatching { convertScriptToSimplified(w.text) }.getOrDefault(w.text)
-                } else {
-                    w.text
-                }
-                EmojiData.emojiForWord(this, lookup).take(3).forEach { found += it }
+        for (reading in readings) {
+            val clean = reading.replace("'", "")
+            if (clean.isNotEmpty()) {
+                SymbolData.PINYIN_SYMBOLS[clean]?.let { found += it }
             }
+        }
+        for (w in words.asSequence().filter { !it.isTailCompletion && it.consumed == 0 }.take(2)) {
+            val lookup = if (traditionalOn) {
+                runCatching { convertScriptToSimplified(w.text) }.getOrDefault(w.text)
+            } else {
+                w.text
+            }
+            EmojiData.emojiForWord(this, lookup).take(3).forEach { found += it }
         }
         return found.filter { e -> words.none { it.text == e } }.take(5).map { Cand(it, "", 0, fromPc = false, extra = true) }
     }
@@ -1448,44 +1942,59 @@ class CnimeInputMethodService :
 
     /** Commits [c] and keeps whatever pinyin or T9 digits it did not convert composing. */
     private fun applyPick(c: Cand, learn: Boolean = true, triggerPrediction: Boolean = false) {
+        remoteRerankCoordinator.cancelPendingAndInFlight()
+        pendingRemoteCandidates = null
         val usingT9 = t9LockedSyllables.isNotEmpty() || t9Digits.isNotEmpty()
-        val leftBefore = if ((learn || triggerPrediction) && !c.extra && !isPassword) textBeforeCursor() else ""
+        val leftBefore = if ((learn || triggerPrediction) && !c.extra && !isSensitiveInput) textBeforeCursor() else ""
         val assembledWord = if (partialText.isNotEmpty()) partialText.toString() + c.text else c.text
+        val nowMs = SystemClock.elapsedRealtime()
+        autoReplaceUndoBuffer.clear()
         if (usingT9) {
             val prevLocked = t9LockedSyllables.toList()
             val prevLockedDigits = t9LockedDigits.toList()
             val prevDigits = t9Digits.toString()
+            val prevDisplay = pinyinDisplay()
             val lCount = t9LockedSyllables.size
-            val engineDigits = t9Digits.toString().trimEnd('\'')
+            // Bijection with Rust `decode_t9` (SA-01): preserve trailing `'` so totalUnits matches 1:1.
+            val engineDigits = t9Digits.toString()
             val totalUnits = lCount + engineDigits.length
             val isPartialBefore = c.consumed in 1 until totalUnits
             val effectivePinyin = c.pinyin.ifEmpty { if (!isPartialBefore) normalizedPinyin else "" }
-            val rawBefore = effectivePinyin.replace(" ", "'").ifEmpty { pinyinDisplay() }
-            val topSameSpan = if (learn && !c.extra && !isPassword) {
-                candidates.firstOrNull { !it.extra && it.consumed == c.consumed }?.text?.takeIf { it != c.text }
+            val rawBefore = effectivePinyin.replace(" ", "'").ifEmpty { prevDisplay }
+            // RC-T9-6: strictly require matching pinyin and non-tail-completion so cross-reading
+            // candidates never pollute rejectedTopText learning records.
+            val topSameSpan = if (learn && !c.extra && !c.isTailCompletion && !isPassword && !noPersonalizedLearning && effectivePinyin.isNotEmpty()) {
+                candidates.firstOrNull {
+                    !it.extra && !it.isTailCompletion && it.consumed == c.consumed && it.pinyin == effectivePinyin
+                }?.text?.takeIf { it != c.text }
             } else {
                 null
             }
 
             val willFinish = c.consumed <= 0 || c.consumed >= totalUnits
-            val canRecordUndo = willFinish && (!c.extra || c.custom) && !isPassword && ImePrefs.undoCommit(this)
+            val undoPinyinEnabled = ImePrefs.backspaceRestoresPinyin(this)
+            val canRecordUndo = willFinish && (!c.extra || c.custom) && !isSensitiveInput && undoPinyinEnabled
             if ((triggerPrediction || canRecordUndo) && (!c.extra || c.custom) && !isPassword) {
                 ownCommitPendingCount += 1
                 lastCommitTextLen = c.text.length
-                lastCommitAtElapsed = SystemClock.elapsedRealtime()
+                lastCommitAtElapsed = nowMs
             }
             commitText(c.text)
             if (canRecordUndo) {
-                undoCommitBuffer.record(
-                    UndoCommitSnapshot(
+                composedUndoBuffer.record(
+                    ComposedUndoSnapshot(
                         committedText = c.text,
                         restoreT9LockedSyllables = prevLocked,
                         restoreT9LockedDigits = prevLockedDigits,
                         restoreT9Digits = prevDigits,
+                        restoreT9PinyinDisplay = prevDisplay,
+                        recordedAtMs = nowMs,
                     ),
+                    enabled = undoPinyinEnabled,
+                    isSensitiveInput = isSensitiveInput,
                 )
             } else {
-                undoCommitBuffer.clear()
+                composedUndoBuffer.clear()
             }
             if (c.consumed <= 0 || c.consumed >= totalUnits) {
                 t9LockedSyllables.clear()
@@ -1504,9 +2013,6 @@ class CnimeInputMethodService :
                 while (t9Digits.isNotEmpty() && t9Digits[0] == '\'') t9Digits.deleteCharAt(0)
             }
             t9JustLocked = false
-            t9PinyinDisplay = ""
-            t9Sidebar = emptyList()
-            t9SidebarConsumed = emptyList()
 
             val still = hasComposition()
             if (learn && !c.extra && !isPassword && !noPersonalizedLearning) {
@@ -1521,6 +2027,10 @@ class CnimeInputMethodService :
                     onChineseWordCommitted(assembledWord, leftBefore + c.text)
                 }
             } else {
+                // Keep previous sidebar visible while stale so it never flashes back to punctuation.
+                t9SidebarStale = true
+                t9DisplayState.onSyllableLocked(t9LockedSyllables, t9Digits.toString())
+                root?.keyboard?.scrollSideToTop()
                 ensureLatestDecodedForContinuation()
             }
             return
@@ -1536,22 +2046,26 @@ class CnimeInputMethodService :
         val effectivePinyin = c.pinyin.ifEmpty { if (!isPartialBefore) normalizedPinyin else "" }
 
         val willFinish26 = c.consumed <= 0 || c.consumed >= composing.length
-        val canRecordUndo26 = willFinish26 && (!c.extra || c.custom) && !isPassword && ImePrefs.undoCommit(this)
+        val undoPinyinEnabled26 = ImePrefs.backspaceRestoresPinyin(this)
+        val canRecordUndo26 = willFinish26 && (!c.extra || c.custom) && !isSensitiveInput && undoPinyinEnabled26
         if ((triggerPrediction || canRecordUndo26) && (!c.extra || c.custom) && !isPassword) {
             ownCommitPendingCount += 1
             lastCommitTextLen = c.text.length
-            lastCommitAtElapsed = SystemClock.elapsedRealtime()
+            lastCommitAtElapsed = nowMs
         }
         commitText(c.text)
         if (canRecordUndo26) {
-            undoCommitBuffer.record(
-                UndoCommitSnapshot(
+            composedUndoBuffer.record(
+                ComposedUndoSnapshot(
                     committedText = c.text,
                     restoreComposing26 = rawBefore,
+                    recordedAtMs = nowMs,
                 ),
+                enabled = undoPinyinEnabled26,
+                isSensitiveInput = isSensitiveInput,
             )
         } else {
-            undoCommitBuffer.clear()
+            composedUndoBuffer.clear()
         }
         val n = if (c.consumed <= 0 || c.consumed >= composing.length) composing.length else c.consumed
         composing.delete(0, n)
@@ -1643,7 +2157,12 @@ class CnimeInputMethodService :
         }
         applyPick(c, learn = true, triggerPrediction = true)
         expanded = false
-        render()
+        if (hasComposition()) {
+            root?.showKeys(currentLayout())
+            renderTopBarPreeditOnly()
+        } else {
+            render()
+        }
     }
 
     private fun clearPrediction(clearChain: Boolean = false) {
@@ -1699,7 +2218,7 @@ class CnimeInputMethodService :
             lastCommittedPrev1 = word
         }
         val curEpoch = epoch
-        val predGen = allocateNextGeneration(curEpoch, isEmojiSearch = false)
+        val predGen = allocateNextGeneration()
         predictionGeneration = predGen
         val prev2Copy = lastCommittedPrev2
         val prev1Copy = lastCommittedPrev1
@@ -1717,10 +2236,12 @@ class CnimeInputMethodService :
                 }
                 predictionCandidates = local.map { TopBar.Candidate(it.text, fromPc = it.fromPc) }
                 renderTopBar()
-                if (predictionCandidates.size >= 2 && peerReady()) {
+                if (predictionCandidates.size >= 2 && remoteRerankCoordinator.canDispatchRemote()) {
                     val localTexts = predictionCandidates.map { it.text }
-                    submitSafe(p2pExecutor) {
-                        if (curEpoch != epoch || latestGeneration.get() != predGen.toLong() ||
+                    val netGen = networkGen
+                    val peerGen = peerSessionGen
+                    submitSafe(rerankExecutor) {
+                        if (curEpoch != epoch || remoteRerankCoordinator.currentGeneration() != predGen ||
                             isSensitiveInput || runMode == RunMode.LOCAL_ONLY
                         ) {
                             return@submitSafe
@@ -1739,6 +2260,18 @@ class CnimeInputMethodService :
                                 predictionCandidates = fused.candidates.map { TopBar.Candidate(it.text, fromPc = it.fromRemote) }
                                 renderTopBar()
                             }
+                        } else {
+                            val peerAlive = runCatching { s.activePeerInfo() != null }.getOrDefault(false)
+                            if (!peerAlive) {
+                                mainHandler.post {
+                                    if (netGen == networkGen && peerGen == peerSessionGen &&
+                                        !isSensitiveInput && activePeer != null
+                                    ) {
+                                        updateActivePeer(null)
+                                        remoteRerankCoordinator.markPeerOffline()
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1756,11 +2289,11 @@ class CnimeInputMethodService :
         }
         var guard = 0
         while (hasComposition() && guard++ < 16) {
-            ensureLatestDecodedSync()
+            ensureLatestDecodedSync(forCommit = true)
             if (candidates.isEmpty()) {
                 val seq = decodeInputSeq.incrementAndGet()
                 val curEpoch = epoch
-                val nextGen = allocateNextGeneration(curEpoch, isEmojiSearch = false)
+                val nextGen = allocateNextGeneration()
                 val out = computeDecodeOutput(
                     curEpoch,
                     nextGen,
@@ -1775,7 +2308,7 @@ class CnimeInputMethodService :
                     t9Digits.toString(),
                     textBeforeCursor(),
                 )
-                applyDecodeOutput(seq, out)
+                applyDecodeOutput(seq, out, forCommit = true)
             }
             val first = candidates.firstOrNull() ?: break
             applyPick(first)
@@ -1800,6 +2333,7 @@ class CnimeInputMethodService :
     // ------------------------------------------------------------------ P2P collaboration
 
     private var activePeer: uniffi.ime_ffi.ActivePeerInfoFfi? = null
+    private var peerSessionGen: Long = 0L
 
     private fun peerReady(): Boolean {
         val s = session ?: return false
@@ -1808,23 +2342,24 @@ class CnimeInputMethodService :
 
     private fun medianLatency(): Long = latencies.sorted()[latencies.size / 2]
 
-    private fun shortPeerName(name: String): String {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return "PC"
-        return if (trimmed.length <= 10) trimmed else trimmed.take(9) + "…"
-    }
+    private fun shortPeerName(name: String): String = PeerChannelLabels.shortPeerName(name)
 
     private fun linkLabelPrefix(): String =
-        if (runMode == RunMode.PC_GEEK) {
-            val name = activePeer?.deviceName
-            if (!name.isNullOrBlank()) "⚡${shortPeerName(name)}" else "⚡PC"
-        } else {
-            "PC 协同"
-        }
+        PeerChannelLabels.topBarPrefix(runMode, activePeer?.deviceName, activePeer?.channel)
 
     private fun updateActivePeer(info: uniffi.ime_ffi.ActivePeerInfoFfi?) {
+        val hadPeer = activePeer != null
+        if (PeerChannelLabels.shouldClearLatenciesOnChannelChange(activePeer?.channel, info?.channel)) {
+            latencies.clear()
+        }
         activePeer = info
         ImePrefs.activePeerSnapshot = info
+        if (info != null) {
+            peerSessionGen += 1L
+            remoteRerankCoordinator.onPeerConnected()
+        } else if (hadPeer) {
+            remoteRerankCoordinator.onPeerDisconnected()
+        }
     }
 
     private fun refreshLink() {
@@ -1832,10 +2367,118 @@ class CnimeInputMethodService :
         val peer = activePeer
         link = when {
             !peerReady() -> TopBar.LinkStatus("本机", TopBar.Tone.OFF)
-            latencies.isNotEmpty() -> TopBar.LinkStatus("$prefix · ${medianLatency()} ms", TopBar.Tone.OK)
-            peer != null -> TopBar.LinkStatus("$prefix · ${peer.rttMs} ms", TopBar.Tone.OK)
-            else -> TopBar.LinkStatus("$prefix · 连接中", TopBar.Tone.OFF)
+            peer != null && remoteRerankCoordinator.degradeState == RemoteRerankCoordinator.LinkDegradeState.BACKOFF -> {
+                val backoffRemS = ((remoteRerankCoordinator.backoffRemainingMs(SystemClock.elapsedRealtime()) + 999L) / 1000L).toInt()
+                val text = if (backoffRemS > 0) "响应慢 ${backoffRemS}s · 点按" else "响应慢 · 点按"
+                TopBar.LinkStatus(
+                    text = text,
+                    tone = TopBar.Tone.WARN,
+                    compactText = "响应慢",
+                    clickable = true,
+                    contentDescription = "电脑响应超时退避中，点按立即重试，长按进入协同设置",
+                )
+            }
+            peer != null -> {
+                val rtt = if (latencies.isNotEmpty()) medianLatency() else peer.rttMs.toLong()
+                val tone = if (latencies.isNotEmpty() && rtt > SLOW_LINK_WARN_MS) TopBar.Tone.WARN else TopBar.Tone.OK
+                TopBar.LinkStatus(
+                    text = "$prefix · ${rtt}ms",
+                    tone = tone,
+                    clickable = true,
+                    contentDescription = "已连接电脑，点按查看通道，长按进入协同设置",
+                )
+            }
+            peerLinkStateCoordinator.phase == PeerLinkStateCoordinator.Phase.CONNECTING ->
+                TopBar.LinkStatus(
+                    text = "尝试连接…",
+                    tone = TopBar.Tone.WARN,
+                    compactText = "连接中…",
+                    clickable = false,
+                    contentDescription = "正在尝试连接电脑，长按进入协同设置",
+                )
+            else -> {
+                val remS = peerLinkStateCoordinator.remainingRetrySeconds()
+                val text = if (remS > 0) "待重连 ${remS}s · 点按" else "待重连 · 点按"
+                TopBar.LinkStatus(
+                    text = text,
+                    tone = TopBar.Tone.OFF,
+                    compactText = "待重连",
+                    clickable = true,
+                    contentDescription = "等待下一次自动检测，点按立即发起连接，长按进入协同设置",
+                )
+            }
         }
+    }
+
+    private fun describeFailReasonShort(slug: String): String = when (slug) {
+        "peer_offline" -> "暂未发现电脑在线 · 点按可重试"
+        "relay_pair_timeout" -> "中继配对超时 · 请检查电脑协同"
+        "stun_blocked" -> "UDP 打洞受限 · 等待下次重试"
+        "symmetric_nat" -> "跨网穿透受限 · 等待下次重试"
+        "lan_timeout" -> "局域网未响应 · 等待下次重试"
+        "dial_failed" -> "暂未连上电脑 · 点按可立即重试"
+        else -> ""
+    }
+
+    private fun dispatchLinkStateBeacon(
+        s: MobileImeSession,
+        state: String,
+        channel: String,
+        targetId: String,
+        failReason: String,
+        expectedEpoch: ULong,
+        expectedGen: Long,
+        expectedSeq: Long?,
+    ) {
+        if (beaconExecutor.isShutdown || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return
+        val key = "$state|$channel|$targetId|$failReason"
+        val now = SystemClock.elapsedRealtime()
+        if (state != "sleeping" && key == lastBeaconKey && now - lastBeaconAtElapsed < BEACON_THROTTLE_MS) {
+            return
+        }
+        submitSafe(beaconExecutor) {
+            if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
+            if (state != "sleeping" && (expectedEpoch != epoch || expectedGen != networkGen)) return@submitSafe
+            if (expectedSeq != null && expectedSeq != peerLinkStateCoordinator.currentAttemptSeq) return@submitSafe
+            val cls = fieldClass
+            if (cls == InputFieldClass.PASSWORD) return@submitSafe
+            val sent = runCatching { s.reportLinkStateBeacon(cls, state, failReason) }.getOrDefault(false)
+            if (sent) {
+                lastBeaconKey = key
+                lastBeaconAtElapsed = SystemClock.elapsedRealtime()
+            }
+            drainHubUnauthorizedIfNeeded(s)
+        }
+    }
+
+    override fun onLinkStatusClick() {
+        if (isSensitiveInput || isPassword) return
+        when (peerLinkStateCoordinator.onUserTapStatusChip()) {
+            PeerLinkStateCoordinator.TapOutcome.TRIGGERED_RECONNECT -> {
+                resetMdnsCooldown()
+            }
+            PeerLinkStateCoordinator.TapOutcome.TRIGGERED_BACKOFF_REELECT -> {
+                resetMdnsCooldown()
+            }
+            PeerLinkStateCoordinator.TapOutcome.SHOW_CONNECTED_INFO -> {
+                val peer = activePeer ?: return
+                val ch = PeerChannelLabels.settingsChannelBadge(peer.channel)
+                root?.topBar?.flashStatus("已连接 · ${shortPeerName(peer.deviceName)} · $ch")
+            }
+            PeerLinkStateCoordinator.TapOutcome.ALREADY_CONNECTING,
+            PeerLinkStateCoordinator.TapOutcome.LOCAL_ONLY -> Unit
+        }
+    }
+
+    override fun onLinkStatusLongClick() {
+        if (isSensitiveInput || isPassword) return
+        runCatching {
+            val intent = Intent(this, SettingsActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(SettingsActivity.EXTRA_ACTIVE_TAB, SettingsActivity.TAB_COLLAB)
+            startActivity(intent)
+        }
+        requestHideSelf(0)
     }
 
     private fun drainHubUnauthorizedIfNeeded(
@@ -1847,6 +2490,7 @@ class CnimeInputMethodService :
             val refreshed = ImePrefs.activePeerSnapshot
             mainHandler.post {
                 updateActivePeer(refreshed)
+                peerLinkStateCoordinator.syncState(allowExitConnecting = true)
                 refreshLink()
                 renderTopBar()
             }
@@ -1855,19 +2499,52 @@ class CnimeInputMethodService :
     }
 
     private fun triggerLazyPeerWakeup() {
-        val s = session ?: return
-        if (!peerReady()) return
+        peerLinkStateCoordinator.requestWakeup(force = false)
+    }
+
+    private fun dispatchPeerWakeupOnExecutor(seq: Long, force: Boolean) {
+        val s = session
+        if (s == null || !peerReady() || p2pExecutor.isShutdown) {
+            mainHandler.post { peerLinkStateCoordinator.onWakeupAborted(seq) }
+            return
+        }
         val e = epoch
+        val gen = networkGen
         submitSafe(p2pExecutor) {
-            if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
-            val connected = runCatching { s.wakeupPeer() }.getOrDefault(false)
+            if (e != epoch || gen != networkGen || isSensitiveInput || runMode == RunMode.LOCAL_ONLY ||
+                seq != peerLinkStateCoordinator.currentAttemptSeq
+            ) {
+                mainHandler.post { peerLinkStateCoordinator.onWakeupAborted(seq) }
+                return@submitSafe
+            }
+            val preCooldownMs = if (force) 0L else runCatching { s.p2pReconnectCooldownMs().toLong() }.getOrDefault(0L)
+            val connected = runCatching {
+                if (force) s.wakeupPeerForce() else s.wakeupPeer()
+            }.getOrDefault(false)
             drainHubUnauthorizedIfNeeded(s)
-            if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
+            if (e != epoch || gen != networkGen || isSensitiveInput || runMode == RunMode.LOCAL_ONLY ||
+                seq != peerLinkStateCoordinator.currentAttemptSeq
+            ) {
+                mainHandler.post { peerLinkStateCoordinator.onWakeupAborted(seq) }
+                return@submitSafe
+            }
             val info = if (connected) runCatching { s.activePeerInfo() }.getOrNull() else null
-            if (connected && e == epoch && !isSensitiveInput && ImePrefs.clipboardSync(this)) {
+            val rustCooldownMs = if (connected) {
+                0L
+            } else {
+                runCatching { s.p2pReconnectCooldownMs().toLong() }.getOrDefault(0L)
+            }
+            val failReason = if (connected && info != null) {
+                ""
+            } else {
+                runCatching { s.lastDirectFailReason(fieldClass) }.getOrDefault("")
+            }
+            if (connected && info != null && e == epoch && gen == networkGen && !isSensitiveInput && ImePrefs.clipboardSync(this)) {
                 pullLatestClipboardAsync(s)
             }
-            if (!connected && e == epoch && !isSensitiveInput && runMode != RunMode.LOCAL_ONLY) {
+            if (!connected && seq == peerLinkStateCoordinator.currentAttemptSeq &&
+                e == epoch && gen == networkGen && !isSensitiveInput && runMode != RunMode.LOCAL_ONLY
+            ) {
                 val now = SystemClock.elapsedRealtime()
                 val eligibleForMdns = synchronized(mdnsLock) {
                     ClipboardSecurityPolicy.isMdnsEpochAllowed(
@@ -1876,7 +2553,7 @@ class CnimeInputMethodService :
                         cancelledEpoch = mdnsCancelledEpoch,
                         isSensitive = isSensitiveInput,
                         isLocalOnly = runMode == RunMode.LOCAL_ONLY,
-                    ) && now - lastMdnsAttemptElapsed >= MDNS_COOLDOWN_MS
+                    ) && (force || now - lastMdnsAttemptElapsed >= MDNS_COOLDOWN_MS)
                 }
                 if (eligibleForMdns) {
                     val creds = runCatching { credentialsStore.load() }.getOrNull()
@@ -1915,29 +2592,36 @@ class CnimeInputMethodService :
                                     }
                                     if (callbackAllowed && foundAddr != null) {
                                         submitSafe(p2pExecutor) {
-                                            if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
+                                            if (e != epoch || gen != networkGen || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
+                                            // Never disrupt an already-connected live session (e.g. a newer force reconnect via Relay/IPv6).
+                                            if (runCatching { s.activePeerInfo() != null }.getOrDefault(false)) return@submitSafe
                                             val updatedOk = runCatching {
                                                 s.updatePeerAddr(foundAddr)
                                                 s.wakeupPeer()
                                             }.getOrDefault(false)
                                             drainHubUnauthorizedIfNeeded(s)
                                             val updatedInfo = if (updatedOk) runCatching { s.activePeerInfo() }.getOrNull() else null
-                                            if (updatedOk && e == epoch && !isSensitiveInput && ImePrefs.clipboardSync(this)) {
+                                            if (updatedOk && updatedInfo != null && e == epoch && gen == networkGen && !isSensitiveInput && ImePrefs.clipboardSync(this)) {
                                                 pullLatestClipboardAsync(s)
                                             }
                                             mainHandler.post {
-                                                if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@post
-                                                if (updatedOk) {
+                                                if (e != epoch || gen != networkGen || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@post
+                                                if (updatedOk && updatedInfo != null) {
                                                     updateActivePeer(updatedInfo)
-                                                    val prefix = linkLabelPrefix()
-                                                    val rttText = when {
-                                                        latencies.isNotEmpty() -> "${medianLatency()} ms"
-                                                        updatedInfo != null -> "${updatedInfo.rttMs} ms"
-                                                        else -> "已连接"
-                                                    }
-                                                    link = TopBar.LinkStatus("$prefix · $rttText", TopBar.Tone.OK)
-                                                    renderTopBar()
+                                                    peerLinkStateCoordinator.onExternalConnected()
                                                 }
+                                            }
+                                            if (updatedOk && updatedInfo != null) {
+                                                dispatchLinkStateBeacon(
+                                                    s = s,
+                                                    state = "connected",
+                                                    channel = updatedInfo.channel,
+                                                    targetId = updatedInfo.deviceIdHex,
+                                                    failReason = "",
+                                                    expectedEpoch = e,
+                                                    expectedGen = gen,
+                                                    expectedSeq = null,
+                                                )
                                             }
                                         }
                                     }
@@ -1973,99 +2657,179 @@ class CnimeInputMethodService :
                 }
             }
             mainHandler.post {
-                if (e != epoch || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@post
-                updateActivePeer(info)
-                val prefix = linkLabelPrefix()
-                link = if (connected) {
-                    val rttText = when {
-                        latencies.isNotEmpty() -> "${medianLatency()} ms"
-                        info != null -> "${info.rttMs} ms"
-                        else -> "已连接"
-                    }
-                    TopBar.LinkStatus("$prefix · $rttText", TopBar.Tone.OK)
-                } else {
-                    TopBar.LinkStatus("PC 未连接 · 本机候选", TopBar.Tone.OFF)
+                if (e != epoch || gen != networkGen || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) {
+                    peerLinkStateCoordinator.onWakeupAborted(seq)
+                    return@post
                 }
-                renderTopBar()
+                updateActivePeer(info)
+                peerLinkStateCoordinator.onWakeupFinished(seq, connected && info != null, rustCooldownMs)
+                if (force && (!connected || info == null) && failReason.isNotEmpty()) {
+                    val hint = describeFailReasonShort(failReason)
+                    if (hint.isNotEmpty()) root?.topBar?.flashStatus(hint)
+                }
+            }
+            // Report diagnostic beacon off p2pExecutor; skip reporting if attempt merely hit local cooldown.
+            val hitLocalCooldownOnly = !connected && preCooldownMs > 0L
+            if (!hitLocalCooldownOnly && seq == peerLinkStateCoordinator.currentAttemptSeq) {
+                if (connected && info != null) {
+                    dispatchLinkStateBeacon(
+                        s = s,
+                        state = "connected",
+                        channel = info.channel,
+                        targetId = info.deviceIdHex,
+                        failReason = "",
+                        expectedEpoch = e,
+                        expectedGen = gen,
+                        expectedSeq = seq,
+                    )
+                } else {
+                    dispatchLinkStateBeacon(
+                        s = s,
+                        state = "offline",
+                        channel = "",
+                        targetId = "",
+                        failReason = failReason,
+                        expectedEpoch = e,
+                        expectedGen = gen,
+                        expectedSeq = seq,
+                    )
+                }
             }
         }
     }
 
-    private fun requestRemoteRerank(left: String) {
-        val s = session ?: return
-        val words = candidates.filter { !it.extra }
-        val targetConsumed = words.firstOrNull()?.consumed ?: return
-        val sameSpan = words.filter { it.consumed == targetConsumed }
-        val tailWords = words.filter { it.consumed != targetConsumed }
-        if (!peerReady() || normalizedPinyin.isEmpty() || sameSpan.size < 2) return
-        val e = epoch
-        val g = generation
-        val texts = sameSpan.map { it.text }
-        val field = fieldClass
-        val pinyin = if (targetConsumed > 0) {
-            sameSpan.firstOrNull()?.pinyin?.takeIf { it.isNotEmpty() } ?: normalizedPinyin
-        } else {
-            normalizedPinyin
-        }
-        submitSafe(p2pExecutor) {
-            // A newer keystroke superseded this one while it waited in the queue.
-            if (latestGeneration.get() != g.toLong() || isSensitiveInput) return@submitSafe
-            val started = SystemClock.elapsedRealtime()
-            val fused = runCatching { s.requestRemoteRerank(field, e, g, pinyin, left, texts, REMOTE_TIMEOUT_MS) }.getOrNull()
-            val ms = SystemClock.elapsedRealtime() - started
-            drainHubUnauthorizedIfNeeded(s)
-            mainHandler.post { onRemoteResult(e, g, fused, ms, targetConsumed, tailWords) }
-        }
+    private fun requestRemoteRerank(left: String, curEpoch: ULong, curGen: ULong) {
+        if (session == null) return
+        val inputs = candidates
+            .asSequence()
+            .filter { !it.extra }
+            .map {
+                RemoteRerankCoordinator.CandidateInput(
+                    text = it.text,
+                    pinyin = it.pinyin,
+                    consumed = it.consumed,
+                    isTailCompletion = it.isTailCompletion,
+                    baseScore = it.baseScore,
+                )
+            }
+            .toList()
+        remoteRerankCoordinator.schedule(
+            epoch = curEpoch,
+            generation = curGen,
+            normalizedPinyin = normalizedPinyin,
+            leftContext = left,
+            words = inputs,
+        )
     }
 
-    private fun onRemoteResult(
-        e: ULong,
-        g: ULong,
-        fused: FusedCandidateList?,
-        ms: Long,
-        targetConsumed: Int,
-        tailWords: List<Cand>,
+    private fun onRemoteRerankSuccess(
+        request: RemoteRerankCoordinator.RerankRequest,
+        response: RemoteRerankCoordinator.RerankResponse,
     ) {
-        if (e != epoch || g != generation || !hasComposition() || isSensitiveInput) return
-        if (fused != null && fused.usedRemote) {
-            latencies.addLast(ms)
-            while (latencies.size > LATENCY_SAMPLES) latencies.removeFirst()
-            val prefix = linkLabelPrefix()
-            link = TopBar.LinkStatus(
-                "$prefix · ${medianLatency()} ms",
-                if (fused.lockedFirst) TopBar.Tone.WARN else TopBar.Tone.OK,
+        if (request.epoch != epoch || request.generation != generation || !hasComposition() || isSensitiveInput) return
+        latencies.addLast(response.elapsedMs)
+        while (latencies.size > LATENCY_SAMPLES) latencies.removeFirst()
+        val prefix = linkLabelPrefix()
+        val medMs = medianLatency()
+        link = TopBar.LinkStatus(
+            text = "$prefix · ${medMs}ms",
+            tone = if (medMs > SLOW_LINK_WARN_MS) TopBar.Tone.WARN else TopBar.Tone.OK,
+            clickable = true,
+            contentDescription = "已连接电脑，点按查看当前通道",
+        )
+        val currentWords = candidates.filter { !it.extra }
+        val remainingWords = currentWords.filter { it.isTailCompletion || it.consumed != request.targetConsumed }
+        val reranked = response.candidates.map { item ->
+            val meta = localMeta[item.text]
+            Cand(
+                text = item.text,
+                pinyin = meta?.pinyin.orEmpty(),
+                consumed = meta?.consumed ?: request.targetConsumed,
+                fromPc = item.fromRemote,
+                isTailCompletion = meta?.isTailCompletion ?: false,
+                baseScore = meta?.baseScore,
             )
-            val reranked = fused.candidates.map {
-                val meta = localMeta[it.text]
-                Cand(it.text, meta?.pinyin.orEmpty(), meta?.consumed ?: targetConsumed, it.fromRemote)
+        }
+        val merged = mergeCustomAndExtras(reranked + remainingWords, customMatches, extras)
+        if (expanded && root?.panel?.isInteracting == true) {
+            // Defer applying reordered candidates until the user finishes touching/scrolling/menu
+            // so we never cancelTouch(), hide menus, reset scroll, or mis-index a tap.
+            pendingRemoteCandidates = Triple(request.epoch, request.generation, merged)
+            renderTopBar(resetCandidateScroll = false)
+            return
+        }
+        pendingRemoteCandidates = null
+        candidates = merged
+        if (expanded) {
+            root?.panel?.setCandidates(candidateItems(), candidateRuby(), resetScroll = false)
+        }
+        renderTopBar(resetCandidateScroll = false)
+    }
+
+    private fun dispatchDriftReelectOnP2pExecutor(force: Boolean = false) {
+        val s = session
+        if (s == null || !peerReady() || p2pExecutor.isShutdown) {
+            mainHandler.post { peerLinkStateCoordinator.syncState(allowExitConnecting = true) }
+            return
+        }
+        val e = epoch
+        val gen = networkGen
+        submitSafe(p2pExecutor) {
+            if (e != epoch || gen != networkGen || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) {
+                mainHandler.post { peerLinkStateCoordinator.syncState(allowExitConnecting = true) }
+                return@submitSafe
             }
-            if (expanded) {
-                root?.panel?.cancelTouch()
-                root?.overlay?.hideAll()
-            }
-            candidates = mergeCustomAndExtras(reranked + tailWords, customMatches, extras)
-        } else {
-            link = TopBar.LinkStatus("PC 超时 · 本机候选", TopBar.Tone.OFF)
-            val s = session
-            if (s != null && peerReady()) {
-                submitSafe(p2pExecutor) {
-                    if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
-                    if (runCatching { s.shouldDriftReelect() }.getOrDefault(false)) {
-                        val ok = runCatching { s.driftReelectPeer() }.getOrDefault(false)
-                        drainHubUnauthorizedIfNeeded(s)
-                        val info = if (ok) runCatching { s.activePeerInfo() }.getOrNull() else null
-                        mainHandler.post {
-                            if (isSensitiveInput) return@post
-                            updateActivePeer(info)
-                            refreshLink()
-                            renderTopBar()
+            if (force || runCatching { s.shouldDriftReelect() }.getOrDefault(false)) {
+                val ok = runCatching { s.driftReelectPeer() }.getOrDefault(false)
+                drainHubUnauthorizedIfNeeded(s)
+                val info = if (ok) runCatching { s.activePeerInfo() }.getOrNull() else null
+                val rustCooldownMs = if (ok && info != null) 0L else runCatching { s.p2pReconnectCooldownMs().toLong() }.getOrDefault(0L)
+                val failReason = if (ok && info != null) "" else runCatching { s.lastDirectFailReason(fieldClass) }.getOrDefault("")
+                mainHandler.post {
+                    if (e != epoch || gen != networkGen || isSensitiveInput || runMode == RunMode.LOCAL_ONLY) {
+                        peerLinkStateCoordinator.syncState(allowExitConnecting = true)
+                        return@post
+                    }
+                    updateActivePeer(info)
+                    if (ok && info != null) {
+                        peerLinkStateCoordinator.onExternalConnected()
+                    } else {
+                        peerLinkStateCoordinator.onPeerLost(scheduleRetryIfVisible = true, rustCooldownMs = rustCooldownMs)
+                        if (force && failReason.isNotEmpty()) {
+                            val hint = describeFailReasonShort(failReason)
+                            if (hint.isNotEmpty()) root?.topBar?.flashStatus(hint)
                         }
                     }
                 }
+                if (e == epoch && gen == networkGen && !isSensitiveInput && runMode != RunMode.LOCAL_ONLY) {
+                    if (ok && info != null) {
+                        dispatchLinkStateBeacon(
+                            s = s,
+                            state = "connected",
+                            channel = info.channel,
+                            targetId = info.deviceIdHex,
+                            failReason = "",
+                            expectedEpoch = e,
+                            expectedGen = gen,
+                            expectedSeq = null,
+                        )
+                    } else {
+                        dispatchLinkStateBeacon(
+                            s = s,
+                            state = "offline",
+                            channel = "",
+                            targetId = "",
+                            failReason = failReason,
+                            expectedEpoch = e,
+                            expectedGen = gen,
+                            expectedSeq = null,
+                        )
+                    }
+                }
+            } else {
+                mainHandler.post { peerLinkStateCoordinator.syncState(allowExitConnecting = true) }
             }
         }
-        if (expanded) root?.panel?.setCandidates(candidateItems(), candidateRuby())
-        renderTopBar()
     }
 
     // ------------------------------------------------------------------ keys
@@ -2116,7 +2880,13 @@ class CnimeInputMethodService :
         }
     }
 
+    override fun onBackspaceRepeat() = onBackspace(isRepeat = true)
+
     override fun onKeyText(text: String, from: KeyAction) {
+        if (shouldRouteKeyTextToT9Separator(text, from, isT9Active, hasComposition())) {
+            onT9One()
+            return
+        }
         if (from is KeyAction.Pick && from.family == SymbolFamily.EMOJI) {
             // A skin tone picked by long press: typed, and shown on that emoji from now on.
             val base = EmojiData.baseOf(text) ?: text
@@ -2139,7 +2909,7 @@ class CnimeInputMethodService :
 
     override fun onCursorStep(step: Int) {
         if (hasComposition()) return
-        undoCommitBuffer.clear()
+        clearAllUndoBuffers()
         lastEnglishSpaceAtElapsed = 0L
         clearPrediction(clearChain = true)
         renderTopBar()
@@ -2148,7 +2918,7 @@ class CnimeInputMethodService :
 
     override fun onClearComposition() {
         if (!hasComposition()) return
-        undoCommitBuffer.clear()
+        clearAllUndoBuffers()
         clearComposition()
         expanded = false
         render()
@@ -2209,7 +2979,7 @@ class CnimeInputMethodService :
 
     private fun onLetter(ch: Char) {
         dismissClipboardPill()
-        undoCommitBuffer.clear()
+        clearAllUndoBuffers()
         lastEnglishSpaceAtElapsed = 0L
         clearPrediction(clearChain = isPassword || lang == Lang.EN || emojiSearch)
         if (!emojiSearch && (isPassword || lang == Lang.EN)) {
@@ -2227,11 +2997,15 @@ class CnimeInputMethodService :
     private fun onT9Digit(digit: Char) {
         if (!isT9Active || digit !in '2'..'9') return
         dismissClipboardPill()
-        undoCommitBuffer.clear()
+        clearAllUndoBuffers()
         lastEnglishSpaceAtElapsed = 0L
         clearPrediction(clearChain = false)
+        val enteringComposing = !hasComposition()
         t9JustLocked = false
         t9Digits.append(digit)
+        if (enteringComposing) {
+            root?.keyboard?.scrollSideToTop()
+        }
         updateComposition()
     }
 
@@ -2248,7 +3022,7 @@ class CnimeInputMethodService :
     }
 
     private fun onT9LockSyllable(syllable: String, consumedDigits: Int) {
-        if (!isT9Active) return
+        if (!isT9Active || t9SidebarStale) return
         var take = consumedDigits.coerceIn(0, t9Digits.length)
         while (take < t9Digits.length && t9Digits[take] == '\'') take++
         if (take <= 0) return
@@ -2256,27 +3030,52 @@ class CnimeInputMethodService :
         t9LockedDigits.add(t9Digits.substring(0, take))
         t9Digits.delete(0, take)
         t9JustLocked = true
-        // Invalidate sidebar immediately so rapid double-taps cannot re-lock stale syllable spans.
-        t9Sidebar = emptyList()
-        t9SidebarConsumed = emptyList()
-        t9PinyinDisplay = ""
+        // Mark sidebar stale instead of clearing it so rapid double-taps cannot re-lock stale spans
+        // while keeping the rail visually stable until fresh decode lands.
+        t9SidebarStale = true
+        t9DisplayState.onSyllableLocked(t9LockedSyllables, t9Digits.toString())
+        root?.keyboard?.scrollSideToTop()
+        clearPartialComposition()
+        updateComposition()
+    }
+
+    override fun onUnlockT9Syllable(index: Int) {
+        if (!isT9Active || index !in t9LockedSyllables.indices) return
+        val restored = StringBuilder()
+        while (t9LockedSyllables.size > index) {
+            t9LockedSyllables.removeAt(index)
+            if (t9LockedDigits.size > index) {
+                restored.append(t9LockedDigits.removeAt(index))
+            }
+        }
+        t9Digits.insert(0, restored)
+        t9JustLocked = false
+        t9SidebarStale = true
+        t9DisplayState.onSyllableLocked(t9LockedSyllables, t9Digits.toString())
+        root?.keyboard?.scrollSideToTop()
         clearPartialComposition()
         updateComposition()
     }
 
     private fun commitSymbol(text: String) {
-        if (text.isEmpty()) return
-        if (hasComposition()) commitAllComposition()
-        undoCommitBuffer.clear()
-        lastEnglishSpaceAtElapsed = 0L
-        clearPrediction(clearChain = true)
-        commitText(text)
-        render()
+        val ic = currentInputConnection
+        val committed = CommitSymbolTransaction.execute(
+            text = text,
+            hasComposition = hasComposition(),
+            beginBatchEdit = { ic?.beginBatchEdit() },
+            endBatchEdit = { ic?.endBatchEdit() },
+            commitComposition = { commitAllComposition() },
+            clearAllUndoBuffers = { clearAllUndoBuffers() },
+            resetEnglishSpace = { lastEnglishSpaceAtElapsed = 0L },
+            clearPredictionChain = { clearPrediction(clearChain = true) },
+            commitSymbolText = { commitText(it) },
+        )
+        if (committed) render()
     }
 
     private fun commitPair(open: String, close: String) {
         if (hasComposition()) commitAllComposition()
-        undoCommitBuffer.clear()
+        clearAllUndoBuffers()
         lastEnglishSpaceAtElapsed = 0L
         clearPrediction(clearChain = true)
         val ic = currentInputConnection ?: return
@@ -2288,7 +3087,10 @@ class CnimeInputMethodService :
         render()
     }
 
-    private fun onBackspace() {
+    private fun onBackspace(isRepeat: Boolean = false) {
+        if (isRepeat) {
+            clearAllUndoBuffers()
+        }
         if (panel == Panel.SYMBOLS && symbolView == SymbolView.HEX) {
             if (hexDigits.isNotEmpty()) hexDigits.deleteCharAt(hexDigits.length - 1)
             renderTopBar()
@@ -2296,6 +3098,7 @@ class CnimeInputMethodService :
         }
         if (t9LockedSyllables.isNotEmpty() || t9Digits.isNotEmpty()) {
             clearPartialComposition()
+            val prevLockedCount = t9LockedSyllables.size
             if (t9JustLocked && t9LockedSyllables.isNotEmpty()) {
                 t9LockedSyllables.removeAt(t9LockedSyllables.size - 1)
                 val restored = if (t9LockedDigits.isNotEmpty()) t9LockedDigits.removeAt(t9LockedDigits.size - 1) else ""
@@ -2310,6 +3113,11 @@ class CnimeInputMethodService :
                 t9Digits.insert(0, restored)
                 t9JustLocked = false
             }
+            if (t9LockedSyllables.size != prevLockedCount) {
+                t9SidebarStale = true
+                t9DisplayState.onSyllableLocked(t9LockedSyllables, t9Digits.toString())
+                root?.keyboard?.scrollSideToTop()
+            }
             updateComposition()
             return
         }
@@ -2320,49 +3128,79 @@ class CnimeInputMethodService :
             return
         }
         lastEnglishSpaceAtElapsed = 0L
-        if (!isPassword && ImePrefs.undoCommit(this)) {
-            val undone = undoCommitBuffer.consumeIfMatching(textBeforeCursor())
-            if (undone != null) {
+        val nowMs = SystemClock.elapsedRealtime()
+        // 1. Iron Rule #6: automatic text replacement undo (e.g. English double-space ". " -> " ")
+        // is ALWAYS enabled in non-password fields, independent of the pinyin-restore preference.
+        if (!isPassword && !isRepeat) {
+            val autoUndone = autoReplaceUndoBuffer.consumeIfMatching(
+                textBeforeCursor = textBeforeCursor(),
+                nowMs = nowMs,
+                isRepeat = false,
+            )
+            if (autoUndone != null) {
+                composedUndoBuffer.clear()
                 ownCommitPendingCount += 1
                 lastCommitTextLen = 0
-                lastCommitAtElapsed = SystemClock.elapsedRealtime()
+                lastCommitAtElapsed = nowMs
                 val ic = currentInputConnection
                 clearPrediction(clearChain = true)
-                if (undone.restoresComposition) {
-                    clearComposition(clearInline = false)
-                    if (undone.restoreComposing26.isNotEmpty()) {
-                        composing.append(undone.restoreComposing26)
-                    } else {
-                        t9LockedSyllables.addAll(undone.restoreT9LockedSyllables)
-                        t9LockedDigits.addAll(undone.restoreT9LockedDigits)
-                        t9Digits.append(undone.restoreT9Digits)
-                        t9JustLocked = false
+                if (ic != null) {
+                    ic.beginBatchEdit()
+                    ic.deleteSurroundingText(autoUndone.committedText.length, 0)
+                    if (autoUndone.restoreLiteralText.isNotEmpty()) {
+                        ic.commitText(autoUndone.restoreLiteralText, 1)
                     }
-                    // Keep delete + restored setComposingText inside a single batch edit so the
-                    // host editor does not emit an intermediate non-composing selection event.
-                    if (ic != null) {
-                        ic.beginBatchEdit()
-                        ic.deleteSurroundingText(undone.committedText.length, 0)
-                        if (undone.restoreLiteralText.isNotEmpty()) {
-                            ic.commitText(undone.restoreLiteralText, 1)
-                        }
-                        syncInlineComposing()
-                        ic.endBatchEdit()
-                    }
-                    updateComposition()
-                } else {
-                    if (ic != null) {
-                        ic.beginBatchEdit()
-                        ic.deleteSurroundingText(undone.committedText.length, 0)
-                        if (undone.restoreLiteralText.isNotEmpty()) {
-                            ic.commitText(undone.restoreLiteralText, 1)
-                        }
-                        ic.endBatchEdit()
-                    }
-                    renderTopBar()
+                    ic.endBatchEdit()
                 }
+                renderTopBar()
                 return
             }
+        }
+        // 2. Opt-in (default OFF) short-window composed-pinyin restore; blocked on repeat & sensitive fields.
+        val undoPinyinEnabled = ImePrefs.backspaceRestoresPinyin(this)
+        if (!isSensitiveInput && !isRepeat && undoPinyinEnabled) {
+            val undone = composedUndoBuffer.consumeIfMatching(
+                textBeforeCursor = textBeforeCursor(),
+                nowMs = nowMs,
+                enabled = true,
+                isSensitiveInput = false,
+                isRepeat = false,
+            )
+            if (undone != null && undone.restoresComposition) {
+                ownCommitPendingCount += 1
+                lastCommitTextLen = 0
+                lastCommitAtElapsed = nowMs
+                val ic = currentInputConnection
+                clearPrediction(clearChain = true)
+                clearComposition(clearInline = false)
+                if (undone.restoreComposing26.isNotEmpty()) {
+                    composing.append(undone.restoreComposing26)
+                } else {
+                    t9LockedSyllables.addAll(undone.restoreT9LockedSyllables)
+                    t9LockedDigits.addAll(undone.restoreT9LockedDigits)
+                    t9Digits.append(undone.restoreT9Digits)
+                    t9JustLocked = false
+                    if (undone.restoreT9PinyinDisplay.isNotEmpty()) {
+                        t9DisplayState.onDecodeResult(
+                            undone.restoreT9LockedSyllables,
+                            undone.restoreT9Digits,
+                            undone.restoreT9PinyinDisplay,
+                        )
+                    }
+                }
+                // Keep delete + restored setComposingText inside a single batch edit so the
+                // host editor does not emit an intermediate non-composing selection event.
+                if (ic != null) {
+                    ic.beginBatchEdit()
+                    ic.deleteSurroundingText(undone.committedText.length, 0)
+                    syncInlineComposing()
+                    ic.endBatchEdit()
+                }
+                updateComposition()
+                return
+            }
+        } else {
+            composedUndoBuffer.clear()
         }
         clearPrediction(clearChain = true)
         renderTopBar()
@@ -2392,16 +3230,16 @@ class CnimeInputMethodService :
                     ic.endBatchEdit()
                 }
                 lastEnglishSpaceAtElapsed = 0L
-                if (ImePrefs.undoCommit(this)) {
-                    ownCommitPendingCount += 1
-                    lastCommitTextLen = 1
-                    lastCommitAtElapsed = now
-                    undoCommitBuffer.record(
-                        UndoCommitSnapshot(committedText = ". ", restoreLiteralText = " "),
-                    )
-                } else {
-                    undoCommitBuffer.clear()
-                }
+                composedUndoBuffer.clear()
+                ownCommitPendingCount += 1
+                lastCommitTextLen = 1
+                lastCommitAtElapsed = now
+                // Iron Rule #6: always keep auto-replacement reversible by a single Backspace tap.
+                autoReplaceUndoBuffer.record(
+                    committedText = ". ",
+                    restoreLiteralText = " ",
+                    nowMs = now,
+                )
                 refreshAutoCaps()
                 return
             }
@@ -2409,13 +3247,13 @@ class CnimeInputMethodService :
         } else {
             lastEnglishSpaceAtElapsed = 0L
         }
-        undoCommitBuffer.clear()
+        clearAllUndoBuffers()
         commitText(" ")
     }
 
     private fun onEnter() {
         lastEnglishSpaceAtElapsed = 0L
-        undoCommitBuffer.clear()
+        clearAllUndoBuffers()
         if (emojiSearch) {
             // Enter takes the first emoji found, or with nothing typed goes back to the emoji panel.
             if (hasComposition()) {
@@ -2427,12 +3265,12 @@ class CnimeInputMethodService :
             return
         }
         if (hasComposition()) {
-            // Enter while composing types the letters themselves (sync T9 decode first so digits don't leak).
-            ensureLatestDecodedSync()
+            // Enter while composing types decoded letters when valid, else falls back to raw T9 digits.
+            ensureLatestDecodedSync(forCommit = true)
             val rawOut = if (composing.isNotEmpty()) {
                 composing.toString().replace("'", "")
             } else {
-                pinyinDisplay().replace("'", "")
+                t9CommitRawText()
             }
             commitText(rawOut)
             clearComposition()
@@ -2470,11 +3308,11 @@ class CnimeInputMethodService :
         endEmojiSearch()
         clearPrediction(clearChain = true)
         if (hasComposition()) {
-            ensureLatestDecodedSync()
+            ensureLatestDecodedSync(forCommit = true)
             val rawOut = if (composing.isNotEmpty()) {
                 composing.toString().replace("'", "")
             } else {
-                pinyinDisplay().replace("'", "")
+                t9CommitRawText()
             }
             commitText(rawOut)
             clearComposition()
@@ -3110,13 +3948,29 @@ class CnimeInputMethodService :
     override fun onExpandCandidates() {
         if (!hasComposition()) return
         ensureLatestDecodedSync()
+        pendingRemoteCandidates = null
         expanded = true
         render()
     }
 
     override fun onCollapseCandidates() {
+        val pending = pendingRemoteCandidates
+        pendingRemoteCandidates = null
+        if (pending != null && pending.first == epoch && pending.second == generation && hasComposition()) {
+            candidates = pending.third
+        }
         expanded = false
-        render()
+        render(resetCandidateScroll = false)
+    }
+
+    override fun onPanelInteractionEnded() {
+        val pending = pendingRemoteCandidates ?: return
+        if (!expanded || !hasComposition() || root?.panel?.isInteracting == true) return
+        pendingRemoteCandidates = null
+        if (pending.first != epoch || pending.second != generation) return
+        candidates = pending.third
+        root?.panel?.setCandidates(candidateItems(), candidateRuby(), resetScroll = false)
+        renderTopBar(resetCandidateScroll = false)
     }
 
     override fun onToggleRuby() {
@@ -3227,12 +4081,14 @@ class CnimeInputMethodService :
         private const val USER_DATA_FLUSH_DELAY_MS = 5_000L
         private const val CRDT_AUTO_SYNC_INTERVAL_MS = 120_000L
         private const val MDNS_COOLDOWN_MS = 15_000L
+        private const val BEACON_THROTTLE_MS = 20_000L
         private const val CLIPBOARD_POLL_INTERVAL_MS = 1_500L
         private const val CLIPBOARD_PILL_TTL_MS = 15_000L
         private const val LOCAL_COPY_ANTI_LOOP_MS = 2_000L
         private const val EXTRA_IS_SENSITIVE_KEY = "android.content.extra.IS_SENSITIVE"
         private const val LEFT_CONTEXT_CHARS = 32
         private const val REMOTE_TIMEOUT_MS = 120u
+        private const val SLOW_LINK_WARN_MS = 60L
         private const val LATENCY_SAMPLES = 7
         private const val DOUBLE_TAP_MS = 350L
         /** Emoji and symbols for the pinyin come after this many words. */
@@ -3365,6 +4221,21 @@ class CnimeInputMethodService :
                     if (svc.hasComposition() && !svc.emojiSearch) svc.updateComposition()
                 }
             }
+        }
+
+        /**
+         * Triggers an immediate force reconnect from the Collab settings screen when the IME
+         * service is running and not in sensitive or local-only mode.
+         */
+        fun triggerForceReconnectOnActiveService(): Boolean {
+            val svc = activeServiceRef?.get() ?: return false
+            if (svc.isSensitiveInput || svc.runMode == RunMode.LOCAL_ONLY) return false
+            svc.mainHandler.post {
+                if (svc.isSensitiveInput || svc.runMode == RunMode.LOCAL_ONLY) return@post
+                svc.resetMdnsCooldown()
+                svc.peerLinkStateCoordinator.requestWakeup(force = true)
+            }
+            return true
         }
 
         fun syncUserDataNowOnActiveService(): Result<Boolean>? {

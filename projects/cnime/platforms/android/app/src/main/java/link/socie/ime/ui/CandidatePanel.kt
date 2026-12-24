@@ -44,6 +44,8 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
         fun candidateMenu(index: Int): PopupOverlay.Menu?
         fun onCandidateMenuPicked(index: Int, item: Int)
         fun hapticsEnabled(): Boolean
+        /** Fired after a touch, scroll/fling, or long-press menu completes inside the expanded panel. */
+        fun onPanelInteractionEnded() {}
     }
 
     private val density = resources.displayMetrics.density
@@ -52,14 +54,32 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
 
     /** Where the long-press menu is drawn (named so the grid's own View.getOverlay() cannot shadow it). */
     var popups: PopupOverlay? = null
+        set(value) {
+            field?.onMenuDismissed = null
+            field = value
+            value?.onMenuDismissed = { notifyInteractionMaybeEnded() }
+        }
 
     private var theme: KeyboardTheme = Skins.of(Skins.COSMIC, false)
-    private val scroll = ScrollView(context)
+    private val scroll = TrackingScrollView(context)
     private val grid = Grid(context)
     private val side = LinearLayout(context)
     private val collapse = ImageView(context)
     private val reset = TextView(context)
     private val backspace = ImageView(context)
+
+    /**
+     * True while the user is pressing, dragging, scrolling/flinging, or holding an open long-press
+     * menu in the expanded candidate panel. Async PC reranks must defer updates until this is false.
+     */
+    val isInteracting: Boolean
+        get() = scroll.isTouchOrFlingActive || grid.isTouching || grid.hasActiveMenu || (popups?.hasOpenMenu == true)
+
+    private fun notifyInteractionMaybeEnded() {
+        if (!isInteracting) {
+            listener.onPanelInteractionEnded()
+        }
+    }
 
     init {
         orientation = HORIZONTAL
@@ -100,19 +120,27 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
         grid.invalidate()
     }
 
-    /** [ruby]: tone-marked pinyin per candidate (null where there is none), or null with 注音 off. */
-    fun setCandidates(items: List<TopBar.Candidate>, ruby: List<String?>?) {
+    /**
+     * [ruby]: tone-marked pinyin per candidate (null where there is none), or null with 注音 off.
+     * [resetScroll]: false for async PC rerank updates so active touch/menu/scroll are never disrupted.
+     */
+    fun setCandidates(items: List<TopBar.Candidate>, ruby: List<String?>?, resetScroll: Boolean = true) {
         val sameItems = items == grid.items
-        if (!sameItems) {
+        if (resetScroll && !sameItems) {
+            scroll.resetInteractionState()
             grid.cancelTouch()
             popups?.hideAll()
         }
         grid.ruby = ruby
         grid.items = items
-        if (!sameItems) scroll.scrollTo(0, 0)
+        if (resetScroll && !sameItems) scroll.scrollToTopProgrammatically()
     }
 
-    fun cancelTouch() = grid.cancelTouch()
+    fun cancelTouch() {
+        scroll.resetInteractionState()
+        grid.cancelTouch()
+        notifyInteractionMaybeEnded()
+    }
 
     /** Landscape: shorter rows, and as many columns as the width holds (4 to 10) instead of 4. */
     var compact: Boolean = false
@@ -152,6 +180,72 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
         return RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask)
     }
 
+    private inner class TrackingScrollView(context: Context) : ScrollView(context) {
+        private val scrollHandler = Handler(Looper.getMainLooper())
+        private var touching = false
+        private var flinging = false
+        private var programmaticScroll = false
+        private val flingSettleRunnable = Runnable {
+            if (flinging) {
+                flinging = false
+                notifyInteractionMaybeEnded()
+            }
+        }
+
+        val isTouchOrFlingActive: Boolean
+            get() = touching || flinging
+
+        fun resetInteractionState() {
+            scrollHandler.removeCallbacks(flingSettleRunnable)
+            touching = false
+            flinging = false
+        }
+
+        fun scrollToTopProgrammatically() {
+            programmaticScroll = true
+            try {
+                scrollTo(0, 0)
+            } finally {
+                programmaticScroll = false
+            }
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            // Track touch lifecycle in dispatchTouchEvent rather than onInterceptTouchEvent so
+            // child calls to requestDisallowInterceptTouchEvent(true) (e.g. Grid.openMenu) can
+            // never swallow ACTION_UP/ACTION_CANCEL and strand `touching = true`.
+            val action = ev.actionMasked
+            if (action == MotionEvent.ACTION_DOWN) {
+                touching = true
+                scrollHandler.removeCallbacks(flingSettleRunnable)
+            }
+            return try {
+                super.dispatchTouchEvent(ev)
+            } finally {
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    touching = false
+                    if (!flinging) {
+                        notifyInteractionMaybeEnded()
+                    }
+                }
+            }
+        }
+
+        override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+            super.onScrollChanged(l, t, oldl, oldt)
+            if (!programmaticScroll && t != oldt) {
+                flinging = true
+                scrollHandler.removeCallbacks(flingSettleRunnable)
+                scrollHandler.postDelayed(flingSettleRunnable, 180L)
+            }
+        }
+
+        override fun onDetachedFromWindow() {
+            resetInteractionState()
+            super.onDetachedFromWindow()
+        }
+    }
+
     private inner class Grid(context: Context) : View(context) {
         private var cols = 4
         private val rowH get() = dp(if (compact) 44f else 52f)
@@ -166,7 +260,14 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
         private var downIndex = -1
         private var pressedIndex = -1
         private var menuIndex = -1
+        private var fingerDown = false
         private val longPress = Runnable { openMenu() }
+
+        val isTouching: Boolean
+            get() = fingerDown
+
+        val hasActiveMenu: Boolean
+            get() = menuIndex >= 0
 
         var ruby: List<String?>? = null
 
@@ -192,7 +293,8 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
             var row = 0
             for ((i, c) in items.withIndex()) {
                 textPaint.typeface = faceOf(c)
-                val textW = textPaint.measureText(c.text)
+                val displayText = if (c.fromPc) c.text + "⁺" else c.text
+                val textW = textPaint.measureText(displayText)
                 val rubyW = rubyOf(i)?.let { rubyPaint.measureText(it) } ?: 0f
                 val need = max(textW, rubyW) + dp(28f)
                 val span = ceil(need / cellW).toInt().coerceIn(1, cols)
@@ -234,7 +336,7 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
                 canvas.drawRect(r.left, r.bottom - dp(1f), r.right, r.bottom, paint)
                 val c = items[i]
                 textPaint.typeface = faceOf(c)
-                val text = if (c.fromPc) c.text + " PC" else c.text
+                val text = if (c.fromPc) c.text + "⁺" else c.text
                 val rubyText = rubyOf(i)
                 // With pinyin underneath, the word moves up to make room.
                 val textCy = if (rubyText != null) r.centerY() - dp(7f) else r.centerY()
@@ -260,7 +362,7 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
                     }
                     textPaint.color = theme.pillText
                 } else {
-                    textPaint.color = theme.text
+                    textPaint.color = if (c.isTailCompletion) theme.muted else theme.text
                 }
                 canvas.drawText(text, r.centerX(), baseline, textPaint)
                 if (rubyText != null) {
@@ -290,6 +392,7 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
         fun cancelTouch() {
             mainHandler.removeCallbacks(longPress)
             if (menuIndex >= 0) popups?.hideAll()
+            fingerDown = false
             downIndex = -1
             pressedIndex = -1
             menuIndex = -1
@@ -305,6 +408,7 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
         override fun onTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    fingerDown = true
                     downX = ev.x
                     downY = ev.y
                     downIndex = indexAt(ev.x, ev.y)
@@ -328,6 +432,7 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
                     }
                 }
                 MotionEvent.ACTION_UP -> {
+                    fingerDown = false
                     mainHandler.removeCallbacks(longPress)
                     val ov = popups
                     val menuFor = menuIndex
@@ -346,13 +451,16 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
                     } else if (abs(ev.x - downX) < slop && abs(ev.y - downY) < slop) {
                         indexAt(ev.x, ev.y).takeIf { it >= 0 }?.let { listener.onCandidatePicked(it) }
                     }
+                    notifyInteractionMaybeEnded()
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    fingerDown = false
                     mainHandler.removeCallbacks(longPress)
                     if (menuIndex >= 0) popups?.hideAll()
                     pressedIndex = -1
                     menuIndex = -1
                     invalidate()
+                    notifyInteractionMaybeEnded()
                 }
             }
             return true

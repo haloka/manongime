@@ -529,7 +529,8 @@ class SettingsUiKit(
             ButtonStyle.PRIMARY -> Triple(palette.accent, palette.accentOnFill, null)
             ButtonStyle.SECONDARY -> Triple(palette.sunkenBg, palette.ink, palette.stroke)
             ButtonStyle.GHOST -> Triple(Color.TRANSPARENT, palette.inkSecondary, null)
-            ButtonStyle.DANGER -> Triple(palette.dangerBg, palette.dangerFg, null)
+            // Outlined, so a destructive action never outweighs the primary one beside it.
+            ButtonStyle.DANGER -> Triple(Color.TRANSPARENT, palette.dangerSoftFg, palette.dangerSoftFg)
         }
         return label(text, if (compact) 12.5f else 13.5f, fg, bold = style != ButtonStyle.GHOST, mono = mono).apply {
             gravity = Gravity.CENTER

@@ -129,7 +129,7 @@ cd projects\cnime\platforms\android
 `assembleDebug` / `assembleRelease` 产物位于 `app\build\outputs\apk\debug\app-debug.apk` 与 `app\build\outputs\apk\release\app-release-unsigned.apk`（在 `platforms/android/keystore.properties` 或环境变量 `CNIME_KEYSTORE_PATH` / `CNIME_KEYSTORE_PASSWORD` / `CNIME_KEY_ALIAS` / `CNIME_KEY_PASSWORD` 配置签名后自动输出已签名 `app-release.apk`；支持 `CNIME_ANDROID_ABIS=arm64-v8a`、`CNIME_VERSION_NAME`、`CNIME_VERSION_CODE` 覆盖）：
 
 - **GitHub Actions 自动发布（`.github/workflows/release.yml`）**：
-  - 推送 `main`、推送 `v*` 标签或手动 `workflow_dispatch` 时，`build-android` 任务会自动在 `ubuntu-latest` 编译 `arm64-v8a` Release APK、核验 16 KB ELF 对齐、`zipalign -c -P 16 4`、`apksigner verify` 与 CE-only 隐私清单，并附带 `SHA256SUMS-android.txt`。只有 `v*` 标签会随 Windows/macOS 产物一起发布到 GitHub Release；其余运行只构建和校验，安装包在该次运行的 Artifacts 里保留 7 天。
+  - 推送 `v*` 标签、每天定时（`main`）或手动 `workflow_dispatch` 时，`build-android` 任务会自动在 `ubuntu-latest` 编译 `arm64-v8a` Release APK、核验 16 KB ELF 对齐、`zipalign -c -P 16 4`、`apksigner verify` 与 CE-only 隐私清单，并附带 `SHA256SUMS-android.txt`。只有 `v*` 标签会随 Windows/macOS 产物一起发布到 GitHub Release；其余运行只构建和校验，安装包在该次运行的 Artifacts 里保留 7 天。
   - 在仓库 Secrets 中配置 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD` 后自动使用固定发布签名（`MaNongIme-<tag>-android-arm64.apk`，支持覆盖升级）；未配置时自动以临时自签名证书输出可直接安装的 `MaNongIme-<tag>-android-arm64-adhoc.apk`。
 
 ### 电脑协同配对排查要点

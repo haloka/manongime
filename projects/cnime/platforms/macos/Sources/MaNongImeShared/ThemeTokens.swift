@@ -67,6 +67,13 @@ public enum SettingsPalette {
         scheme == .dark ? darkAccentFill : lightAccentFill
     }
 
+    /// Desktop-like backdrop behind the candidate and toolbar previews.
+    public static func previewStage(dark: Bool) -> Color {
+        dark
+            ? Color(red: 0x0C / 255.0, green: 0x10 / 255.0, blue: 0x18 / 255.0)
+            : Color(red: 0xEC / 255.0, green: 0xEA / 255.0, blue: 0xE2 / 255.0)
+    }
+
     public static func successBg(for scheme: ColorScheme) -> Color {
         scheme == .dark ? darkSuccessBg : lightSuccessBg
     }

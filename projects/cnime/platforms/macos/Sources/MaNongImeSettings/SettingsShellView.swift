@@ -97,6 +97,36 @@ public struct SettingsCard<Content: View>: View {
     }
 }
 
+/// Label first, switch on the trailing edge, as in System Settings and the Windows settings window.
+/// Applied once on the shell: outside a grouped `Form`, macOS draws a plain `Toggle` as a leading
+/// checkbox.
+public struct SettingsSwitchStyle: ToggleStyle {
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        SettingsSwitchRow(configuration: configuration)
+    }
+}
+
+private struct SettingsSwitchRow: View {
+    let configuration: ToggleStyleConfiguration
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
+        HStack(spacing: 12) {
+            configuration.label
+                .opacity(isEnabled ? 1 : 0.45)
+            Spacer(minLength: 12)
+            Toggle(isOn: configuration.$isOn) {
+                configuration.label
+            }
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+        }
+    }
+}
+
 public struct SettingsShellView: View {
     @ObservedObject public var store: SettingsStore
     @State private var selectedTab: SettingsTab = .appearance
@@ -244,6 +274,7 @@ public struct SettingsShellView: View {
             .background(SettingsPalette.surfaceBg(for: colorScheme))
         }
         .tint(SettingsPalette.accent(for: colorScheme))
+        .toggleStyle(SettingsSwitchStyle())
         .onAppear {
             applyNavigation(routeKey: SettingsNavigation.consumePendingTab())
         }

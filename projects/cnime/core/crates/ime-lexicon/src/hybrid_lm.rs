@@ -1895,6 +1895,73 @@ impl HybridLanguageModel {
         0.0
     }
 
+    /// Returns `true` when `(u, v)` is an explicitly attested word bigram in the hybrid LM.
+    #[must_use]
+    pub fn has_word_bigram(&self, u: &str, v: &str) -> bool {
+        let (Some(wu), Some(wv)) = (self.lookup_word(u), self.lookup_word(v)) else {
+            return false;
+        };
+        (wu as usize) < self.word_vocab_size
+            && wv != WORD_UNK_ID
+            && self.lookup_word_bigram(wu, wv).is_some()
+    }
+
+    /// Detects unattested cross-word char-bigram theft across two multi-char words `u | v`
+    /// (e.g. `一气 | 体测` borrowing `气 -> 体` from `气体` when neither word bigram `(u, v)` nor
+    /// char trigrams `(u_penult, u_last, v_first)` / `(u_last, v_first, v_second)` are attested).
+    #[must_use]
+    pub fn unattested_cross_word_char_bigram_excess(&self, u: &str, v: &str) -> f32 {
+        let mut u_rev = u.chars().rev();
+        let (Some(u_last), Some(u_penult)) = (u_rev.next(), u_rev.next()) else {
+            return 0.0;
+        };
+        let mut v_it = v.chars();
+        let (Some(v_first), Some(v_second)) = (v_it.next(), v_it.next()) else {
+            return 0.0;
+        };
+        if let (Some(wu), Some(wv)) = (self.lookup_word(u), self.lookup_word(v))
+            && (wu as usize) < self.word_vocab_size
+            && wv != WORD_UNK_ID
+            && self.lookup_word_bigram(wu, wv).is_some()
+        {
+            return 0.0;
+        }
+        let c1 = self.char_id(u_penult);
+        let c2 = self.char_id(u_last);
+        let c3 = self.char_id(v_first);
+        let c4 = self.char_id(v_second);
+        if c2 == UNK_ID || c3 == UNK_ID {
+            return 0.0;
+        }
+        if c1 != UNK_ID
+            && usize::from(c1) < self.char_vocab_size
+            && self
+                .lookup_trigram(self.ctri_dir, self.ctri_recs, self.ctri_cnt, c1, c2, c3)
+                .is_some()
+        {
+            return 0.0;
+        }
+        if c4 != UNK_ID
+            && usize::from(c2) < self.char_vocab_size
+            && self
+                .lookup_trigram(self.ctri_dir, self.ctri_recs, self.ctri_cnt, c2, c3, c4)
+                .is_some()
+        {
+            return 0.0;
+        }
+        if usize::from(c2) < self.char_vocab_size
+            && let Some((bi_lp, _)) =
+                self.lookup_bigram(self.cbi_dir, self.cbi_recs, self.cbi_cnt, c2, c3)
+            && let Some(uni_v) = self.char_uni_ln(c3)
+        {
+            let pmi = bi_lp - uni_v;
+            if pmi > 2.2 {
+                return (0.70 * (pmi - 1.5)).clamp(0.0, 3.8);
+            }
+        }
+        0.0
+    }
+
     /// Computes BOS char 3-gram continuation score plus bounded decayed pre-clause delta over
     /// the first two characters of `text` (`alpha` on char 0, `0.5 * alpha` on char 1, each
     /// clamped to `[-1.5, +1.8]` so `alpha = 0.25` caps positive bias at `+0.675 nats`).

@@ -20,35 +20,213 @@ object KeyHeightPreset {
 }
 
 /**
- * Snapshot of a just-committed text operation that can be atomically reversed by a single
- * Backspace tap (Project Iron Rule #6: interaction controllability & reversibility).
+ * Pure-Kotlin optimistic display tracker for Chinese 9-key (T9) composition.
+ *
+ * Prevents per-keystroke flicker back to raw digits while asynchronous Rust decoding is in flight,
+ * while guaranteeing that Backspace immediately reflects the deleted character (never leaving
+ * stale deleted characters on screen) and syllable locking stitches cleanly without flashing blank.
  */
-data class UndoCommitSnapshot(
+class T9DisplayState {
+    private var lastLockedSyllables: List<String> = emptyList()
+    private var lastDecodedDigits: String = ""
+    private var lastDecodedDisplay: String = ""
+
+    fun clear() {
+        lastLockedSyllables = emptyList()
+        lastDecodedDigits = ""
+        lastDecodedDisplay = ""
+    }
+
+    /** Records an authoritative decoded display string returned by `decodeT9`. */
+    fun onDecodeResult(lockedSyllables: List<String>, digits: String, decodedDisplay: String) {
+        lastLockedSyllables = lockedSyllables.toList()
+        lastDecodedDigits = digits
+        lastDecodedDisplay = decodedDisplay
+    }
+
+    /**
+     * Updates optimistic display immediately when the user locks or unlocks a T9 syllable so the
+     * top bar and inline composing text never flash blank or fall back to raw locked digits.
+     */
+    fun onSyllableLocked(lockedSyllables: List<String>, remainingDigits: String) {
+        val snapshot = lockedSyllables.toList()
+        lastLockedSyllables = snapshot
+        lastDecodedDigits = remainingDigits
+        lastDecodedDisplay = formatRaw(snapshot, remainingDigits)
+    }
+
+    /**
+     * Computes the immediate display string for `(lockedSyllables, curDigits)`:
+     * - Exact match with last decode -> returns `lastDecodedDisplay`.
+     * - Append digits -> optimistically appends only the new suffix onto `lastDecodedDisplay`.
+     * - Backspace digits/separator -> immediately trims the exact deleted tail when the decoded
+     *   tail has a 1:1 non-separator correspondence with `lastDecodedDigits`, otherwise falls back
+     *   to `formatRaw(lockedSyllables, curDigits)` so deleted characters never linger.
+     */
+    fun displayFor(lockedSyllables: List<String>, curDigits: String): String {
+        if (lockedSyllables.isEmpty() && curDigits.isEmpty()) return ""
+        val fallback = formatRaw(lockedSyllables, curDigits)
+        if (lastDecodedDisplay.isEmpty() || lockedSyllables != lastLockedSyllables) {
+            return fallback
+        }
+        if (curDigits == lastDecodedDigits) {
+            return lastDecodedDisplay
+        }
+        // Append branch: keep previously decoded pinyin prefix and append newly typed digits/separator.
+        if (curDigits.startsWith(lastDecodedDigits)) {
+            val suffix = curDigits.substring(lastDecodedDigits.length)
+            if (suffix.isEmpty()) return lastDecodedDisplay
+            if (suffix == "'" && lastDecodedDisplay.endsWith('\'')) return lastDecodedDisplay
+            if (lastDecodedDigits.isEmpty() && lockedSyllables.isNotEmpty()) {
+                val cleanSuffix = suffix.trimStart('\'')
+                if (cleanSuffix.isEmpty()) return lastDecodedDisplay
+                return if (lastDecodedDisplay.endsWith('\'')) {
+                    lastDecodedDisplay + cleanSuffix
+                } else {
+                    "$lastDecodedDisplay'$cleanSuffix"
+                }
+            }
+            return lastDecodedDisplay + suffix
+        }
+        // Backspace branch: immediately remove deleted tail without leaving stale characters.
+        if (lastDecodedDigits.startsWith(curDigits) && curDigits.length < lastDecodedDigits.length) {
+            if (curDigits.isEmpty()) {
+                return formatRaw(lockedSyllables, "")
+            }
+            val lockedPrefix = if (lockedSyllables.isEmpty()) "" else lockedSyllables.joinToString("'") + "'"
+            if (lockedPrefix.isNotEmpty() && !lastDecodedDisplay.startsWith(lockedPrefix)) {
+                return fallback
+            }
+            val tail = lastDecodedDisplay.substring(lockedPrefix.length)
+            val prevNonSep = lastDecodedDigits.count { it != '\'' }
+            val tailNonSep = tail.count { it != '\'' }
+            if (tailNonSep != prevNonSep) {
+                return fallback
+            }
+            val curNonSep = curDigits.count { it != '\'' }
+            val toDrop = prevNonSep - curNonSep
+            if (toDrop < 0) return fallback
+            var end = tail.length
+            var dropped = 0
+            while (end > 0 && dropped < toDrop) {
+                end--
+                if (tail[end] != '\'') {
+                    dropped++
+                }
+            }
+            if (dropped < toDrop) return fallback
+            var trimmed = tail.substring(0, end)
+            if (curDigits.endsWith('\'')) {
+                if (!trimmed.endsWith('\'')) trimmed += "'"
+            } else {
+                trimmed = trimmed.trimEnd('\'')
+            }
+            return lockedPrefix + trimmed
+        }
+        return fallback
+    }
+
+    companion object {
+        fun formatRaw(lockedSyllables: List<String>, digits: String): String {
+            if (lockedSyllables.isEmpty()) return digits
+            val head = lockedSyllables.joinToString("'")
+            return if (digits.isEmpty()) head else "$head'$digits"
+        }
+    }
+}
+
+/**
+ * Snapshot of an automatic text replacement (such as English double-space `". "` -> `" "`) that
+ * must remain atomically reversible by a single Backspace tap (Project Iron Rule #6), independent
+ * of the optional composed-pinyin restore switch.
+ */
+data class AutoReplaceSnapshot(
+    val committedText: String,
+    val restoreLiteralText: String,
+    val recordedAtMs: Long,
+)
+
+/**
+ * Always-enabled single-step undo buffer strictly for automatic replacements (e.g. double-space
+ * period). Enforces a 2-second TTL, ignores long-press key repeat, and validates text before cursor.
+ */
+class AutoReplaceUndoBuffer(
+    private val maxWindowMs: Long = MAX_WINDOW_MS,
+) {
+    private var pending: AutoReplaceSnapshot? = null
+
+    val hasPending: Boolean
+        get() = pending != null
+
+    fun record(committedText: String, restoreLiteralText: String, nowMs: Long) {
+        if (committedText.isEmpty()) {
+            pending = null
+            return
+        }
+        pending = AutoReplaceSnapshot(committedText, restoreLiteralText, nowMs)
+    }
+
+    fun clear() {
+        pending = null
+    }
+
+    fun consumeIfMatching(
+        textBeforeCursor: String,
+        nowMs: Long,
+        isRepeat: Boolean = false,
+    ): AutoReplaceSnapshot? {
+        val snap = pending ?: return null
+        pending = null
+        if (isRepeat) return null
+        val elapsed = nowMs - snap.recordedAtMs
+        if (elapsed !in 0L..maxWindowMs) return null
+        return if (textBeforeCursor.endsWith(snap.committedText)) snap else null
+    }
+
+    companion object {
+        const val MAX_WINDOW_MS = 2_000L
+    }
+}
+
+/**
+ * Snapshot of an explicitly committed Chinese candidate when the optional short-window
+ * "Backspace restores pinyin" preference is enabled.
+ */
+data class ComposedUndoSnapshot(
     val committedText: String,
     val restoreComposing26: String = "",
     val restoreT9LockedSyllables: List<String> = emptyList(),
     val restoreT9LockedDigits: List<String> = emptyList(),
     val restoreT9Digits: String = "",
-    /** Optional literal text written back after deleting [committedText] (e.g. ". " -> " "). */
-    val restoreLiteralText: String = "",
+    val restoreT9PinyinDisplay: String = "",
+    val recordedAtMs: Long = 0L,
 ) {
     val restoresComposition: Boolean
-        get() = restoreComposing26.isNotEmpty() || restoreT9LockedSyllables.isNotEmpty() || restoreT9Digits.isNotEmpty()
+        get() = restoreComposing26.isNotEmpty() ||
+            restoreT9LockedSyllables.isNotEmpty() ||
+            restoreT9Digits.isNotEmpty()
 }
 
 /**
- * Holds at most one pending reversible commit. Automatically refuses to fire unless the text
- * immediately before the cursor still matches [UndoCommitSnapshot.committedText], preventing
- * accidental deletion if the host app moved the cursor or mutated the text asynchronously.
+ * Opt-in (default OFF) single-tap undo buffer for explicitly committed Chinese candidates.
+ * Even when enabled, enforces `!isSensitiveInput` (`SAFE-001`, covering both password and
+ * incognito fields), a strict 2-second TTL, `!isRepeat` (long-press delete never explodes into
+ * pinyin), and suffix verification against text before cursor.
  */
-class UndoCommitBuffer {
-    private var pending: UndoCommitSnapshot? = null
+class ComposedUndoBuffer(
+    private val maxWindowMs: Long = MAX_WINDOW_MS,
+) {
+    private var pending: ComposedUndoSnapshot? = null
 
     val hasPending: Boolean
         get() = pending != null
 
-    fun record(snapshot: UndoCommitSnapshot) {
-        if (snapshot.committedText.isEmpty()) {
+    fun record(
+        snapshot: ComposedUndoSnapshot,
+        enabled: Boolean,
+        isSensitiveInput: Boolean,
+    ) {
+        if (!enabled || isSensitiveInput || snapshot.committedText.isEmpty() || !snapshot.restoresComposition) {
             pending = null
             return
         }
@@ -59,14 +237,23 @@ class UndoCommitBuffer {
         pending = null
     }
 
-    /**
-     * Consumes and returns the pending snapshot iff [textBeforeCursor] still ends with its
-     * [UndoCommitSnapshot.committedText]; otherwise clears the stale snapshot and returns null.
-     */
-    fun consumeIfMatching(textBeforeCursor: String): UndoCommitSnapshot? {
+    fun consumeIfMatching(
+        textBeforeCursor: String,
+        nowMs: Long,
+        enabled: Boolean,
+        isSensitiveInput: Boolean,
+        isRepeat: Boolean = false,
+    ): ComposedUndoSnapshot? {
         val snap = pending ?: return null
         pending = null
+        if (!enabled || isSensitiveInput || isRepeat) return null
+        val elapsed = nowMs - snap.recordedAtMs
+        if (elapsed !in 0L..maxWindowMs) return null
         return if (textBeforeCursor.endsWith(snap.committedText)) snap else null
+    }
+
+    companion object {
+        const val MAX_WINDOW_MS = 2_000L
     }
 }
 
@@ -198,5 +385,42 @@ class InlineComposingTracker {
 
     companion object {
         const val SELF_MUTATION_GRACE_MS = 150L
+    }
+}
+
+/**
+ * Pure-Kotlin transaction coordinator for committing a direct symbol/digit (including T9 flick-up
+ * digits and Space long-press `"0"`):
+ * - When composition is active, wraps `commitComposition` + `commitSymbolText` inside a single
+ *   `beginBatchEdit` / `endBatchEdit` (always balanced via `try/finally`) so host editors receive
+ *   `"第1"` atomically.
+ * - Immediately clears all undo buffers and the next-word prediction chain before committing the
+ *   trailing symbol so a subsequent single Backspace deletes only the symbol (never exploding the
+ *   prior committed Chinese word back into raw pinyin).
+ */
+internal object CommitSymbolTransaction {
+    inline fun execute(
+        text: String,
+        hasComposition: Boolean,
+        beginBatchEdit: () -> Unit,
+        endBatchEdit: () -> Unit,
+        commitComposition: () -> Unit,
+        clearAllUndoBuffers: () -> Unit,
+        resetEnglishSpace: () -> Unit,
+        clearPredictionChain: () -> Unit,
+        commitSymbolText: (String) -> Unit,
+    ): Boolean {
+        if (text.isEmpty()) return false
+        if (hasComposition) beginBatchEdit()
+        try {
+            if (hasComposition) commitComposition()
+            clearAllUndoBuffers()
+            resetEnglishSpace()
+            clearPredictionChain()
+            commitSymbolText(text)
+        } finally {
+            if (hasComposition) endBatchEdit()
+        }
+        return true
     }
 }

@@ -11,6 +11,8 @@ css	CSS	90
 db	DB	88
 dns	DNS	90
 docker	Docker	88
+excel	Excel	88
+gemini	Gemini	90
 github	GitHub	92
 gpu	GPU	96
 gpt	GPT	98
@@ -24,6 +26,7 @@ java	Java	88
 js	JS	88
 json	JSON	94
 linux	Linux	88
+onnx	ONNX	88
 openai	OpenAI	96
 os	OS	88
 pc	PC	86
@@ -42,6 +45,7 @@ url	URL	90
 usb	USB	90
 ux	UX	92
 vr	VR	92
+vscode	VSCode	92
 wifi	WiFi	90
 windows	Windows	90
 xml	XML	90

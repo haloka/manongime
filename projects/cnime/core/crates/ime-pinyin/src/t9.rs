@@ -31,10 +31,18 @@ impl Default for T9Weights {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum T9SidebarKind {
+    FullSyllable,
+    DigraphInitial,
+    SingleInitial,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct T9SidebarItem {
     pub syllable: String,
     pub consumed_digits: u8,
+    pub kind: T9SidebarKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -620,7 +628,7 @@ impl T9Trie {
         }
 
         let mut full_rows: Vec<(bool, usize, f32, String, u8)> = Vec::new();
-        let mut init_rows: Vec<(usize, f32, String, u8)> = Vec::new();
+        let mut init_rows: Vec<(usize, f32, String, u8, T9SidebarKind)> = Vec::new();
         let mut seen = BTreeSet::<String>::new();
 
         for edge in edges {
@@ -639,11 +647,17 @@ impl T9Trie {
                 T9EdgeKind::DigraphInitial | T9EdgeKind::SingleInitial => {
                     if seen.insert(edge.matched_token.clone()) {
                         let reach_bonus = if reachable[edge.end_digit] { 2.0 } else { 0.0 };
+                        let kind = if edge.kind == T9EdgeKind::DigraphInitial {
+                            T9SidebarKind::DigraphInitial
+                        } else {
+                            T9SidebarKind::SingleInitial
+                        };
                         init_rows.push((
                             edge.matched_token.len(),
                             edge.prior + reach_bonus,
                             edge.matched_token.clone(),
                             consumed,
+                            kind,
                         ));
                     }
                 }
@@ -668,12 +682,14 @@ impl T9Trie {
             out.push(T9SidebarItem {
                 syllable,
                 consumed_digits,
+                kind: T9SidebarKind::FullSyllable,
             });
         }
-        for (_, _, syllable, consumed_digits) in init_rows {
+        for (_, _, syllable, consumed_digits, kind) in init_rows {
             out.push(T9SidebarItem {
                 syllable,
                 consumed_digits,
+                kind,
             });
         }
         out
@@ -1012,5 +1028,47 @@ mod tests {
         assert!(long_digits.len() > 12);
         let g_long = trie.build_graph(&long_digits, w).unwrap();
         assert_eq!(g_long.digit_len(), long_digits.len());
+    }
+
+    #[test]
+    fn sidebar_distinguishes_kinds_and_trailing_apostrophe_closes_tail_completion() {
+        let table = full_sample_table();
+        let trie = table.t9();
+        let w = T9Weights::default();
+
+        // "94264" matches FullSyllable ("zhao"/"xian"/etc.), DigraphInitial ("zh"), and SingleInitial ("w"/"x"/"y"/"z").
+        let g_init = trie.build_graph("94264", w).unwrap();
+        let sidebar = trie.sidebar_candidates(&g_init);
+        assert!(
+            sidebar.iter().any(|s| s.kind == T9SidebarKind::FullSyllable),
+            "sidebar={sidebar:?}"
+        );
+        let zh = sidebar
+            .iter()
+            .find(|s| s.syllable == "zh")
+            .expect("zh digraph initial");
+        assert_eq!(zh.kind, T9SidebarKind::DigraphInitial);
+        let z = sidebar
+            .iter()
+            .find(|s| s.syllable == "z")
+            .expect("z single initial");
+        assert_eq!(z.kind, T9SidebarKind::SingleInitial);
+
+        // Trailing `'` on a 6-digit input preserves total_raw_bytes == 7 and suppresses all TailCompletion edges.
+        let g_closed = trie.build_graph("785432'", w).unwrap();
+        assert!(g_closed.ends_with_separator());
+        assert_eq!(g_closed.total_raw_bytes(), 7);
+        assert_eq!(g_closed.digit_len(), 6);
+        assert_eq!(g_closed.raw_end_for_digit(6), 7);
+        for pos in 0..g_closed.digit_len() {
+            assert!(
+                !g_closed
+                    .edges_at(pos)
+                    .iter()
+                    .any(|e| matches!(e.kind, T9EdgeKind::TailCompletion { .. })),
+                "unexpected TailCompletion edge at pos {pos}: {:?}",
+                g_closed.edges_at(pos)
+            );
+        }
     }
 }

@@ -8,8 +8,8 @@ use std::error::Error;
 use std::fmt;
 
 pub use t9::{
-    T9Edge, T9EdgeKind, T9Graph, T9SidebarItem, T9Trie, T9Weights, letter_to_t9_digit,
-    pinyin_to_t9_continuous, pinyin_to_t9_digits,
+    T9Edge, T9EdgeKind, T9Graph, T9SidebarItem, T9SidebarKind, T9Trie, T9Weights,
+    letter_to_t9_digit, pinyin_to_t9_continuous, pinyin_to_t9_digits,
 };
 
 pub const MAX_INPUT_BYTES: usize = 64;
@@ -488,7 +488,7 @@ impl PinyinTable {
             return Ok(Vec::new());
         }
         let repeated_letter = self.segment_repeated_letter_fast(&normalized, policy);
-        if !repeated_letter.is_empty() {
+        if !allow_exact_segmentation && !repeated_letter.is_empty() {
             return Ok(repeated_letter);
         }
 
@@ -524,7 +524,7 @@ impl PinyinTable {
                             continue;
                         }
                         if expansions == MAX_TOLERANT_EXPANSIONS {
-                            return Ok(Vec::new());
+                            return Ok(repeated_letter);
                         }
                         expansions += 1;
                         let mut state = prefix.clone();
@@ -556,7 +556,7 @@ impl PinyinTable {
                                 continue;
                             }
                             if expansions == MAX_TOLERANT_EXPANSIONS {
-                                return Ok(Vec::new());
+                                return Ok(repeated_letter);
                             }
                             expansions += 1;
                             let mut state = prefix.clone();
@@ -603,7 +603,20 @@ impl PinyinTable {
                 .then_with(|| left.syllables.cmp(&right.syllables))
         });
         results.dedup_by(|left, right| left.syllables == right.syllables);
-        results.truncate(MAX_TOLERANT_PATHS);
+        if repeated_letter.is_empty() {
+            results.truncate(MAX_TOLERANT_PATHS);
+        } else {
+            let reserved = repeated_letter.len().min(4);
+            results.truncate(MAX_TOLERANT_PATHS.saturating_sub(reserved));
+            for path in repeated_letter {
+                if results.len() >= MAX_TOLERANT_PATHS {
+                    break;
+                }
+                if !results.iter().any(|existing| existing.syllables == path.syllables) {
+                    results.push(path);
+                }
+            }
+        }
         Ok(results)
     }
 
@@ -2189,6 +2202,69 @@ mod tests {
                 .segment_tolerant("luse", TolerancePolicy::product_default())
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn competing_tolerance_does_not_early_exit_on_double_consonant_while_non_exact_fast_path_persists() {
+        let table = PinyinTable::new_full_pinyin([
+            "a", "ba", "chong", "ci", "di", "dou", "eng", "gou", "jiu", "ou", "shi", "tiao",
+            "yang", "zhe", "zheng", "zhong",
+        ])
+        .unwrap();
+
+        // `zhonggou` is a valid 0-edit double-consonant boundary (`zhong + gou`). Competing
+        // tolerance must NOT early-exit into `segment_repeated_letter_fast` alone (which would
+        // hide non-ExtraLetter competing edits such as `chong gou` / `zhong dou`).
+        let competing = table
+            .segment_tolerant_competing("zhonggou", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert!(
+            competing
+                .iter()
+                .any(|p| p.correction.kind != CorrectionKind::ExtraLetter),
+            "competing tolerance on valid 0-edit double-consonant input must retain non-ExtraLetter paths, got: {competing:?}"
+        );
+
+        // Non-exact inputs with repeated vowel keys still take the fast repeated-letter path.
+        let jiuushi = table
+            .segment_tolerant("jiuushizheyang", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert_eq!(
+            jiuushi[0].syllables,
+            vec!["jiu", "shi", "zhe", "yang"]
+        );
+        assert_eq!(jiuushi[0].correction.kind, CorrectionKind::ExtraLetter);
+
+        let azhejiuushi = table
+            .segment_tolerant("azhejiuushi", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert_eq!(
+            azhejiuushi[0].syllables,
+            vec!["a", "zhe", "jiu", "shi"]
+        );
+        assert_eq!(azhejiuushi[0].correction.kind, CorrectionKind::ExtraLetter);
+
+        // 0-edit vowel repeat (`di|ba|a|tiao` -> `di|ba|tiao`) remains reachable in competing mode.
+        let dibaatiao = table
+            .segment_tolerant_competing("dibaatiao", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert!(
+            dibaatiao
+                .iter()
+                .any(|p| p.syllables == vec!["di", "ba", "tiao"]
+                    && p.correction.kind == CorrectionKind::ExtraLetter),
+            "vowel repeat competing path must remain reachable, got: {dibaatiao:?}"
+        );
+        let zheengshici = table
+            .segment_tolerant_competing("zheengshici", TolerancePolicy::joint_v1())
+            .unwrap();
+        assert!(
+            zheengshici
+                .iter()
+                .any(|p| p.syllables == vec!["zheng", "shi", "ci"]
+                    && p.correction.kind == CorrectionKind::ExtraLetter),
+            "vowel repeat competing path `zheengshici -> zheng shi ci` must remain reachable, got: {zheengshici:?}"
         );
     }
 }

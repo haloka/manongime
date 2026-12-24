@@ -3229,54 +3229,25 @@ fn paint_expanded(dc: HDC, dpi: u32, state: &WindowState) {
     }
 }
 
-/// Optically centered punctuation toggle: Chinese `，` and `。` sit low in their em box and carry
-/// wide right-side bearings, so drawing the pair side-by-side with a slight upward lift keeps them
-/// balanced with `中` and the speedometer at 96..192 DPI.
+/// Punctuation toggle: the full-width pair is placed by its ink so it stays balanced with `中` and
+/// the speedometer at 96..192 DPI; the half-width pair only needs a slight lift.
 fn paint_punctuation(dc: HDC, area: RECT, dpi: u32, full_width: bool, color: COLORREF) {
-    let lift = if full_width {
-        scale(4, dpi).max(3)
-    } else {
-        scale(2, dpi).max(1)
-    };
-    let lifted = rect(area.left, area.top - lift, area.right, area.bottom - lift);
     if full_width {
-        let cx = (lifted.left + lifted.right) / 2;
-        let offset = scale(4, dpi).max(3);
-        draw_text(
-            dc,
-            "，",
-            rect(lifted.left, lifted.top, cx + offset, lifted.bottom),
-            dpi,
-            14,
-            FW_NORMAL.0 as i32,
-            color,
-            w!("Microsoft YaHei UI"),
-            DT_CENTER,
-        );
-        draw_text(
-            dc,
-            "。",
-            rect(cx - scale(2, dpi), lifted.top, lifted.right, lifted.bottom),
-            dpi,
-            14,
-            FW_NORMAL.0 as i32,
-            color,
-            w!("Microsoft YaHei UI"),
-            DT_CENTER,
-        );
-    } else {
-        draw_text(
-            dc,
-            ", .",
-            lifted,
-            dpi,
-            14,
-            FW_BOLD.0 as i32,
-            color,
-            w!("Segoe UI"),
-            DT_CENTER,
-        );
+        crate::system_fonts::draw_fullwidth_punctuation(dc, area, dpi, color);
+        return;
     }
+    let lift = scale(2, dpi).max(1);
+    draw_text(
+        dc,
+        ", .",
+        rect(area.left, area.top - lift, area.right, area.bottom - lift),
+        dpi,
+        14,
+        FW_BOLD.0 as i32,
+        color,
+        w!("Segoe UI"),
+        DT_CENTER,
+    );
 }
 
 fn paint_more_dots(dc: HDC, area: RECT, dpi: u32, color: COLORREF) {
@@ -3348,20 +3319,18 @@ fn paint_mode(dc: HDC, dpi: u32, area: RECT, small: bool, state: &WindowState) {
     let phys = scale_rect(area, dpi);
     fill_rounded(dc, phys, radius, fill, fill);
     if chinese {
-        let lift = scale(1, dpi);
-        draw_text(
+        draw_badge_text(
             dc,
             "中",
-            rect(phys.left, phys.top - lift, phys.right, phys.bottom - lift),
+            phys,
             dpi,
             12,
             FW_BOLD.0 as i32,
             text,
             w!("Microsoft YaHei UI"),
-            DT_CENTER,
         );
     } else {
-        draw_text(
+        draw_badge_text(
             dc,
             "EN",
             phys,
@@ -3370,7 +3339,6 @@ fn paint_mode(dc: HDC, dpi: u32, area: RECT, small: bool, state: &WindowState) {
             FW_BOLD.0 as i32,
             text,
             w!("Segoe UI"),
-            DT_CENTER,
         );
     }
 }
@@ -3833,6 +3801,25 @@ fn draw_text_with_font(
         );
         SelectObject(dc, old);
     }
+    let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_badge_text(
+    dc: HDC,
+    text: &str,
+    rect: RECT,
+    dpi: u32,
+    logical_size: i32,
+    weight: i32,
+    color: COLORREF,
+    family: PCWSTR,
+) {
+    let font = create_label_font(dpi, logical_size, weight, family);
+    if font.is_invalid() {
+        return;
+    }
+    crate::system_fonts::draw_optically_centered_text(dc, text, rect, color, font);
     let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
 }
 

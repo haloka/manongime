@@ -4156,3 +4156,155 @@ fn round5_s2_s4_s5_erhua_two_char_stems_na_pronoun_f2a_and_lm_helpers() {
         assert!((own - res.score).abs() < 1e-6, "drift for {}", res.text);
     }
 }
+
+#[test]
+fn zero_edit_double_consonant_boundary_blocks_extra_letter_hijack_while_preserving_vowel_repeats() {
+    let entries = vec![
+        // Double-consonant 0-edit boundary (`zhong gou`) vs ExtraLetter trap (`zhong ou`)
+        SourceEntry { term: "中".into(), pinyin: "zhong".into(), weight: 500_000.0 },
+        SourceEntry { term: "构".into(), pinyin: "gou".into(), weight: 80_000.0 },
+        SourceEntry { term: "重".into(), pinyin: "zhong".into(), weight: 300_000.0 },
+        SourceEntry { term: "购".into(), pinyin: "gou".into(), weight: 120_000.0 },
+        SourceEntry { term: "欧".into(), pinyin: "ou".into(), weight: 60_000.0 },
+        SourceEntry { term: "中欧".into(), pinyin: "zhong ou".into(), weight: 18_500.0 },
+        // Double-consonant `fan nao` vs `fan ao`
+        SourceEntry { term: "烦".into(), pinyin: "fan".into(), weight: 120_000.0 },
+        SourceEntry { term: "恼".into(), pinyin: "nao".into(), weight: 90_000.0 },
+        SourceEntry { term: "反".into(), pinyin: "fan".into(), weight: 200_000.0 },
+        SourceEntry { term: "奥".into(), pinyin: "ao".into(), weight: 90_000.0 },
+        SourceEntry { term: "反奥".into(), pinyin: "fan ao".into(), weight: 25_000.0 },
+        // Vowel repeat on 0-edit segmentable input (`di|ba|a|tiao` -> `di|ba|tiao`,
+        // `zhe|eng|shi|ci` -> `zheng|shi|ci`)
+        SourceEntry { term: "第".into(), pinyin: "di".into(), weight: 200_000.0 },
+        SourceEntry { term: "八".into(), pinyin: "ba".into(), weight: 200_000.0 },
+        SourceEntry { term: "啊".into(), pinyin: "a".into(), weight: 200_000.0 },
+        SourceEntry { term: "条".into(), pinyin: "tiao".into(), weight: 200_000.0 },
+        SourceEntry { term: "第八".into(), pinyin: "di ba".into(), weight: 300_000.0 },
+        SourceEntry { term: "提奥".into(), pinyin: "ti ao".into(), weight: 20_000.0 },
+        SourceEntry { term: "第八条".into(), pinyin: "di ba tiao".into(), weight: 255_840.0 },
+        SourceEntry { term: "这".into(), pinyin: "zhe".into(), weight: 600_000.0 },
+        SourceEntry { term: "嗯".into(), pinyin: "eng".into(), weight: 20_000.0 },
+        SourceEntry { term: "是".into(), pinyin: "shi".into(), weight: 500_000.0 },
+        SourceEntry { term: "此".into(), pinyin: "ci".into(), weight: 150_000.0 },
+        SourceEntry { term: "正是".into(), pinyin: "zheng shi".into(), weight: 350_000.0 },
+        // Vowel repeat on non-0-edit input (`jiuushizheyang`, `azhejiuushi`)
+        SourceEntry { term: "就是".into(), pinyin: "jiu shi".into(), weight: 800_000.0 },
+        SourceEntry { term: "这样".into(), pinyin: "zhe yang".into(), weight: 700_000.0 },
+        SourceEntry { term: "就是这样".into(), pinyin: "jiu shi zhe yang".into(), weight: 400_000.0 },
+        SourceEntry { term: "啊".into(), pinyin: "a".into(), weight: 200_000.0 },
+        SourceEntry { term: "这".into(), pinyin: "zhe".into(), weight: 600_000.0 },
+        // Bounded final missing-letter completion (`duoshaopi` -> `多少票`)
+        SourceEntry { term: "多少".into(), pinyin: "duo shao".into(), weight: 500_000.0 },
+        SourceEntry { term: "票".into(), pinyin: "piao".into(), weight: 150_000.0 },
+        SourceEntry { term: "批".into(), pinyin: "pi".into(), weight: 80_000.0 },
+        SourceEntry { term: "多少票".into(), pinyin: "duo shao piao".into(), weight: 20_000.0 },
+    ];
+    let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+    let policy = TolerancePolicy::joint_v1();
+
+    // 1. Positive: `zhonggou` must NOT be hijacked by ExtraLetter `中欧` (`zhong ou`).
+    let mut resolver = IncrementalDecoder::default();
+    let zhonggou = resolver
+        .resolve_with_policy(&lexicon, "zhonggou", 8, 16, policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(zhonggou.correction_count, 0);
+    assert_ne!(zhonggou.candidates[0].term, "中欧");
+    assert_eq!(zhonggou.candidates[0].pinyin, "zhong gou");
+
+    // 2. Positive: `fannao` must NOT be hijacked by ExtraLetter `反奥` (`fan ao`).
+    let mut resolver_fn = IncrementalDecoder::default();
+    let fannao = resolver_fn
+        .resolve_with_policy(&lexicon, "fannao", 8, 16, policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fannao.correction_count, 0);
+    assert_ne!(fannao.candidates[0].term, "反奥");
+
+    // 3. Negative protection: 0-edit vowel repeat `dibaatiao` (`di|ba|a|tiao` -> `di|ba|tiao`) still rescues `第八条`
+    //    and `zheengshici` (`zhe|eng|shi|ci` -> `zheng|shi|ci`) rescues `正是此`.
+    let mut resolver_vowel = IncrementalDecoder::default();
+    let dibaatiao = resolver_vowel
+        .resolve_with_policy(&lexicon, "dibaatiao", 8, 16, policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(dibaatiao.candidates[0].term, "第八条");
+
+    let mut resolver_zsc = IncrementalDecoder::default();
+    let zheengshici = resolver_zsc
+        .resolve_with_policy(&lexicon, "zheengshici", 8, 16, policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(zheengshici.candidates[0].term, "正是此");
+
+    // 4. Negative protection: non-0-edit vowel repeat `jiuushizheyang` still rescues `就是这样`.
+    let mut resolver_jiu = IncrementalDecoder::default();
+    let jiu = resolver_jiu
+        .resolve_with_policy(&lexicon, "jiuushizheyang", 8, 16, policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(jiu.candidates[0].term, "就是这样");
+
+    // 5. Negative protection: bounded final missing-letter (`duoshaopi` -> `多少票`) still works.
+    let mut resolver_miss = IncrementalDecoder::default();
+    let miss = resolver_miss
+        .resolve_with_policy(&lexicon, "duoshaopi", 8, 16, policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(miss.candidates[0].term, "多少票");
+
+    // 6. Scale alignment: ExtraLetter `(Exact, Decoded)` uses unified `base_log_score()`.
+    let exact_decoded = CandidateResolution {
+        kind: CandidateResolutionKind::Decoded,
+        consumed_input_bytes: 8,
+        correction: None,
+        correction_cost: 0,
+        correction_count: 0,
+        candidates: vec![Candidate {
+            stable_id: 1,
+            term: "中购".into(),
+            pinyin: "zhong gou".into(),
+            weight: 4.5,
+            score_kind: CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: DecodedLexicalCoverage {
+                covered_syllables: 0,
+                total_syllables: 2,
+            },
+            terms: vec!["中".into(), "购".into()],
+            term_pinyin: vec!["zhong".into(), "gou".into()],
+        }],
+    };
+    let extra_exact = CandidateResolution {
+        kind: CandidateResolutionKind::Exact,
+        consumed_input_bytes: 8,
+        correction: Some(ime_pinyin::PinyinCorrection {
+            kind: CorrectionKind::ExtraLetter,
+            input_start: 0,
+            input_end: 6,
+            typed: "zhongg".into(),
+            corrected_syllable: "zhong".into(),
+            cost: CorrectionKind::ExtraLetter.cost(),
+        }),
+        correction_cost: CorrectionKind::ExtraLetter.cost(),
+        correction_count: 1,
+        candidates: vec![Candidate {
+            stable_id: 2,
+            term: "中欧".into(),
+            pinyin: "zhong ou".into(),
+            weight: 18_500.0, // base_log_score = ln(18500) + 8 - 12 = 5.825; 5.825 - 1.8 = 4.025 < 4.5 + 0.5
+            score_kind: CandidateScoreKind::LexiconFrequency,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: DecodedLexicalCoverage {
+                covered_syllables: 2,
+                total_syllables: 2,
+            },
+            terms: vec!["中欧".into()],
+            term_pinyin: vec!["zhong ou".into()],
+        }],
+    };
+    assert!(
+        !corrected_beats_exact(&extra_exact, &exact_decoded),
+        "ExtraLetter must compare on unified base_log_score scale without 4.0-nat frequency bias"
+    );
+}

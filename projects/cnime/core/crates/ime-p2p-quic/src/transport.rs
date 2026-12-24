@@ -40,11 +40,12 @@ use crate::crypto::{
 use crate::pairing::{
     PAIRING_NONCE_BYTES, read_envelope_frame, sanitize_device_name, write_envelope_frame_with_limit,
 };
-use crate::stun_mux::{P2pStunMuxHandle, P2pStunMuxSocket};
+use crate::stun_mux::{P2pStunMuxHandle, P2pStunMuxSocket, is_virtual_relay_ip};
 
 pub const CNIME_P2P_ALPN: &[u8] = b"cnime-p2p/1";
 pub const MAX_DATAGRAM_FRAME_BYTES: usize = 1100;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_CLIENT_KEEP_ALIVE: Duration = Duration::from_secs(12);
 pub const DEFAULT_RETRY_IN_FLIGHT_THRESHOLD: usize = 8;
 pub const MAX_QUARANTINED_CONNECTIONS: usize = 2;
 /// Maximum lifetime of a TLS 1.3 resumption ticket (12h forward-secrecy rotation per spec 02 §1.3).
@@ -735,11 +736,12 @@ impl ClientCertVerifier for PinnedMlDsaClientVerifier {
     }
 }
 
-fn build_transport_config() -> TransportConfig {
+fn build_transport_config(keep_alive: Option<Duration>) -> TransportConfig {
     let mut cfg = TransportConfig::default();
     if let Ok(timeout) = IdleTimeout::try_from(DEFAULT_IDLE_TIMEOUT) {
         cfg.max_idle_timeout(Some(timeout));
     }
+    cfg.keep_alive_interval(keep_alive);
     cfg.max_concurrent_bidi_streams(16_u32.into());
     cfg.max_concurrent_uni_streams(8_u32.into());
     cfg.stream_receive_window((256 * 1024_u32).into());
@@ -747,6 +749,20 @@ fn build_transport_config() -> TransportConfig {
     cfg.datagram_receive_buffer_size(Some(64 * 1024));
     cfg.datagram_send_buffer_size(64 * 1024);
     cfg
+}
+
+fn should_send_initial_retry(
+    peer_ip: IpAddr,
+    ip_verified: bool,
+    active: usize,
+    threshold: usize,
+    may_retry: bool,
+) -> bool {
+    !is_virtual_relay_ip(peer_ip) && !ip_verified && active >= threshold && may_retry
+}
+
+fn should_record_verified_ip(auth: &PeerAuth, peer_ip: IpAddr) -> bool {
+    matches!(auth, PeerAuth::Pinned) && !is_virtual_relay_ip(peer_ip)
 }
 
 struct OwnedInFlightGuard(Arc<AtomicUsize>);
@@ -798,7 +814,7 @@ impl P2pServer {
             _ => PinnedOnlySessionStorage::new(None),
         };
         let initial_suite = quic_initial_suite()?;
-        let shared_transport_cfg = Arc::new(build_transport_config());
+        let shared_transport_cfg = Arc::new(build_transport_config(None));
 
         let build_per_conn_server_cfg = {
             let provider = Arc::clone(&provider);
@@ -856,18 +872,26 @@ impl P2pServer {
         let acceptor_task = tokio::spawn(async move {
             while let Some(incoming) = ep_bg.accept().await {
                 let peer_ip = incoming.remote_address().ip();
-                let ip_verified = verified_ips
-                    .lock()
-                    .map(|set| set.contains(&peer_ip))
-                    .unwrap_or(false);
+                let is_relay = is_virtual_relay_ip(peer_ip);
+                let ip_verified = !is_relay
+                    && verified_ips
+                        .lock()
+                        .map(|set| set.contains(&peer_ip))
+                        .unwrap_or(false);
                 let active = in_flight.load(Ordering::Acquire);
                 let threshold = retry_bg.load(Ordering::Acquire);
-                if !ip_verified && active >= threshold && incoming.may_retry() {
+                if should_send_initial_retry(
+                    peer_ip,
+                    ip_verified,
+                    active,
+                    threshold,
+                    incoming.may_retry(),
+                ) {
                     let _ = incoming.retry();
                     continue;
                 }
                 let Ok(sem_permit) = Arc::clone(&handshake_sem).try_acquire_owned() else {
-                    if incoming.may_retry() {
+                    if !is_relay && incoming.may_retry() {
                         let _ = incoming.retry();
                     } else {
                         incoming.refuse();
@@ -1007,13 +1031,13 @@ impl P2pServer {
                         _ => PeerAuth::Pinned,
                     };
 
-                    if matches!(auth, PeerAuth::Pinned) {
-                        if let Ok(mut set) = verified_ref.lock() {
-                            if set.len() >= MAX_VERIFIED_PEER_IPS {
-                                set.clear();
-                            }
-                            set.insert(peer_ip);
+                    if should_record_verified_ip(&auth, peer_ip)
+                        && let Ok(mut set) = verified_ref.lock()
+                    {
+                        if set.len() >= MAX_VERIFIED_PEER_IPS {
+                            set.clear();
                         }
+                        set.insert(peer_ip);
                     }
                     let _ = tx
                         .send(Ok(AcceptedPeer {
@@ -1137,7 +1161,9 @@ impl P2pClient {
         let quic_tls = QuicClientConfig::with_initial(Arc::new(tls_cfg), quic_initial_suite()?)
             .map_err(|e| TransportError::Crypto(e.to_string()))?;
         let mut client_cfg = ClientConfig::new(Arc::new(quic_tls));
-        client_cfg.transport_config(Arc::new(build_transport_config()));
+        client_cfg.transport_config(Arc::new(build_transport_config(Some(
+            DEFAULT_CLIENT_KEEP_ALIVE,
+        ))));
 
         let (mux_sock, stun_mux) =
             P2pStunMuxSocket::bind(bind_addr).map_err(|e| TransportError::Io(e.to_string()))?;
@@ -1656,5 +1682,37 @@ mod tests {
         drop(g2);
         drop(g3);
         assert!(pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn transport_keep_alive_and_virtual_relay_skip_verified_and_retry() {
+        use std::net::Ipv4Addr;
+
+        let client_cfg = build_transport_config(Some(DEFAULT_CLIENT_KEEP_ALIVE));
+        let server_cfg = build_transport_config(None);
+        assert_eq!(DEFAULT_CLIENT_KEEP_ALIVE, Duration::from_secs(12));
+        let client_dbg = format!("{client_cfg:?}");
+        let server_dbg = format!("{server_cfg:?}");
+        assert!(
+            client_dbg.contains("keep_alive_interval: Some(12s)"),
+            "unexpected client transport debug: {client_dbg}"
+        );
+        assert!(
+            server_dbg.contains("keep_alive_interval: None"),
+            "unexpected server transport debug: {server_dbg}"
+        );
+
+        let relay_v4 = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1));
+        let relay_v6_mapped = IpAddr::V6(Ipv4Addr::new(198, 19, 2, 3).to_ipv6_mapped());
+        let lan_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 50, 213));
+
+        assert!(!should_send_initial_retry(relay_v4, false, 100, 0, true));
+        assert!(!should_send_initial_retry(relay_v6_mapped, false, 100, 0, true));
+        assert!(should_send_initial_retry(lan_v4, false, 1, 0, true));
+        assert!(!should_send_initial_retry(lan_v4, true, 1, 0, true));
+
+        assert!(!should_record_verified_ip(&PeerAuth::Pinned, relay_v4));
+        assert!(!should_record_verified_ip(&PeerAuth::Pinned, relay_v6_mapped));
+        assert!(should_record_verified_ip(&PeerAuth::Pinned, lan_v4));
     }
 }

@@ -4,13 +4,19 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use serde_json::{Value, json};
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_NORMAL, DWriteCreateFactory, IDWriteFactory, IDWriteFont,
     IDWriteFontCollection, IDWriteFontFamily, IDWriteGdiInterop, IDWriteLocalizedStrings,
 };
-use windows::Win32::Graphics::Gdi::LOGFONTW;
-use windows::core::BOOL;
+use windows::Win32::Graphics::Gdi::{
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX,
+    DT_SINGLELINE, DT_TOP, DT_VCENTER, DeleteObject, DrawTextW, FIXED, GDI_ERROR, GGO_METRICS,
+    GLYPHMETRICS, GetGlyphOutlineW, GetTextMetricsW, HDC, HFONT, HGDIOBJ, LOGFONTW, MAT2,
+    OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT, TextOutW,
+};
+use windows::core::{BOOL, w};
 
 const MAX_FAMILY_UTF16_LEN: usize = 31;
 
@@ -783,6 +789,189 @@ fn family_supports_chinese(
             || aliases_indicate_chinese(aliases))
 }
 
+const IDENTITY: MAT2 = MAT2 {
+    eM11: FIXED { fract: 0, value: 1 },
+    eM12: FIXED { fract: 0, value: 0 },
+    eM21: FIXED { fract: 0, value: 0 },
+    eM22: FIXED { fract: 0, value: 1 },
+};
+
+/// Measures the union vertical ink bounds `(ink_top, ink_bottom, cell_height)` of `text` inside
+/// the currently selected GDI font's text cell (`y = 0` at cell top, `y = tmAscent` at baseline).
+/// Returns `None` if `text` contains non-BMP characters or GDI glyph outlines are unavailable.
+fn measure_ink_vertical_bounds(dc: HDC, text: &str) -> Option<(i32, i32, i32)> {
+    let mut metrics = TEXTMETRICW::default();
+    if !unsafe { GetTextMetricsW(dc, &raw mut metrics) }.as_bool() || metrics.tmHeight <= 0 {
+        return None;
+    }
+    let mut ink_top = i32::MAX;
+    let mut ink_bottom = i32::MIN;
+    for ch in text.chars() {
+        let code = u32::from(ch);
+        if code > u32::from(u16::MAX) {
+            return None;
+        }
+        let mut gm = GLYPHMETRICS::default();
+        let res = unsafe {
+            GetGlyphOutlineW(dc, code, GGO_METRICS, &raw mut gm, 0, None, &IDENTITY)
+        };
+        if res == GDI_ERROR as u32 {
+            return None;
+        }
+        if gm.gmBlackBoxY > 0 {
+            let g_top = metrics.tmAscent.saturating_sub(gm.gmptGlyphOrigin.y);
+            let g_bottom = g_top.saturating_add(i32::try_from(gm.gmBlackBoxY).unwrap_or(0));
+            ink_top = ink_top.min(g_top);
+            ink_bottom = ink_bottom.max(g_bottom);
+        }
+    }
+    if ink_top >= 0 && ink_bottom > ink_top {
+        Some((ink_top, ink_bottom, metrics.tmHeight))
+    } else {
+        None
+    }
+}
+
+/// Computes the `DT_TOP` target rect whose vertical ink span `[ink_top, ink_bottom)` sits centered
+/// inside `rect`. Breaks odd-pixel remainders downward (`(diff + 1).div_euclid(2)`) so top-heavy
+/// CJK glyphs like `中` sit on their optical visual center while even remainders land at 0.0 px.
+fn optical_vertical_rect(rect: RECT, ink_top: i32, ink_bottom: i32, cell_height: i32) -> RECT {
+    let box_h = rect.bottom.saturating_sub(rect.top);
+    let ink_h = ink_bottom.saturating_sub(ink_top);
+    let desired_ink_top = rect
+        .top
+        .saturating_add(box_h.saturating_sub(ink_h).saturating_add(1).div_euclid(2));
+    let cell_top = desired_ink_top.saturating_sub(ink_top);
+    let draw_h = cell_height.max(ink_bottom).max(box_h);
+    RECT {
+        left: rect.left,
+        top: cell_top,
+        right: rect.right,
+        bottom: cell_top.saturating_add(draw_h),
+    }
+}
+
+/// Draws single-line text horizontally centered inside `rect` and vertically aligned by its
+/// rasterized glyph ink bounding box (`GetTextMetricsW` + `GetGlyphOutlineW`). Falls back to
+/// `DT_VCENTER` if GDI glyph metrics are unavailable. Caller retains ownership of `font`.
+pub(crate) fn draw_optically_centered_text(
+    dc: HDC,
+    text: &str,
+    rect: RECT,
+    color: COLORREF,
+    font: HFONT,
+) {
+    if text.is_empty() || font.is_invalid() || rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let mut utf16: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, color);
+        let (mut target, format) = match measure_ink_vertical_bounds(dc, text) {
+            Some((ink_top, ink_bottom, cell_height)) => (
+                optical_vertical_rect(rect, ink_top, ink_bottom, cell_height),
+                DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+            ),
+            None => (rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX),
+        };
+        DrawTextW(dc, &mut utf16, &mut target, format);
+        SelectObject(dc, old);
+    }
+}
+
+/// Draws the toolbar's full-width `，。` pair centered in `rect` by its ink. Both glyphs occupy a
+/// corner of a full em box, so laying them out by advance leaves them small, low and far apart;
+/// here each is placed by its measured ink box with a fixed optical gap.
+pub(crate) fn draw_fullwidth_punctuation(dc: HDC, rect: RECT, dpi: u32, color: COLORREF) {
+    let px = |logical: i32| (logical * dpi.max(96) as i32 + 48) / 96;
+    let font = unsafe {
+        CreateFontW(
+            -px(17),
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    };
+    if font.is_invalid() {
+        return;
+    }
+    unsafe {
+        let old = SelectObject(dc, HGDIOBJ(font.0));
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, color);
+        if let Some(origins) = fullwidth_punctuation_origins(dc, rect, px(4)) {
+            for (glyph, (x, y)) in ['，', '。'].into_iter().zip(origins) {
+                let _ = TextOutW(dc, x, y, &[glyph as u16]);
+            }
+        } else {
+            let mut pair: Vec<u16> = "，。".encode_utf16().collect();
+            let mut target = rect;
+            DrawTextW(
+                dc,
+                &mut pair,
+                &mut target,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        SelectObject(dc, old);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+    }
+}
+
+/// Text-cell origins that put the ink of `，` and `。` side by side, centered in `rect` on a shared
+/// baseline and `gap` pixels apart.
+fn fullwidth_punctuation_origins(dc: HDC, rect: RECT, gap: i32) -> Option<[(i32, i32); 2]> {
+    let mut metrics = TEXTMETRICW::default();
+    if !unsafe { GetTextMetricsW(dc, &raw mut metrics) }.as_bool() {
+        return None;
+    }
+    let ink = |glyph: char| {
+        let mut gm = GLYPHMETRICS::default();
+        let res = unsafe {
+            GetGlyphOutlineW(
+                dc,
+                u32::from(glyph),
+                GGO_METRICS,
+                &raw mut gm,
+                0,
+                None,
+                &IDENTITY,
+            )
+        };
+        (res != GDI_ERROR as u32 && gm.gmBlackBoxX > 0 && gm.gmBlackBoxY > 0).then(|| {
+            let top = metrics.tmAscent - gm.gmptGlyphOrigin.y;
+            (
+                gm.gmptGlyphOrigin.x,
+                gm.gmBlackBoxX as i32,
+                top,
+                top + gm.gmBlackBoxY as i32,
+            )
+        })
+    };
+    let (comma_x, comma_w, comma_top, comma_bottom) = ink('，')?;
+    let (stop_x, stop_w, stop_top, stop_bottom) = ink('。')?;
+    let top = comma_top.min(stop_top);
+    let bottom = comma_bottom.max(stop_bottom);
+    let left = rect.left + (rect.right - rect.left - comma_w - gap - stop_w) / 2;
+    let y = rect.top + (rect.bottom - rect.top - (bottom - top)) / 2 - top;
+    Some([
+        (left - comma_x, y),
+        (left + comma_w + gap - stop_x, y),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -927,5 +1116,153 @@ mod tests {
 
         let empty = filter_font_entries(&entries, "definitely_no_such_font_xyz");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn optical_vertical_rect_centers_even_and_breaks_odd_ties_downward() {
+        // 96 DPI `中`: 20 px box, 11 px ink (`ink_top=3, ink_bottom=14`) -> top=5, bottom=4.
+        let r = optical_vertical_rect(
+            RECT {
+                left: 34,
+                top: 8,
+                right: 54,
+                bottom: 28,
+            },
+            3,
+            14,
+            17,
+        );
+        assert_eq!(r.left, 34);
+        assert_eq!(r.right, 54);
+        assert_eq!(r.top + 3 - 8, 5);
+        assert_eq!(28 - (r.top + 14), 4);
+        assert!(r.bottom >= r.top + 17);
+
+        // 144 DPI `中`: 30 px box, 18 px ink (`ink_top=4, ink_bottom=22`) -> top=6, bottom=6.
+        let r = optical_vertical_rect(
+            RECT {
+                left: 0,
+                top: 12,
+                right: 30,
+                bottom: 42,
+            },
+            4,
+            22,
+            25,
+        );
+        assert_eq!(r.top + 4 - 12, 6);
+        assert_eq!(42 - (r.top + 22), 6);
+    }
+
+    #[test]
+    fn badge_text_is_optically_centered_in_gdi_dib_across_dpis() {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+            CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, FF_DONTCARE, FW_BOLD, GdiFlush,
+            OUT_DEFAULT_PRECIS,
+        };
+        use windows::core::w;
+
+        let cases = [
+            ("中", w!("Microsoft YaHei UI"), 12_i32),
+            ("EN", w!("Segoe UI"), 10_i32),
+        ];
+        for (text, family, logical_size) in cases {
+            for dpi in [72_u32, 96, 120, 144, 168, 192] {
+                let box_px = crate::dpi_util::scale_dip(20, dpi);
+                let margin = 8_i32;
+                let canvas = box_px + margin * 2;
+                let dc = unsafe { CreateCompatibleDC(None) };
+                assert!(!dc.is_invalid());
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: canvas,
+                        biHeight: -canvas,
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits = std::ptr::null_mut();
+                let bmp = unsafe {
+                    CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                }
+                .expect("DIB section");
+                assert!(!bits.is_null());
+                let old_bmp = unsafe { SelectObject(dc, HGDIOBJ(bmp.0)) };
+                let pixel_bytes = (canvas * canvas * 4) as usize;
+                unsafe { std::ptr::write_bytes(bits.cast::<u8>(), 0, pixel_bytes) };
+
+                let font = unsafe {
+                    CreateFontW(
+                        -crate::dpi_util::scale_dip(logical_size, dpi),
+                        0,
+                        0,
+                        0,
+                        FW_BOLD.0 as i32,
+                        0,
+                        0,
+                        0,
+                        DEFAULT_CHARSET,
+                        OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS,
+                        CLEARTYPE_QUALITY,
+                        u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
+                        family,
+                    )
+                };
+                assert!(!font.is_invalid());
+
+                let badge = RECT {
+                    left: margin,
+                    top: margin,
+                    right: margin + box_px,
+                    bottom: margin + box_px,
+                };
+                draw_optically_centered_text(dc, text, badge, COLORREF(0x00ff_ffff), font);
+                let _ = unsafe { GdiFlush() };
+
+                let pixels = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_bytes) };
+                let mut min_y = canvas;
+                let mut max_y = -1_i32;
+                for y in 0..canvas {
+                    for x in 0..canvas {
+                        let off = ((y * canvas + x) * 4) as usize;
+                        if pixels[off] > 20 || pixels[off + 1] > 20 || pixels[off + 2] > 20 {
+                            min_y = min_y.min(y);
+                            max_y = max_y.max(y);
+                        }
+                    }
+                }
+
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(font.0));
+                    SelectObject(dc, old_bmp);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(dc);
+                }
+
+                assert!(max_y >= min_y, "no ink drawn for {text:?} at {dpi} DPI");
+                let top_gap = min_y - badge.top;
+                let bot_gap = (badge.bottom - 1) - max_y;
+                assert!(
+                    (top_gap - bot_gap).abs() <= 1,
+                    "vertical centering off for {text:?} at {dpi} DPI (box={box_px}): top_gap={top_gap}, bot_gap={bot_gap}"
+                );
+                if text == "中" && dpi == 96 {
+                    assert_eq!((top_gap, bot_gap), (5, 4));
+                }
+                if text == "中" && matches!(dpi, 120 | 144 | 168 | 192) {
+                    assert_eq!(
+                        top_gap, bot_gap,
+                        "expected exact 0px vertical balance for 中 at {dpi} DPI"
+                    );
+                }
+            }
+        }
     }
 }

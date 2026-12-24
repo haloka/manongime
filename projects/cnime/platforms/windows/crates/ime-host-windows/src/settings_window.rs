@@ -39,9 +39,21 @@ use windows::{
 };
 
 const CLASS: PCWSTR = w!("MaNongIme.Settings.v1");
+/// Initial window size; tall enough to show the appearance page without scrolling.
+const DEFAULT_W: i32 = 1020;
+const DEFAULT_H: i32 = 780;
 const SIDEBAR_W: i32 = 226;
 const SIDEBAR_MIN_H: i32 = 480;
 const HEADER_H: i32 = 66;
+/// Inner left/right padding of a card; fields, switches and buttons all end on this edge.
+const CARD_PAD: i32 = 18;
+/// Candidate and toolbar preview stages: top and bottom.
+const APPEARANCE_STAGE: (i32, i32) = (80, 220);
+const TOOLBAR_STAGE: (i32, i32) = (80, 174);
+/// A switch sits at the left of its 56pt control, so the control overhangs the card padding by
+/// this much to put the visible track flush with the fields and buttons in the same card.
+const TOGGLE_W: i32 = 56;
+const TOGGLE_OVERHANG: i32 = 11;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
@@ -847,10 +859,22 @@ impl Model {
     }
     fn toggle_row(&mut self, label: &str, key: &'static str, x: i32, y: i32, width: i32) {
         // Silent high-contrast switch: 42pt track + >=12pt trailing backdrop margin for native probes.
-        let toggle_w = 56;
-        self.label(label, rect(x, y, x + width - toggle_w - 8, y + 32), 14, false);
-        let area = rect(x + width - toggle_w, y, x + width, y + 32);
-        self.button(label, area, BindingKind::Toggle(key));
+        self.label(
+            label,
+            rect(x, y, x + width - TOGGLE_W - 8, y + 32),
+            14,
+            false,
+        );
+        self.toggle_at(label, key, x + width, y);
+    }
+    /// A switch whose visible track ends at `right`.
+    fn toggle_at(&mut self, label: &str, key: &'static str, right: i32, y: i32) {
+        let edge = right + TOGGLE_OVERHANG;
+        self.button(
+            label,
+            rect(edge - TOGGLE_W, y, edge, y + 32),
+            BindingKind::Toggle(key),
+        );
     }
     fn labeled_choice<S: Into<String>>(
         &mut self,
@@ -915,9 +939,9 @@ impl Model {
             .filter(|panel| panel.style == SPEED_STYLE_CUSTOM)
             .count() as i32;
         match SettingsTab::from_index(self.page) {
-            SettingsTab::Appearance => 676 + 44 * custom,
+            SettingsTab::Appearance => 738 + 44 * custom,
             SettingsTab::General if self.advanced => 710,
-            SettingsTab::Toolbar => 672,
+            SettingsTab::Toolbar => 694,
             SettingsTab::SyncAndBackup => 764,
             _ => 640,
         }
@@ -1082,28 +1106,31 @@ impl Model {
                     _ => self.dark,
                 };
                 self.card(
-                    rect(left, 72, right_edge, 212),
+                    rect(left, APPEARANCE_STAGE.0, right_edge, APPEARANCE_STAGE.1),
                     10,
                     CardTone::PreviewStage(stage_dark),
                 );
 
-                self.card(rect(left, 220, right_edge, 344), 10, CardTone::Surface);
-                self.inline_choice(
+                let g_gap = 12;
+                let cell_w = (inner_w - CARD_PAD * 2 - g_gap * 2) / 3;
+                let cx1 = left + CARD_PAD;
+                let cx2 = cx1 + cell_w + g_gap;
+                let cx3 = cx2 + cell_w + g_gap;
+                self.card(rect(left, 232, right_edge, 386), 10, CardTone::Surface);
+                self.labeled_choice(
                     "候选排列",
                     "preferences.appearance.orientation",
-                    left + 18,
-                    228,
-                    78,
-                    124,
+                    cx1,
+                    242,
+                    cell_w,
                     Self::choices(&[("竖排", 0), ("横排", 1)]),
                 );
-                self.inline_choice(
+                self.labeled_choice(
                     "整体缩放",
                     "preferences.appearance.ui_scale",
-                    left + 18,
-                    264,
-                    78,
-                    124,
+                    cx2,
+                    242,
+                    cell_w,
                     Self::choices(&[
                         ("75%", 75),
                         ("85%", 85),
@@ -1117,13 +1144,12 @@ impl Model {
                         ("200%", 200),
                     ]),
                 );
-                self.inline_choice(
+                self.labeled_choice(
                     "高分屏缩放",
                     "preferences.appearance.high_dpi_ui_scale",
-                    left + 18,
-                    300,
-                    78,
-                    124,
+                    cx3,
+                    242,
+                    cell_w,
                     Self::choices(&[
                         ("跟随整体", 0),
                         ("100%", 100),
@@ -1136,44 +1162,35 @@ impl Model {
                         ("200%", 200),
                     ]),
                 );
-                let preset_x = left + 244;
-                let preset_w = (right_edge - 18 - preset_x - 16) / 3;
                 self.label(
                     "场景与双屏预设（高亮当前生效项）",
-                    rect(preset_x, 228, right_edge - 18, 250),
+                    rect(cx1, 300, right_edge - CARD_PAD, 320),
                     13,
                     true,
                 );
-                self.action("紧凑 90%", preset_x, 258, preset_w, 34, 23);
-                self.action("标准 100%", preset_x + preset_w + 8, 258, preset_w, 34, 24);
-                self.action(
-                    "双屏高分 125%",
-                    preset_x + (preset_w + 8) * 2,
-                    258,
-                    right_edge - 18 - (preset_x + (preset_w + 8) * 2),
-                    34,
-                    25,
-                );
+                self.action("紧凑 90%", cx1, 322, cell_w, 32, 23);
+                self.action("标准 100%", cx2, 322, cell_w, 32, 24);
+                self.action("双屏高分 125%", cx3, 322, cell_w, 32, 25);
                 self.label_toned(
                     "高分屏缩放对系统 ≥150% 屏幕单独生效，外接 1080p 屏自动保持整体缩放",
-                    rect(preset_x, 300, right_edge - 18, 330),
+                    rect(cx1, 358, right_edge - CARD_PAD, 380),
                     12,
                     false,
                     LabelTone::Secondary,
                 );
 
-                self.card(rect(left, 352, right_edge, 444), 10, CardTone::Surface);
+                self.card(rect(left, 398, right_edge, 494), 10, CardTone::Surface);
                 self.label(
                     "皮肤与明暗主题",
-                    rect(left + 18, 362, right_edge - 210, 386),
+                    rect(left + 18, 408, right_edge - 230, 432),
                     14,
                     true,
                 );
                 self.inline_choice(
                     "明暗主题",
                     "preferences.appearance.theme",
-                    right_edge - 210,
-                    358,
+                    right_edge - CARD_PAD - 128 - 6 - 64,
+                    406,
                     64,
                     128,
                     Self::choices(&[("跟随系统", 0), ("浅色", 1), ("深色", 2)]),
@@ -1184,7 +1201,7 @@ impl Model {
                     let sx = left + 18 + i32::from(skin_id) * (skin_w + skin_gap);
                     self.button(
                         SKIN_NAMES.get(usize::from(skin_id)).copied().unwrap_or("奶油宇宙"),
-                        rect(sx, 396, sx + skin_w, 434),
+                        rect(sx, 442, sx + skin_w, 482),
                         BindingKind::Skin(skin_id),
                     );
                 }
@@ -1195,32 +1212,27 @@ impl Model {
                     .filter(|p| p.style == SPEED_STYLE_CUSTOM)
                     .count() as i32;
                 let font_choices = crate::system_fonts::installed_chinese_font_choices(&app_cfg.font);
-                let card3_bottom = 664 + 44 * custom_count;
-                self.card(rect(left, 452, right_edge, card3_bottom), 10, CardTone::Surface);
+                let card3_bottom = 724 + 44 * custom_count;
+                self.card(rect(left, 506, right_edge, card3_bottom), 10, CardTone::Surface);
                 self.label(
                     "候选框字体与测速读数板",
-                    rect(left + 18, 462, right_edge - 200, 486),
+                    rect(left + 18, 516, right_edge - 200, 540),
                     14,
                     true,
                 );
                 self.toggle_row(
                     "候选注解",
                     "preferences.appearance.annotations",
-                    right_edge - 178,
-                    458,
-                    160,
+                    right_edge - CARD_PAD - 126,
+                    512,
+                    126,
                 );
 
-                let g_gap = 12;
-                let cell_w = (inner_w - 36 - g_gap * 2) / 3;
-                let cx1 = left + 18;
-                let cx2 = cx1 + cell_w + g_gap;
-                let cx3 = cx2 + cell_w + g_gap;
                 self.labeled_choice(
                     "候选框字体",
                     "preferences.appearance.font",
                     cx1,
-                    494,
+                    546,
                     cell_w,
                     font_choices,
                 );
@@ -1228,7 +1240,7 @@ impl Model {
                     "拼音字号",
                     "preferences.appearance.preedit_size",
                     cx2,
-                    494,
+                    546,
                     cell_w,
                     Self::choices(&[
                         ("11", 11),
@@ -1249,7 +1261,7 @@ impl Model {
                     "候选字号",
                     "preferences.appearance.candidate_size",
                     cx3,
-                    494,
+                    546,
                     cell_w,
                     Self::choices(&[
                         ("11", 11),
@@ -1269,7 +1281,7 @@ impl Model {
                     "输入框高度",
                     "preferences.appearance.header_height",
                     cx1,
-                    548,
+                    604,
                     cell_w,
                     Self::choices(&[
                         ("极紧凑 (26)", 26),
@@ -1284,7 +1296,7 @@ impl Model {
                     "候选行高",
                     "preferences.appearance.row_height",
                     cx2,
-                    548,
+                    604,
                     cell_w,
                     Self::choices(&[
                         ("极紧凑 (24)", 24),
@@ -1300,7 +1312,7 @@ impl Model {
                     "每页候选数",
                     "preferences.appearance.page_size",
                     cx3,
-                    548,
+                    604,
                     cell_w,
                     Self::choices(&[("3 个", 3), ("5 个", 5), ("7 个", 7), ("9 个", 9)]),
                 );
@@ -1318,7 +1330,7 @@ impl Model {
                     "显示模式",
                     "preferences.appearance.diagnostics",
                     cx1,
-                    602,
+                    662,
                     cell_w,
                     vec![("日常", json!(false)), ("调试对照", json!(true))],
                 );
@@ -1326,7 +1338,7 @@ impl Model {
                     "浅色测速读数板",
                     "preferences.appearance.speed_light.style",
                     cx2,
-                    602,
+                    662,
                     cell_w,
                     styles.clone(),
                 );
@@ -1334,12 +1346,12 @@ impl Model {
                     "深色测速读数板",
                     "preferences.appearance.speed_dark.style",
                     cx3,
-                    602,
+                    662,
                     cell_w,
                     styles,
                 );
 
-                let mut cy = 660;
+                let mut cy = 720;
                 for (dark_mode, name, reset_id) in [(false, "浅色配色", 18), (true, "深色配色", 19)] {
                     let appearance = &self.config.preferences.appearance;
                     let panel = if dark_mode {
@@ -1360,7 +1372,7 @@ impl Model {
                             BindingKind::Color(dark_mode, slot),
                         );
                     }
-                    self.action("恢复预设", right_edge - 104, cy, 86, 32, reset_id);
+                    self.action("恢复预设", right_edge - CARD_PAD - 86, cy, 86, 32, reset_id);
                     cy += 44;
                 }
             }
@@ -1561,25 +1573,25 @@ impl Model {
                     _ => self.dark,
                 };
                 self.card(
-                    rect(left, 76, right_edge, 170),
+                    rect(left, TOOLBAR_STAGE.0, right_edge, TOOLBAR_STAGE.1),
                     10,
                     CardTone::PreviewStage(stage_dark),
                 );
 
-                self.card(rect(left, 180, right_edge, 254), 10, CardTone::Surface);
+                self.card(rect(left, 186, right_edge, 268), 10, CardTone::Surface);
                 self.label(
                     "托盘快捷形态预设（高亮当前生效形态）",
-                    rect(left + 18, 188, right_edge - 18, 206),
+                    rect(left + 18, 196, right_edge - 18, 216),
                     13,
                     true,
                 );
                 let form_gap = 10;
                 let form_w = (inner_w - 36 - form_gap * 2) / 3;
-                self.action("极简微豆", left + 18, 210, form_w, 34, 27);
+                self.action("极简微豆", left + 18, 222, form_w, 34, 27);
                 self.action(
                     "日常精简胶囊",
                     left + 18 + form_w + form_gap,
-                    210,
+                    222,
                     form_w,
                     34,
                     28,
@@ -1587,16 +1599,16 @@ impl Model {
                 self.action(
                     "特色测速胶囊",
                     left + 18 + (form_w + form_gap) * 2,
-                    210,
+                    222,
                     right_edge - 18 - (left + 18 + (form_w + form_gap) * 2),
                     34,
                     29,
                 );
 
-                self.card(rect(left, 264, right_edge, 496), 10, CardTone::Surface);
+                self.card(rect(left, 280, right_edge, 512), 10, CardTone::Surface);
                 self.label(
                     "浮动托盘行为与显示项",
-                    rect(left + 18, 276, right_edge - 18, 300),
+                    rect(left + 18, 292, right_edge - 18, 316),
                     14,
                     true,
                 );
@@ -1619,32 +1631,32 @@ impl Model {
                 .enumerate()
                 {
                     let x = if idx % 2 == 0 { col1_x } else { col2_x };
-                    let y = 308 + (idx as i32 / 2) * 36;
+                    let y = 324 + (idx as i32 / 2) * 36;
                     self.toggle_row(label, key, x, y, col_w);
                 }
                 self.label_toned(
                     "微豆保留迷你测速，双击展开，右键打开快捷菜单",
-                    rect(col2_x, 452, right_edge - 18, 484),
+                    rect(col2_x, 468, right_edge - 18, 500),
                     12,
                     false,
                     LabelTone::Muted,
                 );
 
-                self.card(rect(left, 506, right_edge, 662), 10, CardTone::Surface);
+                self.card(rect(left, 524, right_edge, 680), 10, CardTone::Surface);
                 self.label(
                     "今日输入测速与窗口位置",
-                    rect(left + 18, 518, right_edge - 240, 542),
+                    rect(left + 18, 536, right_edge - 320, 560),
                     14,
                     true,
                 );
                 self.label_toned(
                     "仅计上屏字数与时长，不记录正文且自动跳过密码框",
-                    rect(right_edge - 310, 520, right_edge - 18, 540),
+                    rect(right_edge - 310, 538, right_edge - 18, 558),
                     12,
                     false,
                     LabelTone::Muted,
                 );
-                let stats_box = rect(left + 18, 550, right_edge - 18, 594);
+                let stats_box = rect(left + 18, 568, right_edge - 18, 612);
                 self.card(stats_box, 8, CardTone::Recessed);
                 let summary_copy = self.typing_summary.clone();
                 self.label(
@@ -1659,11 +1671,11 @@ impl Model {
                     false,
                 );
 
-                self.action("恢复默认位置", left + 18, 610, 152, 34, 2);
-                self.action("清空测速记录", left + 182, 610, 152, 34, 17);
+                self.action("恢复默认位置", left + 18, 628, 152, 34, 2);
+                self.action("清空测速记录", left + 182, 628, 152, 34, 17);
                 self.label_toned(
                     "悬停测速板显示今日趋势浮卡，拖出屏幕自动回弹",
-                    rect(left + 348, 610, right_edge - 18, 644),
+                    rect(left + 348, 628, right_edge - 18, 662),
                     12,
                     false,
                     LabelTone::Secondary,
@@ -1730,6 +1742,7 @@ impl Model {
                     rect(left + 2, 232, right_edge - 2, 574),
                     BindingKind::List,
                 );
+                self.sync_phrase_actions();
                 unsafe {
                     SendMessageW(list, LB_RESETCONTENT, None, None);
                 }
@@ -1761,7 +1774,7 @@ impl Model {
                 );
             }
             SettingsTab::Privacy => {
-                self.card(rect(left, 82, right_edge, 228), 10, CardTone::Surface);
+                self.card(rect(left, 80, right_edge, 228), 10, CardTone::Surface);
                 self.label(
                     "个性化词频学习",
                     rect(left + 18, 96, right_edge - 96, 120),
@@ -1770,7 +1783,12 @@ impl Model {
                 );
                 self.button(
                     "个性化词频学习",
-                    rect(right_edge - 74, 94, right_edge - 18, 126),
+                    rect(
+                        right_edge - CARD_PAD + TOGGLE_OVERHANG - TOGGLE_W,
+                        94,
+                        right_edge - CARD_PAD + TOGGLE_OVERHANG,
+                        126,
+                    ),
                     BindingKind::Toggle("preferences.privacy.learning"),
                 );
                 self.label_toned(
@@ -1792,7 +1810,12 @@ impl Model {
                 );
                 self.button(
                     "本地使用观察记录",
-                    rect(right_edge - 74, 254, right_edge - 18, 286),
+                    rect(
+                        right_edge - CARD_PAD + TOGGLE_OVERHANG - TOGGLE_W,
+                        254,
+                        right_edge - CARD_PAD + TOGGLE_OVERHANG,
+                        286,
+                    ),
                     BindingKind::Toggle("preferences.privacy.observations"),
                 );
                 self.label_toned(
@@ -1848,14 +1871,14 @@ impl Model {
                 self.card(rect(left, 80, right_edge, 324), 10, CardTone::Surface);
                 self.label(
                     "手机协同与跨端剪贴板",
-                    rect(left + 20, 94, right_edge - 20, 118),
+                    rect(left + 18, 94, right_edge - 18, 118),
                     15,
                     true,
                 );
                 let phone_copy = self.phone_link_status.clone();
                 self.label_toned(
                     &phone_copy,
-                    rect(left + 20, 120, right_edge - 20, 142),
+                    rect(left + 18, 120, right_edge - 18, 142),
                     12,
                     false,
                     LabelTone::Secondary,
@@ -1863,44 +1886,44 @@ impl Model {
                 self.toggle_row(
                     "启用局域网手机协同",
                     PHONE_LINK_KEY,
-                    left + 20,
+                    left + 18,
                     152,
-                    inner_w - 40,
+                    inner_w - 36,
                 );
                 self.toggle_row(
                     "跨端加密剪贴板同步（自动跳过密码管理器）",
                     PHONE_CLIPBOARD_KEY,
-                    left + 20,
+                    left + 18,
                     192,
-                    inner_w - 40,
+                    inner_w - 36,
                 );
                 self.sync_collaboration_controls();
                 self.label_toned(
                     "配对二维码、已配对手机与跨网协同中心（含 Lua 同步审查）均在本机完成端到端握手。",
-                    rect(left + 20, 232, right_edge - 20, 254),
+                    rect(left + 18, 232, right_edge - 18, 254),
                     12,
                     false,
                     LabelTone::Muted,
                 );
-                self.action("配对新手机", left + 20, 268, 144, 34, 21);
+                self.action("配对新手机", left + 18, 268, 144, 34, 21);
                 self.action("已配对手机", left + 176, 268, 144, 34, 22);
                 self.action("多端协同中心", left + 332, 268, 152, 34, 20);
 
                 self.card(rect(left, 336, right_edge, 488), 10, CardTone::Surface);
                 self.label(
                     "配置与自定义短语备份恢复",
-                    rect(left + 20, 350, right_edge - 20, 374),
+                    rect(left + 18, 350, right_edge - 18, 374),
                     15,
                     true,
                 );
                 self.label_toned(
                     "导出文件包含外观皮肤、按键偏好、应用状态记忆和自定义短语；恢复全部默认不会删除自定义短语与个人学习数据。",
-                    rect(left + 20, 380, right_edge - 20, 412),
+                    rect(left + 18, 380, right_edge - 18, 412),
                     12,
                     false,
                     LabelTone::Secondary,
                 );
-                self.action("导出配置文件…", left + 20, 428, 154, 36, 10);
+                self.action("导出配置文件…", left + 18, 428, 154, 36, 10);
                 self.action("导入配置文件…", left + 186, 428, 154, 36, 11);
                 self.action("恢复全部默认设置", right_edge - 188, 428, 168, 36, 12);
 
@@ -1943,19 +1966,19 @@ impl Model {
                     false,
                     LabelTone::Muted,
                 );
-                self.action("打开配置目录", left + 20, 592, 140, 34, 13);
+                self.action("打开配置目录", left + 18, 592, 140, 34, 13);
                 self.action("打开日志目录", left + 170, 592, 140, 34, 26);
                 self.action("导出诊断摘要", left + 320, 592, 140, 34, 14);
                 self.toggle_row(
                     "启用本地故障诊断日志（默认关闭，不含输入内容）",
                     "preferences.privacy.diagnostic_log",
-                    left + 20,
+                    left + 18,
                     642,
-                    inner_w - 40,
+                    inner_w - 36,
                 );
                 self.label_toned(
                     "诊断日志与摘要仅记录皮肤、渲染与连接状态，不包含短语文字或实际输入内容。",
-                    rect(left + 20, 686, right_edge - 20, 712),
+                    rect(left + 18, 686, right_edge - 18, 712),
                     12,
                     false,
                     LabelTone::Muted,
@@ -1973,6 +1996,18 @@ impl Model {
         self.publish_scene();
         redraw.finish(self.controls.iter().map(|b| b.hwnd));
         let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+    /// 删除所选 only makes sense once a row is selected.
+    fn sync_phrase_actions(&self) {
+        for control in self
+            .controls
+            .iter()
+            .filter(|c| matches!(c.kind, BindingKind::Action(4)))
+        {
+            unsafe {
+                let _ = EnableWindow(control.hwnd, self.selected_phrase.is_some());
+            }
+        }
     }
     fn sync_collaboration_controls(&self) {
         let listen = self.config.preferences.collaboration.listen;
@@ -2252,8 +2287,8 @@ fn open_impl(service: Arc<SettingsService>, quit: bool, show: bool) -> windows::
                     st.pending_dpi = Some(dpi);
                 }
                 let margin = scale(24, dpi);
-                let width = scale(1020, dpi).min((info.rcWork.right - info.rcWork.left - margin).max(scale(580, dpi)));
-                let height = scale(720, dpi).min((info.rcWork.bottom - info.rcWork.top - margin).max(scale(400, dpi)));
+                let width = scale(DEFAULT_W, dpi).min((info.rcWork.right - info.rcWork.left - margin).max(scale(580, dpi)));
+                let height = scale(DEFAULT_H, dpi).min((info.rcWork.bottom - info.rcWork.top - margin).max(scale(400, dpi)));
                 let _ = unsafe {
                     SetWindowPos(
                         hwnd,
@@ -2675,8 +2710,8 @@ fn ensure_window_visible_on_monitor(hwnd: HWND, show: bool) {
     let twork = target_info.rcWork;
     let dpi = crate::dpi_util::monitor_dpi(target_monitor);
     let margin = scale(24, dpi);
-    let width = scale(1020, dpi).min((twork.right - twork.left - margin).max(scale(580, dpi)));
-    let height = scale(720, dpi).min((twork.bottom - twork.top - margin).max(scale(400, dpi)));
+    let width = scale(DEFAULT_W, dpi).min((twork.right - twork.left - margin).max(scale(580, dpi)));
+    let height = scale(DEFAULT_H, dpi).min((twork.bottom - twork.top - margin).max(scale(400, dpi)));
     if let Ok(owner) = unsafe { model(hwnd) }.ok_or(())
         && let Ok(mut state) = owner.try_borrow_mut()
     {
@@ -3173,17 +3208,28 @@ fn paint_preview_badge_cn(
 ) {
     let phys = physical(badge, dpi);
     rounded(dc, phys, scale(radius.min(5), dpi), fill_col, fill_col);
-    let lift = scale(1, dpi);
-    text_aligned(
-        dc,
-        "中",
-        rect(phys.left, phys.top - lift, phys.right, phys.bottom - lift),
-        text_col,
-        12,
-        true,
-        dpi,
-        DT_CENTER,
-    );
+    let font = unsafe {
+        CreateFontW(
+            -scale(12, dpi),
+            0,
+            0,
+            0,
+            700,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Microsoft YaHei UI"),
+        )
+    };
+    if !font.is_invalid() {
+        crate::system_fonts::draw_optically_centered_text(dc, "中", phys, text_col, font);
+        let _ = unsafe { DeleteObject(HGDIOBJ(font.0)) };
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3339,29 +3385,11 @@ fn paint_mini_toolbar(
             physical(rect(x, bar.top + 9, x + 1, bar.bottom - 9), dpi),
             sep_col,
         );
-        let lift = scale(4, dpi).max(3);
-        let p_rect = physical(rect(x + 4, bar.top, x + 36, bar.bottom), dpi);
-        let lifted = rect(p_rect.left, p_rect.top - lift, p_rect.right, p_rect.bottom - lift);
-        let mid = (lifted.left + lifted.right) / 2;
-        text_aligned(
+        crate::system_fonts::draw_fullwidth_punctuation(
             dc,
-            "，",
-            rect(lifted.left, lifted.top, mid + scale(4, dpi), lifted.bottom),
-            tool_col,
-            13,
-            false,
+            physical(rect(x + 3, bar.top, x + 35, bar.bottom), dpi),
             dpi,
-            DT_CENTER,
-        );
-        text_aligned(
-            dc,
-            "。",
-            rect(mid - scale(2, dpi), lifted.top, lifted.right, lifted.bottom),
             tool_col,
-            13,
-            false,
-            dpi,
-            DT_CENTER,
         );
         x += 38;
     }
@@ -3396,7 +3424,7 @@ fn paint_candidate_preview(dc: HDC, state: &PaintSnapshot) {
     };
     let left = SIDEBAR_W + 26;
     let right_edge = state.width - 26;
-    let box_rect = rect(left, 72, right_edge, 212);
+    let box_rect = rect(left, APPEARANCE_STAGE.0, right_edge, APPEARANCE_STAGE.1);
     let stage_muted = if preview_dark {
         rgb(0x98, 0xA2, 0xB6)
     } else {
@@ -3679,7 +3707,7 @@ fn paint_toolbar_preview(dc: HDC, state: &PaintSnapshot) {
     };
     let left = SIDEBAR_W + 26;
     let right_edge = state.width - 26;
-    let box_rect = rect(left, 76, right_edge, 170);
+    let box_rect = rect(left, TOOLBAR_STAGE.0, right_edge, TOOLBAR_STAGE.1);
     let stage_muted = if preview_dark {
         rgb(0x98, 0xA2, 0xB6)
     } else {
@@ -3766,8 +3794,11 @@ fn paint_storage_meter(dc: HDC, state: &PaintSnapshot) {
         DT_RIGHT,
     );
     let track = rect(meter.left + 14, meter.top + 42, track_r, meter.top + 50);
-    let track_bg = if state.dark { rgb(54, 54, 50) } else { rgb(225, 222, 215) };
+    let track_bg = if state.dark { rgb(0x32, 0x3A, 0x4C) } else { rgb(225, 222, 215) };
     rounded(dc, physical(track, state.dpi), scale(4, state.dpi), track_bg, track_bg);
+    if state.observation_bytes == 0 {
+        return;
+    }
     let fill_w = ((track.right - track.left) as f64 * ratio).round() as i32;
     let fill_r = rect(track.left, track.top, (track.left + fill_w.max(8)).min(track.right), track.bottom);
     rounded(dc, physical(fill_r, state.dpi), scale(4, state.dpi), state.accent(), state.accent());
@@ -3854,7 +3885,7 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
     if matches!(current_tab, SettingsTab::SyncAndBackup) {
         draw_product_icon(
             dc,
-            scale(SIDEBAR_W + 26 + 20, state.dpi),
+            scale(SIDEBAR_W + 26 + CARD_PAD, state.dpi),
             scale(520, state.dpi),
             scale(48, state.dpi),
         );
@@ -3973,13 +4004,6 @@ fn paint(dc: HDC, state: &PaintSnapshot) {
     let foot_pill = rect(12, sb_h - 50, SIDEBAR_W - 12, sb_h - 14);
     rounded(
         dc,
-        physical(foot_pill, state.dpi),
-        scale(8, state.dpi),
-        state.recessed_bg(),
-        state.border(),
-    );
-    rounded(
-        dc,
         physical(rect(foot_pill.left + 12, foot_pill.top + 14, foot_pill.left + 20, foot_pill.top + 22), state.dpi),
         scale(4, state.dpi),
         state.ok_text(),
@@ -4016,14 +4040,17 @@ fn draw_nav_glyph(dc: HDC, area: RECT, page: usize, color: COLORREF, dpi: u32) {
     let glyph_code = match SettingsTab::from_index(page) {
         SettingsTab::Appearance => 0xe790_u16,
         SettingsTab::General => 0xe713_u16,
-        SettingsTab::Toolbar => 0xe737_u16,
+        SettingsTab::Toolbar => 0xec4a_u16,
         SettingsTab::Phrases => 0xe82d_u16,
-        SettingsTab::Privacy => 0xe945_u16,
+        SettingsTab::Privacy => 0xea18_u16,
         SettingsTab::SyncAndBackup => 0xe895_u16,
     };
+    draw_glyph(dc, area, glyph_code, 15, color, dpi);
+}
+fn draw_glyph(dc: HDC, area: RECT, code: u16, size: i32, color: COLORREF, dpi: u32) {
     let font = unsafe {
         CreateFontW(
-            -scale(14, dpi),
+            -scale(size, dpi),
             0,
             0,
             0,
@@ -4040,7 +4067,7 @@ fn draw_nav_glyph(dc: HDC, area: RECT, page: usize, color: COLORREF, dpi: u32) {
         )
     };
     let mut r = area;
-    let mut glyph = [glyph_code];
+    let mut glyph = [code];
     unsafe {
         let old = SelectObject(dc, HGDIOBJ(font.0));
         SetTextColor(dc, color);
@@ -4085,15 +4112,15 @@ fn draw_control_content(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
     };
     let surface = if pressed {
         if state.dark {
-            rgb(62, 62, 58)
+            rgb(0x33, 0x3B, 0x4E)
         } else {
-            rgb(230, 227, 220)
+            rgb(0xE0, 0xDC, 0xD3)
         }
     } else if hot {
         if state.dark {
-            rgb(52, 52, 48)
+            rgb(0x2B, 0x32, 0x43)
         } else {
-            rgb(244, 242, 237)
+            rgb(0xE9, 0xE6, 0xDF)
         }
     } else {
         state.recessed_bg()
@@ -4230,62 +4257,62 @@ fn draw_control_content(state: &PaintSnapshot, item: &DRAWITEMSTRUCT) {
             let bd = if on { accent } else { stroke };
             let fg = if on { state.accent_text() } else { state.text() };
             rounded(dc, box_r, scale(8, dpi), bg, bd);
-            let tone = ime_preferences_windows::skins::skin(*skin_id).tone(state.dark);
-            let sw_bg = tone
-                .candidate
-                .map_or_else(
-                    || rgb(tone.toolbar.surface[0], tone.toolbar.surface[1], tone.toolbar.surface[2]),
-                    |c| rgb(c.surface[0], c.surface[1], c.surface[2]),
-                );
-            let sw_dot = match *skin_id {
-                0 => {
-                    if state.dark {
-                        rgb(0xF2, 0xCE, 0x86)
-                    } else {
-                        rgb(0x2B, 0x5B, 0x9E)
-                    }
-                }
-                1 => {
-                    if state.dark {
-                        rgb(0x9C, 0xA3, 0xAF)
-                    } else {
-                        rgb(0x71, 0x71, 0x7A)
-                    }
-                }
-                2 => {
-                    if state.dark {
-                        rgb(0x60, 0xA5, 0xFA)
-                    } else {
-                        rgb(0x1D, 0x5F, 0xD6)
-                    }
-                }
-                _ => rgb(0xD4, 0x55, 0x2B),
-            };
-            let chip = scale(20, dpi);
-            let top = r.top + (r.bottom - r.top - chip) / 2;
-            let left = r.left + scale(10, dpi);
-            rounded(
-                dc,
-                rect(left, top, left + chip, top + chip),
-                scale(5, dpi),
-                sw_bg,
-                state.border(),
+            let skin = ime_preferences_windows::skins::skin(*skin_id);
+            let tone = skin.tone(state.dark);
+            let to_ref = |c: ime_preferences_windows::skins::Color| rgb(c[0], c[1], c[2]);
+            let (paper, edge, row, mark) = tone.candidate.map_or_else(
+                || {
+                    let t = tone.toolbar;
+                    (to_ref(t.surface), to_ref(t.border), to_ref(t.hover), to_ref(t.tools))
+                },
+                |c| {
+                    (
+                        to_ref(c.surface),
+                        to_ref(c.border),
+                        to_ref(c.selected),
+                        to_ref(c.selection_indicator),
+                    )
+                },
             );
-            let dot = scale(8, dpi);
-            let dx = left + (chip - dot) / 2;
-            let dy = top + (chip - dot) / 2;
+            let corner = match skin.shape.window {
+                ime_preferences_windows::skins::WindowCorner::Round => 5,
+                ime_preferences_windows::skins::WindowCorner::RoundSmall => 3,
+                ime_preferences_windows::skins::WindowCorner::Square => 0,
+            };
+            let chip = scale(34, dpi);
+            let chip_h = scale(24, dpi);
+            let top = r.top + (r.bottom - r.top - chip_h) / 2;
+            let left = r.left + scale(9, dpi);
             rounded(
                 dc,
-                rect(dx, dy, dx + dot, dy + dot),
-                scale(4, dpi),
-                sw_dot,
-                sw_dot,
+                rect(left, top, left + chip, top + chip_h),
+                scale(corner, dpi),
+                paper,
+                edge,
+            );
+            let inset = scale(4, dpi);
+            let row_r = rect(
+                left + inset,
+                top + scale(7, dpi),
+                left + chip - inset,
+                top + chip_h - scale(7, dpi),
+            );
+            rounded(dc, row_r, scale(corner.min(2), dpi), row, row);
+            fill(
+                dc,
+                rect(
+                    row_r.left + scale(2, dpi),
+                    row_r.top + scale(2, dpi),
+                    row_r.left + scale(4, dpi),
+                    row_r.bottom - scale(2, dpi),
+                ),
+                mark,
             );
             let name = SKIN_NAMES.get(usize::from(*skin_id)).copied().unwrap_or("奶油宇宙");
             text(
                 dc,
                 name,
-                rect(left + chip + scale(8, dpi), r.top, r.right - scale(6, dpi), r.bottom),
+                rect(left + chip + scale(10, dpi), r.top, r.right - scale(6, dpi), r.bottom),
                 fg,
                 13,
                 on,
@@ -4498,39 +4525,8 @@ fn show_error(hwnd: HWND, s: &str) {
         );
     }
 }
-fn draw_chevron(dc: HDC, mut area: RECT, color: COLORREF, dpi: u32) {
-    let font = unsafe {
-        CreateFontW(
-            -scale(12, dpi),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe Fluent Icons"),
-        )
-    };
-    let mut glyph = [0xe70d_u16];
-    unsafe {
-        let old = SelectObject(dc, HGDIOBJ(font.0));
-        SetTextColor(dc, color);
-        SetBkMode(dc, TRANSPARENT);
-        DrawTextW(
-            dc,
-            &mut glyph,
-            &mut area,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
-        SelectObject(dc, old);
-        let _ = DeleteObject(HGDIOBJ(font.0));
-    }
+fn draw_chevron(dc: HDC, area: RECT, color: COLORREF, dpi: u32) {
+    draw_glyph(dc, area, 0xe70d, 10, color, dpi);
 }
 fn choose_value(
     state: &mut Model,
@@ -5076,6 +5072,7 @@ fn command_with_input(
             } else {
                 state.selected_phrase = None;
             }
+            state.sync_phrase_actions();
             state.publish_scene();
             return Ok(());
         }

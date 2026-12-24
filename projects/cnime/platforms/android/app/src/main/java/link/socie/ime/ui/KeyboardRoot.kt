@@ -88,7 +88,7 @@ class KeyboardRoot(
         keyboard.heightScale = scale
     }
 
-    fun showPanel(items: List<TopBar.Candidate>, ruby: List<String?>?) {
+    fun showPanel(items: List<TopBar.Candidate>, ruby: List<String?>?, resetScroll: Boolean = true) {
         keyboard.cancelTouch()
         clipboardPanel.cancelTouch()
         keyboard.visibility = View.INVISIBLE
@@ -97,7 +97,7 @@ class KeyboardRoot(
         if (panel.layoutParams.height != keysHeight) {
             panel.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, keysHeight)
         }
-        panel.setCandidates(items, ruby)
+        panel.setCandidates(items, ruby, resetScroll)
         panel.visibility = View.VISIBLE
     }
 

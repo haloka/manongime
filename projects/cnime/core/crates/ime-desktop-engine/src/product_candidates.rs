@@ -121,6 +121,17 @@ fn canonicalize_candidate_representations_with_policy(
                     .all(|reading| reading.split_ascii_whitespace().count() == 1);
             let preserves_leading_word_anchor = current_has_no_lexical_word_anchor
                 || candidate.terms.first() == current.terms.first()
+                || candidate
+                    .terms
+                    .first()
+                    .zip(current.terms.first())
+                    .is_some_and(|(cand_head, cur_head)| {
+                        cur_head.chars().count() >= 2
+                            && cand_head.starts_with(cur_head.as_str())
+                            && cand_head.len() > cur_head.len()
+                            && candidate.lexical_coverage.covered_syllables
+                                > current.lexical_coverage.covered_syllables
+                    })
                 || (merge_singletons
                     && decoder_winner == Some(current.stable_id)
                     && supported_singleton_paths.contains(&candidate.term_pinyin)

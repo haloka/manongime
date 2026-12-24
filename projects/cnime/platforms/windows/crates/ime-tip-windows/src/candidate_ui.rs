@@ -25,7 +25,8 @@ use windows::core::{BOOL, BSTR, ComObject, Error, GUID, Interface, Result, imple
 
 use crate::counter::{CandidateUiElementCounter, ObjectCounter};
 use crate::emergency_candidate_strip::{
-    EmergencyCandidateStrip, is_empty_anchor, to_physical_anchor_rect,
+    EmergencyCandidateStrip, InprocCandidateRow, InprocCandidateView, is_empty_anchor,
+    to_physical_anchor_rect,
 };
 use crate::identity::{CANDIDATE_UI_GUID, ENGINEERING_DISPLAY_NAME};
 use crate::service::{TextService, record_bridge_event};
@@ -382,23 +383,24 @@ impl CandidateUiShared {
         if let Some(reason) = fallback_reason
             && self.last_ui_route.replace(Some(reason)) != Some(reason)
         {
-            crate::diag_log::log_warn(
-                "ui_route",
-                "fallback_emergency",
-                &format!(
-                    "reason={reason} host_hwnd=0x{:x} context_id={} epoch={}",
-                    host_window.map_or(0, |h| h.0 as usize),
-                    self.context_id.0,
-                    self.context_epoch.0
-                ),
+            let detail = format!(
+                "reason={reason} host_hwnd=0x{:x} context_id={} epoch={}",
+                host_window.map_or(0, |h| h.0 as usize),
+                self.context_id.0,
+                self.context_epoch.0
             );
+            if matches!(reason, "elevated_band" | "elevated_topmost") {
+                crate::diag_log::log_info("ui_route", "fallback_emergency", &detail);
+            } else {
+                crate::diag_log::log_warn("ui_route", "fallback_emergency", &detail);
+            }
         }
         if self.hosted_active.replace(false) {
             owner
                 .get()
                 .hide_hosted_candidate_ui(self.context_id, self.context_epoch);
         }
-        self.sync_emergency_strip(raw_anchor);
+        self.sync_emergency_strip(raw_anchor, host_window, owner.clone());
         if fallback_reason == Some("bridge_no_hosted_ui_cap") {
             owner.get().probe_hosted_candidate_ui_reconnect();
         }
@@ -501,10 +503,31 @@ impl CandidateUiShared {
         }
     }
 
-    fn sync_emergency_strip(&self, physical_anchor: RECT) {
+    fn sync_emergency_strip(
+        &self,
+        raw_anchor: RECT,
+        host_window: Option<HWND>,
+        owner: ComObject<TextService>,
+    ) {
         let mut strip = self.emergency_window.borrow_mut().take();
+        if strip
+            .as_ref()
+            .is_some_and(|existing| !existing.matches_host_window(host_window))
+        {
+            strip = None;
+        }
         if strip.is_none() {
-            match EmergencyCandidateStrip::create() {
+            let click_owner = owner.clone();
+            let on_finalize = Rc::new(move |candidate_id: CandidateId, revision: u64| {
+                let _ = click_owner.get().process_candidate_ui_command(
+                    click_owner.clone(),
+                    CandidateUiCommand::Finalize {
+                        candidate_id,
+                        revision,
+                    },
+                );
+            });
+            match EmergencyCandidateStrip::create_for_host(host_window, Some(on_finalize)) {
                 Ok(created) => strip = Some(created),
                 Err(error) => {
                     crate::diag_log::log_warn(
@@ -525,30 +548,66 @@ impl CandidateUiShared {
         };
         let preedit = self.preedit.borrow().clone();
         let snapshot_ref = self.snapshot.borrow();
-        let rows: Vec<(usize, String)> = snapshot_ref.as_ref().map_or_else(Vec::new, |snapshot| {
-            snapshot
-                .page_entries()
-                .iter()
-                .enumerate()
-                .map(|(idx, entry)| (idx + 1, entry.text().to_owned()))
-                .collect()
-        });
-        let selected_row = if self.highlight_selection.get() {
-            snapshot_ref.as_ref().and_then(|snapshot| {
-                snapshot
-                    .selected_index()
-                    .checked_sub(snapshot.page_start())
-                    .filter(|idx| *idx < snapshot.page_entries().len())
-            })
-        } else {
-            None
-        };
+        let input_bytes = self.input_bytes.get();
+        let prediction_mode = self.prediction_mode.get();
+        let (rows, selected_row, has_prev_page, has_next_page, revision, pending) =
+            if let Some(snapshot) = snapshot_ref.as_ref() {
+                let page_entries = snapshot.page_entries();
+                let rows: Vec<InprocCandidateRow> = page_entries
+                    .iter()
+                    .take(MAX_CANDIDATES)
+                    .enumerate()
+                    .map(|(idx, entry)| InprocCandidateRow {
+                        number: idx + 1,
+                        candidate_id: entry.id(),
+                        partial: !prediction_mode && entry_is_partial(entry, input_bytes),
+                        text: truncate_utf8(entry.text(), MAX_DECODE_CANDIDATE_UTF8_BYTES),
+                        annotation: entry
+                            .annotation()
+                            .map(|ann| truncate_utf8(ann, MAX_CANDIDATE_UI_ANNOTATION_UTF8_BYTES))
+                            .filter(|ann| !ann.is_empty()),
+                        subtitle: entry.subtitle().and_then(sanitize_subtitle),
+                    })
+                    .collect();
+                let selected_row = if self.highlight_selection.get() {
+                    snapshot
+                        .selected_index()
+                        .checked_sub(snapshot.page_start())
+                        .filter(|idx| *idx < rows.len())
+                } else {
+                    None
+                };
+                let has_prev_page = snapshot.page_start() > 0;
+                let has_next_page = snapshot
+                    .page_start()
+                    .saturating_add(page_entries.len())
+                    < snapshot.entries().len();
+                let pending = self.pending.get() || snapshot.carried_prefix();
+                (
+                    rows,
+                    selected_row,
+                    has_prev_page,
+                    has_next_page,
+                    snapshot.revision(),
+                    pending,
+                )
+            } else {
+                (Vec::new(), None, false, false, 0, true)
+            };
         drop(snapshot_ref);
-        let waiting_hint = self.waiting_hint.get();
+        let view = InprocCandidateView {
+            preedit,
+            rows,
+            selected_row,
+            waiting_hint: self.waiting_hint.get(),
+            has_prev_page,
+            has_next_page,
+            revision,
+            pending,
+            prediction_mode: self.prediction_mode.get(),
+        };
         let visible = self.requested_visible.get();
-        strip.update(&preedit, &rows, selected_row, waiting_hint);
-        strip.request_visibility(visible);
-        strip.position(physical_anchor);
+        strip.sync(view, visible, raw_anchor);
         let mut slot = self.emergency_window.borrow_mut();
         if slot.is_none() {
             *slot = Some(strip);

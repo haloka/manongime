@@ -116,7 +116,7 @@ data class AndroidBackupData(
     val learning: Boolean = true,
     val nextWord: Boolean = true,
     val doubleSpacePeriod: Boolean = true,
-    val undoCommit: Boolean = true,
+    val undoCommit: Boolean = false,
     val inlineComposing: Boolean = true,
     val traditionalOutput: Boolean = false,
     val fuzzyInitials: Boolean = false,

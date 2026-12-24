@@ -18,6 +18,10 @@ use crate::crypto::{
 use crate::pairing::{sanitize_device_name, strip_disallowed_and_truncate};
 
 pub const DEFAULT_STUN_PROBE_HOST: &str = "stun.imehub.socie.link:3478";
+pub const RELAY_WS_PATH_PREFIX: &str = "/api/v1/ime/relay?session=";
+pub const RELAY_SESSION_ID_LEN: usize = 43;
+pub const MIN_RELAY_MAX_FRAME_BYTES: usize = 1200;
+pub const MAX_RELAY_MAX_FRAME_BYTES: usize = 65535;
 const MAX_HUB_RESPONSE_BYTES: u64 = 512 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 512;
 const MAX_ERROR_CODE_CHARS: usize = 64;
@@ -124,6 +128,55 @@ pub struct PunchSignal {
     pub ipv6_addrs: Vec<String>,
     #[serde(default)]
     pub stun_ipv4: String,
+    #[serde(default)]
+    pub relay_session_id: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct RelayOpenResponse {
+    pub session_id: String,
+    pub ws_path: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    pub max_frame_bytes: usize,
+    pub pair_timeout_s: u64,
+    pub idle_timeout_s: u64,
+    pub max_lifetime_s: u64,
+}
+
+impl fmt::Debug for RelayOpenResponse {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayOpenResponse")
+            .field("session_id", &"<redacted>")
+            .field("ws_path", &"/api/v1/ime/relay?session=<redacted>")
+            .field("expires_at", &self.expires_at)
+            .field("max_frame_bytes", &self.max_frame_bytes)
+            .field("pair_timeout_s", &self.pair_timeout_s)
+            .field("idle_timeout_s", &self.idle_timeout_s)
+            .field("max_lifetime_s", &self.max_lifetime_s)
+            .finish()
+    }
+}
+
+#[must_use]
+pub fn is_valid_relay_session_id(session_id: &str) -> bool {
+    session_id.len() == RELAY_SESSION_ID_LEN
+        && session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[must_use]
+pub fn is_valid_relay_ws_path(ws_path: &str) -> bool {
+    if ws_path.contains('\\')
+        || ws_path.contains('#')
+        || ws_path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    ws_path
+        .strip_prefix(RELAY_WS_PATH_PREFIX)
+        .is_some_and(is_valid_relay_session_id)
 }
 
 #[derive(Clone)]
@@ -132,7 +185,7 @@ pub struct HubClient {
     agent: Agent,
 }
 
-fn extract_authority(url: &str) -> Option<(&str, &str)> {
+pub(crate) fn extract_authority(url: &str) -> Option<(&str, &str)> {
     let (scheme, after_scheme) = url.split_once("://")?;
     if scheme.is_empty() || after_scheme.is_empty() {
         return None;
@@ -150,13 +203,13 @@ fn extract_authority(url: &str) -> Option<(&str, &str)> {
     Some((scheme, authority))
 }
 
-fn is_valid_port(port_str: &str) -> bool {
+pub(crate) fn is_valid_port(port_str: &str) -> bool {
     !port_str.is_empty()
         && port_str.bytes().all(|b| b.is_ascii_digit())
         && port_str.parse::<u16>().is_ok_and(|p| p >= 1)
 }
 
-fn is_valid_authority(authority: &str) -> bool {
+pub(crate) fn is_valid_authority(authority: &str) -> bool {
     if let Some(rest) = authority.strip_prefix('[') {
         let Some((addr, after)) = rest.split_once(']') else {
             return false;
@@ -178,7 +231,7 @@ fn is_valid_authority(authority: &str) -> bool {
     !authority.is_empty()
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
+pub(crate) fn is_loopback_authority(authority: &str) -> bool {
     if let Some(rest) = authority.strip_prefix("[::1]") {
         return rest.is_empty() || rest.strip_prefix(':').is_some_and(is_valid_port);
     }
@@ -192,7 +245,7 @@ fn is_loopback_authority(authority: &str) -> bool {
     authority == "127.0.0.1" || authority.eq_ignore_ascii_case("localhost")
 }
 
-fn is_loopback_http_url(url: &str) -> bool {
+pub(crate) fn is_loopback_http_url(url: &str) -> bool {
     let Some((scheme, authority)) = extract_authority(url) else {
         return false;
     };
@@ -631,6 +684,92 @@ impl HubClient {
         let resp: WaitResp = get_json_ok(&self.agent, &url, device_token)?;
         Ok(resp.punch_signals)
     }
+
+    /// Requests a Tier-4 zero-plaintext E2E WSS ciphertext relay session (`POST /api/v1/ime/relay/open`).
+    /// Strictly validates `session_id` (43-char base64url) and relative `ws_path` without following redirects.
+    /// Only HTTP 401 returns `Err(e)` where `e.is_unauthorized()` is `true`.
+    pub fn open_relay(
+        &self,
+        device_token: &[u8; DEVICE_TOKEN_BYTES],
+        target_device_id: &[u8; 16],
+    ) -> Result<RelayOpenResponse, HubError> {
+        #[derive(Serialize)]
+        struct OpenRelayReq {
+            target_device_id: String,
+        }
+        let url = format!("{}/api/v1/ime/relay/open", self.base_url);
+        let resp: RelayOpenResponse = post_json_ok(
+            &self.agent,
+            &url,
+            Some(device_token),
+            &OpenRelayReq {
+                target_device_id: format_uuid(target_device_id),
+            },
+        )?;
+        validate_relay_open_response(resp)
+    }
+
+    /// Reports a minimal, secret-free link-state diagnostic observation (`POST /api/v1/ime/link-state`)
+    /// for RAM-only topology rendering on `imehub`. Never sends plaintext input or raw IPs.
+    pub fn report_link_state(
+        &self,
+        device_token: &[u8; DEVICE_TOKEN_BYTES],
+        target_device_id: Option<&[u8; 16]>,
+        state: &str,
+        channel: &str,
+        rtt_ms: u32,
+        direct_fail_reason: &str,
+    ) -> Result<(), HubError> {
+        #[derive(Serialize)]
+        struct LinkStateReq<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            target_device_id: Option<String>,
+            state: &'a str,
+            channel: &'a str,
+            rtt_ms: u32,
+            direct_fail_reason: &'a str,
+        }
+        #[derive(Deserialize)]
+        struct LinkStateResp {
+            #[allow(dead_code)]
+            ok: bool,
+        }
+        let url = format!("{}/api/v1/ime/link-state", self.base_url);
+        let _: LinkStateResp = post_json_ok(
+            &self.agent,
+            &url,
+            Some(device_token),
+            &LinkStateReq {
+                target_device_id: target_device_id.map(format_uuid),
+                state,
+                channel,
+                rtt_ms: rtt_ms.min(60_000),
+                direct_fail_reason,
+            },
+        )?;
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_relay_open_response(
+    resp: RelayOpenResponse,
+) -> Result<RelayOpenResponse, HubError> {
+    if !is_valid_relay_session_id(&resp.session_id) {
+        return Err(HubError::Decode(
+            "invalid relay session_id format".to_owned(),
+        ));
+    }
+    if !is_valid_relay_ws_path(&resp.ws_path)
+        || resp.ws_path.strip_prefix(RELAY_WS_PATH_PREFIX) != Some(resp.session_id.as_str())
+    {
+        return Err(HubError::Decode("invalid relay ws_path".to_owned()));
+    }
+    if !(MIN_RELAY_MAX_FRAME_BYTES..=MAX_RELAY_MAX_FRAME_BYTES).contains(&resp.max_frame_bytes) {
+        return Err(HubError::Decode(
+            "invalid relay max_frame_bytes".to_owned(),
+        ));
+    }
+    Ok(resp)
 }
 
 #[must_use]
@@ -778,7 +917,7 @@ fn get_json_ok<Resp: for<'de> Deserialize<'de>>(
     serde_json::from_slice(&bytes).map_err(|e| HubError::Decode(e.to_string()))
 }
 
-fn parse_error_status(status: u16, bytes: &[u8]) -> HubError {
+pub(crate) fn parse_error_status(status: u16, bytes: &[u8]) -> HubError {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum ErrorField {

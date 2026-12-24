@@ -50,6 +50,13 @@ class PopupOverlay(context: Context) : View(context) {
     private var menuVerbW = 0f
     private var pinned: ((Int) -> Unit)? = null
 
+    /** True while a long-press menu (active drag or pinned tap-to-pick) is currently visible. */
+    val hasOpenMenu: Boolean
+        get() = menu != null
+
+    /** Optional hook invoked whenever an open menu closes via [hideAll]. */
+    var onMenuDismissed: (() -> Unit)? = null
+
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val bounds = Rect()
@@ -207,6 +214,7 @@ class PopupOverlay(context: Context) : View(context) {
     }
 
     fun hideAll() {
+        val hadMenu = menu != null
         if (previewRect == null && options.isEmpty() && menu == null) {
             if (layerType != LAYER_TYPE_NONE) setLayerType(LAYER_TYPE_NONE, null)
             return
@@ -218,6 +226,7 @@ class PopupOverlay(context: Context) : View(context) {
         menuSelected = -1
         if (layerType != LAYER_TYPE_NONE) setLayerType(LAYER_TYPE_NONE, null)
         invalidate()
+        if (hadMenu) onMenuDismissed?.invoke()
     }
 
     override fun onDraw(canvas: Canvas) {

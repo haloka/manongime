@@ -115,4 +115,18 @@ class CustomPhraseAndBackupTest {
         assertTrue(AndroidSettingsBackup.decode("{broken").isFailure)
         assertTrue(AndroidSettingsBackup.decode("[]").isFailure)
     }
+
+    @Test
+    fun backupUndoCommitDefaultsFalseAndRoundTripsExplicitTrue() {
+        assertFalse(AndroidBackupData().undoCommit)
+
+        val omittedJson = """{"schema":"cnime-android-backup-v1"}"""
+        val omitted = AndroidSettingsBackup.decode(omittedJson).getOrThrow()
+        assertFalse(omitted.undoCommit)
+
+        val optedIn = AndroidBackupData(undoCommit = true)
+        val encoded = AndroidSettingsBackup.encode(optedIn)
+        val restored = AndroidSettingsBackup.decode(encoded).getOrThrow()
+        assertTrue(restored.undoCommit)
+    }
 }

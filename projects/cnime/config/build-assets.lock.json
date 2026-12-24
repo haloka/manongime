@@ -1,24 +1,24 @@
 {
   "schema": "manongime-build-assets-lock-v1",
-  "bundle_id": "data-2026.12.21",
+  "bundle_id": "data-2026.12.24",
   "license": "GPL-3.0-only",
-  "created_utc": "2026-12-21T06:08:08.3685844Z",
-  "archive_name": "manongime-data-data-2026.12.21.7z",
-  "archive_bytes": 52804294,
-  "archive_sha256": "7414F64949B561DD95465D89DF7DFC765F325B731CD197ADD5575895CF60853D",
+  "created_utc": "2026-12-24T00:33:12.8072573Z",
+  "archive_name": "manongime-data-data-2026.12.24.7z",
+  "archive_bytes": 52673675,
+  "archive_sha256": "89DAF086A9099D46A603A08794C73A88B937FE74336F76D86C77F52D881AE57C",
   "urls": [
-    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.21/manongime-data-data-2026.12.21.7z"
+    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.24/manongime-data-data-2026.12.24.7z"
   ],
   "files": [
     {
       "path": "abbreviation.lexicon",
-      "bytes": 14056480,
-      "sha256": "1400F17E11B30E55563710A7CC55357CCE04F921D1A7788C7264832E3DAFC5E0"
+      "bytes": 25260834,
+      "sha256": "9D72B0CD588ED3468161EE53D19B3F19BA0907508E7CAE8D3370B79CAEB32D68"
     },
     {
       "path": "lexicon-source-manifest.json",
-      "bytes": 474,
-      "sha256": "EE3B99DC039768CDEA0CB0384106A56744A7854288D26D21346E0AA0EF3025E4"
+      "bytes": 466,
+      "sha256": "C01820A9131B4CB85AF6E8E30E6BB2B821F3C91D4C007DF339DFDAA7D114DEC6"
     },
     {
       "path": "licenses/opencc/LICENSE.txt",
@@ -47,8 +47,8 @@
     },
     {
       "path": "model-runtime/cnime-english-tokens.tsv",
-      "bytes": 680824,
-      "sha256": "436F8F0E0A5179EFACACF7F8D6B5BC08A98211DCF306CA1BFC56A1A6D10DC052"
+      "bytes": 681064,
+      "sha256": "651F1440DBE326EC07DA392FABFCF251797082BE23521FC77868703CF6FBD65F"
     },
     {
       "path": "model-runtime/cnime-spoken-collocations.bin",
@@ -62,8 +62,8 @@
     },
     {
       "path": "model-runtime/lattice-lm.bin",
-      "bytes": 42676011,
-      "sha256": "BDC887DD2A6AF937FD0D4D4DE69F9A579B3DB4645F6CF83E2DAB722FB35BE2D5"
+      "bytes": 42224010,
+      "sha256": "46090F64AC2DCF78899A06D7A076388939425E8B220E23A8D48B2621775F2C96"
     },
     {
       "path": "model-runtime/primary-neural-vocab.json",
@@ -77,8 +77,8 @@
     },
     {
       "path": "system.lexicon",
-      "bytes": 38796979,
-      "sha256": "9C37404E0999ADB73B555DB4519E4A905E7256311B3B5F52A50439C8871A1F60"
+      "bytes": 32689658,
+      "sha256": "A63D305CD752A15F37792939DC38A3562A5DBCFB8D831EFD7FC7698F69838F6C"
     }
   ]
 }

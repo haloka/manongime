@@ -1,6 +1,6 @@
 {
   "schema": "cnime-english-token-source-v1",
-  "generated_utc": "2026-08-27T08:49:42.8392883Z",
+  "generated_utc": "2026-12-23T07:27:15.0000000Z",
   "upstream_repository": "https://github.com/iDvel/rime-ice",
   "upstream_commit": "75e6572bebc05b49021e842949ce947882e3e4b2",
   "sources": [
@@ -15,11 +15,11 @@
   ],
   "policy": {
     "path": "assets/lexicon/cnime-english-token-policy.tsv",
-    "sha256": "4D843F9B945D492F9E8CD39A71DE33B671CF9A222EEDB0CE816DD115E49DC3C9"
+    "sha256": "9B39508D163B717FBDB01D5EF792609C497F39B246C00A923A0007A1E3113AA7"
   },
   "output": {
     "path": "assets/lexicon/cnime-english-tokens.tsv",
-    "rows": 22322,
-    "sha256": "436F8F0E0A5179EFACACF7F8D6B5BC08A98211DCF306CA1BFC56A1A6D10DC052"
+    "rows": 22324,
+    "sha256": "651F1440DBE326EC07DA392FABFCF251797082BE23521FC77868703CF6FBD65F"
   }
 }

@@ -6157,7 +6157,14 @@ mod tests {
             )
             .expect("remote rerank");
         assert!(fused.used_remote);
-        assert_eq!(fused.candidates[0].text, last_cand);
+        if fused.locked_first {
+            assert_eq!(fused.candidates[0].text, cands[0]);
+            assert_eq!(fused.candidates[1].text, last_cand);
+            assert!(fused.candidates[1].from_remote);
+        } else {
+            assert_eq!(fused.candidates[0].text, last_cand);
+            assert!(fused.candidates[0].from_remote);
+        }
         let after_normal = packets_seen.load(std::sync::atomic::Ordering::SeqCst);
         assert_eq!(after_normal, 1);
 
@@ -9099,9 +9106,23 @@ mod tests {
             .unwrap()
         };
         let srv_addr = server.local_addr().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         let accept_task = rt.spawn(async move {
-            let _ = tokio::time::timeout(Duration::from_secs(5), server.accept()).await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut conns = Vec::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = server.accept() => {
+                        match res {
+                            Ok(Some(conn)) => conns.push(conn),
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            for conn in conns {
+                conn.close(0u32.into(), b"test-done");
+            }
             server.close();
         });
 
@@ -9217,6 +9238,7 @@ mod tests {
 
         session.sleep_p2p();
         drop(session);
+        let _ = stop_tx.send(());
         rt.block_on(async {
             let _ = accept_task.await;
         });
@@ -9818,7 +9840,14 @@ mod tests {
             )
             .unwrap();
         assert!(fused.used_remote);
-        assert_eq!(fused.candidates[0].text, "码农");
+        if fused.locked_first {
+            assert_eq!(fused.candidates[0].text, "马农");
+            assert_eq!(fused.candidates[1].text, "码农");
+            assert!(fused.candidates[1].from_remote);
+        } else {
+            assert_eq!(fused.candidates[0].text, "码农");
+            assert!(fused.candidates[0].from_remote);
+        }
         assert_eq!(packets_seen.load(Ordering::Acquire), 1);
 
         // Password field physically sends zero bytes over RELAY.

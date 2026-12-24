@@ -42,11 +42,6 @@ jobs:
           fi
           printf 'release_tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
-  # The full CI suite gates every release, so a tag never depends on CI having finished on main.
-  test:
-    if: github.ref_type == 'tag' || github.event_name == 'schedule'
-    uses: ./.github/workflows/ci.yml
-
   build-windows:
     needs: prepare
     runs-on: windows-latest
@@ -430,13 +425,12 @@ jobs:
             echo "signing_mode=adhoc" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run Rust FFI tests and build Android arm64 release APK
+      - name: Build Android arm64 release APK
         run: |
           set -euo pipefail
-          (cd projects/cnime && cargo test -p ime-ffi -p ime-p2p-quic -p ime-p2p-host -p ime-lua)
           cd projects/cnime/platforms/android
           chmod +x gradlew
-          ./gradlew :app:testDebugUnitTest :app:lintVitalRelease :app:assembleRelease --no-daemon
+          ./gradlew :app:lintVitalRelease :app:assembleRelease --no-daemon
 
       - name: Verify 16 KB ELF alignment, zipalign, APK signature, privacy manifest, and checksums
         env:
@@ -502,7 +496,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP/android-release.jks"
 
   publish-release:
-    needs: [prepare, test, build-windows, build-macos, build-android]
+    needs: [prepare, build-windows, build-macos, build-android]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 15

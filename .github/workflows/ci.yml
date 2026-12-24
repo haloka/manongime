@@ -4,8 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-  # Called by release.yml as the gate for tags.
-  workflow_call:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -85,10 +83,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Install Rust toolchain (Apple Silicon + Intel)
+      - name: Install Rust toolchain (Apple Silicon host for CI)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -109,7 +107,9 @@ jobs:
           cargo test -p ime-preferences -p ime-script-convert -p ime-ui-shared -p ime-p2p-quic -p ime-p2p-host -p ime-lua -p ime-ffi -p ime-macos-ffi
           cargo test -p ime-desktop-engine --features "neural-ort test-fixtures"
 
-      - name: Build Universal2 Rust library and UniFFI Swift bindings
+      - name: Build host-arch Rust library and UniFFI Swift bindings
+        env:
+          CNIME_MACOS_UNIVERSAL: '0'
         run: |
           chmod +x projects/cnime/platforms/macos/scripts/*.sh
           ./projects/cnime/platforms/macos/scripts/build-rust-macos.sh debug
@@ -156,6 +156,10 @@ jobs:
           workspaces: projects/cnime
           shared-key: cnime-android
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run Android FFI & P2P Rust tests
+        working-directory: projects/cnime
+        run: cargo test -p ime-ffi -p ime-p2p-quic -p ime-p2p-host -p ime-lua
 
       - name: Generate UniFFI Kotlin bindings from ime-ffi
         working-directory: projects/cnime

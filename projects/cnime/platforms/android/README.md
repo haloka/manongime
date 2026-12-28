@@ -1,6 +1,6 @@
 # MaNongIme Android 软键盘客户端
 
-> **第二级支持（实验性）**：和第一级支持（Windows 11 / macOS 26）不同，Android 端目前还不稳定、Bug 修得慢，也**不自动打包发版**，只能自己拉源码编 APK。本输入法只做全拼（不做双拼、五笔）；手机端为了省体积和省电没带 ONNX 神经重排模型，脱机只能用基础词库，**想达到电脑端的准确度需要和电脑配对借用算力**。
+> **一级支持（目标系统 Android 16，兼容 Android 9+ / API 28+，支持 16 KB 页大小）**：已纳入 GitHub Actions 自动 CI 与 Release 自动构建打包（`arm64` APK）。本输入法只做全拼与九宫格 T9（不做双拼、五笔）；APK 内置与桌面同源的完整 `system.lexicon` 与 `lattice-lm.bin`（3-gram 词转移模型），纯离线即可顺畅输入；为省体积和省电默认不含 ONNX 神经重排模型，**配对电脑端后可借用电脑端 29.5M 神经重排算力进一步提升长句准确度并同步词频**。
 
 ## 设计要点
 - **纯 CE 存储（无 Direct Boot）**：`AndroidManifest.xml` 里输入法服务和设置页都声明 `android:directBootAware="false"`，并关掉了 `allowBackup`。

@@ -1,6 +1,6 @@
 # 码农输入法 macOS 客户端 (MaNongIme for macOS)
 
-> **第一级支持（目标系统 macOS 26）**：自动打包发版，发现 Bug 及时修；只做全拼（不做双拼、五笔），电脑端脱机就能直接用。通用包底层兼容到 macOS 14+（Apple Silicon 与 Intel），原生玻璃效果需要 macOS 26。拼音解码、混输词库、`/` 斜杠与拼音伴随理科符号/Emoji/颜文字输入、神经语言模型（Apple Silicon 带官方 `libonnxruntime.1.24.4.dylib`，Intel 自动回退到 MKN `lattice-lm.bin`）、CRDT 个人学习、钥匙串 AES-256-GCM 加密存储（`~/Library/Application Support/MaNongIme/input-config.json` / `user-data.cnimemc2`）和手机配对协同都复用工作区里的纯 Rust Core。
+> **次级支持（目标系统 macOS Latest / 当前 macOS 26）**：因托管 macOS 构建机配额限制，CI 与 Release 已拆分为独立手动工作流（`ci-macos.yml` / `release-macos.yml`）按需补发通用 `.pkg` 安装包，也可按下方步骤在本机自行编译。只做全拼（不做双拼、五笔），电脑端脱机就能直接用。通用包底层兼容到 macOS 14+（Apple Silicon 与 Intel），原生玻璃效果需要 macOS 26。拼音解码、混输词库、`/` 斜杠与拼音伴随理科符号/Emoji/颜文字输入、古典文学旁路、神经语言模型（Apple Silicon 带官方 `libonnxruntime.1.24.4.dylib`，Intel 自动回退到 MKN `lattice-lm.bin`）、CRDT 个人学习、钥匙串 AES-256-GCM 加密存储（`~/Library/Application Support/MaNongIme/input-config.json` / `user-data.cnimemc2`）和手机配对协同都复用工作区里的纯 Rust Core。
 
 ---
 

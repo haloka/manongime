@@ -2186,16 +2186,36 @@ internal sealed class InstallerDialog : Form
         }
     }
 
-    static string FormatShortVersion(string version)
+    internal static string FormatShortVersion(string version)
     {
         if (String.IsNullOrEmpty(version)) return "";
-        int dash = version.IndexOf('-');
-        if (dash <= 0 || dash + 1 >= version.Length) return "v" + version;
-        string datePart = version.Substring(0, dash);
-        string hashPart = version.Substring(dash + 1);
-        if (hashPart.Length > 8) hashPart = hashPart.Substring(0, 8).ToLowerInvariant();
-        else hashPart = hashPart.ToLowerInvariant();
-        return "v" + datePart + " · " + hashPart;
+        string trimmed = version.Trim();
+        if (trimmed.Length == 0) return "";
+        if (IsDateBuildVersion(trimmed)) {
+            int dash = trimmed.IndexOf('-');
+            string datePart = trimmed.Substring(0, dash);
+            string hashPart = trimmed.Substring(dash + 1);
+            if (hashPart.Length > 8) hashPart = hashPart.Substring(0, 8);
+            return "v" + datePart + " · " + hashPart.ToLowerInvariant();
+        }
+        if ((trimmed[0] == 'v' || trimmed[0] == 'V') && trimmed.Length > 1 && Char.IsDigit(trimmed[1])) {
+            return "v" + trimmed.Substring(1);
+        }
+        if (Char.IsDigit(trimmed[0])) {
+            return "v" + trimmed;
+        }
+        return trimmed;
+    }
+
+    static bool IsDateBuildVersion(string value)
+    {
+        if (value.Length < 12) return false;
+        if (value[4] != '.' || value[7] != '.' || value[10] != '-') return false;
+        int[] digitIndices = { 0, 1, 2, 3, 5, 6, 8, 9 };
+        foreach (int idx in digitIndices) {
+            if (!Char.IsDigit(value[idx])) return false;
+        }
+        return true;
     }
 
     static string TitleFor(InstallerDialogOptions opts)

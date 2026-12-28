@@ -141,7 +141,7 @@
 
 ### 1. Windows 11（x64 · 一级支持）
 
-1. 去 [GitHub Releases](https://github.com/haloka/manongime/releases) 下载最新的 `Setup.exe`。
+1. 去 [GitHub Releases](https://github.com/haloka/manongime/releases) 下载最新的 `MaNongIme-*-Windows-x64-Setup.exe`。
 2. 双击即可完成安装——安装包已内置词库、模型与运行环境，无需额外安装 PowerShell 或 VC++ 运行库；默认字体可选**霞鹜文楷**、**思源黑体**或直接用系统自带的**微软雅黑**（纯离线安装选微软雅黑即可），装好后可在设置里随时更换本机中文字体。
 3. 装完按 `Win + 空格` 切到「当码农想要个输入法」即可打字；卸载直接在系统「设置 → 应用」中完成。
 

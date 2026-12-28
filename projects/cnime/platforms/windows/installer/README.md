@@ -12,9 +12,10 @@ PowerShell，也不另装 VC++ 运行库：安装器由 Windows 自带的 .NET F
 1. `./scripts/build-app-local-runtime-install-set.ps1 -BaseInstallSetPath <底包>`：在底包上
    加入静态链接 CRT 的 TIP、启动器 `model-runtime/MaNongImeLauncher.exe` 和 VC++ 运行库文件，
    其余文件逐字节不变；并检查每个 EXE/DLL 的导入都能在系统目录或同目录找到。
-2. `./scripts/build-windows-installer.ps1 -InstallSetPath <上一步的集合目录>`：用 Windows
+2. `./scripts/build-windows-installer.ps1 -InstallSetPath <上一步的集合目录> [-Version <版本标签>]`：用 Windows
    压缩 API 的 LZMS 打包，先编出不含安装文件的卸载程序，再编出
-   `MaNongIme-*-Windows-x64-Setup.exe`。输出在新的 `artifacts/windows-installer/<时间>/`，
+   `MaNongIme-<版本>-Windows-x64-Setup.exe`（正式发布流水线传入 Git 标签如 `v2.0.0-alpha`，
+   与 macOS/Android 命名统一；本地省略 `-Version` 时默认使用 `yyyy.MM.dd-<payload前12位>`）。输出在新的 `artifacts/windows-installer/<时间>/`，
    只需把 Setup.exe 交给测试者。加 `-Verify` 会顺带运行 `--verify`。Setup.exe 和卸载程序用
    TIP 的 `app.ico` 作图标。
 3. `./scripts/check-windows-installer.ps1 -BuildRoot <上一步的输出目录>`：不安装的验收，见下。

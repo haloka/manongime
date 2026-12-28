@@ -35,10 +35,15 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           if [ "$REF_TYPE" = "tag" ]; then
             TAG="$REF_NAME"
           else
             TAG="preview-$(date -u +%Y%m%d-%H%M)"
+          fi
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "$TAG" == *".."* ]] || [[ "$TAG" == *"__"* ]] || [[ "$TAG" == *"." ]]; then
+            echo "Invalid release_tag: $TAG" >&2
+            exit 1
           fi
           printf 'release_tag=%s\n' "$TAG" >> "$GITHUB_OUTPUT"
 
@@ -145,7 +150,12 @@ jobs:
           CNIME_DATA_DIR: ${{ steps.assets.outputs.data_dir }}
           CNIME_ONNX_ROOT: ${{ steps.assets.outputs.onnx_root }}
           CNIME_FONT_ROOT: ${{ steps.assets.outputs.font_root }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
+            throw 'RELEASE_TAG output from prepare job is empty.'
+          }
+
           $binariesDir = Join-Path $env:RUNNER_TEMP 'first-party-binaries'
           $assembleArgs = @{
             BinariesDirectory = $binariesDir
@@ -162,11 +172,16 @@ jobs:
             -LexiconToolPath (Join-Path $PWD 'projects\cnime\target\static-crt\release\cnime-lexicon.exe') `
             -PrebuiltUninstallerPath (Join-Path $binariesDir 'MaNongIme-Uninstall.exe') `
             -FontRoot $env:CNIME_FONT_ROOT `
+            -Version $env:RELEASE_TAG `
             -Verify
           if ($LASTEXITCODE -ne 0) { throw 'build-windows-installer.ps1 failed.' }
           $built = Get-Content -LiteralPath (Join-Path $buildOut 'build-result.json') -Raw | ConvertFrom-Json
 
           $installerFile = Get-Item -LiteralPath $built.installer
+          $expectedName = "MaNongIme-$($env:RELEASE_TAG)-Windows-x64-Setup.exe"
+          if ($installerFile.Name -ne $expectedName) {
+            throw "Unexpected Windows installer filename: $($installerFile.Name) (expected $expectedName)"
+          }
           $outDir = Join-Path $env:RUNNER_TEMP 'release-out'
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
           $finalPath = Join-Path $outDir $installerFile.Name
@@ -445,7 +460,7 @@ jobs:
           body: |
             - **官网首页**：https://ime.socie.link
             - **隐私说明**：[PRIVACY.md](https://github.com/haloka/manongime/blob/main/PRIVACY.md)（默认 100% 本机离线、零遥测，可选开启后量子多端协同）
-            - **Windows 安装提示**：下载下方 `Setup.exe` 双击安装即可，单文件已包含所需运行库与离线词库。由于尚未购买商业代码签名证书，首次运行如遇 Windows SmartScreen 拦截，可先对照 `SHA256SUMS.txt` 校验文件哈希，再点击「更多信息 → 仍要运行」。
+            - **Windows 安装提示**：下载下方 `MaNongIme-*-Windows-x64-Setup.exe` 双击安装即可，单文件已包含所需运行库与离线词库。由于尚未购买商业代码签名证书，首次运行如遇 Windows SmartScreen 拦截，可先对照 `SHA256SUMS.txt` 校验文件哈希，再点击「更多信息 → 仍要运行」。
             - **macOS 安装提示**：macOS 安装包由独立工作流按需补发；若下方已附带 `MaNongIme-*-macOS.pkg`，下载双击安装并在「系统设置 → 键盘 → 输入法」中添加「码农输入法」。如未经过 Apple 公证，请先核对 `SHA256SUMS-macos.txt`，并在系统设置隐私与安全性中放行。
             - **Android 安装提示**：下载下方 `MaNongIme-*-android-arm64*.apk`（Android 9+ / 支持 16 KB 页大小，内置完整离线词库与语言模型，安装前可核对 `SHA256SUMS-android.txt`）。若文件名含 `-adhoc` 表示本次未配置固定发布签名密钥，覆盖升级新版本前需先卸载旧版；配置发布签名后支持直接覆盖升级。
             - **关于更新**：单机默认不联网、不会自动检查更新，欢迎收藏本页不定期回来看看～

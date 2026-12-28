@@ -10,6 +10,8 @@ param(
     [string]$PrebuiltUninstallerPath,
     # Directory containing locked font OFL license files (auto-fetched via fetch-windows-font.ps1 when omitted).
     [string]$FontRoot,
+    # Optional release version/tag (e.g. v2.0.0-alpha); defaults to yyyy.MM.dd-<payload12> for local builds.
+    [string]$Version,
     # Compresses the payload at its strongest LZMA2 settings; Setup.exe carries its own decoder.
     [string]$SevenZipPath = (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
     # Runs Setup.exe --verify on the result; the extracted copy is removed after a pass.
@@ -86,7 +88,20 @@ $engineFiles = @(Get-CnimeM071EngineFiles $package)
 foreach ($relative in $engineFiles) {
     if ($relative -notmatch '^[A-Za-z0-9._/-]+$') { throw "Engine file path cannot be compiled into the installer: $relative" }
 }
-$version = (Get-Date -Format 'yyyy.MM.dd') + '-' + $package.payload_id.Substring(0, 12)
+if (-not [string]::IsNullOrWhiteSpace($Version)) {
+    $version = $Version.Trim()
+    if ($version.Length -gt 64 -or
+        $version -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or
+        $version.Contains('..') -or
+        $version.Contains('__') -or
+        $version.EndsWith('.') -or
+        $version -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') {
+        throw "Invalid installer version '$version': expected an ASCII filename-safe tag such as v2.0.0-alpha."
+    }
+}
+else {
+    $version = (Get-Date -Format 'yyyy.MM.dd') + '-' + $package.payload_id.Substring(0, 12)
+}
 $constants = [ordered]@{
     '__VERSION__' = $version
     '__PAYLOAD_ID__' = [string]$package.payload_id

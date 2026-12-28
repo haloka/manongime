@@ -120,6 +120,19 @@ internal static class InstallerChecks
 
     static void RunUnitChecks(string output)
     {
+        Check("format_short_version", delegate {
+            Require(InstallerDialog.FormatShortVersion("v2.0.0-alpha") == "v2.0.0-alpha", "Release tag v2.0.0-alpha must not double-prefix or split.");
+            Require(InstallerDialog.FormatShortVersion("V1.3.4-rc.1") == "v1.3.4-rc.1", "Uppercase V release tag must normalize cleanly.");
+            Require(InstallerDialog.FormatShortVersion("v0.9") == "v0.9", "Short release tag v0.9 must be preserved.");
+            Require(InstallerDialog.FormatShortVersion("2.0.0-alpha") == "v2.0.0-alpha", "Bare semver must receive single v prefix.");
+            Require(InstallerDialog.FormatShortVersion("0.0.0-ci") == "v0.0.0-ci", "CI version must receive single v prefix.");
+            Require(InstallerDialog.FormatShortVersion("2026.12.28-238AAAEA79B9") == "v2026.12.28 · 238aaaea", "Local date-hash version must keep compact display.");
+            Require(InstallerDialog.FormatShortVersion("2026.12.12-test0001") == "v2026.12.12 · test0001", "Local date-tag version must keep compact display.");
+            Require(InstallerDialog.FormatShortVersion("preview-20261228-1817") == "preview-20261228-1817", "Preview tag must not get a v prefix.");
+            Require(InstallerDialog.FormatShortVersion("") == "", "Empty version must format empty.");
+            Require(InstallerDialog.FormatShortVersion(null) == "", "Null version must format empty.");
+            return true;
+        });
         Check("tip_scan_hash_and_shell_classification", delegate {
             Require(TipScan.IsShellOrSystemHost("explorer"), "explorer must be classified as shell host.");
             Require(TipScan.IsShellOrSystemHost("SearchHost.exe"), "SearchHost.exe must be classified as shell host.");

@@ -14,8 +14,8 @@ pub(crate) use ime_desktop_engine::{HOST_COMPUTE_TELEMETRY, spawn_primary_neural
 pub use ime_p2p_host::{
     ClipboardPlatformAdapter, ClipboardSyncState, CredentialsStore, CrdtSyncHandler,
     DEFAULT_P2P_PORT, HostSystemProbe, HubAccountStatusView, HubLinkPollView, LuaApplyHandler,
-    NodeIdChangeHandler, P2pHostBridge, P2pPlatformEnv, PairedPhoneItem, PairingPollView,
-    PairingTicketView, PendingLuaView, encode_hex,
+    NodeIdChangeHandler, P2pDiagLevel, P2pDiagLogger, P2pHostBridge, P2pPlatformEnv,
+    PairedPhoneItem, PairingPollView, PairingTicketView, PendingLuaView, encode_hex,
 };
 
 use crate::clipboard_watcher::Win32ClipboardAdapter;
@@ -70,6 +70,23 @@ impl HostSystemProbe for Win32SystemProbe {
     }
 }
 
+pub(crate) struct WinHostP2pDiagLogger;
+
+impl P2pDiagLogger for WinHostP2pDiagLogger {
+    fn is_enabled(&self) -> bool {
+        crate::diag_log::is_enabled()
+    }
+
+    fn log_event(&self, level: P2pDiagLevel, event: &'static str, detail: &str) {
+        let mapped = match level {
+            P2pDiagLevel::Info => crate::diag_log::Level::Info,
+            P2pDiagLevel::Warn => crate::diag_log::Level::Warn,
+            P2pDiagLevel::Error => crate::diag_log::Level::Error,
+        };
+        crate::diag_log::log(mapped, "p2p", event, detail);
+    }
+}
+
 pub(crate) fn windows_p2p_env() -> P2pPlatformEnv {
     P2pPlatformEnv {
         probe: Arc::new(Win32SystemProbe),
@@ -85,11 +102,10 @@ pub struct P2pSwitch(ime_p2p_host::P2pSwitch);
 impl P2pSwitch {
     #[must_use]
     pub fn new(directory: PathBuf, bind_addr: SocketAddr) -> Self {
-        Self(ime_p2p_host::P2pSwitch::new(
-            directory,
-            bind_addr,
-            windows_p2p_env(),
-        ))
+        Self(
+            ime_p2p_host::P2pSwitch::new(directory, bind_addr, windows_p2p_env())
+                .with_diag_logger(Arc::new(WinHostP2pDiagLogger)),
+        )
     }
 
     #[must_use]
@@ -110,14 +126,17 @@ impl P2pSwitch {
         lua_apply: Option<LuaApplyHandler>,
         on_node_id: Option<NodeIdChangeHandler>,
     ) -> Self {
-        Self(ime_p2p_host::P2pSwitch::new_with_all_hooks(
-            directory,
-            bind_addr,
-            windows_p2p_env(),
-            crdt_sync,
-            lua_apply,
-            on_node_id,
-        ))
+        Self(
+            ime_p2p_host::P2pSwitch::new_with_all_hooks(
+                directory,
+                bind_addr,
+                windows_p2p_env(),
+                crdt_sync,
+                lua_apply,
+                on_node_id,
+            )
+            .with_diag_logger(Arc::new(WinHostP2pDiagLogger)),
+        )
     }
 
     pub fn clone_control_handle(&self) -> Self {
@@ -981,5 +1000,158 @@ mod tests {
         switch.stop();
         drop(switch);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn win_host_p2p_diag_logger_respects_toggle_and_writes_cat_p2p_to_runtime_diag_log() {
+        static DIAG_TEST_LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+        let _guard = DIAG_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "cnime-p2p-diag-log-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let log_dir = crate::diag_log::log_dir_for(&dir);
+        let log_file = log_dir.join(crate::diag_log::HOST_LOG_FILE);
+
+        let logger = WinHostP2pDiagLogger;
+
+        // 1. Disabled by default (unless CNIME_DIAG_LOG env override is explicitly active):
+        //    is_enabled() is false and log_event() writes nothing (no file created).
+        crate::diag_log::init(Some(&dir), false);
+        if !crate::diag_log::env_override() {
+            assert!(!logger.is_enabled());
+            logger.log_event(
+                P2pDiagLevel::Info,
+                "disabled_event_must_not_write",
+                "port=1234",
+            );
+            crate::diag_log::flush();
+            assert!(
+                !log_file.exists(),
+                "runtime-diag.log must not be created while diagnostic_log is off"
+            );
+        }
+
+        // 2. Turn diagnostic_log on: direct logger levels + real P2pSwitch constructors emit cat=p2p.
+        crate::diag_log::set_config_enabled(true);
+        assert!(logger.is_enabled());
+        logger.log_event(
+            P2pDiagLevel::Info,
+            "signal_connected",
+            "node_id=jp1 migrated=false",
+        );
+        logger.log_event(
+            P2pDiagLevel::Warn,
+            "signal_connect_failed",
+            "node_id=jp1 err_kind=tls http_status=0",
+        );
+        logger.log_event(
+            P2pDiagLevel::Error,
+            "relay_bridge_closed",
+            "peer_id_short=deadbeef relay_id=jp1 reason=connect_failed",
+        );
+
+        let switch_new = P2pSwitch::new(dir.clone(), SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        switch_new.apply(true);
+        let port_new = switch_new.listen_addr().expect("switch_new listening").port();
+        switch_new.apply(false);
+
+        let switch_hooks = P2pSwitch::new_with_all_hooks(
+            dir.clone(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            None,
+            None,
+            None,
+        );
+        switch_hooks.apply(true);
+        let port_hooks = switch_hooks
+            .listen_addr()
+            .expect("switch_hooks listening")
+            .port();
+        switch_hooks.apply(false);
+
+        crate::diag_log::flush();
+
+        // 3. Turn diagnostic_log back off: subsequent events are suppressed.
+        crate::diag_log::set_config_enabled(false);
+        crate::diag_log::flush();
+        if !crate::diag_log::env_override() {
+            assert!(!logger.is_enabled());
+            logger.log_event(
+                P2pDiagLevel::Info,
+                "after_disable_must_not_write",
+                "port=9999",
+            );
+            crate::diag_log::flush();
+        }
+
+        let content = fs::read_to_string(&log_file).expect("read runtime-diag.log");
+        assert!(
+            content.contains("lvl=INFO")
+                && content.contains("cat=p2p event=signal_connected node_id=jp1 migrated=false"),
+            "missing INFO cat=p2p event in log:\n{content}"
+        );
+        assert!(
+            content.contains("lvl=WARN")
+                && content.contains(
+                    "cat=p2p event=signal_connect_failed node_id=jp1 err_kind=tls http_status=0"
+                ),
+            "missing WARN cat=p2p event in log:\n{content}"
+        );
+        assert!(
+            content.contains("lvl=ERROR")
+                && content.contains(
+                    "cat=p2p event=relay_bridge_closed peer_id_short=deadbeef relay_id=jp1 reason=connect_failed"
+                ),
+            "missing ERROR cat=p2p event in log:\n{content}"
+        );
+        assert!(
+            content.contains(&format!("cat=p2p event=listen_started port={port_new}"))
+                && content.contains(&format!("cat=p2p event=listen_stopped port={port_new}")),
+            "P2pSwitch::new did not emit listen_started/listen_stopped via WinHostP2pDiagLogger:\n{content}"
+        );
+        assert!(
+            content.contains(&format!("cat=p2p event=listen_started port={port_hooks}"))
+                && content.contains(&format!("cat=p2p event=listen_stopped port={port_hooks}")),
+            "P2pSwitch::new_with_all_hooks did not emit listen_started/listen_stopped via WinHostP2pDiagLogger:\n{content}"
+        );
+        if !crate::diag_log::env_override() {
+            assert!(!content.contains("disabled_event_must_not_write"));
+            assert!(!content.contains("after_disable_must_not_write"));
+        }
+
+        // 4. Verify credentials / sensitive tokens never appear in runtime-diag.log.
+        if let Some(creds) = load_credentials(&dir.join("p2p-credentials.dpapi")).unwrap() {
+            assert!(
+                !content.contains(&encode_hex(&creds.device_id)),
+                "full device_id must never be logged in runtime-diag.log"
+            );
+            assert!(
+                !content.contains(&encode_hex(&creds.mldsa87_seed)),
+                "mldsa87_seed must never be logged in runtime-diag.log"
+            );
+        }
+
+        // 5. Verify zero extra log files were created in logs/ (only runtime-diag.log).
+        let files: Vec<String> = fs::read_dir(&log_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            files,
+            vec![crate::diag_log::HOST_LOG_FILE.to_owned()],
+            "P2P diagnostics must reuse runtime-diag.log with zero extra log files"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

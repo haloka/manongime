@@ -14,6 +14,9 @@ object PeerChannelLabels {
 
     fun isRelay(channel: String?): Boolean = channel == CHANNEL_RELAY
 
+    fun isDirectChannel(channel: String?): Boolean =
+        channel == CHANNEL_LAN || channel == CHANNEL_IPV6 || channel == CHANNEL_STUN
+
     fun shortPeerName(name: String?): String {
         val trimmed = name?.trim().orEmpty()
         if (trimmed.isEmpty()) return "PC"

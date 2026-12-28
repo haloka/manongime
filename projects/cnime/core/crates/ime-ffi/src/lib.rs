@@ -47,15 +47,15 @@ use ime_p2p_quic::{
     MAX_DATAGRAM_FRAME_BYTES, MAX_PAIRING_ENVELOPE_BYTES, MAX_PRFLX_CANDIDATES,
     MAX_PROBE_ENVELOPE_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MlDsa87Identity, NatType,
     P2pClient, P2pConnection, P2pRecvStream, P2pStunMuxHandle, PairAckV2, PairRequestV2,
-    PlatformKind, QrPairingTicket, RELAY_READY_TIMEOUT, RelayError, RelayNodeClient, RelayWsConn,
-    SHA384_BYTES, ServerTrustState, SignedEnvelope, SyncEnvelope, TransportError, TrustPolicy,
-    TrustedPeer, VerifiedRelayMap, apply_verified_peer_directory, apply_verified_relay_map,
-    compute_pair_request_proof, decode_mdns_secret_b64, decode_proof_b64,
-    default_lan_probe_destinations, derive_sas_code,
-    encode_hex, encode_proof_b64, export_pairing_ekm, extract_peer_mldsa87_pubkey,
-    fetch_signed_relay_map_url, format_sas_grouped, format_uuid, generate_device_id,
-    is_dev_loopback_hub_url, is_virtual_relay_addr, is_virtual_relay_ip, load_active_relay_map,
-    match_mdns_tag16, open_relay_async, parse_uuid_bytes, probe_lan_peers, probe_peer_rtt,
+    PlatformKind, PreparedRelayOpen, QrPairingTicket, RELAY_READY_TIMEOUT, RelayError,
+    RelayNodeClient, RelayWsConn, SHA384_BYTES, ServerTrustState, SignedEnvelope, SyncEnvelope,
+    TransportError, TrustPolicy, TrustedPeer, VerifiedRelayMap, apply_verified_peer_directory,
+    apply_verified_relay_map, compute_pair_request_proof, decode_mdns_secret_b64, decode_proof_b64,
+    default_lan_probe_destinations, derive_sas_code, encode_hex, encode_proof_b64,
+    export_pairing_ekm, extract_peer_mldsa87_pubkey, fetch_signed_relay_map_url,
+    format_sas_grouped, format_uuid, generate_device_id, is_dev_loopback_hub_url,
+    is_virtual_relay_addr, is_virtual_relay_ip, load_active_relay_map, match_mdns_tag16,
+    open_relay_reusable_async, parse_uuid_bytes, probe_lan_peers, probe_peer_rtt,
     read_envelope_frame, recv_cnip_datagram, resolve_stun_addrs_v4_only, sanitize_device_name,
     select_best_compute_peer, send_cnip_datagram, sha384_bytes, spawn_relay_bridge,
     verify_pair_ack_proof, write_envelope_frame, write_envelope_frame_with_limit,
@@ -99,6 +99,18 @@ pub enum T9SidebarKind {
     FullSyllable,
     DigraphInitial,
     SingleInitial,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum AutoCrdtSyncOutcomeFfi {
+    /// Currently in `LOCAL_ONLY`, has no live QUIC session, or active connection is `RELAY`:
+    /// skipped with zero serialization and zero network I/O.
+    SkippedNotDirect,
+    /// Completed bidirectional CRDT sync over a direct channel (`LAN` / `IPv6` / `STUN`)
+    /// with no incremental changes on either side.
+    SyncedUnchanged,
+    /// Completed bidirectional CRDT sync over a direct channel with local or remote updates.
+    SyncedChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -1736,6 +1748,113 @@ async fn resolve_mobile_stun_addrs(
     resolve_stun_addrs_v4_only(&defaults).await
 }
 
+fn perform_crdt_sync_bi_stream(
+    rt: &tokio::runtime::Runtime,
+    conn: &P2pConnection,
+    chunks_b64: &[String],
+) -> Result<Result<(bool, Vec<Vec<u8>>), String>, ()> {
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (mut send, mut recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| format!("open sync stream: {e}"))?;
+            // Stream one CRDT chunk per envelope frame (<= 4 MiB) so arbitrarily large
+            // user data snapshots synchronize without hitting single-frame limits.
+            for chunk_b64 in chunks_b64 {
+                let body = serde_json::to_string(&UserDataSyncChunkV2 {
+                    since_bucket: 0,
+                    chunk_b64: chunk_b64.clone(),
+                })
+                .map_err(|e| format!("encode sync chunk: {e}"))?;
+                write_envelope_frame_with_limit(
+                    &mut send,
+                    &SyncEnvelope {
+                        kind: "sync.userdata.chunk.v2".to_owned(),
+                        revision: 2,
+                        body,
+                    },
+                    MAX_SYNC_ENVELOPE_BYTES,
+                )
+                .await
+                .map_err(|e| format!("send sync chunk: {e}"))?;
+            }
+            let done_body = serde_json::to_string(&UserDataSyncDoneV2 {
+                since_bucket: 0,
+                chunk_count: u32::try_from(chunks_b64.len()).unwrap_or(u32::MAX),
+            })
+            .map_err(|e| format!("encode sync done: {e}"))?;
+            write_envelope_frame_with_limit(
+                &mut send,
+                &SyncEnvelope {
+                    kind: "sync.userdata.done.v2".to_owned(),
+                    revision: 2,
+                    body: done_body,
+                },
+                MAX_SYNC_ENVELOPE_BYTES,
+            )
+            .await
+            .map_err(|e| format!("send sync done: {e}"))?;
+            send.finish()
+                .map_err(|e| format!("finish sync stream: {e}"))?;
+
+            let mut incoming_raw: Vec<Vec<u8>> = Vec::new();
+            let mut total_incoming_bytes: usize = 0;
+            const MAX_INCOMING_SYNC_CHUNK_BYTES: usize = 2 * 1024 * 1024 + 64;
+            const MAX_INCOMING_SYNC_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+            loop {
+                let env = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES)
+                    .await
+                    .map_err(|e| format!("read sync ack: {e}"))?;
+                match env.kind.as_str() {
+                    "sync.userdata.ack_chunk.v2" => {
+                        if incoming_raw.len() >= MAX_SYNC_CHUNKS_RECV {
+                            return Err("too many incoming sync chunks".to_owned());
+                        }
+                        let item: UserDataSyncAckChunkV2 = serde_json::from_str(&env.body)
+                            .map_err(|e| format!("decode sync ack chunk: {e}"))?;
+                        let raw = BASE64_STD
+                            .decode(item.chunk_b64.trim())
+                            .map_err(|e| format!("decode ack chunk b64: {e}"))?;
+                        if raw.len() > MAX_INCOMING_SYNC_CHUNK_BYTES {
+                            return Err("incoming sync chunk exceeds limit".to_owned());
+                        }
+                        total_incoming_bytes = total_incoming_bytes.saturating_add(raw.len());
+                        if total_incoming_bytes > MAX_INCOMING_SYNC_TOTAL_BYTES {
+                            return Err("incoming sync stream exceeds total byte limit".to_owned());
+                        }
+                        incoming_raw.push(raw);
+                    }
+                    "sync.userdata.ack_done.v2" => {
+                        let done: UserDataSyncAckDoneV2 = serde_json::from_str(&env.body)
+                            .map_err(|e| format!("decode sync ack done: {e}"))?;
+                        if incoming_raw.len() != done.chunk_count as usize {
+                            return Err("incoming sync chunk count mismatch".to_owned());
+                        }
+                        return Ok((done.changed, incoming_raw));
+                    }
+                    "sync.userdata.ack.v1" => {
+                        let resp: UserDataSyncResp = serde_json::from_str(&env.body)
+                            .map_err(|e| format!("decode sync ack v1: {e}"))?;
+                        for b64 in &resp.chunks_b64 {
+                            let raw = BASE64_STD
+                                .decode(b64.trim())
+                                .map_err(|e| format!("decode chunk b64: {e}"))?;
+                            incoming_raw.push(raw);
+                        }
+                        return Ok((resp.changed, incoming_raw));
+                    }
+                    other => {
+                        return Err(format!("unexpected user data sync response: {other}"));
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| ())
+    })
+}
+
 fn truncate_left_context_tail(raw: &str, max_chars: usize, max_bytes: usize) -> String {
     let mut bytes_kept = 0_usize;
     let mut start_byte = raw.len();
@@ -2771,21 +2890,25 @@ async fn dial_single_target(
             return None;
         }
         let passport = Zeroizing::new((*cctx.passport).clone());
+        let target_uuid = format_uuid(&target_id);
         let open_res = {
             let mut cancel_rx_open = cancel_rx_relay.clone();
             tokio::select! {
                 biased;
                 _ = wait_cancel_gen(&mut cancel_rx_open, start_cancel_gen) => return None,
-                res = open_relay_async(
+                res = open_relay_reusable_async(
                     &sig_url,
                     &passport,
-                    &target_id,
+                    &target_uuid,
                     RELAY_OPEN_TIMEOUT,
                 ) => res,
             }
         };
-        let resp = match open_res {
-            Ok(resp) => resp,
+        let PreparedRelayOpen {
+            response: resp,
+            reusable,
+        } = match open_res {
+            Ok(prepared) => prepared,
             Err(err) => {
                 if err.is_unauthorized() {
                     auth_rej_for_relay.store(true, Ordering::Release);
@@ -2813,7 +2936,8 @@ async fn dial_single_target(
                 .store(true, Ordering::Release);
             return None;
         };
-        let mut ws = match RelayWsConn::connect_with_timeout(
+        let mut ws = match RelayWsConn::connect_reusing_or_dial(
+            reusable,
             ws_base_url,
             &validated_ws_path,
             &passport,
@@ -3494,6 +3618,28 @@ impl MobileP2pState {
             self.close_active_conn(b"stale");
         }
         self.elect_and_connect(bypass_cooldown)
+    }
+
+    /// Returns a live QUIC connection ONLY when the active path is verified to be direct
+    /// (`LAN` / `IPv6` / `STUN`), has no attached relay bridge, and its remote socket IP
+    /// is outside the virtual relay subnet (`198.18.0.0/15`). Never dials or opens a relay.
+    fn live_direct_connection(&mut self) -> Option<P2pConnection> {
+        let conn = self.conn.as_ref()?;
+        if conn.close_reason().is_some() {
+            self.close_active_conn(b"stale");
+            return None;
+        }
+        let is_direct_label = self
+            .active_peer
+            .as_ref()
+            .is_some_and(|p| matches!(p.channel.as_str(), "LAN" | "IPv6" | "STUN"));
+        if !is_direct_label
+            || self.active_relay.is_some()
+            || is_virtual_relay_ip(conn.remote_address().ip())
+        {
+            return None;
+        }
+        Some(conn.clone())
     }
 
     fn rebuild_trust_state_from_peers(&mut self) {
@@ -5818,19 +5964,7 @@ impl MobileImeSession {
             ));
         }
 
-        let chunks_b64: Vec<String> = {
-            let guard = self
-                .user_data
-                .read()
-                .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
-            guard
-                .data
-                .export_sync_chunks(0, SYNC_EXPORT_CHUNK_BYTES)
-                .map_err(|e| FfiError::Engine(format!("export sync chunks: {e}")))?
-                .into_iter()
-                .map(|c| BASE64_STD.encode(c))
-                .collect()
-        };
+        let chunks_b64 = self.export_local_crdt_chunks_b64()?;
 
         let (remote_changed, incoming) = {
             let mut slot = self
@@ -5842,135 +5976,30 @@ impl MobileImeSession {
                 .ok_or_else(|| FfiError::Engine("P2P peer not configured".to_owned()))?;
             let conn = state.ensure_connected(true)?;
             let rt = state.rt()?;
-            let io_res = rt.block_on(async {
-                tokio::time::timeout(Duration::from_secs(15), async {
-                    let (mut send, mut recv) = conn
-                        .open_bi()
-                        .await
-                        .map_err(|e| format!("open sync stream: {e}"))?;
-                    // Stream one CRDT chunk per envelope frame (<= 4 MiB) so arbitrarily large
-                    // user data snapshots synchronize without hitting single-frame limits.
-                    for chunk_b64 in &chunks_b64 {
-                        let body = serde_json::to_string(&UserDataSyncChunkV2 {
-                            since_bucket: 0,
-                            chunk_b64: chunk_b64.clone(),
-                        })
-                        .map_err(|e| format!("encode sync chunk: {e}"))?;
-                        write_envelope_frame_with_limit(
-                            &mut send,
-                            &SyncEnvelope {
-                                kind: "sync.userdata.chunk.v2".to_owned(),
-                                revision: 2,
-                                body,
-                            },
-                            MAX_SYNC_ENVELOPE_BYTES,
-                        )
-                        .await
-                        .map_err(|e| format!("send sync chunk: {e}"))?;
-                    }
-                    let done_body = serde_json::to_string(&UserDataSyncDoneV2 {
-                        since_bucket: 0,
-                        chunk_count: u32::try_from(chunks_b64.len()).unwrap_or(u32::MAX),
-                    })
-                    .map_err(|e| format!("encode sync done: {e}"))?;
-                    write_envelope_frame_with_limit(
-                        &mut send,
-                        &SyncEnvelope {
-                            kind: "sync.userdata.done.v2".to_owned(),
-                            revision: 2,
-                            body: done_body,
-                        },
-                        MAX_SYNC_ENVELOPE_BYTES,
-                    )
-                    .await
-                    .map_err(|e| format!("send sync done: {e}"))?;
-                    send.finish()
-                        .map_err(|e| format!("finish sync stream: {e}"))?;
-
-                    let mut incoming_raw: Vec<Vec<u8>> = Vec::new();
-                    let mut total_incoming_bytes: usize = 0;
-                    const MAX_INCOMING_SYNC_CHUNK_BYTES: usize = 2 * 1024 * 1024 + 64;
-                    const MAX_INCOMING_SYNC_TOTAL_BYTES: usize = 32 * 1024 * 1024;
-                    loop {
-                        let env = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES)
-                            .await
-                            .map_err(|e| format!("read sync ack: {e}"))?;
-                        match env.kind.as_str() {
-                            "sync.userdata.ack_chunk.v2" => {
-                                if incoming_raw.len() >= MAX_SYNC_CHUNKS_RECV {
-                                    return Err("too many incoming sync chunks".to_owned());
-                                }
-                                let item: UserDataSyncAckChunkV2 = serde_json::from_str(&env.body)
-                                    .map_err(|e| format!("decode sync ack chunk: {e}"))?;
-                                let raw = BASE64_STD
-                                    .decode(item.chunk_b64.trim())
-                                    .map_err(|e| format!("decode ack chunk b64: {e}"))?;
-                                if raw.len() > MAX_INCOMING_SYNC_CHUNK_BYTES {
-                                    return Err("incoming sync chunk exceeds limit".to_owned());
-                                }
-                                total_incoming_bytes = total_incoming_bytes.saturating_add(raw.len());
-                                if total_incoming_bytes > MAX_INCOMING_SYNC_TOTAL_BYTES {
-                                    return Err("incoming sync stream exceeds total byte limit".to_owned());
-                                }
-                                incoming_raw.push(raw);
-                            }
-                            "sync.userdata.ack_done.v2" => {
-                                let done: UserDataSyncAckDoneV2 = serde_json::from_str(&env.body)
-                                    .map_err(|e| format!("decode sync ack done: {e}"))?;
-                                if incoming_raw.len() != done.chunk_count as usize {
-                                    return Err("incoming sync chunk count mismatch".to_owned());
-                                }
-                                return Ok((done.changed, incoming_raw));
-                            }
-                            "sync.userdata.ack.v1" => {
-                                let resp: UserDataSyncResp = serde_json::from_str(&env.body)
-                                    .map_err(|e| format!("decode sync ack v1: {e}"))?;
-                                for b64 in &resp.chunks_b64 {
-                                    let raw = BASE64_STD
-                                        .decode(b64.trim())
-                                        .map_err(|e| format!("decode chunk b64: {e}"))?;
-                                    incoming_raw.push(raw);
-                                }
-                                return Ok((resp.changed, incoming_raw));
-                            }
-                            other => {
-                                return Err(format!("unexpected user data sync response: {other}"));
-                            }
-                        }
-                    }
-                })
-                .await
-            });
-            match io_res {
+            match perform_crdt_sync_bi_stream(rt, &conn, &chunks_b64) {
                 Ok(Ok(res)) => res,
                 Ok(Err(msg)) => {
                     state.close_active_conn(b"sync-error");
                     return Err(FfiError::Engine(msg));
                 }
-                Err(_) => {
+                Err(()) => {
                     state.close_active_conn(b"sync-timeout");
                     return Err(FfiError::Engine("user data sync timeout".to_owned()));
                 }
             }
         };
 
-        let local_changed = if incoming.is_empty() {
-            false
-        } else {
-            let mut guard = self
-                .user_data
-                .write()
-                .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
-            let updated = guard
-                .data
-                .apply_sync_chunks(&incoming)
-                .map_err(|e| FfiError::Engine(format!("apply sync chunks: {e}")))?;
-            if updated {
-                guard.dirty_seq = guard.dirty_seq.saturating_add(1);
-            }
-            updated
-        };
+        let local_changed = self.apply_incoming_crdt_chunks(&incoming)?;
         Ok(local_changed || remote_changed)
+    }
+
+    /// Background automatic CRDT sync entry point (called from `onFinishInputView`).
+    /// Strictly skips with zero serialization and zero network I/O when in `LOCAL_ONLY`,
+    /// disconnected, or connected via Tier-4 `RELAY`. Performs a pre-export check and a
+    /// post-export re-check (both `self.mode` and `live_direct_connection`) under lock to
+    /// eliminate mode/channel-switch TOCTOU races.
+    pub fn sync_user_data_auto_direct_only(&self) -> Result<AutoCrdtSyncOutcomeFfi, FfiError> {
+        self.sync_user_data_auto_direct_only_with_hook(|| {})
     }
 
     pub fn propose_lua_to_peer(
@@ -7722,6 +7751,103 @@ impl MobileImeSession {
 }
 
 impl MobileImeSession {
+    fn sync_user_data_auto_direct_only_with_hook<F: FnOnce()>(
+        &self,
+        after_export_hook: F,
+    ) -> Result<AutoCrdtSyncOutcomeFfi, FfiError> {
+        let mode = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
+        if mode == RunMode::LocalOnly {
+            return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+        }
+
+        // First lock check: short-circuit before exporting/serializing CRDT chunks.
+        {
+            let mut slot = self
+                .p2p
+                .lock()
+                .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
+            let Some(state) = slot.as_mut() else {
+                return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+            };
+            if state.live_direct_connection().is_none() {
+                return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+            }
+        }
+
+        let chunks_b64 = self.export_local_crdt_chunks_b64()?;
+        after_export_hook();
+
+        // Second lock check: guard against switching into LOCAL_ONLY, rerouting to RELAY,
+        // or disconnecting during CRDT chunk export.
+        let mode_after_export = self.mode.lock().map(|g| *g).unwrap_or(RunMode::LocalOnly);
+        if mode_after_export == RunMode::LocalOnly {
+            return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+        }
+        let (remote_changed, incoming) = {
+            let mut slot = self
+                .p2p
+                .lock()
+                .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
+            let Some(state) = slot.as_mut() else {
+                return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+            };
+            let Some(conn) = state.live_direct_connection() else {
+                return Ok(AutoCrdtSyncOutcomeFfi::SkippedNotDirect);
+            };
+            let rt = state.rt()?;
+            match perform_crdt_sync_bi_stream(rt, &conn, &chunks_b64) {
+                Ok(Ok(res)) => res,
+                Ok(Err(msg)) => {
+                    state.close_active_conn(b"sync-error");
+                    return Err(FfiError::Engine(msg));
+                }
+                Err(()) => {
+                    state.close_active_conn(b"sync-timeout");
+                    return Err(FfiError::Engine("user data sync timeout".to_owned()));
+                }
+            }
+        };
+
+        let local_changed = self.apply_incoming_crdt_chunks(&incoming)?;
+        if local_changed || remote_changed {
+            Ok(AutoCrdtSyncOutcomeFfi::SyncedChanged)
+        } else {
+            Ok(AutoCrdtSyncOutcomeFfi::SyncedUnchanged)
+        }
+    }
+
+    fn export_local_crdt_chunks_b64(&self) -> Result<Vec<String>, FfiError> {
+        let guard = self
+            .user_data
+            .read()
+            .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
+        Ok(guard
+            .data
+            .export_sync_chunks(0, SYNC_EXPORT_CHUNK_BYTES)
+            .map_err(|e| FfiError::Engine(format!("export sync chunks: {e}")))?
+            .into_iter()
+            .map(|c| BASE64_STD.encode(c))
+            .collect())
+    }
+
+    fn apply_incoming_crdt_chunks(&self, incoming: &[Vec<u8>]) -> Result<bool, FfiError> {
+        if incoming.is_empty() {
+            return Ok(false);
+        }
+        let mut guard = self
+            .user_data
+            .write()
+            .map_err(|_| FfiError::Engine("user_data lock poisoned".to_owned()))?;
+        let updated = guard
+            .data
+            .apply_sync_chunks(incoming)
+            .map_err(|e| FfiError::Engine(format!("apply sync chunks: {e}")))?;
+        if updated {
+            guard.dirty_seq = guard.dirty_seq.saturating_add(1);
+        }
+        Ok(updated)
+    }
+
     fn fuse_with_expected_epoch_gen(
         local_candidates: Vec<String>,
         remote_candidates: Vec<String>,
@@ -18908,5 +19034,486 @@ mod tests {
             r_2995_after.candidates.iter().skip(1).any(|c| c.text == "不一样了"),
             "learning 按需直连 must preserve #2.. jianpin sentences on 2995"
         );
+    }
+
+    #[test]
+    fn auto_crdt_sync_skips_unconnected_local_only_and_relay_while_syncing_direct_and_reusing_relay_conn() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+        use tokio::sync::mpsc;
+
+        // 1. LocalOnly mode and unconfigured P2P must short-circuit to SkippedNotDirect.
+        let session_local = MobileImeSession::new(RunMode::LocalOnly).unwrap();
+        assert_eq!(
+            session_local.sync_user_data_auto_direct_only().unwrap(),
+            AutoCrdtSyncOutcomeFfi::SkippedNotDirect
+        );
+
+        let session_unconn = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        assert_eq!(
+            session_unconn.sync_user_data_auto_direct_only().unwrap(),
+            AutoCrdtSyncOutcomeFfi::SkippedNotDirect
+        );
+
+        // 2. Direct LAN connection: unconnected skips (never dials), live direct syncs!
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let server_addr = server.local_addr().unwrap();
+        let crdt_streams_seen = Arc::new(AtomicU64::new(0));
+        let crdt_seen_srv = Arc::clone(&crdt_streams_seen);
+        let server_user_data = Arc::new(Mutex::new(UserData::default()));
+        let srv_ud_handle = Arc::clone(&server_user_data);
+
+        let srv_task = rt.spawn(async move {
+            while let Ok(Some(accepted)) = server.accept_classified().await {
+                let conn = accepted.conn;
+                let crdt_seen = Arc::clone(&crdt_seen_srv);
+                let ud = Arc::clone(&srv_ud_handle);
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let Ok(env) = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await
+                        else {
+                            break;
+                        };
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "TestPC".to_owned(),
+                                infer_benchmark_ms: 4,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                            };
+                            let _ = write_envelope_frame(
+                                &mut send,
+                                &SyncEnvelope {
+                                    kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                    revision: 1,
+                                    body: serde_json::to_string(&pong).unwrap(),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                        } else if env.kind == "sync.userdata.chunk.v2"
+                            || env.kind == "sync.userdata.done.v2"
+                        {
+                            crdt_seen.fetch_add(1, Ordering::SeqCst);
+                            let mut chunks: Vec<Vec<u8>> = Vec::new();
+                            let mut cur = env;
+                            loop {
+                                if cur.kind == "sync.userdata.chunk.v2" {
+                                    let item: UserDataSyncChunkV2 =
+                                        serde_json::from_str(&cur.body).unwrap();
+                                    chunks.push(BASE64_STD.decode(item.chunk_b64.trim()).unwrap());
+                                    cur = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES)
+                                        .await
+                                        .unwrap();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let changed = {
+                                let mut g = ud.lock().unwrap();
+                                g.apply_sync_chunks(&chunks).unwrap()
+                            };
+                            let done_ack = UserDataSyncAckDoneV2 {
+                                changed,
+                                chunk_count: 0,
+                            };
+                            let _ = write_envelope_frame(
+                                &mut send,
+                                &SyncEnvelope {
+                                    kind: "sync.userdata.ack_done.v2".to_owned(),
+                                    revision: 2,
+                                    body: serde_json::to_string(&done_ack).unwrap(),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                        }
+                    }
+                });
+            }
+        });
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut lan_blob = DeviceCredentialsBlob::new_unlinked([0x09; 16], &mob_id);
+        lan_blob
+            .trusted_peers
+            .push(make_relay_test_peer([0x19; 16], "TestPC", &pc_id, false));
+        session
+            .configure_p2p_peer(lan_blob.to_json_bytes().unwrap(), server_addr.to_string())
+            .unwrap();
+        assert!(session.record_composed_term(
+            InputFieldClass::Normal,
+            "直连同步词".to_owned(),
+            "zhi lian tong bu ci".to_owned(),
+        ));
+
+        // Peer configured, NOT yet connected -> auto direct-only MUST skip without dialing!
+        assert_eq!(
+            session.sync_user_data_auto_direct_only().unwrap(),
+            AutoCrdtSyncOutcomeFfi::SkippedNotDirect
+        );
+        assert!(session.active_peer_info().is_none());
+        assert_eq!(crdt_streams_seen.load(Ordering::SeqCst), 0);
+
+        // Warm up direct LAN connection, then auto direct-only MUST sync!
+        assert!(session.wakeup_peer());
+        assert_eq!(
+            session.active_peer_info().unwrap().channel,
+            "LAN"
+        );
+        assert_eq!(
+            session.sync_user_data_auto_direct_only().unwrap(),
+            AutoCrdtSyncOutcomeFfi::SyncedChanged
+        );
+        assert_eq!(crdt_streams_seen.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            session.sync_user_data_auto_direct_only().unwrap(),
+            AutoCrdtSyncOutcomeFfi::SyncedUnchanged
+        );
+        assert_eq!(crdt_streams_seen.load(Ordering::SeqCst), 2);
+
+        // Post-export TOCTOU check: switching to RunMode::LocalOnly during chunk export
+        // (even while the direct LAN P2pConnection is still live) MUST abort with zero I/O!
+        assert_eq!(
+            session
+                .sync_user_data_auto_direct_only_with_hook(|| {
+                    session.set_run_mode(RunMode::LocalOnly);
+                })
+                .unwrap(),
+            AutoCrdtSyncOutcomeFfi::SkippedNotDirect
+        );
+        assert_eq!(
+            crdt_streams_seen.load(Ordering::SeqCst),
+            2,
+            "switching to LocalOnly during CRDT export must send 0 streams"
+        );
+        drop(session);
+
+        // 3. Tier-4 Virtual Relay connection (198.18.0.0/15 + "RELAY") + single-TCP Keep-Alive
+        //    reuse from `POST /relay/open` -> `GET /relay` Upgrade!
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-auto-crdt").unwrap();
+        let pc_uuid = [0xAB; 16];
+        let token = [0x51; DEVICE_TOKEN_BYTES];
+        let passport = test_make_passport("auto-crdt", now_unix_secs() + 86_400 * 10);
+        let session_id = "AutoCrdtRelaySess_0123456789abcdefghijklmno";
+        assert_eq!(session_id.len(), 43);
+
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (pc_to_mob_tx, pc_to_mob_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (mob_to_pc_tx, mob_to_pc_rx) = mpsc::channel::<Vec<u8>>(128);
+        let (ready_tx, ready_rx) = tokio::sync::watch::channel(false);
+        let peer_joined_count = Arc::new(AtomicU64::new(0));
+        let mob_relay_tcp_accepts = Arc::new(AtomicU64::new(0));
+        let mob_relay_accepts_srv = Arc::clone(&mob_relay_tcp_accepts);
+
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx;
+            let peer_joined_count = Arc::clone(&peer_joined_count);
+            let mut pc_rx_slot = Some(mob_to_pc_rx);
+            let mut mob_rx_slot = Some(pc_to_mob_rx);
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = listener.accept() => {
+                            let peer_joined = Arc::clone(&peer_joined_count);
+                            let ready_tx_i = ready_tx.clone();
+                            let mut ready_rx_i = ready_rx.clone();
+                            let p2m = pc_to_mob_tx.clone();
+                            let m2p = mob_to_pc_tx.clone();
+                            let (mut hdrs, _) = read_async_http_headers(&mut stream).await;
+                            if hdrs.contains("/api/v1/ime/peers") {
+                                let body = format!(
+                                    r#"{{"self_device_id":"11111111-1111-1111-1111-111111111111","node_id":"jp-test-1","peers":[{{"device_id":"{}","lan_addrs":[],"ipv6_addrs":[],"stun_ipv4":"","nat_type":"blocked","infer_benchmark_ms":4,"on_ac_power":true,"relay_id":"jp-test-1","signal_ready":true,"updated_at":"2026-12-29T00:00:00Z"}}]}}"#,
+                                    format_uuid(&pc_uuid)
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                continue;
+                            }
+                            if hdrs.contains("/api/v1/ime/relay/open") {
+                                // Count mobile's Keep-Alive connection and read the Upgrade on THE SAME stream!
+                                mob_relay_accepts_srv.fetch_add(1, Ordering::SeqCst);
+                                assert!(
+                                    hdrs.to_ascii_lowercase().contains("connection: keep-alive"),
+                                    "ime-ffi relay_fut must send Connection: keep-alive on /relay/open"
+                                );
+                                let body = format!(
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                // Immediately read GET /api/v1/ime/relay Upgrade on the SAME TcpStream!
+                                let (hdrs2, _) = read_async_http_headers(&mut stream).await;
+                                hdrs = hdrs2;
+                            }
+                            if !hdrs.contains("/api/v1/ime/relay?session=") {
+                                continue;
+                            }
+                            let accept = ws_accept_from_request(&hdrs);
+                            let idx = peer_joined.fetch_add(1, Ordering::AcqRel);
+                            let (out_tx, mut in_rx): (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) =
+                                if idx == 0 {
+                                    (p2m, pc_rx_slot.take().unwrap())
+                                } else {
+                                    (m2p, mob_rx_slot.take().unwrap())
+                                };
+                            let mut resp = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            )
+                            .into_bytes();
+                            let coalesce_ready = idx == 1;
+                            if coalesce_ready {
+                                resp.extend_from_slice(&encode_ws_server_frame(
+                                    0x01,
+                                    br#"{"event":"ready"}"#,
+                                ));
+                                let _ = ready_tx_i.send(true);
+                            }
+                            let _ = stream.write_all(&resp).await;
+                            let (mut r_half, mut w_half): (OwnedReadHalf, OwnedWriteHalf) =
+                                stream.into_split();
+                            tokio::spawn(async move {
+                                if !coalesce_ready {
+                                    while !*ready_rx_i.borrow_and_update() {
+                                        if ready_rx_i.changed().await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    let frame = encode_ws_server_frame(0x01, br#"{"event":"ready"}"#);
+                                    let _ = w_half.write_all(&frame).await;
+                                }
+                                let writer = tokio::spawn(async move {
+                                    while let Some(pkt) = in_rx.recv().await {
+                                        let frame = encode_ws_server_frame(0x02, &pkt);
+                                        if w_half.write_all(&frame).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                });
+                                while let Some((op, payload)) = read_ws_client_frame(&mut r_half).await {
+                                    if op == 0x02 {
+                                        let _ = out_tx.send(payload).await;
+                                    } else if op == 0x08 {
+                                        break;
+                                    }
+                                }
+                                writer.abort();
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        // Connect PC side into the relay slot over a dedicated P2pServer.
+        let pc_relay_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_relay_crdt_seen = Arc::new(AtomicU64::new(0));
+        let pc_relay_crdt_srv = Arc::clone(&pc_relay_crdt_seen);
+        let pc_relay_ud = Arc::new(Mutex::new(UserData::default()));
+        let pc_relay_ud_srv = Arc::clone(&pc_relay_ud);
+        let pc_relay_mux = pc_relay_server.stun_mux().clone();
+        let pc_relay_slot = pc_relay_mux.allocate_relay_slot().unwrap();
+        let pc_ws_path = format!("/api/v1/ime/relay?session={session_id}");
+        let pc_ws = rt
+            .block_on(RelayWsConn::connect_with_timeout(
+                &hub_url,
+                &pc_ws_path,
+                &passport,
+                Duration::from_secs(3),
+            ))
+            .unwrap();
+        let (_pc_cancel_tx, pc_cancel_rx) = tokio::sync::watch::channel(false);
+        let _pc_bridge = rt.block_on(async {
+            spawn_relay_bridge(pc_relay_mux, pc_relay_slot, pc_ws, pc_cancel_rx)
+        });
+        let pc_relay_accept_task = rt.spawn(async move {
+            while let Ok(Some(accepted)) = pc_relay_server.accept_classified().await {
+                let conn = accepted.conn;
+                let seen = Arc::clone(&pc_relay_crdt_srv);
+                let ud = Arc::clone(&pc_relay_ud_srv);
+                tokio::spawn(async move {
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let Ok(env) = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES).await
+                        else {
+                            break;
+                        };
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "RelayPC".to_owned(),
+                                infer_benchmark_ms: 4,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                            };
+                            let _ = write_envelope_frame(
+                                &mut send,
+                                &SyncEnvelope {
+                                    kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                    revision: 1,
+                                    body: serde_json::to_string(&pong).unwrap(),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                        } else if env.kind == "sync.userdata.chunk.v2"
+                            || env.kind == "sync.userdata.done.v2"
+                        {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                            let mut chunks: Vec<Vec<u8>> = Vec::new();
+                            let mut cur = env;
+                            loop {
+                                if cur.kind == "sync.userdata.chunk.v2" {
+                                    let item: UserDataSyncChunkV2 =
+                                        serde_json::from_str(&cur.body).unwrap();
+                                    chunks.push(BASE64_STD.decode(item.chunk_b64.trim()).unwrap());
+                                    cur = read_envelope_frame(&mut recv, MAX_SYNC_ENVELOPE_BYTES)
+                                        .await
+                                        .unwrap();
+                                } else {
+                                    break;
+                                }
+                            }
+                            let changed = ud.lock().unwrap().apply_sync_chunks(&chunks).unwrap();
+                            let done_ack = UserDataSyncAckDoneV2 {
+                                changed,
+                                chunk_count: 0,
+                            };
+                            let _ = write_envelope_frame(
+                                &mut send,
+                                &SyncEnvelope {
+                                    kind: "sync.userdata.ack_done.v2".to_owned(),
+                                    revision: 2,
+                                    body: serde_json::to_string(&done_ack).unwrap(),
+                                },
+                            )
+                            .await;
+                            let _ = send.finish();
+                        }
+                    }
+                });
+            }
+        });
+
+        let relay_session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x11; 16], &mob_id);
+        blob.hub_base_url = hub_url.clone();
+        blob.device_token = Some(token);
+        blob.user_id = Some([0x22; 16]);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "RelayPC", &pc_id, true));
+        relay_session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let mut slot = relay_session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &hub_url, &passport);
+            st.peer_directory_peers = blob.trusted_peers.clone();
+            st.rebuild_trust_state_from_peers();
+            st.enable_l0_lan_probe_in_test = false;
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "RelayPC",
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    NatType::Blocked,
+                    &hub_url,
+                )],
+            ));
+        }
+        assert!(relay_session.record_composed_term(
+            InputFieldClass::Normal,
+            "中继词条".to_owned(),
+            "zhong ji ci tiao".to_owned(),
+        ));
+
+        // Wakeup connects via Tier-4 RELAY over a SINGLE reused Keep-Alive TCP connection!
+        assert!(relay_session.wakeup_peer());
+        assert_eq!(
+            relay_session.active_peer_info().unwrap().channel,
+            "RELAY"
+        );
+        assert_eq!(
+            mob_relay_tcp_accepts.load(Ordering::SeqCst),
+            1,
+            "ime-ffi relay_fut must complete POST /relay/open -> GET /relay Upgrade on 1 TCP connection"
+        );
+
+        // Automatic CRDT sync MUST skip on RELAY with ZERO bi-streams / ZERO bytes sent!
+        assert_eq!(
+            relay_session.sync_user_data_auto_direct_only().unwrap(),
+            AutoCrdtSyncOutcomeFfi::SkippedNotDirect
+        );
+        assert_eq!(pc_relay_crdt_seen.load(Ordering::SeqCst), 0);
+
+        // Defense-in-depth: even if `active_peer.channel` were spoofed to "LAN", `active_relay`
+        // AND `198.18.0.0/15` remote IP MUST STILL block auto CRDT sync!
+        {
+            let mut slot = relay_session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            assert!(is_virtual_relay_ip(st.conn.as_ref().unwrap().remote_address().ip()));
+            st.active_peer.as_mut().unwrap().channel = "LAN".to_owned();
+            assert!(st.live_direct_connection().is_none());
+            st.active_peer.as_mut().unwrap().channel = "RELAY".to_owned();
+        }
+        assert_eq!(
+            relay_session.sync_user_data_auto_direct_only().unwrap(),
+            AutoCrdtSyncOutcomeFfi::SkippedNotDirect
+        );
+        assert_eq!(pc_relay_crdt_seen.load(Ordering::SeqCst), 0);
+
+        // Manual `sync_user_data_now()` MUST still work over RELAY!
+        assert!(relay_session.sync_user_data_now().unwrap());
+        assert_eq!(pc_relay_crdt_seen.load(Ordering::SeqCst), 1);
+
+        drop(relay_session);
+        let _ = stop_tx.send(true);
+        srv_task.abort();
+        pc_relay_accept_task.abort();
+        hub_task.abort();
     }
 }

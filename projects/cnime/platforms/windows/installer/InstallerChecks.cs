@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -561,6 +563,250 @@ internal static class InstallerChecks
                 "Scrubber must remove non-trash InstallRoot entries while keeping .trash and unrelated entries.");
             return true;
         });
+        Check("installer_enforces_tls13_only", delegate {
+            return VerifyInstallerEnforcesTls13Only(output);
+        });
+    }
+
+    static JObject VerifyInstallerEnforcesTls13Only(string output)
+    {
+        SecurityProtocolType originalProtocol = ServicePointManager.SecurityProtocol;
+        try {
+            // 1. Pre-pollute with TLS 1.0 | TLS 1.1 | TLS 1.2 and assert ConfigureTls13Only overwrites strictly to TLS 1.3 (12288).
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)(192 | 768 | 3072);
+            UserPreferences.ConfigureTls13Only();
+            int configuredBits = (int)ServicePointManager.SecurityProtocol;
+            Require(ServicePointManager.SecurityProtocol == UserPreferences.Tls13SecurityProtocol && configuredBits == 12288,
+                "ConfigureTls13Only must set SecurityProtocol strictly to 12288 (TLS 1.3), got " + configuredBits);
+            Require((configuredBits & (48 | 192 | 768 | 3072)) == 0,
+                "ConfigureTls13Only must clear SSL 3.0 / TLS 1.0 / 1.1 / 1.2 bits, got " + configuredBits);
+
+            // 2. Local TLS 1.2-only mock TcpListener: verify DownloadFontWithFallback enforces TLS 1.3 and hard-fails on TLS 1.2.
+            byte[] capturedClientHello = null;
+            int capturedLength = 0;
+            bool acceptedConnection = false;
+            var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var serverThread = new Thread(delegate() {
+                try {
+                    using (TcpClient client = listener.AcceptTcpClient()) {
+                        acceptedConnection = true;
+                        client.ReceiveTimeout = 5000;
+                        client.SendTimeout = 5000;
+                        using (NetworkStream stream = client.GetStream()) {
+                            byte[] record = ReadSingleTlsRecord(stream, 16384 + 5);
+                            if (record != null && record.Length > 0) {
+                                capturedClientHello = record;
+                                capturedLength = record.Length;
+                            }
+                            byte[] tls12ServerHello = BuildMinimalTls12ServerHello();
+                            stream.Write(tls12ServerHello, 0, tls12ServerHello.Length);
+                            stream.Flush();
+                            try { client.Client.Shutdown(SocketShutdown.Send); }
+                            catch (Exception) { }
+                            // Briefly drain peer alert/EOF so client reads ServerHello cleanly before socket close.
+                            try {
+                                client.ReceiveTimeout = 500;
+                                byte[] drain = new byte[64];
+                                stream.Read(drain, 0, drain.Length);
+                            }
+                            catch (Exception) { }
+                        }
+                    }
+                }
+                catch (SocketException) { }
+                catch (ObjectDisposedException) { }
+                catch (IOException) { }
+            });
+            serverThread.IsBackground = true;
+            serverThread.Start();
+
+            bool threwIoException = false;
+            string ioErrorMessage = null;
+            try {
+                // Re-pollute before DownloadFontWithFallback to verify DownloadFontWithFallback itself calls ConfigureTls13Only().
+                ServicePointManager.SecurityProtocol = (SecurityProtocolType)(192 | 768 | 3072);
+                var mockSpec = new Machine.DownloadableFontSpec(
+                    "tls13-mock-font",
+                    "TLS13测试字体",
+                    "TLS13 Mock Font",
+                    new string[0],
+                    "tls13-mock.ttf",
+                    "TLS13 Mock Font (TrueType)",
+                    1024L,
+                    new string('0', 64),
+                    false,
+                    new string[] { "https://127.0.0.1:" + port.ToString(System.Globalization.CultureInfo.InvariantCulture) + "/font.ttf" },
+                    "fonts/mock-OFL.txt",
+                    "mock",
+                    @"licenses\mock\OFL.txt",
+                    10L,
+                    new string('0', 64)
+                );
+                string destPath = Path.Combine(output, "tls13-check", "tls13-mock.ttf");
+                try {
+                    UserPreferences.DownloadFontWithFallback(mockSpec, destPath, null);
+                }
+                catch (IOException error) {
+                    threwIoException = true;
+                    ioErrorMessage = error.Message;
+                }
+            }
+            finally {
+                try { listener.Stop(); }
+                catch (Exception) { }
+                serverThread.Join(3000);
+            }
+
+            Require(threwIoException, "DownloadFontWithFallback must hard-fail with IOException against a TLS 1.2-only server.");
+            Require(ServicePointManager.SecurityProtocol == UserPreferences.Tls13SecurityProtocol,
+                "DownloadFontWithFallback must leave SecurityProtocol set strictly to TLS 1.3 (12288).");
+
+            var parsedVersions = new List<string>();
+            if (capturedClientHello != null && capturedLength > 0) {
+                List<int> versions = ParseClientHelloSupportedVersions(capturedClientHello, capturedLength);
+                Require(versions != null && versions.Count > 0,
+                    "Captured ClientHello did not include a valid supported_versions (0x002b) extension.");
+                bool hasTls13 = false;
+                foreach (int v in versions) {
+                    parsedVersions.Add("0x" + v.ToString("x4", System.Globalization.CultureInfo.InvariantCulture));
+                    if (IsTlsGreaseValue(v)) continue;
+                    Require(v != 0x0303, "ClientHello supported_versions must not offer TLS 1.2 (0x0303).");
+                    Require(v == 0x0304, "ClientHello supported_versions must only offer TLS 1.3 (0x0304), got 0x" +
+                        v.ToString("x4", System.Globalization.CultureInfo.InvariantCulture));
+                    hasTls13 = true;
+                }
+                Require(hasTls13, "ClientHello supported_versions must offer TLS 1.3 (0x0304).");
+            }
+
+            return new JObject {
+                { "security_protocol_bits", (int)ServicePointManager.SecurityProtocol },
+                { "accepted_connection", acceptedConnection },
+                { "client_hello_bytes", capturedLength },
+                { "supported_versions", parsedVersions },
+                { "threw_io_exception", threwIoException },
+                { "error_preview", ioErrorMessage == null ? "" : ioErrorMessage }
+            };
+        }
+        finally {
+            ServicePointManager.SecurityProtocol = originalProtocol;
+        }
+    }
+
+    static byte[] ReadSingleTlsRecord(NetworkStream stream, int maxBytes)
+    {
+        byte[] header = new byte[5];
+        int headerRead = ReadExactUpTo(stream, header, 0, 5);
+        if (headerRead < 5) return null;
+        int payloadLen = (header[3] << 8) | header[4];
+        int totalLen = 5 + payloadLen;
+        if (payloadLen <= 0 || totalLen > maxBytes) return null;
+        byte[] record = new byte[totalLen];
+        Buffer.BlockCopy(header, 0, record, 0, 5);
+        int bodyRead = ReadExactUpTo(stream, record, 5, payloadLen);
+        if (bodyRead < payloadLen) return null;
+        return record;
+    }
+
+    static int ReadExactUpTo(NetworkStream stream, byte[] buffer, int offset, int count)
+    {
+        int total = 0;
+        while (total < count) {
+            int n = stream.Read(buffer, offset + total, count - total);
+            if (n <= 0) break;
+            total += n;
+        }
+        return total;
+    }
+
+    static byte[] BuildMinimalTls12ServerHello()
+    {
+        // TLS 1.2 Handshake Record (0x16, 0x03 0x03, len=42):
+        // ServerHello (0x02, len=38): legacy_version=0x0303, 32B random, session_id_len=0,
+        // cipher_suite=0xC02F (TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256), compression=0x00, no extensions.
+        byte[] msg = new byte[47];
+        msg[0] = 0x16;
+        msg[1] = 0x03;
+        msg[2] = 0x03;
+        msg[3] = 0x00;
+        msg[4] = 0x2A;
+        msg[5] = 0x02;
+        msg[6] = 0x00;
+        msg[7] = 0x00;
+        msg[8] = 0x26;
+        msg[9] = 0x03;
+        msg[10] = 0x03;
+        for (int i = 0; i < 32; i++) msg[11 + i] = 0x11;
+        msg[43] = 0x00;
+        msg[44] = 0xC0;
+        msg[45] = 0x2F;
+        msg[46] = 0x00;
+        return msg;
+    }
+
+    static bool IsTlsGreaseValue(int value)
+    {
+        int hi = (value >> 8) & 0xFF;
+        int lo = value & 0xFF;
+        return hi == lo && (lo & 0x0F) == 0x0A;
+    }
+
+    static List<int> ParseClientHelloSupportedVersions(byte[] record, int length)
+    {
+        if (record == null || length < 9) return null;
+        if (record[0] != 0x16) return null; // Handshake record
+        int recLen = (record[3] << 8) | record[4];
+        if (5 + recLen > length) return null;
+        if (record[5] != 0x01) return null; // ClientHello
+        int hsLen = (record[6] << 16) | (record[7] << 8) | record[8];
+        int hsEnd = 9 + hsLen;
+        if (hsEnd > 5 + recLen) return null;
+
+        int pos = 9;
+        if (pos + 34 > hsEnd) return null;
+        pos += 34; // legacy_version (2) + random (32)
+
+        if (pos + 1 > hsEnd) return null;
+        int sessionIdLen = record[pos++];
+        if (pos + sessionIdLen > hsEnd) return null;
+        pos += sessionIdLen;
+
+        if (pos + 2 > hsEnd) return null;
+        int cipherSuitesLen = (record[pos] << 8) | record[pos + 1];
+        pos += 2;
+        if (pos + cipherSuitesLen > hsEnd) return null;
+        pos += cipherSuitesLen;
+
+        if (pos + 1 > hsEnd) return null;
+        int compMethodsLen = record[pos++];
+        if (pos + compMethodsLen > hsEnd) return null;
+        pos += compMethodsLen;
+
+        if (pos + 2 > hsEnd) return null;
+        int extsLen = (record[pos] << 8) | record[pos + 1];
+        pos += 2;
+        int extsEnd = pos + extsLen;
+        if (extsEnd > hsEnd) return null;
+
+        while (pos + 4 <= extsEnd) {
+            int extType = (record[pos] << 8) | record[pos + 1];
+            int extLen = (record[pos + 2] << 8) | record[pos + 3];
+            pos += 4;
+            if (pos + extLen > extsEnd) return null;
+            if (extType == 0x002b) {
+                if (extLen < 3) return null;
+                int listLen = record[pos];
+                if (listLen < 2 || (listLen % 2) != 0 || 1 + listLen != extLen) return null;
+                var versions = new List<int>();
+                for (int i = 0; i < listLen; i += 2) {
+                    versions.Add((record[pos + 1 + i] << 8) | record[pos + 2 + i]);
+                }
+                return versions;
+            }
+            pos += extLen;
+        }
+        return null;
     }
 
     [DllImport("user32.dll")]

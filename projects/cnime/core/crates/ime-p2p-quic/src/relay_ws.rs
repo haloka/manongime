@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use crate::hub::{
     AuthRejectKind, HubError, RelayOpenResponse, classify_http_401_code, extract_authority,
     format_uuid, is_loopback_http_url, is_loopback_ws_url, is_valid_authority, is_valid_port,
-    is_valid_relay_ws_path, parse_error_status, validate_relay_open_response,
+    is_valid_relay_ws_path, parse_error_status, parse_uuid_bytes, validate_relay_open_response,
 };
 use crate::pairing::strip_disallowed_and_truncate;
 use crate::stun_mux::{RelayState, is_virtual_relay_ip};
@@ -37,6 +37,7 @@ const MAX_CONNECT_RESP_BYTES: usize = 8 * 1024;
 pub(crate) const MAX_UPGRADE_RESP_BYTES: usize = 16 * 1024;
 const MAX_OPEN_RELAY_RESP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_OPEN_RELAY_RESP_BODY_BYTES: usize = 16 * 1024;
+const MAX_CHUNKED_TRAILER_BYTES: usize = 2048;
 const MAX_UPGRADE_ERR_BODY_BYTES: usize = 2048;
 const MAX_HTTP_HEADER_LINES: usize = 64;
 const MAX_CONTROL_FRAME_BYTES: usize = 125;
@@ -180,6 +181,34 @@ pub(crate) struct ParsedHubOrigin {
     pub(crate) port: u16,
     pub(crate) host_header: String,
     pub(crate) connect_authority: String,
+}
+
+impl ParsedHubOrigin {
+    pub(crate) fn same_transport_origin(&self, other: &Self) -> bool {
+        self.use_tls == other.use_tls
+            && self.is_loopback == other.is_loopback
+            && self.port == other.port
+            && self.connect_host.eq_ignore_ascii_case(&other.connect_host)
+            && self.host_header.eq_ignore_ascii_case(&other.host_header)
+            && self
+                .connect_authority
+                .eq_ignore_ascii_case(&other.connect_authority)
+    }
+}
+
+/// Idle, clean HTTP/1.1 transport stream retained from `POST /api/v1/ime/relay/open`
+/// for same-origin WebSocket Upgrade reuse (`GET /api/v1/ime/relay`).
+/// Dropping this handle closes the underlying socket immediately.
+pub struct ReusableRelayTransport {
+    origin: ParsedHubOrigin,
+    stream: RelayStream,
+}
+
+/// Output of [`open_relay_reusable_async`], pairing the validated relay session metadata
+/// with an optional Keep-Alive transport stream eligible for same-origin Upgrade reuse.
+pub struct PreparedRelayOpen {
+    pub response: RelayOpenResponse,
+    pub reusable: Option<ReusableRelayTransport>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,13 +550,29 @@ pub(crate) fn resolve_http_proxy(
 
 static CACHED_TLS_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
+/// Returns an `aws-lc-rs` `CryptoProvider` restricted strictly to TLS 1.3 cipher suites
+/// (preserving `prefer-post-quantum` key-exchange groups such as `X25519MLKEM768`).
+/// Shared by `relay_ws::build_tls_config` and `hub::build_http_agent` so even `ureq`'s
+/// internal `ALL_VERSIONS` builder never offers TLS 1.2 in `ClientHello`.
+pub(crate) fn tls13_only_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .cipher_suites
+        .retain(|cs| cs.version() == &rustls::version::TLS13);
+    assert!(
+        !provider.cipher_suites.is_empty(),
+        "aws-lc-rs CryptoProvider must contain TLS 1.3 cipher suites"
+    );
+    Arc::new(provider)
+}
+
 fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, RelayError> {
     if let Some(cfg) = CACHED_TLS_CONFIG.get() {
         return Ok(Arc::clone(cfg));
     }
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = tls13_only_crypto_provider();
     let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| RelayError::Tls("failed to configure TLS versions".to_owned()))?
         .with_platform_verifier()
         .map_err(|_| RelayError::Tls("failed to initialize platform TLS verifier".to_owned()))?
@@ -540,6 +585,22 @@ fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, RelayError> {
     Ok(Arc::clone(CACHED_TLS_CONFIG.get_or_init(|| Arc::clone(&arc))))
 }
 
+#[cfg(test)]
+pub(crate) fn build_tls_config_with_custom_root(
+    root_der: rustls::pki_types::CertificateDer<'static>,
+) -> Arc<rustls::ClientConfig> {
+    let provider = tls13_only_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(root_der).expect("add test root cert");
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13 version")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(cfg)
+}
+
 struct TlsTransport {
     conn: rustls::ClientConnection,
     pre_tls_leftover: Vec<u8>,
@@ -547,8 +608,15 @@ struct TlsTransport {
 }
 
 impl TlsTransport {
-    fn new(host_for_tls: &str, pre_tls_leftover: Vec<u8>) -> Result<Self, RelayError> {
-        let cfg = build_tls_config()?;
+    fn new(
+        host_for_tls: &str,
+        pre_tls_leftover: Vec<u8>,
+        tls_cfg_override: Option<Arc<rustls::ClientConfig>>,
+    ) -> Result<Self, RelayError> {
+        let cfg = match tls_cfg_override {
+            Some(c) => c,
+            None => build_tls_config()?,
+        };
         let server_name = ServerName::try_from(host_for_tls.to_owned())
             .map_err(|_| RelayError::Tls("invalid TLS server name".to_owned()))?;
         let conn = rustls::ClientConnection::new(cfg, server_name)
@@ -636,8 +704,13 @@ impl RelayStream {
         }
     }
 
-    fn new_tls(tcp: TcpStream, host_for_tls: &str, pre_tls_leftover: Vec<u8>) -> Result<Self, RelayError> {
-        let tls = TlsTransport::new(host_for_tls, pre_tls_leftover)?;
+    fn new_tls(
+        tcp: TcpStream,
+        host_for_tls: &str,
+        pre_tls_leftover: Vec<u8>,
+        tls_cfg_override: Option<Arc<rustls::ClientConfig>>,
+    ) -> Result<Self, RelayError> {
+        let tls = TlsTransport::new(host_for_tls, pre_tls_leftover, tls_cfg_override)?;
         Ok(Self {
             tcp,
             tls: Some(Box::new(tls)),
@@ -646,6 +719,10 @@ impl RelayStream {
             leftover: Vec::new(),
             eof: false,
         })
+    }
+
+    pub(crate) fn is_peer_closed(&self) -> bool {
+        self.eof || self.tls.as_ref().is_some_and(|t| t.peer_closed)
     }
 
     fn pending_tx_len(&self) -> usize {
@@ -722,7 +799,13 @@ impl RelayStream {
                 Ok(n) => {
                     made_progress = true;
                     if let Some(tls) = self.tls.as_mut() {
-                        tls.ingest_ciphertext(&scratch[..n], &mut self.leftover)?;
+                        if let Err(err) = tls.ingest_ciphertext(&scratch[..n], &mut self.leftover) {
+                            // Best-effort flush of any fatal TLS alert queued by rustls before
+                            // surfacing the error so peers observe the protocol alert cleanly.
+                            let _ = tls.drain_tls_tx(&mut self.tx_buf);
+                            let _ = self.try_flush_tx();
+                            return Err(err);
+                        }
                         tls.drain_tls_tx(&mut self.tx_buf)?;
                         if tls.peer_closed {
                             self.eof = true;
@@ -1294,9 +1377,10 @@ fn parse_ready_event(payload: &[u8]) -> Result<(), RelayError> {
     Ok(())
 }
 
-pub(crate) async fn open_relay_transport(
+async fn open_relay_transport_with_tls_config(
     origin: &ParsedHubOrigin,
     proxy: Option<ProxyConfig>,
+    tls_cfg_override: Option<Arc<rustls::ClientConfig>>,
 ) -> Result<RelayStream, RelayError> {
     let (tcp, pre_tls_leftover) = if let Some(proxy_cfg) = proxy {
         let mut tcp = TcpStream::connect((proxy_cfg.host.as_str(), proxy_cfg.port))
@@ -1313,7 +1397,7 @@ pub(crate) async fn open_relay_transport(
         (tcp, Vec::new())
     };
     if origin.use_tls {
-        let mut s = RelayStream::new_tls(tcp, &origin.connect_host, pre_tls_leftover)?;
+        let mut s = RelayStream::new_tls(tcp, &origin.connect_host, pre_tls_leftover, tls_cfg_override)?;
         s.drive_tls_handshake().await?;
         Ok(s)
     } else {
@@ -1323,16 +1407,22 @@ pub(crate) async fn open_relay_transport(
     }
 }
 
+fn headers_have_token(headers: &[(&str, &str)], target_name: &str, target_token: &str) -> bool {
+    headers.iter().any(|(name, val)| {
+        name.eq_ignore_ascii_case(target_name) && header_has_token(val, target_token)
+    })
+}
+
 async fn read_http_body_bounded(
     stream: &mut RelayStream,
     headers: &[(&str, &str)],
     max_body_bytes: usize,
-) -> Result<Vec<u8>, HubError> {
+) -> Result<(Vec<u8>, bool), HubError> {
     let mut content_length: Option<usize> = None;
     let mut is_chunked = false;
     for (name, val) in headers {
         if name.eq_ignore_ascii_case("Transfer-Encoding") {
-            if !val.trim().eq_ignore_ascii_case("chunked") {
+            if is_chunked || !val.trim().eq_ignore_ascii_case("chunked") {
                 return Err(HubError::Http(
                     "unsupported relay open Transfer-Encoding".to_owned(),
                 ));
@@ -1359,7 +1449,7 @@ async fn read_http_body_bounded(
     }
     if is_chunked && content_length.is_some() {
         return Err(HubError::Http(
-            "ambiguous relay open framing headers".to_owned(),
+            "ambiguous HTTP response framing".to_owned(),
         ));
     }
 
@@ -1391,6 +1481,44 @@ async fn read_http_body_bounded(
                 .map_err(|_| HubError::Http("chunk size overflow".to_owned()))?;
             stream.leftover.drain(..line_end + 2);
             if chunk_len == 0 {
+                // Consume optional RFC 9112 chunked trailer section + terminating CRLF so
+                // Keep-Alive reuse starts strictly at the next HTTP response boundary.
+                while stream.leftover.len() < 2 {
+                    if !stream
+                        .read_more()
+                        .await
+                        .map_err(|_| HubError::Http("relay open chunk trailer read failed".to_owned()))?
+                    {
+                        return Err(HubError::Http("relay open chunked trailer EOF".to_owned()));
+                    }
+                }
+                if stream.leftover.starts_with(b"\r\n") {
+                    stream.leftover.drain(..2);
+                } else {
+                    let trailer_end = loop {
+                        if let Some(pos) = find_header_end(&stream.leftover) {
+                            break pos;
+                        }
+                        if stream.leftover.len() >= MAX_CHUNKED_TRAILER_BYTES {
+                            return Err(HubError::Http(
+                                "relay open chunked trailers too large".to_owned(),
+                            ));
+                        }
+                        if !stream.read_more().await.map_err(|_| {
+                            HubError::Http("relay open chunk trailer read failed".to_owned())
+                        })? {
+                            return Err(HubError::Http(
+                                "relay open chunked trailer EOF".to_owned(),
+                            ));
+                        }
+                    };
+                    if trailer_end + 4 > MAX_CHUNKED_TRAILER_BYTES {
+                        return Err(HubError::Http(
+                            "relay open chunked trailers too large".to_owned(),
+                        ));
+                    }
+                    stream.leftover.drain(..trailer_end + 4);
+                }
                 break;
             }
             let new_total = body
@@ -1416,7 +1544,7 @@ async fn read_http_body_bounded(
             body.extend_from_slice(&stream.leftover[..chunk_len]);
             stream.leftover.drain(..need);
         }
-        return Ok(body);
+        return Ok((body, true));
     }
 
     if let Some(len) = content_length {
@@ -1432,7 +1560,9 @@ async fn read_http_body_bounded(
                 return Err(HubError::Http("relay open truncated body".to_owned()));
             }
         }
-        return Ok(stream.leftover[..len].to_vec());
+        let body = stream.leftover[..len].to_vec();
+        stream.leftover.drain(..len);
+        return Ok((body, true));
     }
 
     while !stream.eof {
@@ -1447,7 +1577,40 @@ async fn read_http_body_bounded(
     if stream.leftover.len() > max_body_bytes {
         return Err(HubError::Http("relay open body too large".to_owned()));
     }
-    Ok(std::mem::take(&mut stream.leftover))
+    Ok((std::mem::take(&mut stream.leftover), false))
+}
+
+/// Fully async, cancel-safe `POST /api/v1/ime/relay/open` client using `Connection: keep-alive`
+/// and returning a [`ReusableRelayTransport`] when the stream is cleanly reusable for a
+/// same-origin `GET /api/v1/ime/relay` WebSocket Upgrade.
+pub async fn open_relay_reusable_async(
+    signal_base_url: &str,
+    passport: &str,
+    target_device_id_uuid: &str,
+    timeout: Duration,
+) -> Result<PreparedRelayOpen, HubError> {
+    let target_bytes = parse_uuid_bytes(target_device_id_uuid.trim())?;
+    let origin =
+        parse_hub_origin(signal_base_url).map_err(|e| HubError::InvalidUrl(e.to_string()))?;
+    let proxy = resolve_http_proxy(&origin.connect_host, origin.port, origin.is_loopback, |k| {
+        std::env::var(k).ok()
+    })
+    .map_err(|e| HubError::Http(e.to_string()))?;
+    open_relay_async_inner(origin, proxy, passport, &target_bytes, timeout, None).await
+}
+
+#[cfg(test)]
+pub(crate) async fn open_relay_reusable_async_with_tls_config(
+    signal_base_url: &str,
+    passport: &str,
+    target_device_id_uuid: &str,
+    timeout: Duration,
+    tls_cfg: Arc<rustls::ClientConfig>,
+) -> Result<PreparedRelayOpen, HubError> {
+    let target_bytes = parse_uuid_bytes(target_device_id_uuid.trim())?;
+    let origin =
+        parse_hub_origin(signal_base_url).map_err(|e| HubError::InvalidUrl(e.to_string()))?;
+    open_relay_async_inner(origin, None, passport, &target_bytes, timeout, Some(tls_cfg)).await
 }
 
 /// Fully async, cancel-safe `POST /api/v1/ime/relay/open` client reusing the zero-dependency
@@ -1461,13 +1624,10 @@ pub async fn open_relay_async(
     target_device_id: &[u8; 16],
     timeout: Duration,
 ) -> Result<RelayOpenResponse, HubError> {
-    let origin =
-        parse_hub_origin(signal_base_url).map_err(|e| HubError::InvalidUrl(e.to_string()))?;
-    let proxy = resolve_http_proxy(&origin.connect_host, origin.port, origin.is_loopback, |k| {
-        std::env::var(k).ok()
-    })
-    .map_err(|e| HubError::Http(e.to_string()))?;
-    open_relay_async_inner(origin, proxy, passport, target_device_id, timeout).await
+    let target_uuid = format_uuid(target_device_id);
+    open_relay_reusable_async(signal_base_url, passport, &target_uuid, timeout)
+        .await
+        .map(|prepared| prepared.response)
 }
 
 async fn open_relay_async_inner(
@@ -1476,7 +1636,8 @@ async fn open_relay_async_inner(
     passport: &str,
     target_device_id: &[u8; 16],
     timeout: Duration,
-) -> Result<RelayOpenResponse, HubError> {
+    tls_cfg_override: Option<Arc<rustls::ClientConfig>>,
+) -> Result<PreparedRelayOpen, HubError> {
     #[derive(Serialize)]
     struct OpenRelayReq {
         target_device_id: String,
@@ -1502,7 +1663,7 @@ async fn open_relay_async_inner(
          Accept: application/json\r\n\
          Authorization: Bearer {}\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\
+         Connection: keep-alive\r\n\
          \r\n",
         origin.host_header,
         clean_passport.as_str(),
@@ -1511,7 +1672,7 @@ async fn open_relay_async_inner(
     drop(clean_passport);
 
     tokio::time::timeout(timeout, async move {
-        let mut stream = open_relay_transport(&origin, proxy)
+        let mut stream = open_relay_transport_with_tls_config(&origin, proxy, tls_cfg_override)
             .await
             .map_err(|e| HubError::Http(e.to_string()))?;
         let mut wire = Zeroizing::new(Vec::with_capacity(req.len() + body.len()));
@@ -1556,19 +1717,137 @@ async fn open_relay_async_inner(
         }
         let header_bytes = stream.leftover[..hdr_end].to_vec();
         stream.leftover.drain(..hdr_end + 4);
+        let is_http11 = header_bytes.starts_with(b"HTTP/1.1 ");
         let (status, headers) = parse_http_headers(&header_bytes, true)
             .map_err(|_| HubError::Http("invalid relay open response headers".to_owned()))?;
-        let resp_body =
+        let server_sent_connection_close = headers_have_token(&headers, "Connection", "close");
+        let (resp_body, exact_body_framing) =
             read_http_body_bounded(&mut stream, &headers, MAX_OPEN_RELAY_RESP_BODY_BYTES).await?;
         if status != 200 {
             return Err(parse_error_status(status, &resp_body));
         }
         let resp: RelayOpenResponse = serde_json::from_slice(&resp_body)
             .map_err(|_| HubError::Decode("invalid relay open response json".to_owned()))?;
-        validate_relay_open_response(resp)
+        let response = validate_relay_open_response(resp)?;
+        let reusable = if is_http11
+            && !server_sent_connection_close
+            && exact_body_framing
+            && !stream.is_peer_closed()
+            && !stream.has_pending_tx()
+            && stream.leftover.is_empty()
+        {
+            Some(ReusableRelayTransport { origin, stream })
+        } else {
+            drop(stream);
+            None
+        };
+        Ok(PreparedRelayOpen { response, reusable })
     })
     .await
     .map_err(|_| HubError::Http("relay open request timed out".to_owned()))?
+}
+
+/// Performs the HTTP/1.1 WebSocket Upgrade exchange on an already-connected `RelayStream`.
+/// Returns `Err((err, received_any_response_bytes))` so same-origin Keep-Alive reuse can
+/// distinguish a zero-byte pre-response IO/EOF drop (safe for one fresh-dial fallback) from
+/// an explicit server HTTP rejection or post-response protocol error (never retried).
+async fn upgrade_ws_on_stream(
+    mut stream: RelayStream,
+    host_header: &str,
+    ws_path: &str,
+    clean_passport: &str,
+) -> Result<RelayStream, (RelayError, bool)> {
+    let mut key_bytes = [0_u8; 16];
+    aws_rand::fill(&mut key_bytes)
+        .map_err(|_| (RelayError::Handshake("rng failure".to_owned()), false))?;
+    let ws_key = BASE64_STD.encode(key_bytes);
+    let expected_accept = compute_ws_accept(&ws_key);
+
+    let mut req = Zeroizing::new(String::with_capacity(256 + clean_passport.len()));
+    let _ = write!(
+        req,
+        "GET {} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {}\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Authorization: Bearer {}\r\n\
+         \r\n",
+        ws_path,
+        host_header,
+        ws_key,
+        clean_passport,
+    );
+    if !stream
+        .queue_bytes(req.as_bytes(), true)
+        .map_err(|e| (e, false))?
+    {
+        return Err((
+            RelayError::Handshake("upgrade request buffer full".to_owned()),
+            false,
+        ));
+    }
+    drop(req);
+    stream.flush_all().await.map_err(|e| (e, false))?;
+
+    // Parse HTTP 101 response keeping ALL trailing bytes in `stream.leftover` so coalesced
+    // `welcome`, `{"event":"ready"}`, or `Binary` frames in the same TCP segment are preserved.
+    let mut received_any_bytes = !stream.leftover.is_empty();
+    let hdr_end = loop {
+        if let Some(pos) = find_header_end(&stream.leftover) {
+            break pos;
+        }
+        if stream.leftover.len() >= MAX_UPGRADE_RESP_BYTES {
+            return Err((
+                RelayError::Handshake("upgrade response header too large".to_owned()),
+                received_any_bytes,
+            ));
+        }
+        match stream.read_more().await {
+            Ok(true) => {
+                received_any_bytes = true;
+            }
+            Ok(false) => {
+                let err = if !received_any_bytes {
+                    RelayError::Io("connection closed before HTTP 101".to_owned())
+                } else {
+                    RelayError::Handshake("connection closed before HTTP 101".to_owned())
+                };
+                return Err((err, received_any_bytes));
+            }
+            Err(e) => return Err((e, received_any_bytes)),
+        }
+    };
+    if hdr_end > MAX_UPGRADE_RESP_BYTES {
+        return Err((
+            RelayError::Handshake("upgrade response header too large".to_owned()),
+            true,
+        ));
+    }
+    let header_bytes = stream.leftover[..hdr_end].to_vec();
+    stream.leftover.drain(..hdr_end + 4);
+    match validate_upgrade_response(&header_bytes, &expected_accept) {
+        Ok(()) => Ok(stream),
+        Err(RelayError::HttpStatus { status, .. }) => {
+            // Best-effort bounded read of JSON error code (e.g. `passport_expired`,
+            // `passport_superseded`, `passport_revoked`, `revocations_not_synced`).
+            let mut code = String::new();
+            if matches!(status, 401 | 403 | 429 | 503)
+                && let Ok((_, headers)) = parse_http_headers(&header_bytes, true)
+                && let Ok(Ok((body, _))) = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    read_http_body_bounded(&mut stream, &headers, MAX_UPGRADE_ERR_BODY_BYTES),
+                )
+                .await
+                && let HubError::Status { code: parsed, .. } = parse_error_status(status, &body)
+            {
+                code = parsed;
+            }
+            Err((RelayError::HttpStatus { status, code }, true))
+        }
+        Err(other) => Err((other, true)),
+    }
 }
 
 /// Shared WebSocket HTTP/1.1 Upgrade helper (ALPN `http/1.1`, no `Origin`, no compression,
@@ -1580,6 +1859,17 @@ pub(crate) async fn connect_ws_stream(
     proxy: Option<ProxyConfig>,
     connect_timeout: Duration,
 ) -> Result<RelayStream, RelayError> {
+    connect_ws_stream_with_tls_config(origin, ws_path, passport, proxy, connect_timeout, None).await
+}
+
+pub(crate) async fn connect_ws_stream_with_tls_config(
+    origin: ParsedHubOrigin,
+    ws_path: String,
+    passport: &str,
+    proxy: Option<ProxyConfig>,
+    connect_timeout: Duration,
+    tls_cfg_override: Option<Arc<rustls::ClientConfig>>,
+) -> Result<RelayStream, RelayError> {
     let clean_passport = Zeroizing::new(passport.trim().to_owned());
     if clean_passport.is_empty()
         || clean_passport
@@ -1589,81 +1879,11 @@ pub(crate) async fn connect_ws_stream(
         return Err(RelayError::Handshake("invalid passport value".to_owned()));
     }
     tokio::time::timeout(connect_timeout, async move {
-        let mut stream = open_relay_transport(&origin, proxy).await?;
-
-        let mut key_bytes = [0_u8; 16];
-        aws_rand::fill(&mut key_bytes)
-            .map_err(|_| RelayError::Handshake("rng failure".to_owned()))?;
-        let ws_key = BASE64_STD.encode(key_bytes);
-        let expected_accept = compute_ws_accept(&ws_key);
-
-        let mut req = Zeroizing::new(String::with_capacity(256 + clean_passport.len()));
-        let _ = write!(
-            req,
-            "GET {} HTTP/1.1\r\n\
-             Host: {}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: {}\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             Authorization: Bearer {}\r\n\
-             \r\n",
-            ws_path,
-            origin.host_header,
-            ws_key,
-            clean_passport.as_str(),
-        );
-        drop(clean_passport);
-        let _ = stream.queue_bytes(req.as_bytes(), true)?;
-        drop(req);
-        stream.flush_all().await?;
-
-        // Parse HTTP 101 response keeping ALL trailing bytes in `stream.leftover` so coalesced
-        // `welcome`, `{"event":"ready"}`, or `Binary` frames in the same TCP segment are preserved.
-        let hdr_end = loop {
-            if let Some(pos) = find_header_end(&stream.leftover) {
-                break pos;
-            }
-            if stream.leftover.len() >= MAX_UPGRADE_RESP_BYTES {
-                return Err(RelayError::Handshake(
-                    "upgrade response header too large".to_owned(),
-                ));
-            }
-            if !stream.read_more().await? {
-                return Err(RelayError::Handshake(
-                    "connection closed before HTTP 101".to_owned(),
-                ));
-            }
-        };
-        if hdr_end > MAX_UPGRADE_RESP_BYTES {
-            return Err(RelayError::Handshake(
-                "upgrade response header too large".to_owned(),
-            ));
-        }
-        let header_bytes = stream.leftover[..hdr_end].to_vec();
-        stream.leftover.drain(..hdr_end + 4);
-        match validate_upgrade_response(&header_bytes, &expected_accept) {
-            Ok(()) => Ok(stream),
-            Err(RelayError::HttpStatus { status, .. }) => {
-                // Best-effort bounded read of JSON error code (e.g. `passport_expired`,
-                // `passport_superseded`, `passport_revoked`, `revocations_not_synced`).
-                let mut code = String::new();
-                if matches!(status, 401 | 403 | 429 | 503)
-                    && let Ok((_, headers)) = parse_http_headers(&header_bytes, true)
-                    && let Ok(Ok(body)) = tokio::time::timeout(
-                        Duration::from_millis(200),
-                        read_http_body_bounded(&mut stream, &headers, MAX_UPGRADE_ERR_BODY_BYTES),
-                    )
-                    .await
-                    && let HubError::Status { code: parsed, .. } =
-                        parse_error_status(status, &body)
-                {
-                    code = parsed;
-                }
-                Err(RelayError::HttpStatus { status, code })
-            }
-            Err(other) => Err(other),
-        }
+        let stream =
+            open_relay_transport_with_tls_config(&origin, proxy, tls_cfg_override).await?;
+        upgrade_ws_on_stream(stream, &origin.host_header, &ws_path, clean_passport.as_str())
+            .await
+            .map_err(|(err, _)| err)
     })
     .await
     .map_err(|_| RelayError::Handshake("websocket connect timed out".to_owned()))?
@@ -1702,7 +1922,126 @@ impl RelayWsConn {
             parsed.origin.is_loopback,
             |k| std::env::var(k).ok(),
         )?;
-        Self::connect_parsed(parsed, passport, proxy, connect_timeout).await
+        Self::connect_parsed(parsed, passport, proxy, connect_timeout, None).await
+    }
+
+    /// Connects to a RelayMap-validated WebSocket target, reusing an idle Keep-Alive transport
+    /// from [`open_relay_reusable_async`] when it strictly matches the target origin and has no
+    /// leftover bytes or pending writes. Transparently falls back once to dialing a fresh
+    /// connection ONLY if the reused stream fails with an IO/EOF error before any HTTP response
+    /// bytes are received from the server.
+    pub async fn connect_reusing_or_dial(
+        reusable: Option<ReusableRelayTransport>,
+        relay_ws_base_url: &str,
+        ws_path: &str,
+        passport: &str,
+        connect_timeout: Duration,
+    ) -> Result<Self, RelayError> {
+        Self::connect_reusing_or_dial_inner(
+            reusable,
+            relay_ws_base_url,
+            ws_path,
+            passport,
+            connect_timeout,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn connect_reusing_or_dial_with_tls_config(
+        reusable: Option<ReusableRelayTransport>,
+        relay_ws_base_url: &str,
+        ws_path: &str,
+        passport: &str,
+        connect_timeout: Duration,
+        tls_cfg: Arc<rustls::ClientConfig>,
+    ) -> Result<Self, RelayError> {
+        Self::connect_reusing_or_dial_inner(
+            reusable,
+            relay_ws_base_url,
+            ws_path,
+            passport,
+            connect_timeout,
+            Some(tls_cfg),
+        )
+        .await
+    }
+
+    async fn connect_reusing_or_dial_inner(
+        reusable: Option<ReusableRelayTransport>,
+        relay_ws_base_url: &str,
+        ws_path: &str,
+        passport: &str,
+        connect_timeout: Duration,
+        tls_cfg_override: Option<Arc<rustls::ClientConfig>>,
+    ) -> Result<Self, RelayError> {
+        let parsed = parse_relay_url(relay_ws_base_url, ws_path)?;
+        let clean_passport = Zeroizing::new(passport.trim().to_owned());
+        if clean_passport.is_empty()
+            || clean_passport
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(RelayError::Handshake("invalid passport value".to_owned()));
+        }
+        let deadline = Instant::now() + connect_timeout;
+        if let Some(reused) = reusable
+            && reused.origin.same_transport_origin(&parsed.origin)
+            && reused.stream.leftover.is_empty()
+            && !reused.stream.is_peer_closed()
+            && !reused.stream.has_pending_tx()
+        {
+            match tokio::time::timeout(
+                connect_timeout,
+                upgrade_ws_on_stream(
+                    reused.stream,
+                    &parsed.origin.host_header,
+                    &parsed.ws_path,
+                    clean_passport.as_str(),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => {
+                    return Ok(Self {
+                        stream,
+                        decoder: FrameDecoder::default(),
+                        ready: false,
+                        last_rx: Instant::now(),
+                        awaiting_pong: None,
+                    });
+                }
+                Ok(Err((err, false))) if matches!(err, RelayError::Io(_)) => {
+                    // Reused stream died before receiving a single HTTP response byte
+                    // (e.g. NAT/idle half-close race); transparently dial once within budget.
+                }
+                Ok(Err((err, _))) => return Err(err),
+                Err(_) => {
+                    return Err(RelayError::Handshake(
+                        "websocket connect timed out".to_owned(),
+                    ));
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RelayError::Handshake(
+                "websocket connect timed out".to_owned(),
+            ));
+        }
+        let proxy = if tls_cfg_override.is_some() {
+            None
+        } else {
+            resolve_http_proxy(
+                &parsed.origin.connect_host,
+                parsed.origin.port,
+                parsed.origin.is_loopback,
+                |k| std::env::var(k).ok(),
+            )?
+        };
+        Self::connect_parsed(parsed, clean_passport.as_str(), proxy, remaining, tls_cfg_override)
+            .await
     }
 
     #[cfg(test)]
@@ -1715,7 +2054,7 @@ impl RelayWsConn {
     ) -> Result<Self, RelayError> {
         let parsed = parse_relay_url(relay_ws_base_url, ws_path)?;
         let proxy = proxy_url.map(parse_proxy_url).transpose()?;
-        Self::connect_parsed(parsed, passport, proxy, connect_timeout).await
+        Self::connect_parsed(parsed, passport, proxy, connect_timeout, None).await
     }
 
     async fn connect_parsed(
@@ -1723,13 +2062,15 @@ impl RelayWsConn {
         passport: &str,
         proxy: Option<ProxyConfig>,
         connect_timeout: Duration,
+        tls_cfg_override: Option<Arc<rustls::ClientConfig>>,
     ) -> Result<Self, RelayError> {
-        let stream = connect_ws_stream(
+        let stream = connect_ws_stream_with_tls_config(
             parsed.origin,
             parsed.ws_path,
             passport,
             proxy,
             connect_timeout,
+            tls_cfg_override,
         )
         .await?;
         Ok(Self {
@@ -2748,5 +3089,1012 @@ mod tests {
         assert!(closed_promptly, "server must observe EOF/RST when future is dropped");
 
         srv.await.unwrap();
+    }
+
+    fn test_ok_relay_open_json() -> String {
+        serde_json::json!({
+            "session_id": TEST_SESSION_ID,
+            "relay_id": "jp-osaka-1",
+            "ws_path": format!("/api/v1/ime/relay?session={TEST_SESSION_ID}"),
+            "expires_at": "2026-12-22T04:00:00Z",
+            "max_frame_bytes": 2048,
+            "pair_timeout_s": 10,
+            "idle_timeout_s": 60,
+            "max_lifetime_s": 1800
+        })
+        .to_string()
+    }
+
+    #[derive(Debug)]
+    struct AuditedClientHello {
+        cipher_suites: Vec<u16>,
+        supported_versions: Option<Vec<u16>>,
+    }
+
+    fn parse_client_hello_wire(handshake_msg: &[u8]) -> AuditedClientHello {
+        assert!(handshake_msg.len() >= 4, "handshake header truncated");
+        assert_eq!(handshake_msg[0], 0x01, "expected ClientHello (0x01)");
+        let body_len = ((handshake_msg[1] as usize) << 16)
+            | ((handshake_msg[2] as usize) << 8)
+            | (handshake_msg[3] as usize);
+        let body = &handshake_msg[4..4 + body_len];
+        let mut off = 2 + 32; // legacy_version + random
+        let sid_len = body[off] as usize;
+        off += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+        off += 2;
+        assert!(cs_len >= 2 && cs_len % 2 == 0, "invalid cipher_suites len");
+        let mut cipher_suites = Vec::with_capacity(cs_len / 2);
+        for chunk in body[off..off + cs_len].chunks_exact(2) {
+            cipher_suites.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        off += cs_len;
+        let comp_len = body[off] as usize;
+        off += 1 + comp_len;
+        let mut supported_versions = None;
+        if off + 2 <= body.len() {
+            let ext_total = u16::from_be_bytes([body[off], body[off + 1]]) as usize;
+            off += 2;
+            let ext_end = off + ext_total;
+            while off + 4 <= ext_end {
+                let ext_type = u16::from_be_bytes([body[off], body[off + 1]]);
+                let ext_len = u16::from_be_bytes([body[off + 2], body[off + 3]]) as usize;
+                off += 4;
+                let ext_data = &body[off..off + ext_len];
+                if ext_type == 0x002b {
+                    let vlen = ext_data[0] as usize;
+                    assert!(vlen >= 2 && vlen % 2 == 0);
+                    let mut versions = Vec::with_capacity(vlen / 2);
+                    for vc in ext_data[1..1 + vlen].chunks_exact(2) {
+                        versions.push(u16::from_be_bytes([vc[0], vc[1]]));
+                    }
+                    supported_versions = Some(versions);
+                }
+                off += ext_len;
+            }
+        }
+        AuditedClientHello {
+            cipher_suites,
+            supported_versions,
+        }
+    }
+
+    async fn read_tls_client_hello_handshake(stream: &mut TcpStream) -> Vec<u8> {
+        let mut handshake = Vec::new();
+        loop {
+            let mut rec_hdr = [0_u8; 5];
+            stream.read_exact(&mut rec_hdr).await.unwrap();
+            assert_eq!(rec_hdr[0], 0x16, "expected TLS Handshake record (0x16)");
+            let rec_len = u16::from_be_bytes([rec_hdr[3], rec_hdr[4]]) as usize;
+            let mut rec_body = vec![0_u8; rec_len];
+            stream.read_exact(&mut rec_body).await.unwrap();
+            handshake.extend_from_slice(&rec_body);
+            if handshake.len() >= 4 {
+                let hs_len = ((handshake[1] as usize) << 16)
+                    | ((handshake[2] as usize) << 8)
+                    | (handshake[3] as usize);
+                if handshake.len() >= 4 + hs_len {
+                    return handshake;
+                }
+            }
+        }
+    }
+
+    fn build_rfc5246_tls12_server_hello() -> Vec<u8> {
+        // Minimal valid RFC 5246 TLS 1.2 ServerHello (no supported_versions extension,
+        // legacy_version = 0x0303, cipher_suite = TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256).
+        let mut sh = Vec::new();
+        sh.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        sh.extend_from_slice(&[0x42_u8; 32]); // Random (non-downgrade-sentinel)
+        sh.push(0x00); // session_id length = 0
+        sh.extend_from_slice(&[0xc0, 0x2b]); // TLS 1.2 cipher suite
+        sh.push(0x00); // compression = null
+        let sh_len = sh.len();
+        let mut hs = Vec::with_capacity(4 + sh_len);
+        hs.push(0x02); // HandshakeType::ServerHello
+        hs.push(((sh_len >> 16) & 0xFF) as u8);
+        hs.push(((sh_len >> 8) & 0xFF) as u8);
+        hs.push((sh_len & 0xFF) as u8);
+        hs.extend_from_slice(&sh);
+        let hs_len = hs.len();
+        let mut rec = Vec::with_capacity(5 + hs_len);
+        rec.extend_from_slice(&[0x16, 0x03, 0x03]); // TLS 1.2 record header
+        rec.extend_from_slice(&(hs_len as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    fn assert_client_hello_is_strictly_tls13(label: &str, audited: &AuditedClientHello) {
+        assert!(
+            !audited.cipher_suites.is_empty(),
+            "{label}: ClientHello offered no cipher suites"
+        );
+        for &cs in &audited.cipher_suites {
+            assert!(
+                matches!(cs, 0x1301 | 0x1302 | 0x1303),
+                "{label}: ClientHello leaked non-TLS-1.3 cipher suite 0x{cs:04x}: {:?}",
+                audited.cipher_suites
+            );
+        }
+        assert_eq!(
+            audited.supported_versions.as_deref(),
+            Some(&[0x0304][..]),
+            "{label}: ClientHello supported_versions must be strictly [TLS 1.3 (0x0304)], got {:?}",
+            audited.supported_versions
+        );
+    }
+
+    #[tokio::test]
+    async fn tls13_only_wire_audit_and_tls12_rejection_across_all_five_clients() {
+        // Static provider & ClientConfig check.
+        let prov = tls13_only_crypto_provider();
+        assert!(!prov.cipher_suites.is_empty());
+        assert!(
+            prov.cipher_suites
+                .iter()
+                .all(|cs| cs.version() == &rustls::version::TLS13),
+            "tls13_only_crypto_provider must only retain TLS 1.3 cipher suites"
+        );
+        let cfg = build_tls_config().expect("build_tls_config");
+        assert_eq!(cfg.alpn_protocols, vec![b"http/1.1".to_vec()]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let https_url = format!("https://{addr}");
+        let wss_url = format!("wss://{addr}");
+        let tls12_server_hello = build_rfc5246_tls12_server_hello();
+
+        // Expect 7 connections covering all 5 client classes (including fetch_signed_relay_map_url,
+        // open_relay_async, and open_relay_reusable_async).
+        let srv = tokio::spawn(async move {
+            let mut audited = Vec::new();
+            for _ in 0..7 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let hs = read_tls_client_hello_handshake(&mut s).await;
+                let parsed = parse_client_hello_wire(&hs);
+                let _ = s.write_all(&tls12_server_hello).await;
+                let _ = s.flush().await;
+                let mut alert_buf = Vec::new();
+                let mut chunk = [0_u8; 64];
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                while alert_buf.len() < 7 {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(rem, s.read(&mut chunk)).await {
+                        Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                        Ok(Ok(n)) => alert_buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                audited.push((parsed, alert_buf));
+            }
+            audited
+        });
+
+        let assert_not_eof_or_timeout = |label: &str, err_msg: &str| {
+            let lc = err_msg.to_ascii_lowercase();
+            assert!(
+                !lc.contains("eof") && !lc.contains("timed out") && !lc.contains("timeout"),
+                "{label}: expected immediate TLS 1.2 ServerHello rejection, not EOF/timeout: {err_msg}"
+            );
+        };
+
+        let timeout = Duration::from_secs(3);
+        let target_id = [0x55_u8; 16];
+        let target_uuid = format_uuid(&target_id);
+
+        // 1. HubClient (ureq)
+        let hub_url = https_url.clone();
+        let hub_err = tokio::task::spawn_blocking(move || {
+            let cli = crate::hub::HubClient::new_with_timeout(&hub_url, timeout).unwrap();
+            let ks = crate::passport::ClientKeySet::embedded();
+            cli.fetch_relay_map(&ks, true)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(hub_err, HubError::Http(_)),
+            "HubClient must reject TLS 1.2 ServerHello: {hub_err}"
+        );
+        assert_not_eof_or_timeout("HubClient", &hub_err.to_string());
+
+        // 2. RelayNodeClient (ureq)
+        let node_url = https_url.clone();
+        let node_err = tokio::task::spawn_blocking(move || {
+            let cli = crate::hub::RelayNodeClient::new_with_timeout(&node_url, timeout).unwrap();
+            cli.get_peers(TEST_PASSPORT)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(node_err, HubError::Http(_)),
+            "RelayNodeClient must reject TLS 1.2 ServerHello: {node_err}"
+        );
+        assert_not_eof_or_timeout("RelayNodeClient", &node_err.to_string());
+
+        // 2b. fetch_signed_relay_map_url (ureq)
+        let static_rm_url = format!("{https_url}/relay-map.json");
+        let static_rm_err = tokio::task::spawn_blocking(move || {
+            let ks = crate::passport::ClientKeySet::embedded();
+            crate::hub::fetch_signed_relay_map_url(&static_rm_url, &ks, true, timeout)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(
+            matches!(static_rm_err, HubError::Http(_)),
+            "fetch_signed_relay_map_url must reject TLS 1.2 ServerHello: {static_rm_err}"
+        );
+        assert_not_eof_or_timeout("fetch_signed_relay_map_url", &static_rm_err.to_string());
+
+        // 3a. open_relay_async
+        let open_err = open_relay_async(&https_url, TEST_PASSPORT, &target_id, timeout)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(open_err, HubError::Http(_)),
+            "open_relay_async must reject TLS 1.2 ServerHello: {open_err}"
+        );
+        assert_not_eof_or_timeout("open_relay_async", &open_err.to_string());
+
+        // 3b. open_relay_reusable_async
+        let open_reuse_err =
+            open_relay_reusable_async(&https_url, TEST_PASSPORT, &target_uuid, timeout)
+                .await
+                .err()
+                .expect("open_relay_reusable_async must reject TLS 1.2");
+        assert!(
+            matches!(open_reuse_err, HubError::Http(_)),
+            "open_relay_reusable_async must reject TLS 1.2 ServerHello: {open_reuse_err}"
+        );
+        assert_not_eof_or_timeout("open_relay_reusable_async", &open_reuse_err.to_string());
+
+        // 4. RelayWsConn
+        let relay_ws_err =
+            RelayWsConn::connect_with_timeout(&wss_url, &test_ws_path(), TEST_PASSPORT, timeout)
+                .await
+                .err()
+                .expect("RelayWsConn must reject TLS 1.2");
+        assert!(
+            matches!(relay_ws_err, RelayError::Tls(_)),
+            "RelayWsConn must fail in TLS layer on TLS 1.2 ServerHello, got {relay_ws_err:?}"
+        );
+        assert_not_eof_or_timeout("RelayWsConn", &relay_ws_err.to_string());
+
+        // 5. SignalWsConn
+        let sig_ws_err =
+            crate::signal_ws::SignalWsConn::connect_with_timeout(&wss_url, TEST_PASSPORT, timeout)
+                .await
+                .err()
+                .expect("SignalWsConn must reject TLS 1.2");
+        assert!(
+            matches!(sig_ws_err, RelayError::Tls(_)),
+            "SignalWsConn must fail in TLS layer on TLS 1.2 ServerHello, got {sig_ws_err:?}"
+        );
+        assert_not_eof_or_timeout("SignalWsConn", &sig_ws_err.to_string());
+
+        let all_audited = srv.await.unwrap();
+        let labels = [
+            "HubClient",
+            "RelayNodeClient",
+            "fetch_signed_relay_map_url",
+            "open_relay_async",
+            "open_relay_reusable_async",
+            "RelayWsConn",
+            "SignalWsConn",
+        ];
+        for (label, (ch, alert_buf)) in labels.iter().zip(all_audited.iter()) {
+            assert_client_hello_is_strictly_tls13(label, ch);
+            assert!(
+                alert_buf.len() >= 7 && alert_buf[0] == 0x15 && alert_buf[5] == 0x02,
+                "{label}: client MUST emit a TLS Fatal Alert record (0x15 ... level=0x02) upon receiving TLS 1.2 ServerHello; got {alert_buf:02x?}"
+            );
+        }
+    }
+
+    async fn drive_tls_server_io(
+        tcp: &mut TcpStream,
+        srv: &mut rustls::ServerConnection,
+        plain_in: &mut Vec<u8>,
+        plain_out: &[u8],
+    ) {
+        use std::io::Write as _;
+        if !plain_out.is_empty() {
+            srv.writer().write_all(plain_out).unwrap();
+        }
+        let mut tx = Vec::new();
+        while srv.wants_write() {
+            srv.write_tls(&mut tx).unwrap();
+        }
+        if !tx.is_empty() {
+            tcp.write_all(&tx).await.unwrap();
+            tcp.flush().await.unwrap();
+        }
+        if !plain_out.is_empty() {
+            return;
+        }
+        let mut buf = [0_u8; 4096];
+        let n = tcp.read(&mut buf).await.unwrap();
+        if n == 0 {
+            return;
+        }
+        let mut off = 0;
+        while off < n {
+            let mut cur = Cursor::new(&buf[off..n]);
+            let consumed = srv.read_tls(&mut cur).unwrap();
+            off += consumed;
+            srv.process_new_packets().unwrap();
+            let mut tmp = [0_u8; 4096];
+            loop {
+                match srv.reader().read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(k) => plain_in.extend_from_slice(&tmp[..k]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("tls server read error: {e}"),
+                }
+            }
+        }
+        let mut tx_after = Vec::new();
+        while srv.wants_write() {
+            srv.write_tls(&mut tx_after).unwrap();
+        }
+        if !tx_after.is_empty() {
+            tcp.write_all(&tx_after).await.unwrap();
+            tcp.flush().await.unwrap();
+        }
+    }
+
+    async fn tls_server_read_http_req_and_body(
+        tcp: &mut TcpStream,
+        srv: &mut rustls::ServerConnection,
+        plain_in: &mut Vec<u8>,
+    ) -> (String, Vec<u8>) {
+        let hdr_end = loop {
+            if let Some(pos) = find_header_end(plain_in) {
+                break pos;
+            }
+            drive_tls_server_io(tcp, srv, plain_in, &[]).await;
+        };
+        let hdr_text = String::from_utf8(plain_in[..hdr_end].to_vec()).unwrap();
+        plain_in.drain(..hdr_end + 4);
+        let cl: usize = hdr_text
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("Content-Length")
+                    .then(|| v.trim().parse().ok())?
+            })
+            .unwrap_or(0);
+        while plain_in.len() < cl {
+            drive_tls_server_io(tcp, srv, plain_in, &[]).await;
+        }
+        let body = plain_in[..cl].to_vec();
+        plain_in.drain(..cl);
+        (hdr_text, body)
+    }
+
+    #[tokio::test]
+    async fn tls13_end_to_end_handshake_succeeds_across_all_five_clients() {
+        let kp = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
+                .unwrap();
+        params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2036, 1, 1);
+        let cert = params.self_signed(&kp).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(kp.serialize_der()),
+        );
+        let mut srv_cfg = rustls::ServerConfig::builder_with_provider(tls13_only_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
+        srv_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let srv_cfg = Arc::new(srv_cfg);
+
+        let sk = crate::passport::ClientSigningKey::generate("ck-tls13").unwrap();
+        let ks = crate::passport::ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let rm_env = crate::passport::sign_envelope(
+            crate::passport::DOMAIN_RELAY_MAP,
+            &crate::passport::RelayMapWire {
+                v: 1,
+                map_seq: 1,
+                generated_at: 1_798_400_000,
+                nodes: vec![crate::passport::RelayMapNode {
+                    id: "jp-osaka-1".to_owned(),
+                    region: "ap-northeast".to_owned(),
+                    signal_base_url: "https://relay-jp1.socie.link".to_owned(),
+                    relay_ws_base_url: "wss://relay-jp1.socie.link".to_owned(),
+                    stun_addrs: vec![],
+                    priority: 10,
+                }],
+            },
+            &[&sk],
+        )
+        .unwrap();
+        let rm_json = serde_json::to_string(&rm_env).unwrap();
+        let ok_open_json = test_ok_relay_open_json();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let https_url = format!("https://{addr}");
+        let wss_url = format!("wss://{addr}");
+
+        // 4 TLS 1.3 TCP accepts total:
+        // 1: HubClient GET /api/v1/ime/relay-map
+        // 2: RelayNodeClient GET /ping
+        // 3: open_relay_reusable_async + RelayWsConn::connect_reusing_or_dial (SINGLE TLS 1.3 conn!)
+        // 4: SignalWsConn GET /api/v1/ime/signal
+        let srv_task = tokio::spawn(async move {
+            for idx in 0..4 {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut conn = rustls::ServerConnection::new(Arc::clone(&srv_cfg)).unwrap();
+                let mut plain_in = Vec::new();
+                while conn.is_handshaking() {
+                    drive_tls_server_io(&mut tcp, &mut conn, &mut plain_in, &[]).await;
+                }
+                assert_eq!(
+                    conn.protocol_version(),
+                    Some(rustls::ProtocolVersion::TLSv1_3),
+                    "server conn #{idx} must negotiate TLS 1.3"
+                );
+                match idx {
+                    0 => {
+                        let (req, _) =
+                            tls_server_read_http_req_and_body(&mut tcp, &mut conn, &mut plain_in)
+                                .await;
+                        assert!(req.starts_with("GET /api/v1/ime/relay-map HTTP/1.1"));
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rm_json}",
+                            rm_json.len()
+                        );
+                        drive_tls_server_io(&mut tcp, &mut conn, &mut plain_in, resp.as_bytes())
+                            .await;
+                    }
+                    1 => {
+                        let (req, _) =
+                            tls_server_read_http_req_and_body(&mut tcp, &mut conn, &mut plain_in)
+                                .await;
+                        assert!(req.starts_with("GET /ping HTTP/1.1"));
+                        let body = r#"{"ok":true,"ready":true,"node_id":"jp-osaka-1"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        drive_tls_server_io(&mut tcp, &mut conn, &mut plain_in, resp.as_bytes())
+                            .await;
+                    }
+                    2 => {
+                        // Request 1 on TLS 1.3 conn: POST /api/v1/ime/relay/open (Keep-Alive)
+                        let (req1, _) =
+                            tls_server_read_http_req_and_body(&mut tcp, &mut conn, &mut plain_in)
+                                .await;
+                        assert!(req1.starts_with("POST /api/v1/ime/relay/open HTTP/1.1"));
+                        assert!(req1.to_ascii_lowercase().contains("connection: keep-alive"));
+                        let resp1 = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_open_json}",
+                            ok_open_json.len()
+                        );
+                        drive_tls_server_io(&mut tcp, &mut conn, &mut plain_in, resp1.as_bytes())
+                            .await;
+
+                        // Request 2 on THE SAME TLS 1.3 conn: GET /api/v1/ime/relay Upgrade!
+                        let (req2, _) =
+                            tls_server_read_http_req_and_body(&mut tcp, &mut conn, &mut plain_in)
+                                .await;
+                        assert!(req2.starts_with("GET /api/v1/ime/relay?session="));
+                        let accept = compute_ws_accept(&extract_ws_key(&req2));
+                        let mut resp2 = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        )
+                        .into_bytes();
+                        resp2.extend_from_slice(&server_frame(
+                            OP_TEXT,
+                            br#"{"event":"ready"}"#,
+                            false,
+                        ));
+                        resp2.extend_from_slice(&server_frame(OP_BINARY, b"tls13-reuse-ok", false));
+                        drive_tls_server_io(&mut tcp, &mut conn, &mut plain_in, &resp2).await;
+                    }
+                    3 => {
+                        let (req, _) =
+                            tls_server_read_http_req_and_body(&mut tcp, &mut conn, &mut plain_in)
+                                .await;
+                        assert!(req.starts_with("GET /api/v1/ime/signal HTTP/1.1"));
+                        let accept = compute_ws_accept(&extract_ws_key(&req));
+                        let mut resp = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        )
+                        .into_bytes();
+                        resp.extend_from_slice(&server_frame(
+                            OP_TEXT,
+                            br#"{"type":"welcome","node_id":"jp-osaka-1","server_time":"2026-12-29T00:00:00Z","ping_interval_s":25}"#,
+                            false,
+                        ));
+                        drive_tls_server_io(&mut tcp, &mut conn, &mut plain_in, &resp).await;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let timeout = Duration::from_secs(3);
+        let root_bytes = cert_der.as_ref().to_vec();
+        let client_tls_cfg = build_tls_config_with_custom_root(cert_der);
+
+        // 1. HubClient TLS 1.3 pass
+        let hub_url = https_url.clone();
+        let root_for_hub = root_bytes.clone();
+        let (rm, _) = tokio::task::spawn_blocking(move || {
+            let cli = crate::hub::HubClient::new_with_custom_root_for_test(
+                &hub_url,
+                timeout,
+                &root_for_hub,
+            )
+            .unwrap();
+            cli.fetch_relay_map(&ks, false)
+        })
+        .await
+        .unwrap()
+        .expect("HubClient TLS 1.3 handshake must succeed");
+        assert_eq!(rm.map_seq, 1);
+
+        // 2. RelayNodeClient TLS 1.3 pass
+        let node_url = https_url.clone();
+        let root_for_node = root_bytes;
+        let ping = tokio::task::spawn_blocking(move || {
+            let cli = crate::hub::RelayNodeClient::new_with_custom_root_for_test(
+                &node_url,
+                timeout,
+                &root_for_node,
+            )
+            .unwrap();
+            cli.ping()
+        })
+        .await
+        .unwrap()
+        .expect("RelayNodeClient TLS 1.3 handshake must succeed");
+        assert!(ping.ok && ping.ready);
+
+        // 3. open_relay_reusable_async + RelayWsConn::connect_reusing_or_dial on SINGLE TLS 1.3 conn
+        let target_uuid = format_uuid(&[0x66_u8; 16]);
+        let prepared = open_relay_reusable_async_with_tls_config(
+            &https_url,
+            TEST_PASSPORT,
+            &target_uuid,
+            timeout,
+            Arc::clone(&client_tls_cfg),
+        )
+        .await
+        .expect("open_relay_reusable TLS 1.3 must succeed");
+        assert!(prepared.reusable.is_some());
+        let mut ws = RelayWsConn::connect_reusing_or_dial_with_tls_config(
+            prepared.reusable,
+            &wss_url,
+            &prepared.response.ws_path,
+            TEST_PASSPORT,
+            timeout,
+            Arc::clone(&client_tls_cfg),
+        )
+        .await
+        .expect("single-conn TLS 1.3 WS upgrade must succeed");
+        ws.wait_ready(timeout).await.unwrap();
+        assert_eq!(ws.recv_binary().await.unwrap(), b"tls13-reuse-ok");
+
+        // 4. SignalWsConn TLS 1.3 pass
+        let mut sig = crate::signal_ws::SignalWsConn::connect_with_tls_config(
+            &wss_url,
+            TEST_PASSPORT,
+            timeout,
+            client_tls_cfg,
+        )
+        .await
+        .expect("SignalWsConn TLS 1.3 handshake must succeed");
+        match sig.next_event().await.unwrap() {
+            crate::signal_ws::SignalServerEvent::Welcome { node_id, .. } => {
+                assert_eq!(node_id, "jp-osaka-1");
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_relay_reusable_then_ws_upgrade_reuses_single_tcp_accept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_url = format!("http://{addr}");
+        let ws_url = format!("ws://{addr}");
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let ok_json = test_ok_relay_open_json();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+
+            let (req1, _) = read_http_req_and_body(&mut s).await;
+            assert!(req1.starts_with("POST /api/v1/ime/relay/open HTTP/1.1"));
+            assert!(
+                req1.to_ascii_lowercase().contains("connection: keep-alive"),
+                "open_relay_reusable_async must send Connection: keep-alive"
+            );
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ok_json}",
+                ok_json.len()
+            );
+            s.write_all(resp1.as_bytes()).await.unwrap();
+
+            // Read 2nd request (WebSocket Upgrade) on the EXACT SAME TcpStream!
+            let req2 = read_http_req(&mut s).await;
+            assert!(req2.starts_with(&format!("GET {} HTTP/1.1", test_ws_path())));
+            let accept = compute_ws_accept(&extract_ws_key(&req2));
+            let mut resp2 = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .into_bytes();
+            resp2.extend_from_slice(&server_frame(OP_TEXT, br#"{"event":"ready"}"#, false));
+            resp2.extend_from_slice(&server_frame(OP_BINARY, b"from-reused-srv", false));
+            s.write_all(&resp2).await.unwrap();
+
+            let (op, data) = read_masked_client_frame(&mut s).await;
+            assert_eq!(op, OP_BINARY);
+            assert_eq!(data, b"from-reused-cli");
+        });
+
+        let target_uuid = format_uuid(&[0x44_u8; 16]);
+        let prepared = open_relay_reusable_async(
+            &http_url,
+            TEST_PASSPORT,
+            &target_uuid,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("open_relay_reusable_async");
+        assert!(
+            prepared.reusable.is_some(),
+            "HTTP/1.1 200 with Content-Length and no Connection: close must return reusable stream"
+        );
+        let mut ws = RelayWsConn::connect_reusing_or_dial(
+            prepared.reusable,
+            &ws_url,
+            &prepared.response.ws_path,
+            TEST_PASSPORT,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("connect_reusing_or_dial");
+        ws.wait_ready(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(ws.recv_binary().await.unwrap(), b"from-reused-srv");
+        ws.send_binary(b"from-reused-cli").await.unwrap();
+        drop(ws);
+        srv.await.unwrap();
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            1,
+            "POST /relay/open -> GET /relay Upgrade must reuse exactly 1 TCP accept"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_relay_reusable_chunked_with_trailers_drains_cleanly_and_reuses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let http_url = format!("http://{addr}");
+        let ws_url = format!("ws://{addr}");
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let accept_count_srv = Arc::clone(&accept_count);
+        let ok_json = test_ok_relay_open_json();
+
+        let srv = tokio::spawn(async move {
+            // Conn 1: chunked + trailers -> same-stream WS Upgrade!
+            let (mut s, _) = listener.accept().await.unwrap();
+            accept_count_srv.fetch_add(1, Ordering::SeqCst);
+            let (_req1, _) = read_http_req_and_body(&mut s).await;
+            let split = ok_json.len() / 2;
+            let p1 = &ok_json[..split];
+            let p2 = &ok_json[split..];
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 {:x};ext=1\r\n{p1}\r\n{:x}\r\n{p2}\r\n0\r\nX-Trailer-A: alpha\r\nX-Trailer-B: beta\r\n\r\n",
+                p1.len(),
+                p2.len()
+            );
+            s.write_all(resp1.as_bytes()).await.unwrap();
+
+            let req2 = read_http_req(&mut s).await;
+            assert!(req2.starts_with(&format!("GET {} HTTP/1.1", test_ws_path())));
+            let accept = compute_ws_accept(&extract_ws_key(&req2));
+            let mut resp2 = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .into_bytes();
+            resp2.extend_from_slice(&server_frame(OP_TEXT, br#"{"event":"ready"}"#, false));
+            s.write_all(&resp2).await.unwrap();
+
+            // Conn 2: ambiguous Transfer-Encoding + Content-Length MUST be rejected.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let (_req, _) = read_http_req_and_body(&mut s2).await;
+            let bad = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: {}\r\n\r\n0\r\n\r\n",
+                ok_json.len()
+            );
+            s2.write_all(bad.as_bytes()).await.unwrap();
+
+            // Conn 3: conflicting duplicate Content-Length MUST be rejected.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let (_req, _) = read_http_req_and_body(&mut s3).await;
+            s3.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        });
+
+        let target_uuid = format_uuid(&[0x44_u8; 16]);
+        let prepared = open_relay_reusable_async(
+            &http_url,
+            TEST_PASSPORT,
+            &target_uuid,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("chunked + trailers open_relay_reusable_async");
+        assert!(prepared.reusable.is_some());
+        let mut ws = RelayWsConn::connect_reusing_or_dial(
+            prepared.reusable,
+            &ws_url,
+            &prepared.response.ws_path,
+            TEST_PASSPORT,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("upgrade after chunked+trailers");
+        ws.wait_ready(Duration::from_secs(2)).await.unwrap();
+        drop(ws);
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        assert!(
+            open_relay_reusable_async(&http_url, TEST_PASSPORT, &target_uuid, Duration::from_secs(2))
+                .await
+                .is_err(),
+            "TE + CL coexistence must be rejected"
+        );
+        assert!(
+            open_relay_reusable_async(&http_url, TEST_PASSPORT, &target_uuid, Duration::from_secs(2))
+                .await
+                .is_err(),
+            "conflicting duplicate Content-Length must be rejected"
+        );
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_relay_reusable_cross_origin_or_connection_close_falls_back_to_second_dial() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let ok_json = test_ok_relay_open_json();
+        let target_uuid = format_uuid(&[0x44_u8; 16]);
+
+        // Scenario A: Server sends `Connection: close` -> reusable is None, 2nd TCP accept dials WS.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let http_url = format!("http://{addr}");
+            let ws_url = format!("ws://{addr}");
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_srv = Arc::clone(&accepts);
+            let ok_json_a = ok_json.clone();
+            let srv = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_req_and_body(&mut s1).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_json_a}",
+                    ok_json_a.len()
+                );
+                s1.write_all(resp.as_bytes()).await.unwrap();
+                drop(s1);
+
+                let (mut s2, _) = listener.accept().await.unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let req = read_http_req(&mut s2).await;
+                let accept = compute_ws_accept(&extract_ws_key(&req));
+                let mut r = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .into_bytes();
+                r.extend_from_slice(&server_frame(OP_TEXT, br#"{"event":"ready"}"#, false));
+                s2.write_all(&r).await.unwrap();
+            });
+            let prep = open_relay_reusable_async(&http_url, TEST_PASSPORT, &target_uuid, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(prep.reusable.is_none());
+            let mut ws = RelayWsConn::connect_reusing_or_dial(
+                prep.reusable,
+                &ws_url,
+                &prep.response.ws_path,
+                TEST_PASSPORT,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            ws.wait_ready(Duration::from_secs(2)).await.unwrap();
+            drop(ws);
+            srv.await.unwrap();
+            assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        }
+
+        // Scenario B: Cross-origin WS target (different port) -> drops old reusable & dials target.
+        {
+            let sig_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_url = format!("http://{}", sig_listener.local_addr().unwrap());
+            let other_ws_url = format!("ws://{}", ws_listener.local_addr().unwrap());
+            let ok_json_b = ok_json.clone();
+            let sig_srv = tokio::spawn(async move {
+                let (mut s, _) = sig_listener.accept().await.unwrap();
+                let _ = read_http_req_and_body(&mut s).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{ok_json_b}",
+                    ok_json_b.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                // Client must drop this connection without sending WS Upgrade on it!
+                let mut tmp = [0_u8; 32];
+                let n = s.read(&mut tmp).await.unwrap_or(0);
+                assert_eq!(n, 0, "cross-origin WS Upgrade must NEVER be sent on sig_url stream");
+            });
+            let ws_srv = tokio::spawn(async move {
+                let (mut s, _) = ws_listener.accept().await.unwrap();
+                let req = read_http_req(&mut s).await;
+                let accept = compute_ws_accept(&extract_ws_key(&req));
+                let mut r = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .into_bytes();
+                r.extend_from_slice(&server_frame(OP_TEXT, br#"{"event":"ready"}"#, false));
+                s.write_all(&r).await.unwrap();
+            });
+            let prep = open_relay_reusable_async(&http_url, TEST_PASSPORT, &target_uuid, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(prep.reusable.is_some());
+            let mut ws = RelayWsConn::connect_reusing_or_dial(
+                prep.reusable,
+                &other_ws_url,
+                &prep.response.ws_path,
+                TEST_PASSPORT,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            ws.wait_ready(Duration::from_secs(2)).await.unwrap();
+            drop(ws);
+            sig_srv.await.unwrap();
+            ws_srv.await.unwrap();
+        }
+
+        // Scenario C: Server closes Keep-Alive socket right after 200 (0-byte EOF before HTTP 101)
+        // -> single transparent fallback dial succeeds!
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let http_url = format!("http://{addr}");
+            let ws_url = format!("ws://{addr}");
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_srv = Arc::clone(&accepts);
+            let ok_json_c = ok_json.clone();
+            let srv = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_req_and_body(&mut s1).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{ok_json_c}",
+                    ok_json_c.len()
+                );
+                s1.write_all(resp.as_bytes()).await.unwrap();
+                // Wait briefly so client observes clean Keep-Alive, then close before answering Upgrade.
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let _ = s1.shutdown().await;
+                drop(s1);
+
+                let (mut s2, _) = listener.accept().await.unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let req = read_http_req(&mut s2).await;
+                let accept = compute_ws_accept(&extract_ws_key(&req));
+                let mut r = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .into_bytes();
+                r.extend_from_slice(&server_frame(OP_TEXT, br#"{"event":"ready"}"#, false));
+                s2.write_all(&r).await.unwrap();
+            });
+            let prep = open_relay_reusable_async(&http_url, TEST_PASSPORT, &target_uuid, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(prep.reusable.is_some());
+            // Give server 25ms to close idle connection so Upgrade hits 0-byte EOF/IO error.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let mut ws = RelayWsConn::connect_reusing_or_dial(
+                prep.reusable,
+                &ws_url,
+                &prep.response.ws_path,
+                TEST_PASSPORT,
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("zero-byte EOF on reused stream must transparently fall back once");
+            ws.wait_ready(Duration::from_secs(2)).await.unwrap();
+            drop(ws);
+            srv.await.unwrap();
+            assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        }
+
+        // Scenario D: Explicit HTTP 409 on reused stream MUST NOT retry!
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let http_url = format!("http://{addr}");
+            let ws_url = format!("ws://{addr}");
+            let accepts = Arc::new(AtomicUsize::new(0));
+            let accepts_srv = Arc::clone(&accepts);
+            let ok_json_d = ok_json;
+            let srv = tokio::spawn(async move {
+                let (mut s1, _) = listener.accept().await.unwrap();
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = read_http_req_and_body(&mut s1).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{ok_json_d}",
+                    ok_json_d.len()
+                );
+                s1.write_all(resp.as_bytes()).await.unwrap();
+                let _req2 = read_http_req(&mut s1).await;
+                s1.write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+            let prep = open_relay_reusable_async(&http_url, TEST_PASSPORT, &target_uuid, Duration::from_secs(2))
+                .await
+                .unwrap();
+            assert!(prep.reusable.is_some());
+            let err = RelayWsConn::connect_reusing_or_dial(
+                prep.reusable,
+                &ws_url,
+                &prep.response.ws_path,
+                TEST_PASSPORT,
+                Duration::from_secs(2),
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(
+                err,
+                RelayError::HttpStatus {
+                    status: 409,
+                    code: String::new()
+                }
+            );
+            srv.await.unwrap();
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                1,
+                "explicit HTTP 409 rejection must NOT trigger a second dial"
+            );
+        }
     }
 }

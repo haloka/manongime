@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::{self, Display, Formatter};
-use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -514,7 +513,7 @@ fn validate_and_build_agent(base_url: &str, timeout: Duration) -> Result<(String
 }
 
 fn build_http_agent(timeout: Duration) -> Agent {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = crate::relay_ws::tls13_only_crypto_provider();
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .root_certs(RootCerts::PlatformVerifier)
@@ -525,6 +524,26 @@ fn build_http_agent(timeout: Duration) -> Agent {
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_global(Some(timeout))
+        .timeout_connect(Some(timeout.min(Duration::from_secs(4))))
+        .build();
+    Agent::new_with_config(config)
+}
+
+#[cfg(test)]
+pub(crate) fn build_http_agent_with_custom_root(timeout: Duration, root_der: &[u8]) -> Agent {
+    let provider = crate::relay_ws::tls13_only_crypto_provider();
+    let cert = ureq::tls::Certificate::from_der(root_der).to_owned();
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::new_with_certs(&[cert]))
+        .unversioned_rustls_crypto_provider(provider)
+        .build();
+    let config = Config::builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(timeout.min(Duration::from_secs(4))))
         .build();
     Agent::new_with_config(config)
 }
@@ -547,6 +566,19 @@ impl HubClient {
         Ok(Self {
             base_url: clean,
             agent,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_custom_root_for_test(
+        base_url: &str,
+        timeout: Duration,
+        root_der: &[u8],
+    ) -> Result<Self, HubError> {
+        let (clean, _) = validate_and_build_agent(base_url, timeout)?;
+        Ok(Self {
+            base_url: clean,
+            agent: build_http_agent_with_custom_root(timeout, root_der),
         })
     }
 
@@ -843,6 +875,19 @@ impl RelayNodeClient {
         Ok(Self {
             base_url: clean,
             agent,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_custom_root_for_test(
+        signal_base_url: &str,
+        timeout: Duration,
+        root_der: &[u8],
+    ) -> Result<Self, HubError> {
+        let (clean, _) = validate_and_build_agent(signal_base_url, timeout)?;
+        Ok(Self {
+            base_url: clean,
+            agent: build_http_agent_with_custom_root(timeout, root_der),
         })
     }
 

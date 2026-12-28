@@ -190,6 +190,31 @@ impl SignalWsConn {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn connect_with_tls_config(
+        signal_base_url: &str,
+        passport: &str,
+        connect_timeout: Duration,
+        tls_cfg: std::sync::Arc<rustls::ClientConfig>,
+    ) -> Result<Self, RelayError> {
+        let origin = parse_hub_origin(signal_base_url)?;
+        let stream = crate::relay_ws::connect_ws_stream_with_tls_config(
+            origin,
+            SIGNAL_WS_PATH.to_owned(),
+            passport,
+            None,
+            connect_timeout,
+            Some(tls_cfg),
+        )
+        .await?;
+        Ok(Self {
+            stream,
+            decoder: FrameDecoder::new(MAX_SIGNAL_SERVER_TEXT_BYTES),
+            last_rx: Instant::now(),
+            awaiting_pong: None,
+        })
+    }
+
     pub async fn send_presence(&mut self, presence: &SignalPresenceFrame) -> Result<(), RelayError> {
         let body = serde_json::to_vec(presence)
             .map_err(|_| RelayError::Protocol("failed to serialize presence frame".to_owned()))?;

@@ -35,12 +35,14 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import link.socie.ime.p2p.MdnsPeerDiscovery
 import link.socie.ime.p2p.NetworkReconnectCoordinator
 import link.socie.ime.p2p.PeerChannelLabels
 import link.socie.ime.p2p.PeerLinkStateCoordinator
 import link.socie.ime.p2p.RemoteRerankCoordinator
+import link.socie.ime.p2p.WifiLowLatencyLockGuard
 import link.socie.ime.security.ClipboardEntry
 import link.socie.ime.security.ClipboardSecurityPolicy
 import link.socie.ime.security.HubRevocationRetryCoordinator
@@ -67,6 +69,7 @@ import link.socie.ime.ui.Skins
 import link.socie.ime.ui.SymbolFamily
 import link.socie.ime.ui.TopBar
 import link.socie.ime.ui.shouldRouteKeyTextToT9Separator
+import uniffi.ime_ffi.AutoCrdtSyncOutcomeFfi
 import uniffi.ime_ffi.ClipboardSyncItemFfi
 import uniffi.ime_ffi.DevicePerformanceReport
 import uniffi.ime_ffi.InputFieldClass
@@ -268,6 +271,7 @@ class CnimeInputMethodService :
                 if (nextMode == RunMode.LOCAL_ONLY) {
                     remoteRerankCoordinator.cancelPendingAndInFlight()
                     networkReconnectCoordinator.onLocalOnlyModeEntered()
+                    updateActivePeer(null)
                     peerLinkStateCoordinator.onLocalOnlyModeEntered()
                     cancelActiveMdns()
                     val s = session
@@ -282,6 +286,7 @@ class CnimeInputMethodService :
                         triggerLazyPeerWakeup()
                     }
                 }
+                syncWifiLowLatencyLock()
                 refreshLink()
                 renderTopBar()
             }
@@ -311,7 +316,7 @@ class CnimeInputMethodService :
     private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var clipboardEntries: List<ClipboardEntry> = emptyList()
     private var clipboardPillEntry: ClipboardEntry? = null
-    private var inputViewVisible: Boolean = false
+    @Volatile private var inputViewVisible: Boolean = false
     private var lastHandledClipTs: Long = -1L
     @Volatile private var lastLocalCopyGuardSha: String = ""
     @Volatile private var lastLocalCopyGuardAt: Long = 0L
@@ -324,7 +329,9 @@ class CnimeInputMethodService :
     private var mdnsCancelledEpoch: ULong = 0uL
     private var lastMdnsAttemptElapsed = 0L
     private var windowSecureApplied = false
-    private var lastAutoCrdtSyncElapsed = 0L
+    @Volatile private var lastAutoCrdtSyncElapsed = 0L
+    private val autoCrdtSyncInFlight = AtomicBoolean(false)
+    private val wifiLowLatencyLockGuard by lazy { WifiLowLatencyLockGuard.createSystem(this) }
     private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
 
     private var root: KeyboardRoot? = null
@@ -460,6 +467,7 @@ class CnimeInputMethodService :
 
     private val sleepRunnable = Runnable {
         // Keyboard hidden for 30 s: release P2P sockets and timers so idle battery draw stays 0.
+        wifiLowLatencyLockGuard.forceRelease()
         val hadActivePeer = activePeer != null
         val shouldReportSleep = hadActivePeer && !isSensitiveInput && runMode != RunMode.LOCAL_ONLY
         mainHandler.removeCallbacks(retryCountdownRunnable)
@@ -766,12 +774,23 @@ class CnimeInputMethodService :
         }
     }
 
+    private fun syncWifiLowLatencyLock() {
+        wifiLowLatencyLockGuard.updateState(
+            inputViewVisible = inputViewVisible,
+            isSensitiveInput = isSensitiveInput,
+            isLocalOnlyMode = (runMode == RunMode.LOCAL_ONLY),
+            activeChannel = activePeer?.channel,
+        )
+    }
+
     private fun cutoffP2pAndClipboardForSensitive(curEpoch: ULong) {
+        wifiLowLatencyLockGuard.forceRelease()
         mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
         mainHandler.removeCallbacks(retryCountdownRunnable)
         dismissClipboardPill()
         remoteRerankCoordinator.cancelPendingAndInFlight()
         networkReconnectCoordinator.onSensitiveCutoff()
+        updateActivePeer(null)
         peerLinkStateCoordinator.onSensitiveCutoff()
         cancelActiveMdns(curEpoch)
         val s = session
@@ -963,6 +982,7 @@ class CnimeInputMethodService :
 
     override fun onDestroy() {
         if (activeServiceRef?.get() === this) activeServiceRef = null
+        wifiLowLatencyLockGuard.forceRelease()
         remoteRerankCoordinator.onDestroy()
         networkReconnectCoordinator.onDestroy()
         peerLinkStateCoordinator.onDestroy()
@@ -1099,6 +1119,8 @@ class CnimeInputMethodService :
         syncWindowSecureFlag()
         if (isSensitiveInput) {
             cutoffP2pAndClipboardForSensitive(curEpoch)
+        } else {
+            syncWifiLowLatencyLock()
         }
     }
 
@@ -1140,6 +1162,7 @@ class CnimeInputMethodService :
             refreshAutoCaps()
             render()
         } else {
+            syncWifiLowLatencyLock()
             peerLinkStateCoordinator.onKeyboardShown()
             refreshLink()
             refreshAutoCaps()
@@ -1152,6 +1175,7 @@ class CnimeInputMethodService :
         super.onFinishInputView(finishingInput)
         val wasSensitive = isSensitiveInput
         inputViewVisible = false
+        wifiLowLatencyLockGuard.forceRelease()
         // NEVER reset fieldClass or noPersonalizedLearning here; sticky sensitivity remains active
         // until onStartInput / onStartInputView explicitly binds a non-password, non-incognito editor.
         privacyGuard.onFinishInputView(finishingInput)
@@ -1173,17 +1197,44 @@ class CnimeInputMethodService :
         mainHandler.removeCallbacks(flushUserDataRunnable)
         flushUserDataAsync()
         val s = session
-        if (!wasSensitive && runMode != RunMode.LOCAL_ONLY && s != null && s.hasConfiguredPeer()) {
+        if (!wasSensitive &&
+            runMode != RunMode.LOCAL_ONLY &&
+            s != null &&
+            PeerChannelLabels.isDirectChannel(activePeer?.channel) &&
+            s.hasConfiguredPeer()
+        ) {
             val now = SystemClock.elapsedRealtime()
-            if (now - lastAutoCrdtSyncElapsed >= CRDT_AUTO_SYNC_INTERVAL_MS && !p2pExecutor.isShutdown) {
-                lastAutoCrdtSyncElapsed = now
-                submitSafe(p2pExecutor) {
-                    if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@submitSafe
-                    val synced = runCatching { s.syncUserDataNow() }.getOrDefault(false)
-                    drainHubUnauthorizedIfNeeded(s)
-                    if (synced) {
-                        flushUserDataAsync()
+            val lastSync = lastAutoCrdtSyncElapsed
+            if ((lastSync == 0L || now - lastSync >= CRDT_AUTO_SYNC_INTERVAL_MS) &&
+                !p2pExecutor.isShutdown &&
+                autoCrdtSyncInFlight.compareAndSet(false, true)
+            ) {
+                val submitted = try {
+                    p2pExecutor.execute {
+                        try {
+                            if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY) return@execute
+                            val outcome = runCatching { s.syncUserDataAutoDirectOnly() }.getOrNull()
+                            drainHubUnauthorizedIfNeeded(s)
+                            when (outcome) {
+                                AutoCrdtSyncOutcomeFfi.SYNCED_CHANGED -> {
+                                    lastAutoCrdtSyncElapsed = SystemClock.elapsedRealtime()
+                                    flushUserDataAsync()
+                                }
+                                AutoCrdtSyncOutcomeFfi.SYNCED_UNCHANGED -> {
+                                    lastAutoCrdtSyncElapsed = SystemClock.elapsedRealtime()
+                                }
+                                AutoCrdtSyncOutcomeFfi.SKIPPED_NOT_DIRECT, null -> Unit
+                            }
+                        } finally {
+                            autoCrdtSyncInFlight.set(false)
+                        }
                     }
+                    true
+                } catch (_: RejectedExecutionException) {
+                    false
+                }
+                if (!submitted) {
+                    autoCrdtSyncInFlight.set(false)
                 }
             }
         }
@@ -2347,7 +2398,7 @@ class CnimeInputMethodService :
 
     // ------------------------------------------------------------------ P2P collaboration
 
-    private var activePeer: uniffi.ime_ffi.ActivePeerInfoFfi? = null
+    @Volatile private var activePeer: uniffi.ime_ffi.ActivePeerInfoFfi? = null
     private var peerSessionGen: Long = 0L
 
     private fun peerReady(): Boolean {
@@ -2369,6 +2420,7 @@ class CnimeInputMethodService :
         }
         activePeer = info
         ImePrefs.activePeerSnapshot = info
+        syncWifiLowLatencyLock()
         if (info != null) {
             peerSessionGen += 1L
             remoteRerankCoordinator.onPeerConnected()
@@ -4322,6 +4374,11 @@ class CnimeInputMethodService :
                     s.syncUserDataNow()
                 } finally {
                     svc.drainHubUnauthorizedIfNeeded(s)
+                }
+                if (!svc.isSensitiveInput) {
+                    runCatching { s.activePeerInfo() }.getOrNull()?.let { info ->
+                        ImePrefs.activePeerSnapshot = info
+                    }
                 }
                 if (s.hasDirtyUserData() && !svc.userDataExecutor.isShutdown) {
                     svc.userDataExecutor.submit<Unit> {

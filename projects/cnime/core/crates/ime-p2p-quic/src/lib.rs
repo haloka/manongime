@@ -51,9 +51,10 @@ pub use passport::{
     verify_relay_map, verify_revocation_proof,
 };
 pub use relay_ws::{
-    MAX_RELAY_DATAGRAM_BYTES, RELAY_IDLE_PING_INTERVAL, RELAY_PONG_TIMEOUT, RELAY_READY_TIMEOUT,
-    RelayError, RelayWsConn, WS_CLOSE_PASSPORT_EXPIRED, WS_CLOSE_PASSPORT_SUPERSEDED,
-    WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_SUPERSEDED, open_relay_async,
+    MAX_RELAY_DATAGRAM_BYTES, PreparedRelayOpen, RELAY_IDLE_PING_INTERVAL, RELAY_PONG_TIMEOUT,
+    RELAY_READY_TIMEOUT, RelayError, RelayWsConn, ReusableRelayTransport,
+    WS_CLOSE_PASSPORT_EXPIRED, WS_CLOSE_PASSPORT_SUPERSEDED, WS_CLOSE_POLICY_VIOLATION,
+    WS_CLOSE_SUPERSEDED, open_relay_async, open_relay_reusable_async,
 };
 pub use signal_ws::{
     SIGNAL_CONNECT_TIMEOUT, SIGNAL_WS_PATH, SignalPresenceFrame, SignalServerEvent, SignalWsConn,
@@ -88,6 +89,7 @@ pub use stun_probe::{
     encode_probe_response, probe_public_addr,
 };
 pub use quinn::Connection as P2pConnection;
+pub use quinn::ConnectionError as P2pConnectionError;
 pub use quinn::RecvStream as P2pRecvStream;
 pub use quinn::SendStream as P2pSendStream;
 pub use transport::{

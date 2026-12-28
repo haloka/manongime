@@ -639,6 +639,13 @@ internal static class UserPreferences
         return null;
     }
 
+    internal const SecurityProtocolType Tls13SecurityProtocol = (SecurityProtocolType)12288;
+
+    internal static void ConfigureTls13Only()
+    {
+        ServicePointManager.SecurityProtocol = Tls13SecurityProtocol;
+    }
+
     internal static void DownloadFontWithFallback(Machine.DownloadableFontSpec spec, string destinationPath, Action<string> progress)
     {
         if (spec == null) throw new ArgumentNullException("spec");
@@ -646,10 +653,7 @@ internal static class UserPreferences
         string dir = Path.GetDirectoryName(destinationPath);
         if (!String.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
-        try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; }
-        catch (Exception) { }
-        try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; }
-        catch (Exception) { }
+        ConfigureTls13Only();
 
         var errors = new List<string>();
         string partPath = destinationPath + ".part";

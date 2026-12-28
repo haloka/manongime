@@ -2822,7 +2822,11 @@ class SettingsActivity : Activity() {
         Toast.makeText(this, "正在连接电脑同步跨端词频…", Toast.LENGTH_SHORT).show()
         submitSafe(pairingExecutor) {
             val learningOn = ImePrefs.learning(applicationContext)
+            var syncedChannel: String? = null
             val activeRes = CnimeInputMethodService.syncUserDataNowOnActiveService()
+            if (activeRes != null) {
+                syncedChannel = ImePrefs.activePeerSnapshot?.channel
+            }
             val result = activeRes ?: runCatching {
                 val creds = credentialsStore.load() ?: error("尚未生成设备凭据")
                 try {
@@ -2836,6 +2840,7 @@ class SettingsActivity : Activity() {
                         tmp.setLearningEnabled(learningOn)
                         tmp.configureP2pPeer(creds, addr)
                         val changed = tmp.syncUserDataNow()
+                        syncedChannel = runCatching { tmp.activePeerInfo()?.channel }.getOrNull()
                         if (changed || tmp.hasDirtyUserData()) {
                             udStore.save(tmp.exportUserDataSnapshot().bytes)
                             ImePrefs.bumpUserDataReloadSeq(applicationContext)
@@ -2857,9 +2862,17 @@ class SettingsActivity : Activity() {
                 result
                     .onSuccess { changed ->
                         refreshCollabSectionsAsync()
+                        val msg = when {
+                            PeerChannelLabels.isRelay(syncedChannel) ->
+                                if (changed) "已通过加密中继完成跨端词频同步（已合并更新）" else "已通过加密中继完成跨端词频同步（已是最新）"
+                            PeerChannelLabels.isDirectChannel(syncedChannel) ->
+                                if (changed) "已通过直连完成跨端词频同步（已合并更新）" else "已通过直连完成跨端词频同步（已是最新）"
+                            else ->
+                                if (changed) "跨端词频 CRDT 同步成功（已合并更新）" else "跨端词频同步完成（已是最新）"
+                        }
                         Toast.makeText(
                             this,
-                            if (changed) "跨端词频 CRDT 同步成功（已合并更新）" else "跨端词频同步完成（已是最新）",
+                            msg,
                             Toast.LENGTH_LONG,
                         ).show()
                     }

@@ -30,23 +30,21 @@ use ime_p2p_quic::{
     LanResponderState, MAX_CLIPBOARD_ENVELOPE_BYTES, MAX_PAIRING_ENVELOPE_BYTES,
     MAX_PROBE_ENVELOPE_BYTES, MDNS_ROTATION_SECS, MDNS_SECRET_BYTES, MDNS_SERVICE_TYPE,
     MLDSA87_PUBKEY_BYTES, MlDsa87Identity, NatType, PAIRING_NONCE_BYTES, PROBE_PING_KIND,
-    PROBE_PONG_KIND, P2pConnection, P2pServer, P2pStunMuxHandle, PairAckV2, PairRequestV2,
-    PairingWindow, PeerAuth, PlatformKind, ProbePingV1, ProbePongV1, PunchSignal,
-    QrPairingTicket, RelayError, RelayInviteSignal, RelayMapNode,
-    RelayWsConn, SHA384_BYTES, SIGNAL_CONNECT_TIMEOUT, ServerTrustState, SignalPresenceFrame,
-    SignalServerEvent, SignalWsConn, SignedEnvelope, SyncEnvelope, TrustPolicy, TrustedPeer,
-    VerifiedRelayMap, WS_CLOSE_PASSPORT_EXPIRED,
-    WS_CLOSE_PASSPORT_SUPERSEDED, WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_SUPERSEDED,
-    apply_verified_peer_directory, apply_verified_relay_map, apply_verified_revocation_proof,
-    compute_mdns_tag16_from_secret, compute_pair_ack_proof, decode_proof_b64, derive_sas_code,
-    encode_mdns_secret_b64, encode_proof_b64, export_pairing_ekm, fetch_signed_relay_map_url,
-    format_sas_grouped, format_uuid, generate_mdns_secret,
-    is_dev_loopback_hub_url, is_virtual_relay_ip,
-    load_active_relay_map, parse_uuid_bytes, read_envelope_frame,
-    recv_cnip_datagram, resolve_stun_addrs_v4_only, run_lan_discovery_responder,
-    sanitize_device_name, send_cnip_datagram, sha384_bytes, spawn_relay_bridge,
-    verify_pair_request_proof, verify_revocation_proof, write_envelope_frame,
-    write_envelope_frame_with_limit,
+    PROBE_PONG_KIND, P2pConnection, P2pConnectionError, P2pServer, P2pStunMuxHandle, PairAckV2,
+    PairRequestV2, PairingWindow, PeerAuth, PlatformKind, ProbePingV1, ProbePongV1, PunchSignal,
+    QrPairingTicket, RelayError, RelayInviteSignal, RelayMapNode, RelayWsConn, SHA384_BYTES,
+    SIGNAL_CONNECT_TIMEOUT, ServerTrustState, SignalPresenceFrame, SignalServerEvent, SignalWsConn,
+    SignedEnvelope, SyncEnvelope, TrustPolicy, TrustedPeer, VerifiedRelayMap,
+    WS_CLOSE_PASSPORT_EXPIRED, WS_CLOSE_PASSPORT_SUPERSEDED, WS_CLOSE_POLICY_VIOLATION,
+    WS_CLOSE_SUPERSEDED, apply_verified_peer_directory, apply_verified_relay_map,
+    apply_verified_revocation_proof, compute_mdns_tag16_from_secret, compute_pair_ack_proof,
+    decode_proof_b64, derive_sas_code, encode_mdns_secret_b64, encode_proof_b64,
+    export_pairing_ekm, fetch_signed_relay_map_url, format_sas_grouped, format_uuid,
+    generate_mdns_secret, is_dev_loopback_hub_url, is_virtual_relay_ip, load_active_relay_map,
+    parse_uuid_bytes, read_envelope_frame, recv_cnip_datagram, resolve_stun_addrs_v4_only,
+    run_lan_discovery_responder, sanitize_device_name, send_cnip_datagram, sha384_bytes,
+    spawn_relay_bridge, validate_kid, verify_pair_request_proof, verify_revocation_proof,
+    write_envelope_frame, write_envelope_frame_with_limit,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -54,6 +52,143 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::clipboard::{ClipboardPlatformAdapter, ClipboardSyncState, NoopClipboardAdapter};
 use crate::credentials::{CredentialsStore, InMemoryCredentialsStore, fill_random};
 use crate::probe::{DefaultSystemProbe, HostSystemProbe};
+
+/// Severity level for redacted P2P diagnostic events (`cat=p2p`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum P2pDiagLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// Zero-plaintext, redacted P2P lifecycle diagnostic sink.
+pub trait P2pDiagLogger: Send + Sync {
+    /// Fast lock-free check; when false, callers skip formatting completely (zero allocation).
+    fn is_enabled(&self) -> bool;
+
+    /// Emits a single-line structured `cat=p2p` diagnostic event (`key=value` detail).
+    fn log_event(&self, level: P2pDiagLevel, event: &'static str, detail: &str);
+}
+
+macro_rules! p2p_diag {
+    ($logger_opt:expr, $level:expr, $event:expr, $($arg:tt)*) => {
+        if let Some(ref __logger) = $logger_opt
+            && __logger.is_enabled()
+        {
+            let __detail = format!($($arg)*);
+            __logger.log_event($level, $event, &__detail);
+        }
+    };
+}
+
+fn sanitize_diag_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "none".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn short_hex_prefix_4(bytes: &[u8]) -> String {
+    let take = bytes.len().min(4);
+    encode_hex(&bytes[..take])
+}
+
+fn short_hex_prefix_from_uuid_str(raw: &str) -> String {
+    parse_uuid_bytes(raw.trim()).map_or_else(
+        |_| "invalid".to_owned(),
+        |id| short_hex_prefix_4(&id),
+    )
+}
+
+fn classify_relay_connect_err(err: &RelayError) -> (&'static str, u16) {
+    if err.auth_reject_kind().is_some() {
+        return ("auth_rejected", err.http_status().unwrap_or(0));
+    }
+    match err {
+        RelayError::Tls(_) => ("tls", 0),
+        RelayError::Proxy(_) => ("proxy", 0),
+        RelayError::HttpStatus { status, .. } => ("http_status", *status),
+        RelayError::Io(_) | RelayError::Closed { .. } => ("io", 0),
+        RelayError::ReadyTimeout | RelayError::PongTimeout => ("timeout", 0),
+        RelayError::Handshake(msg) if msg.contains("timed out") => ("timeout", 0),
+        RelayError::Handshake(_)
+        | RelayError::InvalidUrl(_)
+        | RelayError::Protocol(_)
+        | RelayError::FrameTooLarge { .. } => ("handshake", 0),
+    }
+}
+
+fn classify_signal_disconnect(err: &RelayError) -> (P2pDiagLevel, u16, &'static str) {
+    match err {
+        RelayError::Closed {
+            code: Some(WS_CLOSE_SUPERSEDED),
+            ..
+        } => (P2pDiagLevel::Info, WS_CLOSE_SUPERSEDED, "superseded"),
+        RelayError::Closed {
+            code: Some(WS_CLOSE_PASSPORT_EXPIRED),
+            ..
+        } => (P2pDiagLevel::Warn, WS_CLOSE_PASSPORT_EXPIRED, "passport_expired"),
+        RelayError::Closed {
+            code: Some(WS_CLOSE_PASSPORT_SUPERSEDED),
+            ..
+        } => (P2pDiagLevel::Info, WS_CLOSE_PASSPORT_SUPERSEDED, "passport_superseded"),
+        RelayError::Closed {
+            code: Some(WS_CLOSE_POLICY_VIOLATION),
+            reason,
+        } => {
+            if reason.contains("presence_timeout") {
+                (P2pDiagLevel::Warn, WS_CLOSE_POLICY_VIOLATION, "presence_timeout")
+            } else {
+                (P2pDiagLevel::Warn, WS_CLOSE_POLICY_VIOLATION, "auth_revoked")
+            }
+        }
+        RelayError::Closed { code, .. } => {
+            let lvl = if *code == Some(1000) {
+                P2pDiagLevel::Info
+            } else {
+                P2pDiagLevel::Warn
+            };
+            (lvl, code.unwrap_or(0), "eof")
+        }
+        _ => (P2pDiagLevel::Warn, 0, "io_error"),
+    }
+}
+
+/// Pure channel classification for a peer QUIC remote socket address without exposing raw IPs.
+#[must_use]
+pub fn classify_peer_channel(remote: SocketAddr) -> &'static str {
+    let ip = match remote.ip() {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    };
+    if is_virtual_relay_ip(ip) {
+        return "RELAY";
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_private() || v4.is_loopback() || v4.is_link_local() {
+                "LAN"
+            } else {
+                "STUN"
+            }
+        }
+        IpAddr::V6(v6) => {
+            let is_ula = (v6.segments()[0] & 0xfe00) == 0xfc00;
+            let is_ll = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            if v6.is_loopback() || is_ula || is_ll {
+                "LAN"
+            } else {
+                "IPv6"
+            }
+        }
+    }
+}
 
 /// Platform runtime dependencies injected into [`P2pSwitch`] / [`P2pHostBridge`].
 #[derive(Clone)]
@@ -359,6 +494,8 @@ struct HostBridgeContext {
     crdt_sync: Option<CrdtSyncHandler>,
     lua_apply: Option<LuaApplyHandler>,
     on_node_id: Option<NodeIdChangeHandler>,
+    diag_logger: Option<Arc<dyn P2pDiagLogger>>,
+    last_stun_nat: Arc<Mutex<Option<NatType>>>,
     wake_hub: Arc<(Mutex<bool>, Condvar)>,
     passport_refresh_requested: Arc<AtomicBool>,
     relay_map_fallback_requested: Arc<AtomicBool>,
@@ -661,6 +798,35 @@ impl P2pHostBridge {
         client_keys: Arc<ClientKeySet>,
         fallback_relay_map_url: Arc<String>,
     ) -> io::Result<Self> {
+        Self::start_from_dir_with_env_and_diag(
+            dir,
+            bind_addr,
+            env,
+            creds_lock,
+            crdt_sync,
+            lua_apply,
+            on_node_id,
+            hub_link_state,
+            client_keys,
+            fallback_relay_map_url,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_from_dir_with_env_and_diag(
+        dir: &Path,
+        bind_addr: SocketAddr,
+        env: P2pPlatformEnv,
+        creds_lock: Arc<Mutex<()>>,
+        crdt_sync: Option<CrdtSyncHandler>,
+        lua_apply: Option<LuaApplyHandler>,
+        on_node_id: Option<NodeIdChangeHandler>,
+        hub_link_state: Option<Arc<Mutex<HubLinkUiState>>>,
+        client_keys: Arc<ClientKeySet>,
+        fallback_relay_map_url: Arc<String>,
+        diag_logger: Option<Arc<dyn P2pDiagLogger>>,
+    ) -> io::Result<Self> {
         set_local_utc_offset_minutes(env.probe.local_utc_offset_minutes());
         let creds_path = dir.join(env.credentials.credentials_filename());
         let blob = {
@@ -733,6 +899,8 @@ impl P2pHostBridge {
             crdt_sync,
             lua_apply,
             on_node_id,
+            diag_logger,
+            last_stun_nat: Arc::new(Mutex::new(None)),
             wake_hub: Arc::new((Mutex::new(false), Condvar::new())),
             passport_refresh_requested: Arc::new(AtomicBool::new(false)),
             relay_map_fallback_requested: Arc::new(AtomicBool::new(false)),
@@ -932,6 +1100,16 @@ impl P2pHostBridge {
         let (listen_addr, is_dual_stack) = ready_rx
             .recv()
             .map_err(|_| io::Error::other("cnime-p2p-host failed to report bind address"))??;
+        if let Some(ref c) = ctx {
+            p2p_diag!(
+                c.diag_logger,
+                P2pDiagLevel::Info,
+                "listen_started",
+                "port={} dual_stack={}",
+                listen_addr.port(),
+                is_dual_stack
+            );
+        }
         let pairing_addr = resolve_pairing_addr_for_socket(listen_addr, is_dual_stack);
         let pairing_uri = QrPairingTicket {
             fingerprint_sha384: fp,
@@ -1212,6 +1390,7 @@ impl P2pHostBridge {
     }
 
     pub fn stop(&mut self) {
+        let was_running = self.stop_tx.is_some() || self.join.is_some();
         if let Ok(mut slot) = self.clipboard_watcher.lock() {
             slot.take();
         }
@@ -1249,6 +1428,15 @@ impl P2pHostBridge {
                     .wait_timeout(alive, deadline.saturating_duration_since(now))
                     .unwrap_or_else(PoisonError::into_inner);
                 alive = next;
+            }
+            if was_running {
+                p2p_diag!(
+                    ctx.diag_logger,
+                    P2pDiagLevel::Info,
+                    "listen_stopped",
+                    "port={}",
+                    self.listen_addr.port()
+                );
             }
         }
     }
@@ -1586,6 +1774,7 @@ pub struct P2pSwitch {
     crdt_sync: Option<CrdtSyncHandler>,
     lua_apply: Option<LuaApplyHandler>,
     on_node_id: Option<NodeIdChangeHandler>,
+    diag_logger: Option<Arc<dyn P2pDiagLogger>>,
     hub_link_state: Arc<Mutex<HubLinkUiState>>,
     hub_link_gen: Arc<AtomicU64>,
     hub_poll_active_id: Arc<AtomicU64>,
@@ -1625,12 +1814,20 @@ impl P2pSwitch {
             crdt_sync,
             lua_apply,
             on_node_id,
+            diag_logger: None,
             hub_link_state: Arc::new(Mutex::new(HubLinkUiState::Idle)),
             hub_link_gen: Arc::new(AtomicU64::new(0)),
             hub_poll_active_id: Arc::new(AtomicU64::new(0)),
             clipboard_sync: Arc::new(AtomicBool::new(false)),
             state: Arc::new(Mutex::new(SwitchState::Off)),
         }
+    }
+
+    /// Attaches a redacted P2P diagnostic sink (`cat=p2p`) without altering `P2pPlatformEnv`.
+    #[must_use]
+    pub fn with_diag_logger(mut self, logger: Arc<dyn P2pDiagLogger>) -> Self {
+        self.diag_logger = Some(logger);
+        self
     }
 
     /// Starts or stops the listener to match `enabled`; preserves current `clipboard_sync` flag.
@@ -1646,7 +1843,7 @@ impl P2pSwitch {
         let listening = matches!(*state, SwitchState::On(_));
         let off = matches!(*state, SwitchState::Off);
         if listen && !listening {
-            *state = match P2pHostBridge::start_from_dir_with_env_inner(
+            *state = match P2pHostBridge::start_from_dir_with_env_and_diag(
                 &self.directory,
                 self.bind_addr,
                 self.env.clone(),
@@ -1657,6 +1854,7 @@ impl P2pSwitch {
                 Some(Arc::clone(&self.hub_link_state)),
                 Arc::clone(&self.client_keys),
                 Arc::clone(&self.fallback_relay_map_url),
+                self.diag_logger.clone(),
             ) {
                 Ok(bridge) => {
                     bridge.set_clipboard_sync_enabled(clipboard_sync);
@@ -1690,6 +1888,7 @@ impl P2pSwitch {
             crdt_sync: self.crdt_sync.clone(),
             lua_apply: self.lua_apply.clone(),
             on_node_id: self.on_node_id.clone(),
+            diag_logger: self.diag_logger.clone(),
             hub_link_state: Arc::clone(&self.hub_link_state),
             hub_link_gen: Arc::clone(&self.hub_link_gen),
             hub_poll_active_id: Arc::clone(&self.hub_poll_active_id),
@@ -1738,7 +1937,7 @@ impl P2pSwitch {
         }
         // Drop the current bridge first so the UDP port is released synchronously before rebinding.
         *state = SwitchState::Off;
-        *state = match P2pHostBridge::start_from_dir_with_env_inner(
+        *state = match P2pHostBridge::start_from_dir_with_env_and_diag(
             &self.directory,
             self.bind_addr,
             self.env.clone(),
@@ -1749,6 +1948,7 @@ impl P2pSwitch {
             Some(Arc::clone(&self.hub_link_state)),
             Arc::clone(&self.client_keys),
             Arc::clone(&self.fallback_relay_map_url),
+            self.diag_logger.clone(),
         ) {
             Ok(bridge) => {
                 bridge.set_clipboard_sync_enabled(self.clipboard_sync.load(Ordering::Acquire));
@@ -2331,6 +2531,14 @@ async fn dispatch_accepted_peer(peer: AcceptedPeer, ctx: Option<HostBridgeContex
                 drop(permit);
                 peer.conn.close(0u32.into(), b"relay-pairing-forbidden");
                 if let Some(ref c) = ctx {
+                    let fp_short = short_hex_prefix_4(&sha384_bytes(&peer.peer_pubkey));
+                    p2p_diag!(
+                        c.diag_logger,
+                        P2pDiagLevel::Info,
+                        "peer_disconnected",
+                        "peer_fp_short={} channel=RELAY reason=relay_pairing_forbidden",
+                        fp_short
+                    );
                     // Brief scheduling grace lets Quinn emit the encrypted APPLICATION_CLOSE frame
                     // before tearing down the virtual relay slot so the peer observes the reason.
                     tokio::time::sleep(RELAY_FORBIDDEN_CLOSE_GRACE).await;
@@ -2361,6 +2569,27 @@ async fn handle_quarantined_connection(
     nonce: [u8; PAIRING_NONCE_BYTES],
     ctx: HostBridgeContext,
 ) -> Option<P2pConnection> {
+    let q_fp_short = short_hex_prefix_4(&sha384_bytes(&peer_pubkey));
+    let q_channel = classify_peer_channel(conn.remote_address());
+    p2p_diag!(
+        ctx.diag_logger,
+        P2pDiagLevel::Info,
+        "peer_connected",
+        "peer_fp_short={} auth=quarantined channel={}",
+        q_fp_short,
+        q_channel
+    );
+    let log_q_disc = |reason: &'static str| {
+        p2p_diag!(
+            ctx.diag_logger,
+            P2pDiagLevel::Info,
+            "peer_disconnected",
+            "peer_fp_short={} channel={} reason={}",
+            q_fp_short,
+            q_channel,
+            reason
+        );
+    };
     // Only burn/update if this exact pairing window (`nonce` / `request_id`) is still active;
     // refreshing the QR code must never be sabotaged by an older connection waking up.
     // Lock order: `pairing_ui` -> `trust_state`.
@@ -2400,6 +2629,7 @@ async fn handle_quarantined_connection(
     else {
         burn_and_close("配对请求超时，二维码已失效，请刷新重试。", None);
         conn.close(0u32.into(), b"pairing-timeout");
+        log_q_disc("timed_out");
         return None;
     };
     let Ok(Ok(env)) = tokio::time::timeout(
@@ -2410,42 +2640,50 @@ async fn handle_quarantined_connection(
     else {
         burn_and_close("配对请求读取失败或超时，二维码已失效，请刷新重试。", None);
         conn.close(0u32.into(), b"pairing-read-failed");
+        log_q_disc("timed_out");
         return None;
     };
     if env.kind != "pair.request.v2" {
         burn_and_close("收到无效配对消息类型，二维码已失效，请刷新重试。", None);
         conn.close(0u32.into(), b"invalid-pairing-kind");
+        log_q_disc("local_close");
         return None;
     }
     let Ok(req) = serde_json::from_str::<PairRequestV2>(&env.body) else {
         burn_and_close("配对请求格式错误，二维码已失效，请刷新重试。", None);
         conn.close(0u32.into(), b"invalid-pairing-json");
+        log_q_disc("local_close");
         return None;
     };
     let Ok(device_name) = sanitize_device_name(&req.device_name) else {
         burn_and_close("对端设备名称非法，二维码已失效，请刷新重试。", None);
         conn.close(0u32.into(), b"invalid-device-name");
+        log_q_disc("local_close");
         return None;
     };
     let Ok(peer_device_id) = decode_hex_16(&req.device_id_hex) else {
         burn_and_close("对端设备 ID 非法，二维码已失效，请刷新重试。", None);
         conn.close(0u32.into(), b"invalid-device-id");
+        log_q_disc("local_close");
         return None;
     };
     let Ok(ekm) = export_pairing_ekm(&conn, &nonce) else {
         burn_and_close("配对密钥导出失败，二维码已失效，请刷新重试。", None);
         conn.close(0u32.into(), b"ekm-failed");
+        log_q_disc("local_close");
         return None;
     };
     let mobile_fp48 = sha384_bytes(&peer_pubkey);
     let Ok(proof) = decode_proof_b64(&req.proof_b64) else {
         burn_and_close("配对口令证明解码失败，二维码已失效，请刷新重试。", None);
         conn.close(0u32.into(), b"proof-decode-failed");
+        log_q_disc("local_close");
         return None;
     };
     if verify_pair_request_proof(&nonce, &ekm, &mobile_fp48, &ctx.pc_fp48, &proof).is_err() {
         burn_and_close("配对校验失败，二维码已熔断失效，请刷新重试。", None);
         conn.close(0u32.into(), b"proof-mismatch");
+        log_q_disc("local_close");
         return None;
     }
 
@@ -2468,6 +2706,7 @@ async fn handle_quarantined_connection(
             drop(trust);
             drop(ui);
             conn.close(0u32.into(), b"pairing-busy-or-closed");
+            log_q_disc("local_close");
             return None;
         }
         trust.active_pairing = None;
@@ -2519,6 +2758,7 @@ async fn handle_quarantined_connection(
             let _ = send.finish();
         }
         conn.close(0u32.into(), b"pairing-rejected");
+        log_q_disc("local_close");
         return None;
     }
 
@@ -2577,6 +2817,7 @@ async fn handle_quarantined_connection(
     if let Err(err) = persist_res {
         burn_and_close(&format!("保存设备信任凭据失败：{err}"), Some(request_id));
         conn.close(0u32.into(), b"persist-failed");
+        log_q_disc("local_close");
         return None;
     }
 
@@ -2689,6 +2930,9 @@ async fn handle_peer_connection(
     peer_pubkey: [u8; MLDSA87_PUBKEY_BYTES],
     ctx: Option<HostBridgeContext>,
 ) {
+    let peer_fp_short = short_hex_prefix_4(&sha384_bytes(&peer_pubkey));
+    let peer_channel = classify_peer_channel(conn.remote_address());
+    let local_revoked = Arc::new(AtomicBool::new(false));
     let _active_guard = if let Some(ref c) = ctx {
         let id = NEXT_ACTIVE_CONN_ID.fetch_add(1, Ordering::Relaxed);
         {
@@ -2700,6 +2944,14 @@ async fn handle_peer_connection(
             if same_pk >= MAX_CONNS_PER_PUBKEY {
                 drop(list);
                 c.close_conn_and_relay_slot(&conn, b"too_many_conns");
+                p2p_diag!(
+                    c.diag_logger,
+                    P2pDiagLevel::Info,
+                    "peer_disconnected",
+                    "peer_fp_short={} channel={} reason=too_many_conns",
+                    peer_fp_short,
+                    peer_channel
+                );
                 return;
             }
             list.push((id, peer_pubkey, conn.clone()));
@@ -2711,23 +2963,42 @@ async fn handle_peer_connection(
         // Re-check pin status immediately after registration to close the revocation TOCTOU window.
         if !c.is_pubkey_pinned(&peer_pubkey) {
             c.close_conn_and_relay_slot(&conn, b"peer_revoked");
+            p2p_diag!(
+                c.diag_logger,
+                P2pDiagLevel::Info,
+                "peer_disconnected",
+                "peer_fp_short={} channel={} reason=peer_revoked",
+                peer_fp_short,
+                peer_channel
+            );
             return;
         }
+        p2p_diag!(
+            c.diag_logger,
+            P2pDiagLevel::Info,
+            "peer_connected",
+            "peer_fp_short={} auth=pinned channel={}",
+            peer_fp_short,
+            peer_channel
+        );
         Some(guard)
     } else {
         None
     };
+    let exit_ctx = ctx.clone();
     let infer_sem = ctx
         .as_ref()
         .map(|c| Arc::clone(&c.infer_sem))
         .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(MAX_GLOBAL_INFER_CONCURRENCY)));
     let datagram_conn = conn.clone();
     let dg_ctx = ctx.clone();
+    let dg_revoked = Arc::clone(&local_revoked);
     let datagram_fut = async move {
         while let Ok(frame) = recv_cnip_datagram(&datagram_conn).await {
             if let Some(ref c) = dg_ctx
                 && !c.is_pubkey_pinned(&peer_pubkey)
             {
+                dg_revoked.store(true, Ordering::Release);
                 c.close_conn_and_relay_slot(&datagram_conn, b"peer_revoked");
                 break;
             }
@@ -2819,11 +3090,13 @@ async fn handle_peer_connection(
 
     let sync_conn = conn.clone();
     let sync_ctx = ctx.clone();
+    let sync_revoked = Arc::clone(&local_revoked);
     let sync_fut = async move {
         while let Ok((send, recv)) = sync_conn.accept_bi().await {
             if let Some(ref c) = sync_ctx
                 && !c.is_pubkey_pinned(&peer_pubkey)
             {
+                sync_revoked.store(true, Ordering::Release);
                 c.close_conn_and_relay_slot(&sync_conn, b"peer_revoked");
                 break;
             }
@@ -2840,6 +3113,7 @@ async fn handle_peer_connection(
 
     let clip_conn = conn.clone();
     let clip_ctx = ctx;
+    let clip_revoked = Arc::clone(&local_revoked);
     let clip_fut = async move {
         let Some(c) = clip_ctx else {
             let _ = clip_conn.closed().await;
@@ -2852,6 +3126,7 @@ async fn handle_peer_connection(
                 recv = rx.recv() => match recv {
                     Ok(item) => {
                         if !c.is_pubkey_pinned(&peer_pubkey) {
+                            clip_revoked.store(true, Ordering::Release);
                             c.close_conn_and_relay_slot(&clip_conn, b"peer_revoked");
                             break;
                         }
@@ -2915,6 +3190,39 @@ async fn handle_peer_connection(
     };
 
     tokio::join!(datagram_fut, sync_fut, clip_fut);
+    if let Some(ref c) = exit_ctx {
+        let reason = match conn.close_reason() {
+            Some(P2pConnectionError::ApplicationClosed(ac)) => {
+                if ac.reason.as_ref() == b"peer_revoked" {
+                    "peer_revoked"
+                } else if ac.reason.as_ref() == b"too_many_conns" {
+                    "too_many_conns"
+                } else if ac.reason.as_ref() == b"relay-pairing-forbidden" {
+                    "relay_pairing_forbidden"
+                } else {
+                    "application_close"
+                }
+            }
+            Some(P2pConnectionError::TimedOut) => "timed_out",
+            Some(P2pConnectionError::LocallyClosed) => {
+                if local_revoked.load(Ordering::Acquire) || !c.is_pubkey_pinned(&peer_pubkey) {
+                    "peer_revoked"
+                } else {
+                    "local_close"
+                }
+            }
+            _ => "connection_lost",
+        };
+        p2p_diag!(
+            c.diag_logger,
+            P2pDiagLevel::Info,
+            "peer_disconnected",
+            "peer_fp_short={} channel={} reason={}",
+            peer_fp_short,
+            peer_channel,
+            reason
+        );
+    }
 }
 
 async fn handle_peer_bi_stream(
@@ -3548,22 +3856,51 @@ async fn probe_host_dual_ipv4_nat(
     node: &RelayMapNode,
     allow_dev: bool,
 ) -> (Option<String>, NatType) {
-    let stun_addrs = resolve_host_stun_addrs(node, allow_dev).await;
-    if stun_addrs.is_empty() {
-        return (None, NatType::Unknown);
-    }
-    let Some(mux) = ctx
-        .stun_mux_slot
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    else {
-        return (None, NatType::Unknown);
+    let (public_ipv4, nat_type) = {
+        let stun_addrs = resolve_host_stun_addrs(node, allow_dev).await;
+        let mux_opt = if stun_addrs.is_empty() {
+            None
+        } else {
+            ctx.stun_mux_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        };
+        if let Some(mux) = mux_opt {
+            let res = mux
+                .probe_dual_ipv4_nat(&stun_addrs, Duration::from_millis(DUAL_STUN_TOTAL_TIMEOUT_MS))
+                .await;
+            (res.public_ipv4.map(|a| a.to_string()), res.nat_type)
+        } else {
+            (None, NatType::Unknown)
+        }
     };
-    let res = mux
-        .probe_dual_ipv4_nat(&stun_addrs, Duration::from_millis(DUAL_STUN_TOTAL_TIMEOUT_MS))
-        .await;
-    (res.public_ipv4.map(|a| a.to_string()), res.nat_type)
+    let transition = {
+        let mut slot = ctx
+            .last_stun_nat
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev = *slot;
+        if prev != Some(nat_type) {
+            *slot = Some(nat_type);
+            Some(prev)
+        } else {
+            None
+        }
+    };
+    if let Some(prev_nat) = transition {
+        p2p_diag!(
+            ctx.diag_logger,
+            P2pDiagLevel::Info,
+            "stun_nat_changed",
+            "node_id={} prev={} next={} has_public_v4={}",
+            sanitize_diag_token(&node.id),
+            prev_nat.map_or("none", NatType::as_str),
+            nat_type.as_str(),
+            public_ipv4.is_some()
+        );
+    }
+    (public_ipv4, nat_type)
 }
 
 fn collect_local_ips_for_socket(listen_addr: SocketAddr, is_dual_stack: bool) -> Vec<IpAddr> {
@@ -3922,30 +4259,31 @@ fn apply_punch_signal_v2(
     self_device_id: [u8; 16],
     stun_mux_slot: &Arc<Mutex<Option<P2pStunMuxHandle>>>,
     rt_handle: &tokio::runtime::Handle,
-) {
+) -> (bool, usize) {
     if allowed_ids.is_empty() {
-        return;
+        return (false, 0);
     }
     let Ok(from_id) = parse_uuid_bytes(sig.from_device_id.trim()) else {
-        return;
+        return (false, 0);
     };
     if !allowed_ids.contains(&from_id) {
-        return;
+        return (false, 0);
     }
     let Some(mux) = stun_mux_slot
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
     else {
-        return;
+        return (true, 0);
     };
     let targets: Vec<SocketAddr> =
         filter_punch_targets(std::slice::from_ref(sig), allowed_ids, cfg!(test))
             .into_iter()
             .filter(|addr| mux.supports_target(*addr))
             .collect();
+    let sent_targets = targets.len();
     if targets.is_empty() {
-        return;
+        return (true, 0);
     }
     rt_handle.spawn(async move {
         if let Some(key) = lan_discovery_key {
@@ -3956,6 +4294,7 @@ fn apply_punch_signal_v2(
             mux.send_punch_burst(&targets).await;
         }
     });
+    (true, sent_targets)
 }
 
 struct HubWorkerAliveGuard(Arc<(Mutex<usize>, Condvar)>);
@@ -4024,11 +4363,48 @@ fn apply_relay_invites(
     rt_handle: &tokio::runtime::Handle,
     stop_flag: &Arc<AtomicBool>,
 ) {
-    if invites.is_empty()
-        || allowed_peers.is_empty()
-        || passport.trim().is_empty()
-        || stop_flag.load(Ordering::Acquire)
-    {
+    if invites.is_empty() {
+        return;
+    }
+    let log_invite_decision = |invite: &RelayInviteSignal, accepted: bool, reject_reason: &'static str| {
+        let peer_id_short = short_hex_prefix_from_uuid_str(&invite.from_device_id);
+        let relay_id_token = if validate_kid(invite.relay_id.trim()).is_ok() {
+            sanitize_diag_token(invite.relay_id.trim())
+        } else {
+            "invalid".to_owned()
+        };
+        let level = if accepted {
+            P2pDiagLevel::Info
+        } else {
+            P2pDiagLevel::Warn
+        };
+        p2p_diag!(
+            ctx.diag_logger,
+            level,
+            "relay_invite_received",
+            "peer_id_short={} relay_id={} accepted={} reject_reason={}",
+            peer_id_short,
+            relay_id_token,
+            accepted,
+            reject_reason
+        );
+    };
+    if stop_flag.load(Ordering::Acquire) {
+        for inv in invites {
+            log_invite_decision(inv, false, "cancelled");
+        }
+        return;
+    }
+    if allowed_peers.is_empty() {
+        for inv in invites {
+            log_invite_decision(inv, false, "untrusted");
+        }
+        return;
+    }
+    if passport.trim().is_empty() {
+        for inv in invites {
+            log_invite_decision(inv, false, "passport_mismatch");
+        }
         return;
     }
     let Some(mux) = ctx
@@ -4037,6 +4413,9 @@ fn apply_relay_invites(
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
     else {
+        for inv in invites {
+            log_invite_decision(inv, false, "slot_exhausted");
+        }
         return;
     };
     // Capture relay epoch strictly BEFORE checking linked Passport credentials so a concurrent
@@ -4046,6 +4425,7 @@ fn apply_relay_invites(
 
     for invite in invites {
         if stop_flag.load(Ordering::Acquire) || *ctx.relay_epoch_tx.borrow() != start_epoch {
+            log_invite_decision(invite, false, "cancelled");
             return;
         }
         // Strictly resolve WSS base URL & validated ws_path from the ClientKey-verified RelayMap
@@ -4055,50 +4435,66 @@ fn apply_relay_invites(
             invite.session_id.trim(),
             invite.ws_path.trim(),
         ) else {
+            log_invite_decision(invite, false, "bad_target");
             continue;
         };
         let raw_sid = invite.session_id.trim();
         let Ok(from_id) = parse_uuid_bytes(invite.from_device_id.trim()) else {
+            log_invite_decision(invite, false, "bad_uuid");
             continue;
         };
         let Some(&peer_pubkey) = allowed_peers.get(&from_id) else {
+            log_invite_decision(invite, false, "untrusted");
             continue;
         };
         if !passport_verified {
             if !has_matching_linked_passport(ctx, passport) {
+                log_invite_decision(invite, false, "passport_mismatch");
                 return;
             }
             passport_verified = true;
         }
         if *ctx.relay_epoch_tx.borrow() != start_epoch {
+            log_invite_decision(invite, false, "cancelled");
             return;
         }
-        if stop_flag.load(Ordering::Acquire) || !ctx.is_pubkey_pinned(&peer_pubkey) {
+        if stop_flag.load(Ordering::Acquire) {
+            log_invite_decision(invite, false, "cancelled");
+            continue;
+        }
+        if !ctx.is_pubkey_pinned(&peer_pubkey) {
+            log_invite_decision(invite, false, "untrusted");
             continue;
         }
 
         let relay_id = NEXT_ACTIVE_RELAY_ID.fetch_add(1, Ordering::Relaxed);
         let (session_cancel_tx, mut session_cancel_rx) = tokio::sync::watch::channel(false);
         let now = Instant::now();
-        let mut epoch_changed = false;
+        let mut reject_reason: Option<&'static str> = None;
+        let mut break_batch = false;
+        let mut abort_epoch = false;
         let reserved = {
             let mut st = ctx
                 .relay_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             if *ctx.relay_epoch_tx.borrow() != start_epoch {
-                epoch_changed = true;
+                abort_epoch = true;
+                reject_reason = Some("cancelled");
                 false
             } else {
                 st.prune_locked(now);
                 if st.active.contains_key(raw_sid)
                     || st.seen_sessions.iter().any(|(s, _)| s == raw_sid)
                 {
+                    reject_reason = Some("dedup");
                     false
                 } else if st.active.len() >= MAX_HOST_RELAY_SESSIONS
                     || st.recent_joins.len() >= MAX_RELAY_JOINS_PER_WINDOW
                 {
-                    break;
+                    reject_reason = Some("quota");
+                    break_batch = true;
+                    false
                 } else {
                     while st.seen_sessions.len() >= RELAY_SEEN_DEDUP_CAP {
                         st.seen_sessions.pop_front();
@@ -4119,10 +4515,15 @@ fn apply_relay_invites(
                 }
             }
         };
-        if epoch_changed {
+        if abort_epoch {
+            log_invite_decision(invite, false, "cancelled");
             return;
         }
         if !reserved {
+            log_invite_decision(invite, false, reject_reason.unwrap_or("dedup"));
+            if break_batch {
+                break;
+            }
             continue;
         }
 
@@ -4135,6 +4536,7 @@ fn apply_relay_invites(
 
         let Ok(slot) = mux.allocate_relay_slot() else {
             remove_provisional(&ctx.relay_state, raw_sid, relay_id);
+            log_invite_decision(invite, false, "slot_exhausted");
             continue;
         };
         let virtual_addr = slot.virtual_addr();
@@ -4160,10 +4562,22 @@ fn apply_relay_invites(
             remove_provisional(&ctx.relay_state, raw_sid, relay_id);
             let _ = session_cancel_tx.send(true);
             drop(slot);
+            log_invite_decision(
+                invite,
+                false,
+                if !ctx.is_pubkey_pinned(&peer_pubkey) {
+                    "untrusted"
+                } else {
+                    "cancelled"
+                },
+            );
             continue;
         }
 
+        log_invite_decision(invite, true, "none");
+
         // Strip unused callbacks so spawned relay tasks never pin `PersonalizationState` or DPAPI handles.
+        // Preserve `diag_logger` (stateless sink).
         let mut relay_ctx = ctx.clone();
         relay_ctx.crdt_sync = None;
         relay_ctx.lua_apply = None;
@@ -4175,6 +4589,8 @@ fn apply_relay_invites(
         let mut epoch_cancel_rx = ctx.relay_epoch_tx.subscribe();
         let stop_flag_task = Arc::clone(stop_flag);
         let session_cancel_tx_task = session_cancel_tx;
+        let peer_id_short_task = short_hex_prefix_4(&from_id);
+        let relay_kid_task = sanitize_diag_token(invite.relay_id.trim());
 
         rt_handle.spawn(async move {
             let _guard = ActiveRelayGuard {
@@ -4187,6 +4603,14 @@ fn apply_relay_invites(
                 biased;
                 _ = wait_relay_cancelled(&mut session_cancel_rx, &mut epoch_cancel_rx, start_epoch, &mut slot_closed_rx) => {
                     drop(slot);
+                    p2p_diag!(
+                        relay_ctx.diag_logger,
+                        P2pDiagLevel::Warn,
+                        "relay_bridge_closed",
+                        "peer_id_short={} relay_id={} reason=epoch_cancelled",
+                        peer_id_short_task,
+                        relay_kid_task
+                    );
                     return;
                 }
                 res = RelayWsConn::connect_with_timeout(&base_url, &ws_path, &passport_task, RELAY_CONNECT_TIMEOUT) => {
@@ -4197,11 +4621,33 @@ fn apply_relay_invites(
                             // triggers an authoritative Passport refresh against `imehub`, NEVER
                             // blindly wiping local credentials offline.
                             drop(slot);
+                            p2p_diag!(
+                                relay_ctx.diag_logger,
+                                P2pDiagLevel::Warn,
+                                "relay_bridge_closed",
+                                "peer_id_short={} relay_id={} reason=connect_auth_rejected",
+                                peer_id_short_task,
+                                relay_kid_task
+                            );
                             relay_ctx.request_passport_refresh(false);
                             return;
                         }
-                        Err(_) => {
+                        Err(err) => {
                             drop(slot);
+                            let reason = match &err {
+                                RelayError::ReadyTimeout | RelayError::PongTimeout => "connect_timeout",
+                                RelayError::Handshake(m) if m.contains("timed out") => "connect_timeout",
+                                _ => "connect_failed",
+                            };
+                            p2p_diag!(
+                                relay_ctx.diag_logger,
+                                P2pDiagLevel::Warn,
+                                "relay_bridge_closed",
+                                "peer_id_short={} relay_id={} reason={}",
+                                peer_id_short_task,
+                                relay_kid_task,
+                                reason
+                            );
                             return;
                         }
                     }
@@ -4215,12 +4661,37 @@ fn apply_relay_invites(
                 || !relay_ctx.is_pubkey_pinned(&peer_pubkey)
             {
                 drop(slot);
+                p2p_diag!(
+                    relay_ctx.diag_logger,
+                    P2pDiagLevel::Warn,
+                    "relay_bridge_closed",
+                    "peer_id_short={} relay_id={} reason=epoch_cancelled",
+                    peer_id_short_task,
+                    relay_kid_task
+                );
                 return;
             }
+            p2p_diag!(
+                relay_ctx.diag_logger,
+                P2pDiagLevel::Info,
+                "relay_bridge_connected",
+                "peer_id_short={} relay_id={}",
+                peer_id_short_task,
+                relay_kid_task
+            );
             let mut bridge_task = spawn_relay_bridge(mux_task.clone(), slot, ws, session_cancel_rx);
             tokio::select! {
                 biased;
-                _ = &mut bridge_task => {}
+                _ = &mut bridge_task => {
+                    p2p_diag!(
+                        relay_ctx.diag_logger,
+                        P2pDiagLevel::Info,
+                        "relay_bridge_closed",
+                        "peer_id_short={} relay_id={} reason=bridge_ended",
+                        peer_id_short_task,
+                        relay_kid_task
+                    );
+                }
                 _ = wait_epoch_changed(&mut epoch_cancel_rx, start_epoch) => {
                     let _ = session_cancel_tx_task.send(true);
                     mux_task.close_relay_slot_for_addr(virtual_addr);
@@ -4230,6 +4701,14 @@ fn apply_relay_invites(
                     {
                         bridge_task.abort();
                     }
+                    p2p_diag!(
+                        relay_ctx.diag_logger,
+                        P2pDiagLevel::Warn,
+                        "relay_bridge_closed",
+                        "peer_id_short={} relay_id={} reason=epoch_cancelled",
+                        peer_id_short_task,
+                        relay_kid_task
+                    );
                 }
             }
         });
@@ -4603,6 +5082,13 @@ async fn run_signal_ws_supervisor(
             };
             match connect_res {
                 Ok(new_sess) => {
+                    p2p_diag!(
+                        ctx.diag_logger,
+                        P2pDiagLevel::Info,
+                        "signal_connected",
+                        "node_id={} migrated=false",
+                        sanitize_diag_token(&new_sess.node_id)
+                    );
                     consecutive_node_failures = 0;
                     failed_nodes_in_cycle = 0;
                     backoff = SIGNAL_RECONNECT_INITIAL_BACKOFF;
@@ -4610,6 +5096,16 @@ async fn run_signal_ws_supervisor(
                     active = Some(new_sess);
                 }
                 Err(err) => {
+                    let (err_kind, http_status) = classify_relay_connect_err(&err);
+                    p2p_diag!(
+                        ctx.diag_logger,
+                        P2pDiagLevel::Warn,
+                        "signal_connect_failed",
+                        "node_id={} err_kind={} http_status={}",
+                        sanitize_diag_token(&chosen.id),
+                        err_kind,
+                        http_status
+                    );
                     ctx.hub_runtime
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -4658,6 +5154,13 @@ async fn run_signal_ws_supervisor(
                     None => {
                         pending_rotation_auth = None;
                         if let Some(mut old_sess) = active.take() {
+                            p2p_diag!(
+                                ctx.diag_logger,
+                                P2pDiagLevel::Info,
+                                "signal_disconnected",
+                                "node_id={} close_code=1000 reason=auth_revoked",
+                                sanitize_diag_token(&old_sess.node_id)
+                            );
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(200),
                                 old_sess.ws.close(1000, b"unlinked"),
@@ -4699,9 +5202,24 @@ async fn run_signal_ws_supervisor(
                                         pending_rotation_auth = None;
                                         presence_tick.reset();
                                         let migrated = new_sess.node_id != sess.node_id;
+                                        p2p_diag!(
+                                            ctx.diag_logger,
+                                            P2pDiagLevel::Info,
+                                            "signal_connected",
+                                            "node_id={} migrated={}",
+                                            sanitize_diag_token(&new_sess.node_id),
+                                            migrated
+                                        );
                                         if let Some(mut old_sess) = active.replace(new_sess)
                                             && migrated
                                         {
+                                            p2p_diag!(
+                                                ctx.diag_logger,
+                                                P2pDiagLevel::Info,
+                                                "signal_disconnected",
+                                                "node_id={} close_code=1000 reason=migrated",
+                                                sanitize_diag_token(&old_sess.node_id)
+                                            );
                                             let _ = tokio::time::timeout(
                                                 Duration::from_millis(200),
                                                 old_sess.ws.close(1000, b"migrated"),
@@ -4710,12 +5228,30 @@ async fn run_signal_ws_supervisor(
                                         }
                                     }
                                     Err(err) => {
+                                        let (err_kind, http_status) =
+                                            classify_relay_connect_err(&err);
+                                        p2p_diag!(
+                                            ctx.diag_logger,
+                                            P2pDiagLevel::Warn,
+                                            "signal_connect_failed",
+                                            "node_id={} err_kind={} http_status={}",
+                                            sanitize_diag_token(&target_node.id),
+                                            err_kind,
+                                            http_status
+                                        );
                                         if err.auth_reject_kind().is_some() {
                                             ctx.request_passport_refresh(false);
                                         }
                                         if !node_still_exists {
                                             pending_rotation_auth = None;
                                             if let Some(mut old_sess) = active.take() {
+                                                p2p_diag!(
+                                                    ctx.diag_logger,
+                                                    P2pDiagLevel::Warn,
+                                                    "signal_disconnected",
+                                                    "node_id={} close_code=1000 reason=node_removed",
+                                                    sanitize_diag_token(&old_sess.node_id)
+                                                );
                                                 let _ = tokio::time::timeout(
                                                     Duration::from_millis(200),
                                                     old_sess.ws.close(1000, b"node_removed"),
@@ -4736,7 +5272,15 @@ async fn run_signal_ws_supervisor(
                                 }
                             } else if !node_still_exists {
                                 pending_rotation_auth = None;
-                                active = None;
+                                if let Some(old_sess) = active.take() {
+                                    p2p_diag!(
+                                        ctx.diag_logger,
+                                        P2pDiagLevel::Warn,
+                                        "signal_disconnected",
+                                        "node_id={} close_code=1000 reason=node_removed",
+                                        sanitize_diag_token(&old_sess.node_id)
+                                    );
+                                }
                                 ctx.hub_runtime
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner)
@@ -4771,9 +5315,24 @@ async fn run_signal_ws_supervisor(
                             pending_rotation_auth = None;
                             presence_tick.reset();
                             let migrated = new_sess.node_id != sess.node_id;
+                            p2p_diag!(
+                                ctx.diag_logger,
+                                P2pDiagLevel::Info,
+                                "signal_connected",
+                                "node_id={} migrated={}",
+                                sanitize_diag_token(&new_sess.node_id),
+                                migrated
+                            );
                             if let Some(mut old_sess) = active.replace(new_sess)
                                 && migrated
                             {
+                                p2p_diag!(
+                                    ctx.diag_logger,
+                                    P2pDiagLevel::Info,
+                                    "signal_disconnected",
+                                    "node_id={} close_code=1000 reason=migrated",
+                                    sanitize_diag_token(&old_sess.node_id)
+                                );
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(200),
                                     old_sess.ws.close(1000, b"migrated"),
@@ -4793,7 +5352,15 @@ async fn run_signal_ws_supervisor(
                 )
                 .await;
                 if sess.ws.send_presence(&frame).await.is_err() {
+                    let disconnected_node = sess.node_id.clone();
                     active = None;
+                    p2p_diag!(
+                        ctx.diag_logger,
+                        P2pDiagLevel::Warn,
+                        "signal_disconnected",
+                        "node_id={} close_code=0 reason=presence_send_failed",
+                        sanitize_diag_token(&disconnected_node)
+                    );
                     ctx.hub_runtime
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -4816,37 +5383,55 @@ async fn run_signal_ws_supervisor(
                         {
                             recent_bursts.pop_front();
                         }
-                        if recent_bursts.len() < MAX_PUNCH_BURSTS_PER_WINDOW {
-                            recent_bursts.push_back(now);
-                            let (allowed_ids, lan_key, self_id) = {
-                                let _g = ctx
-                                    .creds_lock
-                                    .lock()
-                                    .unwrap_or_else(PoisonError::into_inner);
-                                ctx.env
-                                    .credentials
-                                    .load(&ctx.creds_path)
-                                    .ok()
-                                    .flatten()
-                                    .filter(|b| b.device_token.is_some())
-                                    .map(|b| {
-                                        (
-                                            allowed_punch_device_ids(&b),
-                                            b.lan_discovery_key,
-                                            b.device_id,
-                                        )
-                                    })
-                                    .unwrap_or_default()
+                        let (trusted, rate_limited, sent_targets) =
+                            if recent_bursts.len() < MAX_PUNCH_BURSTS_PER_WINDOW {
+                                recent_bursts.push_back(now);
+                                let (allowed_ids, lan_key, self_id) = {
+                                    let _g = ctx
+                                        .creds_lock
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    ctx.env
+                                        .credentials
+                                        .load(&ctx.creds_path)
+                                        .ok()
+                                        .flatten()
+                                        .filter(|b| b.device_token.is_some())
+                                        .map(|b| {
+                                            (
+                                                allowed_punch_device_ids(&b),
+                                                b.lan_discovery_key,
+                                                b.device_id,
+                                            )
+                                        })
+                                        .unwrap_or_default()
+                                };
+                                let (is_trusted, sent) = apply_punch_signal_v2(
+                                    &sig,
+                                    &allowed_ids,
+                                    lan_key,
+                                    self_id,
+                                    &ctx.stun_mux_slot,
+                                    &rt_handle,
+                                );
+                                (is_trusted, false, sent)
+                            } else {
+                                (false, true, 0)
                             };
-                            apply_punch_signal_v2(
-                                &sig,
-                                &allowed_ids,
-                                lan_key,
-                                self_id,
-                                &ctx.stun_mux_slot,
-                                &rt_handle,
-                            );
-                        }
+                        p2p_diag!(
+                            ctx.diag_logger,
+                            P2pDiagLevel::Info,
+                            "punch_received",
+                            "peer_id_short={} trusted={} rate_limited={} lan_cnt={} v6_cnt={} has_stun_v4={} peer_nat={} sent_targets={}",
+                            short_hex_prefix_from_uuid_str(&sig.from_device_id),
+                            trusted,
+                            rate_limited,
+                            sig.lan_addrs.len(),
+                            sig.ipv6_addrs.len(),
+                            !sig.stun_ipv4.trim().is_empty(),
+                            NatType::from_wire_str(&sig.nat_type).as_str(),
+                            sent_targets
+                        );
                     }
                     Ok(SignalServerEvent::RelayInvite(invite)) => {
                         let allowed_peers = {
@@ -4883,6 +5468,17 @@ async fn run_signal_ws_supervisor(
                     }
                     Ok(SignalServerEvent::Unknown) => {}
                     Err(err) => {
+                        let disconnected_node = sess.node_id.clone();
+                        let (lvl, close_code, reason) = classify_signal_disconnect(&err);
+                        p2p_diag!(
+                            ctx.diag_logger,
+                            lvl,
+                            "signal_disconnected",
+                            "node_id={} close_code={} reason={}",
+                            sanitize_diag_token(&disconnected_node),
+                            close_code,
+                            reason
+                        );
                         active = None;
                         ctx.hub_runtime
                             .lock()
@@ -8578,6 +9174,340 @@ mod tests {
 
         bridge.stop();
         drop(rt);
+    }
+
+    #[test]
+    fn diag_logger_emits_redacted_p2p_events_with_zero_secret_leakage_and_respects_disabled_flag() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        // 1. Verify classify_peer_channel across all channel classes (including IPv4-mapped IPv6).
+        assert_eq!(classify_peer_channel("198.18.0.1:41890".parse().unwrap()), "RELAY");
+        assert_eq!(
+            classify_peer_channel("[::ffff:198.19.1.2]:41890".parse().unwrap()),
+            "RELAY"
+        );
+        assert_eq!(classify_peer_channel("192.168.1.9:41890".parse().unwrap()), "LAN");
+        assert_eq!(classify_peer_channel("10.0.0.5:41890".parse().unwrap()), "LAN");
+        assert_eq!(classify_peer_channel("127.0.0.1:41890".parse().unwrap()), "LAN");
+        assert_eq!(classify_peer_channel("[::1]:41890".parse().unwrap()), "LAN");
+        assert_eq!(classify_peer_channel("[fd12::1]:41890".parse().unwrap()), "LAN");
+        assert_eq!(classify_peer_channel("[fe80::1]:41890".parse().unwrap()), "LAN");
+        assert_eq!(
+            classify_peer_channel("[2001:db8::42]:41890".parse().unwrap()),
+            "IPv6"
+        );
+        assert_eq!(classify_peer_channel("203.0.113.77:54321".parse().unwrap()), "STUN");
+        assert_eq!(
+            classify_peer_channel("[::ffff:203.0.113.77]:54321".parse().unwrap()),
+            "STUN"
+        );
+
+        #[derive(Default)]
+        struct CaptureDiagLogger {
+            enabled: AtomicBool,
+            events: Mutex<Vec<(P2pDiagLevel, String, String)>>,
+        }
+        impl P2pDiagLogger for CaptureDiagLogger {
+            fn is_enabled(&self) -> bool {
+                self.enabled.load(Ordering::Acquire)
+            }
+            fn log_event(&self, level: P2pDiagLevel, event: &'static str, detail: &str) {
+                assert!(
+                    !detail.contains('\n') && !detail.contains('\r'),
+                    "diag detail must be single-line: {detail:?}"
+                );
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((level, event.to_owned(), detail.to_owned()));
+            }
+        }
+
+        // 2. When disabled, p2p_diag! MUST NOT evaluate or log anything.
+        let disabled_logger = Arc::new(CaptureDiagLogger {
+            enabled: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        });
+        let opt_disabled: Option<Arc<dyn P2pDiagLogger>> = Some(disabled_logger.clone());
+        let mut evaluated = false;
+        p2p_diag!(
+            opt_disabled,
+            P2pDiagLevel::Info,
+            "should_not_emit",
+            "val={}",
+            {
+                evaluated = true;
+                123
+            }
+        );
+        assert!(!evaluated, "disabled diag logger must skip format! evaluation");
+        assert!(disabled_logger.events.lock().unwrap().is_empty());
+
+        // 3. End-to-end P2pSwitch::with_diag_logger + /signal + punch + relay_invite + peer connect/disconnect
+        //    with sentinel secrets injected to guarantee 0 credential/IP/plaintext leakage!
+        let logger = Arc::new(CaptureDiagLogger {
+            enabled: AtomicBool::new(true),
+            events: Mutex::new(Vec::new()),
+        });
+        let sk = ClientSigningKey::generate("ck-diag").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let phone_id = MlDsa87Identity::generate().unwrap();
+        let uid = [0x91; 16];
+        let pc_uuid = [0x92; 16];
+        let phone_uuid = [0x93; 16];
+        let phone_uuid_str = format_uuid(&phone_uuid);
+
+        let sentinel_session_id = "SentinelRelaySession_0123456789abcdefghijkl";
+        assert_eq!(sentinel_session_id.len(), 43);
+        let sentinel_ws_path = format!("/api/v1/ime/relay?session={sentinel_session_id}");
+        let sentinel_passport = make_test_passport("SENTINEL_PASSPORT_SECRET", now_unix_secs() + 86_400 * 10);
+        let sentinel_device_token = [0xD4_u8; DEVICE_TOKEN_BYTES];
+        let sentinel_token_b64 = BASE64_STD.encode(sentinel_device_token);
+        let sentinel_lan_key = [0xE5_u8; LAN_DISCOVERY_KEY_BYTES];
+        let sentinel_lan_key_hex = encode_hex(&sentinel_lan_key);
+        let sentinel_public_ip = "203.0.113.77:54321";
+        let sentinel_clipboard = "SECRET_CLIPBOARD_PASSWORD_999";
+
+        // Mock relay node serving:
+        // - 1st /signal connect: 503 error (triggers signal_connect_failed)
+        // - 2nd /signal connect: 101 -> welcome -> punch (trusted) -> relay_invite (accepted + bad_target) -> 4001 close
+        // - /relay WS connect: 101 -> close (triggers relay_bridge_connected + relay_bridge_closed)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_url = format!("http://{mock_addr}");
+        let ws_path_srv = sentinel_ws_path.clone();
+        let phone_uuid_srv = phone_uuid_str.clone();
+        let srv_handle = thread::spawn(move || {
+            let read_req = |s: &mut std::net::TcpStream| -> String {
+                let mut buf = Vec::new();
+                let mut tmp = [0_u8; 1024];
+                loop {
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    let n = s.read(&mut tmp).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                String::from_utf8_lossy(&buf).into_owned()
+            };
+            let ws_accept = |req: &str| -> String {
+                let key = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("Sec-WebSocket-Key")
+                            .then(|| v.trim().to_owned())
+                    })
+                    .unwrap();
+                let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
+                ctx.update(key.as_bytes());
+                ctx.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                BASE64_STD.encode(ctx.finish().as_ref())
+            };
+            let ws_frame = |opcode: u8, payload: &[u8]| -> Vec<u8> {
+                let mut out = vec![0x80 | opcode];
+                if payload.len() <= 125 {
+                    out.push(payload.len() as u8);
+                } else {
+                    out.push(126);
+                    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+                }
+                out.extend_from_slice(payload);
+                out
+            };
+
+            // 1. First /signal attempt -> HTTP 503
+            if let Ok((mut s1, _)) = listener.accept() {
+                let _ = read_req(&mut s1);
+                let _ = s1.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                );
+            }
+            // 2. Second /signal attempt -> HTTP 101 + welcome + punch + relay_invite(bad_target) + relay_invite(valid)
+            let mut relay_ws_thread = None;
+            if let Ok((mut s2, _)) = listener.accept() {
+                let req = read_req(&mut s2);
+                let accept = ws_accept(&req);
+                let mut resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                )
+                .into_bytes();
+                resp.extend_from_slice(&ws_frame(
+                    0x01,
+                    br#"{"type":"welcome","node_id":"jp-diag-1","server_time":"2026-12-29T00:00:00Z","ping_interval_s":25}"#,
+                ));
+                let _ = s2.write_all(&resp);
+                // Read client presence frame (best effort).
+                let mut pres_buf = [0_u8; 512];
+                let _ = s2.read(&mut pres_buf);
+                let punch_json = format!(
+                    r#"{{"type":"punch","from_device_id":"{phone_uuid_srv}","lan_addrs":["192.168.1.44:41890"],"ipv6_addrs":[],"stun_ipv4":"{sentinel_public_ip}","nat_type":"cone","sent_at":"2026-12-29T00:00:01Z"}}"#
+                );
+                let _ = s2.write_all(&ws_frame(0x01, punch_json.as_bytes()));
+                let bad_inv = format!(
+                    r#"{{"type":"relay_invite","session_id":"{sentinel_session_id}","from_device_id":"{phone_uuid_srv}","relay_id":"evil-node","ws_path":"{ws_path_srv}","expires_in_s":10}}"#
+                );
+                let _ = s2.write_all(&ws_frame(0x01, bad_inv.as_bytes()));
+                let ok_inv = format!(
+                    r#"{{"type":"relay_invite","session_id":"{sentinel_session_id}","from_device_id":"{phone_uuid_srv}","relay_id":"jp-diag-1","ws_path":"{ws_path_srv}","expires_in_s":10}}"#
+                );
+                let _ = s2.write_all(&ws_frame(0x01, ok_inv.as_bytes()));
+
+                // Accept the host's invited /relay WS connection in a helper thread.
+                if let Ok((mut s3, _)) = listener.accept() {
+                    let req3 = read_req(&mut s3);
+                    let acc3 = ws_accept(&req3);
+                    let mut r3 = format!(
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc3}\r\n\r\n"
+                    )
+                    .into_bytes();
+                    r3.extend_from_slice(&ws_frame(0x01, br#"{"event":"ready"}"#));
+                    let _ = s3.write_all(&r3);
+                    relay_ws_thread = Some(thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(60));
+                        let _ = s3.write_all(&ws_frame(0x08, &1000_u16.to_be_bytes()));
+                    }));
+                }
+
+                thread::sleep(Duration::from_millis(80));
+                let mut close_body = WS_CLOSE_SUPERSEDED.to_be_bytes().to_vec();
+                close_body.extend_from_slice(b"superseded");
+                let _ = s2.write_all(&ws_frame(0x08, &close_body));
+            }
+            if let Some(t) = relay_ws_thread {
+                let _ = t.join();
+            }
+        });
+
+        let rm_env = ime_p2p_quic::sign_envelope(
+            ime_p2p_quic::DOMAIN_RELAY_MAP,
+            &ime_p2p_quic::RelayMapWire {
+                v: 1,
+                map_seq: 1,
+                generated_at: 1_798_400_000,
+                nodes: vec![RelayMapNode {
+                    id: "jp-diag-1".to_owned(),
+                    region: "ap-northeast".to_owned(),
+                    signal_base_url: mock_url.clone(),
+                    relay_ws_base_url: mock_url.replacen("http://", "ws://", 1),
+                    stun_addrs: vec![],
+                    priority: 10,
+                }],
+            },
+            &[&sk],
+        )
+        .unwrap();
+        let verified_rm = ime_p2p_quic::verify_relay_map(&rm_env, &ks, true).unwrap();
+
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-diag-logger-{}", std::process::id()));
+        let mut blob = DeviceCredentialsBlob::new_unlinked(pc_uuid, &pc_id);
+        blob.hub_base_url = mock_url;
+        blob.user_id = Some(uid);
+        blob.user_epoch = 1;
+        blob.dir_seq = 1;
+        blob.device_token = Some(sentinel_device_token);
+        blob.lan_discovery_key = Some(sentinel_lan_key);
+        blob.passport = Some(sentinel_passport.clone());
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_unix_secs();
+        blob.relay_map_envelope = Some(rm_env);
+        blob.relay_map_seq = verified_rm.map_seq;
+        blob.relay_map_sha384 = Some(verified_rm.content_sha384.to_vec());
+        blob.trusted_peers
+            .push(make_hub_trusted_peer(phone_uuid, "DiagPhone", &phone_id));
+        let path = dir.join(store.credentials_filename());
+        store.save(&path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store,
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut switch = P2pSwitch::new(dir, "127.0.0.1:0".parse().unwrap(), env)
+            .with_diag_logger(logger.clone());
+        switch.client_keys = ks;
+        let cloned_switch = switch.clone_control_handle();
+        cloned_switch.apply_collaboration_config(true, true);
+        let listen_addr = cloned_switch.listen_addr().expect("bridge listening");
+        cloned_switch.push_local_clipboard_text(sentinel_clipboard);
+
+        // Connect and disconnect a pinned QUIC peer so peer_connected & peer_disconnected fire.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pClient::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &phone_id,
+                TrustPolicy::PinnedPubkeys(vec![pc_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let conn = rt.block_on(client.connect(listen_addr)).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        conn.close(0u32.into(), b"bye");
+        client.close();
+
+        // Wait for mock /signal & /relay sequence to finish.
+        let _ = srv_handle.join();
+        thread::sleep(Duration::from_millis(120));
+        cloned_switch.stop();
+        drop(rt);
+
+        let recorded = logger.events.lock().unwrap().clone();
+        let event_names: HashSet<&str> = recorded.iter().map(|(_, e, _)| e.as_str()).collect();
+        for required in [
+            "listen_started",
+            "listen_stopped",
+            "stun_nat_changed",
+            "signal_connect_failed",
+            "signal_connected",
+            "signal_disconnected",
+            "punch_received",
+            "relay_invite_received",
+            "relay_bridge_connected",
+            "relay_bridge_closed",
+            "peer_connected",
+            "peer_disconnected",
+        ] {
+            assert!(
+                event_names.contains(required),
+                "missing expected cat=p2p diag event `{required}`; captured: {recorded:?}"
+            );
+        }
+
+        // Strict SAFE-001 sentinel zero-leakage audit across EVERY emitted event!
+        let forbidden_sentinels = [
+            sentinel_passport.as_str(),
+            "SENTINEL_PASSPORT_SECRET",
+            sentinel_token_b64.as_str(),
+            sentinel_session_id,
+            sentinel_ws_path.as_str(),
+            sentinel_lan_key_hex.as_str(),
+            phone_uuid_str.as_str(),
+            sentinel_public_ip,
+            "203.0.113.77",
+            "192.168.1.44",
+            sentinel_clipboard,
+        ];
+        for (lvl, ev, detail) in &recorded {
+            for secret in &forbidden_sentinels {
+                assert!(
+                    !detail.contains(secret) && !ev.contains(secret),
+                    "PRIVACY VIOLATION: diag event ({lvl:?}, {ev}, {detail}) leaked sentinel `{secret}`"
+                );
+            }
+        }
     }
 }
 

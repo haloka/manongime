@@ -1,0 +1,10 @@
+{
+  "v": 1,
+  "payload_b64": "eyJ2IjoxLCJtYXBfc2VxIjoxLCJnZW5lcmF0ZWRfYXQiOjE3OTg0MTk2NzQsIm5vZGVzIjpbeyJpZCI6ImpwLW9zYWthLTEiLCJyZWdpb24iOiJhcC1vc2FrYSIsInNpZ25hbF9iYXNlX3VybCI6Imh0dHBzOi8vcmVsYXktanAxLnNvY2llLmxpbmsiLCJyZWxheV93c19iYXNlX3VybCI6IndzczovL3JlbGF5LWpwMS5zb2NpZS5saW5rIiwic3R1bl9hZGRycyI6WyJyZWxheS1qcDEuc29jaWUubGluazozNDc4IiwidjQucC5zb2NpZS5saW5rOjM0NzgiXSwicHJpb3JpdHkiOjEwMH1dfQ",
+  "sigs": [
+    {
+      "kid": "ck-202612",
+      "sig_b64": "Sob_B2vnMH62By40-xaF-CGeoDxg30C10CIhNv0fm-_GHC2Q1SibTiMniEAM2lcGeG3F6AaIUQURhrBpYPT-Bg"
+    }
+  ]
+}

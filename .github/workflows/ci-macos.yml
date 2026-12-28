@@ -1,0 +1,58 @@
+name: CI (macOS)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-macos:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain (Apple Silicon host for CI)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: projects/cnime
+          shared-key: cnime-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run shared & macOS FFI Rust tests
+        working-directory: projects/cnime
+        env:
+          CNIME_MACOS_EPHEMERAL_KEY: '1'
+        run: |
+          cargo check -p ime-types -p ime-pinyin -p ime-context -p ime-lexicon -p ime-user-data -p ime-model-api -p ime-model-ort -p ime-core -p ime-engine -p ime-lua -p ime-p2p-quic -p ime-p2p-host -p ime-preferences -p ime-script-convert -p ime-ui-shared -p ime-ipc-protocol -p ime-macos-ffi
+          cargo check -p ime-desktop-engine --no-default-features
+          cargo check -p ime-desktop-engine --features full-engine
+          cargo check -p ime-desktop-engine --features "neural-ort test-fixtures"
+          cargo test -p ime-preferences -p ime-script-convert -p ime-ui-shared -p ime-p2p-quic -p ime-p2p-host -p ime-lua -p ime-ffi -p ime-macos-ffi
+          cargo test -p ime-desktop-engine --features "neural-ort test-fixtures"
+
+      - name: Build host-arch Rust library and UniFFI Swift bindings
+        env:
+          CNIME_MACOS_UNIVERSAL: '0'
+        run: |
+          chmod +x projects/cnime/platforms/macos/scripts/*.sh
+          ./projects/cnime/platforms/macos/scripts/build-rust-macos.sh debug
+
+      - name: Build and test macOS Swift targets
+        working-directory: projects/cnime/platforms/macos
+        env:
+          CNIME_MACOS_EPHEMERAL_KEY: '1'
+        run: |
+          swift build
+          swift test

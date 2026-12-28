@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::{self, Display, Formatter};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use aws_lc_rs::digest::{SHA384, digest};
@@ -12,6 +13,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::passport::{
+    LAN_DISCOVERY_KEY_BYTES, SignedEnvelope, is_valid_cached_lan_addr,
+};
+
 pub const MLDSA87_SEED_BYTES: usize = 32;
 pub const MLDSA87_PUBKEY_BYTES: usize = 2592;
 pub const MLDSA87_SIG_BYTES: usize = 4627;
@@ -19,6 +24,8 @@ pub const SHA384_BYTES: usize = 48;
 pub const DEVICE_TOKEN_BYTES: usize = 32;
 pub const MDNS_SECRET_BYTES: usize = 32;
 pub const MAX_REVOKED_ENTRIES: usize = 1024;
+pub const MAX_CACHED_LAN_ADDRS_PER_PEER: usize = 3;
+pub const MAX_CACHED_LAN_PEERS: usize = 32;
 pub const POP_DOMAIN_PREFIX: &[u8] = b"cnime-link-pop-v1";
 pub const DEFAULT_HUB_BASE_URL: &str = "https://imehub.socie.link";
 
@@ -439,6 +446,21 @@ impl TrustedPeer {
     }
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+/// Authenticated LAN `ip:port` cache entry populated ONLY after mutual ML-DSA-87 handshake (§4.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedLanPeerAddrs {
+    pub device_id: [u8; 16],
+    pub addrs: Vec<String>,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceCredentialsBlob {
     pub version: u16,
@@ -453,6 +475,30 @@ pub struct DeviceCredentialsBlob {
     pub revoked_peer_ids: Vec<[u8; 16]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_pubkey_sha384: Vec<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub user_epoch: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dir_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_discovery_key: Option<[u8; LAN_DISCOVERY_KEY_BYTES]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_directory_sha384: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passport: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub passport_expires_at_unix: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub passport_refreshed_at_unix: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_map_envelope: Option<SignedEnvelope>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub relay_map_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_map_sha384: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cached_lan_addrs: Vec<CachedLanPeerAddrs>,
 }
 
 impl fmt::Debug for DeviceCredentialsBlob {
@@ -476,6 +522,17 @@ impl fmt::Debug for DeviceCredentialsBlob {
                 "revoked_pubkey_sha384_len",
                 &self.revoked_pubkey_sha384.len(),
             )
+            .field("user_id", &self.user_id.as_ref().map(|u| encode_hex(u)))
+            .field("user_epoch", &self.user_epoch)
+            .field("dir_seq", &self.dir_seq)
+            .field(
+                "lan_discovery_key",
+                &self.lan_discovery_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("passport", &self.passport.as_ref().map(|_| "<redacted>"))
+            .field("passport_expires_at_unix", &self.passport_expires_at_unix)
+            .field("relay_map_seq", &self.relay_map_seq)
+            .field("cached_lan_addrs_len", &self.cached_lan_addrs.len())
             .finish()
     }
 }
@@ -488,6 +545,12 @@ impl Drop for DeviceCredentialsBlob {
         }
         if let Some(sec) = &mut self.mdns_secret {
             sec.zeroize();
+        }
+        if let Some(key) = &mut self.lan_discovery_key {
+            key.zeroize();
+        }
+        if let Some(pass) = &mut self.passport {
+            pass.zeroize();
         }
     }
 }
@@ -504,11 +567,95 @@ impl DeviceCredentialsBlob {
             mdns_secret: generate_mdns_secret().ok(),
             revoked_peer_ids: Vec::new(),
             revoked_pubkey_sha384: Vec::new(),
+            user_id: None,
+            user_epoch: 0,
+            dir_seq: 0,
+            lan_discovery_key: None,
+            peer_directory_sha384: None,
+            passport: None,
+            passport_expires_at_unix: 0,
+            passport_refreshed_at_unix: 0,
+            relay_map_envelope: None,
+            relay_map_seq: 0,
+            relay_map_sha384: None,
+            cached_lan_addrs: Vec::new(),
         }
     }
 
-    /// Records both `device_id` and `pubkey_sha384` in the bounded revocation lists.
+    /// Zeroizes and clears all Hub account credentials, offline Passport, `PeerDirectory`
+    /// anti-rollback state, `lan_discovery_key`, and `hub_only` trusted peers while preserving
+    /// locally QR-paired (`!hub_only`) peers and the public `RelayMap`.
+    pub fn clear_hub_account_state(&mut self) {
+        if let Some(tok) = &mut self.device_token {
+            tok.zeroize();
+        }
+        self.device_token = None;
+        if let Some(pass) = &mut self.passport {
+            pass.zeroize();
+        }
+        self.passport = None;
+        self.passport_expires_at_unix = 0;
+        self.passport_refreshed_at_unix = 0;
+        if let Some(key) = &mut self.lan_discovery_key {
+            key.zeroize();
+        }
+        self.lan_discovery_key = None;
+        self.user_id = None;
+        self.user_epoch = 0;
+        self.dir_seq = 0;
+        self.peer_directory_sha384 = None;
+        self.trusted_peers.retain(|p| !p.hub_only);
+        let remaining_ids: Vec<[u8; 16]> = self.trusted_peers.iter().map(|p| p.device_id).collect();
+        self.cached_lan_addrs
+            .retain(|c| remaining_ids.contains(&c.device_id));
+    }
+
+    /// Records a LAN `ip:port` for `device_id` ONLY after completing mutual ML-DSA-87 authentication.
+    /// Keeps at most `MAX_CACHED_LAN_ADDRS_PER_PEER` (3) most-recent addresses per peer.
+    pub fn record_authenticated_lan_addr(
+        &mut self,
+        device_id: [u8; 16],
+        addr: SocketAddr,
+        allow_test_local: bool,
+    ) -> bool {
+        let normalized = match addr {
+            SocketAddr::V4(_) => addr,
+            SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+                Some(v4) => SocketAddr::new(std::net::IpAddr::V4(v4), v6.port()),
+                None => addr,
+            },
+        };
+        if device_id == [0_u8; 16] || !is_valid_cached_lan_addr(normalized, allow_test_local) {
+            return false;
+        }
+        let addr_str = normalized.to_string();
+        if let Some(entry) = self
+            .cached_lan_addrs
+            .iter_mut()
+            .find(|e| e.device_id == device_id)
+        {
+            if entry.addrs.first().map(String::as_str) == Some(addr_str.as_str()) {
+                return false;
+            }
+            entry.addrs.retain(|a| a != &addr_str);
+            entry.addrs.insert(0, addr_str);
+            entry.addrs.truncate(MAX_CACHED_LAN_ADDRS_PER_PEER);
+            return true;
+        }
+        if self.cached_lan_addrs.len() >= MAX_CACHED_LAN_PEERS {
+            self.cached_lan_addrs.remove(0);
+        }
+        self.cached_lan_addrs.push(CachedLanPeerAddrs {
+            device_id,
+            addrs: vec![addr_str],
+        });
+        true
+    }
+
+    /// Records both `device_id` and `pubkey_sha384` in the bounded revocation lists, and
+    /// immediately purges any cached LAN endpoints for `device_id`.
     pub fn record_revoked_peer(&mut self, device_id: [u8; 16], pubkey_sha384: &[u8]) {
+        self.cached_lan_addrs.retain(|c| c.device_id != device_id);
         if !self.revoked_peer_ids.contains(&device_id) {
             if self.revoked_peer_ids.len() >= MAX_REVOKED_ENTRIES {
                 self.revoked_peer_ids.remove(0);

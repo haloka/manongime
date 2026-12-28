@@ -10,14 +10,19 @@ use serde::{Deserialize, Serialize};
 use ureq::Agent;
 use ureq::config::Config;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use zeroize::Zeroizing;
 
 use crate::crypto::{
-    CryptoError, DEFAULT_HUB_BASE_URL, DEVICE_TOKEN_BYTES, MLDSA87_PUBKEY_BYTES, MlDsa87Identity,
-    PlatformKind, TrustedPeer, sha384_bytes,
+    CryptoError, DEFAULT_HUB_BASE_URL, DEVICE_TOKEN_BYTES, MlDsa87Identity, PlatformKind,
+    TrustedPeer,
 };
-use crate::pairing::{sanitize_device_name, strip_disallowed_and_truncate};
+use crate::pairing::strip_disallowed_and_truncate;
+use crate::passport::{
+    ClientKeySet, EnvelopeError, NatType, SignedEnvelope, VerifiedPeerDirectory, VerifiedRelayMap,
+    inspect_passport_expiry_unix, parse_canonical_uuid, parse_rfc3339_unix_secs, validate_kid,
+    verify_peer_directory, verify_relay_map,
+};
 
-pub const DEFAULT_STUN_PROBE_HOST: &str = "stun.imehub.socie.link:3478";
 pub const RELAY_WS_PATH_PREFIX: &str = "/api/v1/ime/relay?session=";
 pub const RELAY_SESSION_ID_LEN: usize = 43;
 pub const MIN_RELAY_MAX_FRAME_BYTES: usize = 1200;
@@ -26,7 +31,17 @@ const MAX_HUB_RESPONSE_BYTES: u64 = 512 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 512;
 const MAX_ERROR_CODE_CHARS: usize = 64;
 const MAX_USER_CODE_CHARS: usize = 32;
-const DEFAULT_HUB_TIMEOUT: Duration = Duration::from_secs(35);
+const DEFAULT_HUB_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Precise authentication rejection classification across HTTP 401 and WS Close codes
+/// (`4002 passport_expired` / `4003 passport_superseded` / `1008 auth_revoked`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthRejectKind {
+    PassportExpired,
+    PassportSuperseded,
+    AuthRevoked,
+    Unauthorized,
+}
 
 #[derive(Debug)]
 pub enum HubError {
@@ -35,12 +50,43 @@ pub enum HubError {
     Status { status: u16, code: String, message: String },
     Decode(String),
     Crypto(CryptoError),
+    Envelope(EnvelopeError),
 }
 
 impl HubError {
     #[must_use]
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Status { status: 401, .. })
+    }
+
+    #[must_use]
+    pub fn auth_reject_kind(&self) -> Option<AuthRejectKind> {
+        let Self::Status { status: 401, code, .. } = self else {
+            return None;
+        };
+        Some(classify_http_401_code(code))
+    }
+
+    #[must_use]
+    pub fn is_revocations_not_synced(&self) -> bool {
+        matches!(
+            self,
+            Self::Status {
+                status: 503,
+                code,
+                ..
+            } if code == "revocations_not_synced"
+        )
+    }
+}
+
+#[must_use]
+pub fn classify_http_401_code(code: &str) -> AuthRejectKind {
+    match code.trim() {
+        "passport_expired" => AuthRejectKind::PassportExpired,
+        "passport_superseded" => AuthRejectKind::PassportSuperseded,
+        "passport_revoked" | "auth_revoked" => AuthRejectKind::AuthRevoked,
+        _ => AuthRejectKind::Unauthorized,
     }
 }
 
@@ -56,6 +102,7 @@ impl Display for HubError {
             } => write!(f, "hub HTTP {status} ({code}): {message}"),
             Self::Decode(m) => write!(f, "hub decode error: {m}"),
             Self::Crypto(e) => write!(f, "hub crypto error: {e}"),
+            Self::Envelope(e) => write!(f, "hub envelope verification error: {e}"),
         }
     }
 }
@@ -65,6 +112,12 @@ impl std::error::Error for HubError {}
 impl From<CryptoError> for HubError {
     fn from(value: CryptoError) -> Self {
         Self::Crypto(value)
+    }
+}
+
+impl From<EnvelopeError> for HubError {
+    fn from(value: EnvelopeError) -> Self {
+        Self::Envelope(value)
     }
 }
 
@@ -87,6 +140,7 @@ impl fmt::Debug for HubLinkSession {
     }
 }
 
+/// Merged peer view combining verified `PeerDirectory` trust data with live cloud `/peers` endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubPeerEntry {
     pub device_id: [u8; 16],
@@ -97,47 +151,167 @@ pub struct HubPeerEntry {
     pub lan_addrs: Vec<String>,
     pub ipv6_addrs: Vec<String>,
     pub stun_ipv4: Option<String>,
+    #[serde(default)]
+    pub nat_type: NatType,
     pub infer_benchmark_ms: i16,
     pub on_ac_power: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_id: Option<String>,
+    #[serde(default)]
+    pub signal_ready: bool,
+    #[serde(default)]
+    pub updated_at: String,
     pub trusted_peer: TrustedPeer,
 }
 
+/// Dynamic online compute peer entry returned by cloud `GET /api/v1/ime/peers`.
+/// Contains ONLY ephemeral endpoint state (never trusted public keys!).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HubPeersSnapshot {
-    pub self_device_id: [u8; 16],
-    pub peers: Vec<HubPeerEntry>,
+pub struct CloudOnlinePeer {
+    pub device_id: [u8; 16],
+    pub lan_addrs: Vec<String>,
+    pub ipv6_addrs: Vec<String>,
+    pub stun_ipv4: Option<String>,
+    pub nat_type: NatType,
+    pub infer_benchmark_ms: i16,
+    pub on_ac_power: bool,
+    pub relay_id: String,
+    pub signal_ready: bool,
+    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudPeersSnapshot {
+    pub self_device_id: [u8; 16],
+    pub node_id: String,
+    pub peers: Vec<CloudOnlinePeer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct RelayPingResponse {
+    pub ok: bool,
+    pub ready: bool,
+    #[serde(default)]
+    pub node_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PunchAckResponse {
+    pub delivered: bool,
+    pub target_nat_type: NatType,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct PassportRefreshResult {
+    pub passport: String,
+    pub passport_expires_at_unix: i64,
+    pub peer_directory: VerifiedPeerDirectory,
+    pub relay_map: VerifiedRelayMap,
+    pub relay_map_envelope: SignedEnvelope,
+}
+
+impl fmt::Debug for PassportRefreshResult {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PassportRefreshResult")
+            .field("passport", &"<redacted>")
+            .field("passport_expires_at_unix", &self.passport_expires_at_unix)
+            .field("peer_directory", &self.peer_directory)
+            .field("relay_map_seq", &self.relay_map.map_seq)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
 pub enum HubLinkPollResult {
     Pending,
     Expired,
     Linked {
+        user_id: [u8; 16],
         self_device_id: [u8; 16],
         device_token: [u8; DEVICE_TOKEN_BYTES],
-        peers: Vec<HubPeerEntry>,
+        passport: String,
+        passport_expires_at_unix: i64,
+        peer_directory: Box<VerifiedPeerDirectory>,
+        relay_map: Box<VerifiedRelayMap>,
+        relay_map_envelope: Box<SignedEnvelope>,
     },
+}
+
+impl fmt::Debug for HubLinkPollResult {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Pending => write!(f, "HubLinkPollResult::Pending"),
+            Self::Expired => write!(f, "HubLinkPollResult::Expired"),
+            Self::Linked {
+                user_id,
+                self_device_id,
+                passport_expires_at_unix,
+                peer_directory,
+                relay_map,
+                ..
+            } => f
+                .debug_struct("HubLinkPollResult::Linked")
+                .field("user_id", &format_uuid(user_id))
+                .field("self_device_id", &format_uuid(self_device_id))
+                .field("device_token", &"<redacted>")
+                .field("passport", &"<redacted>")
+                .field("passport_expires_at_unix", passport_expires_at_unix)
+                .field("peer_directory", peer_directory)
+                .field("relay_map_seq", &relay_map.map_seq)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct PunchSignal {
     pub from_device_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub lan_addrs: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub ipv6_addrs: Vec<String>,
     #[serde(default)]
     pub stun_ipv4: String,
     #[serde(default)]
-    pub relay_session_id: Option<String>,
+    pub nat_type: String,
+    #[serde(default)]
+    pub sent_at: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct RelayInviteSignal {
+    pub session_id: String,
+    pub from_device_id: String,
+    pub relay_id: String,
+    pub ws_path: String,
+    #[serde(default)]
+    pub expires_in_s: u64,
+    #[serde(default)]
+    pub sent_at: String,
+}
+
+impl fmt::Debug for RelayInviteSignal {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayInviteSignal")
+            .field("session_id", &"<redacted>")
+            .field("from_device_id", &self.from_device_id)
+            .field("relay_id", &self.relay_id)
+            .field("ws_path", &"/api/v1/ime/relay?session=<redacted>")
+            .field("expires_in_s", &self.expires_in_s)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RelayOpenResponse {
     pub session_id: String,
+    pub relay_id: String,
     pub ws_path: String,
     #[serde(default)]
     pub expires_at: Option<String>,
+    #[serde(default)]
+    pub expires_in_s: u64,
     pub max_frame_bytes: usize,
     pub pair_timeout_s: u64,
     pub idle_timeout_s: u64,
@@ -148,8 +322,10 @@ impl fmt::Debug for RelayOpenResponse {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("RelayOpenResponse")
             .field("session_id", &"<redacted>")
+            .field("relay_id", &self.relay_id)
             .field("ws_path", &"/api/v1/ime/relay?session=<redacted>")
             .field("expires_at", &self.expires_at)
+            .field("expires_in_s", &self.expires_in_s)
             .field("max_frame_bytes", &self.max_frame_bytes)
             .field("pair_timeout_s", &self.pair_timeout_s)
             .field("idle_timeout_s", &self.idle_timeout_s)
@@ -177,12 +353,6 @@ pub fn is_valid_relay_ws_path(ws_path: &str) -> bool {
     ws_path
         .strip_prefix(RELAY_WS_PATH_PREFIX)
         .is_some_and(is_valid_relay_session_id)
-}
-
-#[derive(Clone)]
-pub struct HubClient {
-    base_url: String,
-    agent: Agent,
 }
 
 pub(crate) fn extract_authority(url: &str) -> Option<(&str, &str)> {
@@ -252,6 +422,13 @@ pub(crate) fn is_loopback_http_url(url: &str) -> bool {
     scheme.eq_ignore_ascii_case("http") && is_loopback_authority(authority)
 }
 
+pub(crate) fn is_loopback_ws_url(url: &str) -> bool {
+    let Some((scheme, authority)) = extract_authority(url) else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("ws") && is_loopback_authority(authority)
+}
+
 fn extract_origin(url: &str) -> Option<&str> {
     let (scheme, authority) = extract_authority(url)?;
     if !is_valid_authority(authority) {
@@ -304,54 +481,72 @@ pub fn validate_hub_verify_url(verify_url: &str, hub_base_url: &str) -> Result<(
     Ok(())
 }
 
+fn validate_and_build_agent(base_url: &str, timeout: Duration) -> Result<(String, Agent), HubError> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(HubError::InvalidUrl(
+            "base_url contains invalid whitespace or controls".to_owned(),
+        ));
+    }
+    let Some((scheme, authority)) = extract_authority(trimmed) else {
+        return Err(HubError::InvalidUrl(
+            "base_url has invalid origin or authority".to_owned(),
+        ));
+    };
+    if !is_valid_authority(authority) {
+        return Err(HubError::InvalidUrl(
+            "base_url has invalid host or port".to_owned(),
+        ));
+    }
+    let allowed_scheme = scheme.eq_ignore_ascii_case("https") || is_loopback_http_url(trimmed);
+    if !allowed_scheme {
+        return Err(HubError::InvalidUrl(
+            "base_url must use https:// (http:// is allowed for loopback only)".to_owned(),
+        ));
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(HubError::InvalidUrl(
+            "base_url must not contain query or fragment".to_owned(),
+        ));
+    }
+    let agent = build_http_agent(timeout);
+    Ok((trimmed.to_owned(), agent))
+}
+
+fn build_http_agent(timeout: Duration) -> Agent {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(provider)
+        .build();
+    let config = Config::builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .timeout_global(Some(timeout))
+        .build();
+    Agent::new_with_config(config)
+}
+
+/// Cold Control Plane client (`imehub.socie.link`).
+/// Strictly the ONLY client permitted to send long-lived `device_token_b64` credentials.
+#[derive(Clone)]
+pub struct HubClient {
+    base_url: String,
+    agent: Agent,
+}
+
 impl HubClient {
     pub fn new(base_url: &str) -> Result<Self, HubError> {
         Self::new_with_timeout(base_url, DEFAULT_HUB_TIMEOUT)
     }
 
     pub fn new_with_timeout(base_url: &str, timeout: Duration) -> Result<Self, HubError> {
-        let trimmed = base_url.trim().trim_end_matches('/');
-        if trimmed.contains('\\') || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            return Err(HubError::InvalidUrl(
-                "hub base_url contains invalid whitespace or controls".to_owned(),
-            ));
-        }
-        let Some((scheme, authority)) = extract_authority(trimmed) else {
-            return Err(HubError::InvalidUrl(
-                "hub base_url has invalid origin or authority".to_owned(),
-            ));
-        };
-        if !is_valid_authority(authority) {
-            return Err(HubError::InvalidUrl(
-                "hub base_url has invalid host or port".to_owned(),
-            ));
-        }
-        let allowed_scheme = scheme.eq_ignore_ascii_case("https") || is_loopback_http_url(trimmed);
-        if !allowed_scheme {
-            return Err(HubError::InvalidUrl(
-                "hub base_url must use https:// (http:// is allowed for loopback only)".to_owned(),
-            ));
-        }
-        if trimmed.contains('?') || trimmed.contains('#') {
-            return Err(HubError::InvalidUrl(
-                "hub base_url must not contain query or fragment".to_owned(),
-            ));
-        }
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let tls = TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .root_certs(RootCerts::PlatformVerifier)
-            .unversioned_rustls_crypto_provider(provider)
-            .build();
-        let config = Config::builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            .max_redirects(0)
-            .timeout_global(Some(timeout))
-            .build();
+        let (clean, agent) = validate_and_build_agent(base_url, timeout)?;
         Ok(Self {
-            base_url: trimmed.to_owned(),
-            agent: Agent::new_with_config(config),
+            base_url: clean,
+            agent,
         })
     }
 
@@ -362,6 +557,11 @@ impl HubClient {
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_http_url(&self.base_url)
     }
 
     /// Starts the device authorization flow (`POST /link/init` + immediate `POST /link/prove`).
@@ -443,9 +643,14 @@ impl HubClient {
         })
     }
 
-    /// Polls `POST /api/v1/ime/link/poll`, strictly handling HTTP 202 (`pending`) and HTTP 200
-    /// (`linked`), and immediately fetches `GET /api/v1/ime/peers` to obtain `self_device_id`.
-    pub fn poll_link(&self, session: &HubLinkSession) -> Result<HubLinkPollResult, HubError> {
+    /// Polls `POST /api/v1/ime/link/poll` and cryptographically verifies the returned
+    /// `PeerDirectory` (bound to `user_id`) and `RelayMap` envelopes with `client_keys`.
+    pub fn poll_link(
+        &self,
+        session: &HubLinkSession,
+        client_keys: &ClientKeySet,
+        allow_dev_relay_urls: bool,
+    ) -> Result<HubLinkPollResult, HubError> {
         #[derive(Serialize)]
         struct PollReq<'a> {
             link_id: &'a str,
@@ -454,10 +659,13 @@ impl HubClient {
         #[derive(Deserialize)]
         struct PollResp {
             status: String,
-            #[serde(default)]
-            device_token_b64: String,
-            #[serde(default)]
+            user_id: String,
             self_device_id: String,
+            device_token_b64: String,
+            passport: String,
+            passport_expires_at: String,
+            peer_directory: SignedEnvelope,
+            relay_map: SignedEnvelope,
         }
 
         let url = format!("{}/api/v1/ime/link/poll", self.base_url);
@@ -485,212 +693,288 @@ impl HubClient {
                 resp.status
             )));
         }
+        let user_id = parse_canonical_uuid(resp.user_id.trim())?;
+        let self_device_id = parse_canonical_uuid(resp.self_device_id.trim())?;
         let tok_vec = BASE64_STD
             .decode(resp.device_token_b64.trim())
             .map_err(|e| HubError::Decode(format!("device_token_b64: {e}")))?;
         let device_token: [u8; DEVICE_TOKEN_BYTES] = tok_vec
             .try_into()
             .map_err(|_| HubError::Decode("device_token must decode to 32 bytes".to_owned()))?;
+        let exp_from_passport = inspect_passport_expiry_unix(resp.passport.trim())?;
+        let exp_from_header = parse_rfc3339_unix_secs(&resp.passport_expires_at)
+            .unwrap_or(exp_from_passport);
+        let passport_expires_at_unix = exp_from_passport.min(exp_from_header);
 
-        // Never discard the one-time `device_token` if the follow-up `get_peers` call fails
-        // transiently; fall back to `self_device_id` from the poll body (or zero placeholder).
-        let poll_self_id = parse_uuid_bytes(resp.self_device_id.trim()).ok();
-        match self.get_peers(&device_token) {
-            Ok(snapshot) => Ok(HubLinkPollResult::Linked {
-                self_device_id: snapshot.self_device_id,
-                device_token,
-                peers: snapshot.peers,
-            }),
-            Err(_) => Ok(HubLinkPollResult::Linked {
-                self_device_id: poll_self_id.unwrap_or([0_u8; 16]),
-                device_token,
-                peers: Vec::new(),
-            }),
-        }
+        let peer_directory =
+            verify_peer_directory(&resp.peer_directory, client_keys, Some(user_id))?;
+        let relay_map = verify_relay_map(&resp.relay_map, client_keys, allow_dev_relay_urls)?;
+
+        Ok(HubLinkPollResult::Linked {
+            user_id,
+            self_device_id,
+            device_token,
+            passport: resp.passport.trim().to_owned(),
+            passport_expires_at_unix,
+            peer_directory: Box::new(peer_directory),
+            relay_map: Box::new(relay_map),
+            relay_map_envelope: Box::new(resp.relay_map),
+        })
     }
 
-    pub fn heartbeat(
+    /// Refreshes the 14-day offline `Passport`, `PeerDirectory`, and `RelayMap` via
+    /// `POST /api/v1/ime/passport/refresh` (only place sending `device_token_b64` post-pairing).
+    pub fn refresh_passport(
         &self,
         device_token: &[u8; DEVICE_TOKEN_BYTES],
-        lan_addrs: &[String],
-        ipv6_addrs: &[String],
-        stun_ipv4: Option<&str>,
-        infer_benchmark_ms: i16,
-        on_ac_power: bool,
-    ) -> Result<Vec<PunchSignal>, HubError> {
+        expected_uid: Option<[u8; 16]>,
+        infer_benchmark_ms: Option<i16>,
+        client_keys: &ClientKeySet,
+        allow_dev_relay_urls: bool,
+    ) -> Result<PassportRefreshResult, HubError> {
         #[derive(Serialize)]
-        struct HeartbeatReq<'a> {
-            lan_addrs: &'a [String],
-            ipv6_addrs: &'a [String],
-            stun_ipv4: &'a str,
-            infer_benchmark_ms: i16,
-            on_ac_power: bool,
+        struct RefreshReq {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            infer_benchmark_ms: Option<i16>,
         }
         #[derive(Deserialize)]
-        struct HeartbeatResp {
-            #[serde(default, deserialize_with = "deserialize_null_vec")]
-            punch_signals: Vec<PunchSignal>,
+        struct RefreshResp {
+            passport: String,
+            passport_expires_at: String,
+            peer_directory: SignedEnvelope,
+            relay_map: SignedEnvelope,
         }
-        let url = format!("{}/api/v1/ime/heartbeat", self.base_url);
-        let resp: HeartbeatResp = post_json_ok(
+
+        let url = format!("{}/api/v1/ime/passport/refresh", self.base_url);
+        let auth = Zeroizing::new(format!("Bearer {}", BASE64_STD.encode(device_token)));
+        let clean_bench = infer_benchmark_ms.map(|v| v.clamp(0, 32767));
+        let resp: RefreshResp = post_json_ok(
             &self.agent,
             &url,
-            Some(device_token),
-            &HeartbeatReq {
-                lan_addrs,
-                ipv6_addrs,
-                stun_ipv4: stun_ipv4.unwrap_or(""),
-                infer_benchmark_ms,
-                on_ac_power,
+            Some(auth.as_str()),
+            &RefreshReq {
+                infer_benchmark_ms: clean_bench,
             },
         )?;
-        Ok(resp.punch_signals)
+        let exp_from_passport = inspect_passport_expiry_unix(resp.passport.trim())?;
+        let exp_from_field = parse_rfc3339_unix_secs(&resp.passport_expires_at)
+            .unwrap_or(exp_from_passport);
+        let passport_expires_at_unix = exp_from_passport.min(exp_from_field);
+
+        let peer_directory =
+            verify_peer_directory(&resp.peer_directory, client_keys, expected_uid)?;
+        let relay_map = verify_relay_map(&resp.relay_map, client_keys, allow_dev_relay_urls)?;
+
+        Ok(PassportRefreshResult {
+            passport: resp.passport.trim().to_owned(),
+            passport_expires_at_unix,
+            peer_directory,
+            relay_map,
+            relay_map_envelope: resp.relay_map,
+        })
     }
 
-    pub fn get_peers(&self, device_token: &[u8; DEVICE_TOKEN_BYTES]) -> Result<HubPeersSnapshot, HubError> {
+    /// Fetches the public signed `RelayMap` from `GET /api/v1/ime/relay-map`.
+    pub fn fetch_relay_map(
+        &self,
+        client_keys: &ClientKeySet,
+        allow_dev_relay_urls: bool,
+    ) -> Result<(VerifiedRelayMap, SignedEnvelope), HubError> {
+        let url = format!("{}/api/v1/ime/relay-map", self.base_url);
+        let env: SignedEnvelope = get_json_ok(&self.agent, &url, None)?;
+        let verified = verify_relay_map(&env, client_keys, allow_dev_relay_urls)?;
+        Ok((verified, env))
+    }
+}
+
+/// Fetches and verifies a static signed `relay-map.json` (e.g. `https://ime.socie.link/relay-map.json`)
+/// as the offline disaster-recovery source when `imehub` is unreachable.
+pub fn fetch_signed_relay_map_url(
+    url: &str,
+    client_keys: &ClientKeySet,
+    allow_dev_relay_urls: bool,
+    timeout: Duration,
+) -> Result<(VerifiedRelayMap, SignedEnvelope), HubError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(HubError::InvalidUrl("invalid relay-map URL".to_owned()));
+    }
+    let Some((scheme, authority)) = extract_authority(trimmed) else {
+        return Err(HubError::InvalidUrl(
+            "relay-map URL missing authority".to_owned(),
+        ));
+    };
+    if !is_valid_authority(authority) {
+        return Err(HubError::InvalidUrl(
+            "relay-map URL has invalid authority".to_owned(),
+        ));
+    }
+    let allowed = scheme.eq_ignore_ascii_case("https")
+        || (allow_dev_relay_urls && is_loopback_http_url(trimmed));
+    if !allowed {
+        return Err(HubError::InvalidUrl(
+            "relay-map URL must use https://".to_owned(),
+        ));
+    }
+    let agent = build_http_agent(timeout);
+    let env: SignedEnvelope = get_json_ok(&agent, trimmed, None)?;
+    let verified = verify_relay_map(&env, client_keys, allow_dev_relay_urls)?;
+    Ok((verified, env))
+}
+
+/// Cloud Hot-Plane signaling & relay REST client (e.g. `https://relay-jp1.socie.link`).
+/// Strictly authenticates ONLY with a short-lived signed `Passport` (NEVER `device_token_b64`).
+#[derive(Clone)]
+pub struct RelayNodeClient {
+    base_url: String,
+    agent: Agent,
+}
+
+impl RelayNodeClient {
+    pub fn new(signal_base_url: &str) -> Result<Self, HubError> {
+        Self::new_with_timeout(signal_base_url, DEFAULT_HUB_TIMEOUT)
+    }
+
+    pub fn new_with_timeout(signal_base_url: &str, timeout: Duration) -> Result<Self, HubError> {
+        let (clean, agent) = validate_and_build_agent(signal_base_url, timeout)?;
+        Ok(Self {
+            base_url: clean,
+            agent,
+        })
+    }
+
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Health & revocation-sync readiness probe (`GET /ping`).
+    pub fn ping(&self) -> Result<RelayPingResponse, HubError> {
+        let url = format!("{}/ping", self.base_url);
+        get_json_ok(&self.agent, &url, None)
+    }
+
+    /// Fetches dynamic online compute endpoints on this cloud node (`GET /api/v1/ime/peers`).
+    pub fn get_peers(&self, passport: &str) -> Result<CloudPeersSnapshot, HubError> {
         #[derive(Deserialize)]
-        struct RawDevice {
+        struct RawOnlinePeer {
             device_id: String,
-            device_name: String,
-            platform: String,
-            can_serve_compute: bool,
-            mldsa87_pubkey_b64: String,
-            pubkey_sha384_hex: String,
-            #[serde(default)]
-            infer_benchmark_ms: i16,
-            #[serde(default)]
-            online: bool,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_vec")]
             lan_addrs: Vec<String>,
-            #[serde(default)]
+            #[serde(default, deserialize_with = "deserialize_null_vec")]
             ipv6_addrs: Vec<String>,
             #[serde(default)]
             stun_ipv4: String,
             #[serde(default)]
+            nat_type: String,
+            #[serde(default)]
+            infer_benchmark_ms: i16,
+            #[serde(default)]
             on_ac_power: bool,
+            #[serde(default)]
+            relay_id: String,
+            #[serde(default)]
+            signal_ready: bool,
+            #[serde(default)]
+            updated_at: String,
         }
         #[derive(Deserialize)]
         struct PeersResp {
             self_device_id: String,
-            peers: Vec<RawDevice>,
+            #[serde(default)]
+            node_id: String,
+            #[serde(default, deserialize_with = "deserialize_null_vec")]
+            peers: Vec<RawOnlinePeer>,
         }
 
         let url = format!("{}/api/v1/ime/peers", self.base_url);
-        let resp: PeersResp = get_json_ok(&self.agent, &url, device_token)?;
+        let auth = Zeroizing::new(format!("Bearer {}", passport.trim()));
+        let resp: PeersResp = get_json_ok(&self.agent, &url, Some(auth.as_str()))?;
         let self_device_id = parse_uuid_bytes(&resp.self_device_id)?;
         let mut peers = Vec::with_capacity(resp.peers.len());
         for raw in resp.peers {
             let Ok(device_id) = parse_uuid_bytes(&raw.device_id) else {
                 continue;
             };
-            let Ok(platform) = parse_platform_slug(&raw.platform) else {
-                continue;
+            let relay_id = if !raw.relay_id.trim().is_empty() {
+                raw.relay_id.trim().to_owned()
+            } else {
+                resp.node_id.trim().to_owned()
             };
-            let Ok(mldsa87_pubkey) = BASE64_STD.decode(raw.mldsa87_pubkey_b64.trim()) else {
-                continue;
-            };
-            if mldsa87_pubkey.len() != MLDSA87_PUBKEY_BYTES {
-                continue;
-            }
-            let actual_sha = sha384_bytes(&mldsa87_pubkey);
-            let Ok(declared_sha) = decode_hex_48(&raw.pubkey_sha384_hex) else {
-                continue;
-            };
-            if actual_sha != declared_sha {
-                continue;
-            }
-            let clean_name = sanitize_device_name(&raw.device_name)
-                .unwrap_or_else(|_| "Peer".to_owned());
-            let trusted_peer = TrustedPeer {
+            peers.push(CloudOnlinePeer {
                 device_id,
-                device_name: clean_name.clone(),
-                platform,
-                can_serve_compute: raw.can_serve_compute,
-                pubkey_sha384: actual_sha.to_vec(),
-                mldsa87_pubkey,
-                mdns_secret: None,
-                hub_only: true,
-            };
-            if trusted_peer.validate().is_err() {
-                continue;
-            }
-            peers.push(HubPeerEntry {
-                device_id,
-                device_name: clean_name,
-                platform,
-                can_serve_compute: raw.can_serve_compute,
-                online: raw.online,
                 lan_addrs: raw.lan_addrs,
                 ipv6_addrs: raw.ipv6_addrs,
-                stun_ipv4: (!raw.stun_ipv4.trim().is_empty()).then_some(raw.stun_ipv4),
+                stun_ipv4: (!raw.stun_ipv4.trim().is_empty())
+                    .then(|| raw.stun_ipv4.trim().to_owned()),
+                nat_type: NatType::from_wire_str(&raw.nat_type),
                 infer_benchmark_ms: raw.infer_benchmark_ms,
                 on_ac_power: raw.on_ac_power,
-                trusted_peer,
+                relay_id,
+                signal_ready: raw.signal_ready,
+                updated_at: raw.updated_at,
             });
         }
-        Ok(HubPeersSnapshot {
+        Ok(CloudPeersSnapshot {
             self_device_id,
+            node_id: resp.node_id,
             peers,
         })
     }
 
+    /// Signals a target online compute PC on this cloud node (`POST /api/v1/ime/punch`).
     pub fn request_punch(
         &self,
-        device_token: &[u8; DEVICE_TOKEN_BYTES],
+        passport: &str,
         target_device_id: &[u8; 16],
         lan_addrs: &[String],
         ipv6_addrs: &[String],
         stun_ipv4: Option<&str>,
-    ) -> Result<(), HubError> {
+        nat_type: NatType,
+    ) -> Result<PunchAckResponse, HubError> {
         #[derive(Serialize)]
         struct PunchReq<'a> {
             target_device_id: String,
             lan_addrs: &'a [String],
             ipv6_addrs: &'a [String],
             stun_ipv4: &'a str,
+            nat_type: &'a str,
         }
         #[derive(Deserialize)]
         struct PunchResp {
-            #[allow(dead_code)]
-            queued: bool,
+            #[serde(default)]
+            delivered: bool,
+            #[serde(default)]
+            target_nat_type: String,
         }
         let url = format!("{}/api/v1/ime/punch", self.base_url);
-        let _: PunchResp = post_json_ok(
+        let auth = Zeroizing::new(format!("Bearer {}", passport.trim()));
+        let resp: PunchResp = post_json_ok(
             &self.agent,
             &url,
-            Some(device_token),
+            Some(auth.as_str()),
             &PunchReq {
                 target_device_id: format_uuid(target_device_id),
                 lan_addrs,
                 ipv6_addrs,
                 stun_ipv4: stun_ipv4.unwrap_or(""),
+                nat_type: nat_type.as_str(),
             },
         )?;
-        Ok(())
-    }
-
-    pub fn wait_punch(
-        &self,
-        device_token: &[u8; DEVICE_TOKEN_BYTES],
-        timeout_s: u8,
-    ) -> Result<Vec<PunchSignal>, HubError> {
-        #[derive(Deserialize)]
-        struct WaitResp {
-            #[serde(default, deserialize_with = "deserialize_null_vec")]
-            punch_signals: Vec<PunchSignal>,
-        }
-        let sec = timeout_s.clamp(1, 30);
-        let url = format!("{}/api/v1/ime/punch/wait?timeout_s={sec}", self.base_url);
-        let resp: WaitResp = get_json_ok(&self.agent, &url, device_token)?;
-        Ok(resp.punch_signals)
+        Ok(PunchAckResponse {
+            delivered: resp.delivered,
+            target_nat_type: NatType::from_wire_str(&resp.target_nat_type),
+        })
     }
 
     /// Requests a Tier-4 zero-plaintext E2E WSS ciphertext relay session (`POST /api/v1/ime/relay/open`).
-    /// Strictly validates `session_id` (43-char base64url) and relative `ws_path` without following redirects.
-    /// Only HTTP 401 returns `Err(e)` where `e.is_unauthorized()` is `true`.
+    /// Strictly validates `relay_id`, `session_id` (43-char base64url), and relative `ws_path`.
     pub fn open_relay(
         &self,
-        device_token: &[u8; DEVICE_TOKEN_BYTES],
+        passport: &str,
         target_device_id: &[u8; 16],
     ) -> Result<RelayOpenResponse, HubError> {
         #[derive(Serialize)]
@@ -698,10 +982,11 @@ impl HubClient {
             target_device_id: String,
         }
         let url = format!("{}/api/v1/ime/relay/open", self.base_url);
+        let auth = Zeroizing::new(format!("Bearer {}", passport.trim()));
         let resp: RelayOpenResponse = post_json_ok(
             &self.agent,
             &url,
-            Some(device_token),
+            Some(auth.as_str()),
             &OpenRelayReq {
                 target_device_id: format_uuid(target_device_id),
             },
@@ -710,15 +995,17 @@ impl HubClient {
     }
 
     /// Reports a minimal, secret-free link-state diagnostic observation (`POST /api/v1/ime/link-state`)
-    /// for RAM-only topology rendering on `imehub`. Never sends plaintext input or raw IPs.
+    /// to this cloud node for RAM-only topology rendering on `imehub/devices`.
+    #[allow(clippy::too_many_arguments)]
     pub fn report_link_state(
         &self,
-        device_token: &[u8; DEVICE_TOKEN_BYTES],
+        passport: &str,
         target_device_id: Option<&[u8; 16]>,
         state: &str,
         channel: &str,
         rtt_ms: u32,
         direct_fail_reason: &str,
+        nat_type: NatType,
     ) -> Result<(), HubError> {
         #[derive(Serialize)]
         struct LinkStateReq<'a> {
@@ -728,6 +1015,7 @@ impl HubClient {
             channel: &'a str,
             rtt_ms: u32,
             direct_fail_reason: &'a str,
+            nat_type: &'a str,
         }
         #[derive(Deserialize)]
         struct LinkStateResp {
@@ -735,16 +1023,18 @@ impl HubClient {
             ok: bool,
         }
         let url = format!("{}/api/v1/ime/link-state", self.base_url);
+        let auth = Zeroizing::new(format!("Bearer {}", passport.trim()));
         let _: LinkStateResp = post_json_ok(
             &self.agent,
             &url,
-            Some(device_token),
+            Some(auth.as_str()),
             &LinkStateReq {
                 target_device_id: target_device_id.map(format_uuid),
                 state,
                 channel,
                 rtt_ms: rtt_ms.min(60_000),
                 direct_fail_reason,
+                nat_type: nat_type.as_str(),
             },
         )?;
         Ok(())
@@ -754,6 +1044,9 @@ impl HubClient {
 pub(crate) fn validate_relay_open_response(
     resp: RelayOpenResponse,
 ) -> Result<RelayOpenResponse, HubError> {
+    if validate_kid(&resp.relay_id).is_err() {
+        return Err(HubError::Decode("invalid relay_id format".to_owned()));
+    }
     if !is_valid_relay_session_id(&resp.session_id) {
         return Err(HubError::Decode(
             "invalid relay session_id format".to_owned(),
@@ -815,25 +1108,6 @@ where
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-fn decode_hex_48(hex: &str) -> Result<[u8; 48], HubError> {
-    let trimmed = hex.trim();
-    if trimmed.len() != 96 {
-        return Err(HubError::Decode("pubkey_sha384_hex must be 96 chars".to_owned()));
-    }
-    let bytes = trimmed.as_bytes();
-    let mut out = [0_u8; 48];
-    for i in 0..48 {
-        let hi = (bytes[i * 2] as char)
-            .to_digit(16)
-            .ok_or_else(|| HubError::Decode("invalid sha384 hex".to_owned()))?;
-        let lo = (bytes[i * 2 + 1] as char)
-            .to_digit(16)
-            .ok_or_else(|| HubError::Decode("invalid sha384 hex".to_owned()))?;
-        out[i] = ((hi << 4) | lo) as u8;
-    }
-    Ok(out)
-}
-
 fn platform_slug(p: PlatformKind) -> &'static str {
     match p {
         PlatformKind::Windows => "windows",
@@ -842,31 +1116,18 @@ fn platform_slug(p: PlatformKind) -> &'static str {
     }
 }
 
-fn parse_platform_slug(s: &str) -> Result<PlatformKind, HubError> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "windows" => Ok(PlatformKind::Windows),
-        "macos" => Ok(PlatformKind::MacOS),
-        "android" => Ok(PlatformKind::Android),
-        other => Err(HubError::Decode(format!("unknown platform: {other}"))),
-    }
-}
-
-fn bearer_header(token: &[u8; DEVICE_TOKEN_BYTES]) -> String {
-    format!("Bearer {}", BASE64_STD.encode(token))
-}
-
 fn post_json_raw<T: Serialize>(
     agent: &Agent,
     url: &str,
-    token: Option<&[u8; DEVICE_TOKEN_BYTES]>,
+    auth_header: Option<&str>,
     body: &T,
 ) -> Result<(u16, Vec<u8>), HubError> {
     let payload = serde_json::to_vec(body).map_err(|e| HubError::Decode(e.to_string()))?;
     let mut req = agent
         .post(url)
         .header("Content-Type", "application/json");
-    if let Some(tok) = token {
-        req = req.header("Authorization", &bearer_header(tok));
+    if let Some(auth) = auth_header {
+        req = req.header("Authorization", auth);
     }
     let mut resp = req
         .send(payload.as_slice())
@@ -884,10 +1145,10 @@ fn post_json_raw<T: Serialize>(
 fn post_json_ok<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
     agent: &Agent,
     url: &str,
-    token: Option<&[u8; DEVICE_TOKEN_BYTES]>,
+    auth_header: Option<&str>,
     body: &Req,
 ) -> Result<Resp, HubError> {
-    let (status, bytes) = post_json_raw(agent, url, token, body)?;
+    let (status, bytes) = post_json_raw(agent, url, auth_header, body)?;
     if status != 200 {
         return Err(parse_error_status(status, &bytes));
     }
@@ -897,13 +1158,13 @@ fn post_json_ok<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
 fn get_json_ok<Resp: for<'de> Deserialize<'de>>(
     agent: &Agent,
     url: &str,
-    token: &[u8; DEVICE_TOKEN_BYTES],
+    auth_header: Option<&str>,
 ) -> Result<Resp, HubError> {
-    let mut resp = agent
-        .get(url)
-        .header("Authorization", &bearer_header(token))
-        .call()
-        .map_err(|e| HubError::Http(e.to_string()))?;
+    let mut req = agent.get(url);
+    if let Some(auth) = auth_header {
+        req = req.header("Authorization", auth);
+    }
+    let mut resp = req.call().map_err(|e| HubError::Http(e.to_string()))?;
     let status = resp.status().as_u16();
     let bytes = resp
         .body_mut()

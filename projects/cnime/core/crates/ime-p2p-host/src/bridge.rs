@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
@@ -21,22 +21,32 @@ use ime_ipc_protocol::{
 };
 use ime_lua::{set_local_utc_offset_minutes, validate_proposal_script as validate_lua_proposal};
 use ime_p2p_quic::{
-    AcceptedPeer, CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_EMPTY_KIND,
-    CLIPBOARD_LATEST_KIND, CLIPBOARD_SYNC_KIND, ClipboardSyncAckV1, ClipboardSyncItemV1,
-    ClipboardSyncLatestReqV1, DEFAULT_HUB_BASE_URL, DEFAULT_STUN_PROBE_HOST, DEVICE_TOKEN_BYTES,
-    DeviceCredentialsBlob, HubClient, HubLinkPollResult, HubLinkSession, HubPeerEntry,
-    MAX_CLIPBOARD_ENVELOPE_BYTES, MAX_PAIRING_ENVELOPE_BYTES, MAX_PROBE_ENVELOPE_BYTES,
-    MDNS_ROTATION_SECS, MDNS_SECRET_BYTES, MDNS_SERVICE_TYPE, MLDSA87_PUBKEY_BYTES,
-    MlDsa87Identity, PAIRING_NONCE_BYTES, PROBE_PING_KIND, PROBE_PONG_KIND,
-    P2pConnection, P2pServer, P2pStunMuxHandle, PairAckV2, PairRequestV2, PairingWindow, PeerAuth,
-    PlatformKind, ProbePingV1, ProbePongV1, PunchSignal, QrPairingTicket, RELAY_WS_PATH_PREFIX,
-    RelayError, RelayWsConn, SHA384_BYTES, ServerTrustState, SyncEnvelope, TrustPolicy,
-    TrustedPeer, compute_mdns_tag16_from_secret, compute_pair_ack_proof, decode_proof_b64,
-    derive_sas_code, encode_mdns_secret_b64, encode_proof_b64, export_pairing_ekm,
-    format_sas_grouped, format_uuid, generate_mdns_secret, is_valid_relay_session_id,
-    is_virtual_relay_ip, parse_uuid_bytes, read_envelope_frame, recv_cnip_datagram,
+    AcceptedPeer, ApplyPeerDirOutcome, AuthRejectKind, CLIPBOARD_ACK_KIND,
+    CLIPBOARD_DISABLED_KIND, CLIPBOARD_EMPTY_KIND, CLIPBOARD_LATEST_KIND, CLIPBOARD_SYNC_KIND,
+    ClientKeySet, ClipboardSyncAckV1, ClipboardSyncItemV1, ClipboardSyncLatestReqV1,
+    DEFAULT_FALLBACK_RELAY_MAP_URL, DEFAULT_HUB_BASE_URL, DEFAULT_STUN_PROBE_HOSTS,
+    DEVICE_TOKEN_BYTES, DUAL_STUN_TOTAL_TIMEOUT_MS, DeviceCredentialsBlob, HubClient,
+    HubLinkPollResult, HubLinkSession, LAN_DISCOVERY_KEY_BYTES, LAN_DISCOVERY_UDP_PORT,
+    LanResponderState, MAX_CLIPBOARD_ENVELOPE_BYTES, MAX_PAIRING_ENVELOPE_BYTES,
+    MAX_PROBE_ENVELOPE_BYTES, MDNS_ROTATION_SECS, MDNS_SECRET_BYTES, MDNS_SERVICE_TYPE,
+    MLDSA87_PUBKEY_BYTES, MlDsa87Identity, NatType, PAIRING_NONCE_BYTES, PROBE_PING_KIND,
+    PROBE_PONG_KIND, P2pConnection, P2pServer, P2pStunMuxHandle, PairAckV2, PairRequestV2,
+    PairingWindow, PeerAuth, PlatformKind, ProbePingV1, ProbePongV1, PunchSignal,
+    QrPairingTicket, RelayError, RelayInviteSignal, RelayMapNode,
+    RelayWsConn, SHA384_BYTES, SIGNAL_CONNECT_TIMEOUT, ServerTrustState, SignalPresenceFrame,
+    SignalServerEvent, SignalWsConn, SignedEnvelope, SyncEnvelope, TrustPolicy, TrustedPeer,
+    VerifiedRelayMap, WS_CLOSE_PASSPORT_EXPIRED,
+    WS_CLOSE_PASSPORT_SUPERSEDED, WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_SUPERSEDED,
+    apply_verified_peer_directory, apply_verified_relay_map, apply_verified_revocation_proof,
+    compute_mdns_tag16_from_secret, compute_pair_ack_proof, decode_proof_b64, derive_sas_code,
+    encode_mdns_secret_b64, encode_proof_b64, export_pairing_ekm, fetch_signed_relay_map_url,
+    format_sas_grouped, format_uuid, generate_mdns_secret,
+    is_dev_loopback_hub_url, is_virtual_relay_ip,
+    load_active_relay_map, parse_uuid_bytes, read_envelope_frame,
+    recv_cnip_datagram, resolve_stun_addrs_v4_only, run_lan_discovery_responder,
     sanitize_device_name, send_cnip_datagram, sha384_bytes, spawn_relay_bridge,
-    verify_pair_request_proof, write_envelope_frame, write_envelope_frame_with_limit,
+    verify_pair_request_proof, verify_revocation_proof, write_envelope_frame,
+    write_envelope_frame_with_limit,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -75,10 +85,8 @@ const MAX_GLOBAL_CRDT_CONCURRENCY: usize = 2;
 const MAX_GLOBAL_CLIPBOARD_CONCURRENCY: usize = 8;
 const MAX_GLOBAL_BIDI_CONCURRENCY: usize = 16;
 const MAX_GLOBAL_LUA_VALIDATE_CONCURRENCY: usize = 2;
-const PUNCH_WAIT_COOLDOWN: Duration = Duration::from_millis(500);
 const PUNCH_RATE_WINDOW: Duration = Duration::from_secs(10);
 const MAX_PUNCH_BURSTS_PER_WINDOW: usize = 10;
-const STUN_PROBE_TIMEOUT_MS: u64 = 1_000;
 const MAX_HOST_RELAY_SESSIONS: usize = 4;
 const RELAY_JOIN_RATE_WINDOW: Duration = Duration::from_secs(10);
 const MAX_RELAY_JOINS_PER_WINDOW: usize = 6;
@@ -86,6 +94,15 @@ const RELAY_SEEN_DEDUP_CAP: usize = 64;
 const RELAY_SEEN_DEDUP_TTL: Duration = Duration::from_secs(30);
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const RELAY_FORBIDDEN_CLOSE_GRACE: Duration = Duration::from_millis(20);
+const PASSPORT_REFRESH_INTERVAL_SECS: i64 = 24 * 60 * 60;
+const PASSPORT_MIN_REMAINING_SECS: i64 = 60 * 60;
+#[cfg(not(test))]
+const PASSPORT_EMERGENCY_MIN_GAP: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const PASSPORT_EMERGENCY_MIN_GAP: Duration = Duration::from_millis(100);
+const SIGNAL_PRESENCE_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const SIGNAL_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+const SIGNAL_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(15);
 static NEXT_PAIRING_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ACTIVE_RELAY_ID: AtomicU64 = AtomicU64::new(1);
 static LUA_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -203,6 +220,10 @@ pub struct HubAccountStatusView {
     pub self_device_name: String,
     pub hub_base_url: String,
     pub stun_ipv4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nat_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_node_id: Option<String>,
     pub online_peers: usize,
     pub peers: Vec<HubPeerSummaryView>,
     pub pending_lua: Option<PendingLuaView>,
@@ -225,21 +246,19 @@ pub enum HubLinkPollView {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct HubRuntimeSnapshot {
     stun_ipv4: Option<String>,
-    online_peers: usize,
+    nat_type: Option<String>,
+    relay_node_id: Option<String>,
     peers: Vec<HubPeerSummaryView>,
 }
 
-impl Default for HubRuntimeSnapshot {
-    fn default() -> Self {
-        Self {
-            stun_ipv4: None,
-            online_peers: 0,
-            peers: Vec::new(),
-        }
-    }
+#[derive(Clone)]
+struct SignalAuthState {
+    passport: Zeroizing<String>,
+    relay_map: VerifiedRelayMap,
+    allow_dev: bool,
 }
 
 enum HubLinkUiState {
@@ -313,17 +332,25 @@ impl Drop for ActiveRelayGuard {
     }
 }
 
+type ActiveConnEntry = (u64, [u8; MLDSA87_PUBKEY_BYTES], P2pConnection);
+type ActiveConnList = Arc<Mutex<Vec<ActiveConnEntry>>>;
+type PeerNameList = Arc<Mutex<Vec<([u8; MLDSA87_PUBKEY_BYTES], String)>>>;
+type LinkedPeerSaveOutput = Option<([u8; 16], Vec<[u8; MLDSA87_PUBKEY_BYTES]>)>;
+
 #[derive(Clone)]
 struct HostBridgeContext {
     env: P2pPlatformEnv,
     dir: PathBuf,
     creds_path: PathBuf,
     creds_lock: Arc<Mutex<()>>,
+    client_keys: Arc<ClientKeySet>,
+    fallback_relay_map_url: Arc<String>,
     pc_device_id: Arc<Mutex<[u8; 16]>>,
     pc_device_name: String,
     pc_fp48: [u8; SHA384_BYTES],
     mdns_secret: Arc<Mutex<Zeroizing<[u8; MDNS_SECRET_BYTES]>>>,
     mdns_refresh_notify: Arc<tokio::sync::Notify>,
+    lan_responder_state: Arc<Mutex<LanResponderState>>,
     trust_state: Arc<Mutex<ServerTrustState>>,
     pairing_ui: Arc<Mutex<PairingUiRuntime>>,
     hub_runtime: Arc<Mutex<HubRuntimeSnapshot>>,
@@ -333,11 +360,14 @@ struct HostBridgeContext {
     lua_apply: Option<LuaApplyHandler>,
     on_node_id: Option<NodeIdChangeHandler>,
     wake_hub: Arc<(Mutex<bool>, Condvar)>,
+    passport_refresh_requested: Arc<AtomicBool>,
+    relay_map_fallback_requested: Arc<AtomicBool>,
+    signal_auth_tx: tokio::sync::watch::Sender<Option<SignalAuthState>>,
     hub_workers_alive: Arc<(Mutex<usize>, Condvar)>,
     clipboard_state: Arc<ClipboardSyncState>,
     clipboard_tx: tokio::sync::broadcast::Sender<ClipboardSyncItemV1>,
-    active_conns: Arc<Mutex<Vec<(u64, [u8; MLDSA87_PUBKEY_BYTES], P2pConnection)>>>,
-    peer_names: Arc<Mutex<Vec<([u8; MLDSA87_PUBKEY_BYTES], String)>>>,
+    active_conns: ActiveConnList,
+    peer_names: PeerNameList,
     stun_mux_slot: Arc<Mutex<Option<P2pStunMuxHandle>>>,
     relay_state: Arc<Mutex<HostRelayState>>,
     relay_epoch_tx: tokio::sync::watch::Sender<u64>,
@@ -348,11 +378,26 @@ struct HostBridgeContext {
     lua_validate_sem: Arc<tokio::sync::Semaphore>,
 }
 
+impl HostBridgeContext {
+    fn request_passport_refresh(&self, also_fallback_relay_map: bool) {
+        self.passport_refresh_requested
+            .store(true, Ordering::Release);
+        if also_fallback_relay_map {
+            self.relay_map_fallback_requested
+                .store(true, Ordering::Release);
+        }
+        let (lock, cvar) = &*self.wake_hub;
+        let mut w = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        *w = true;
+        cvar.notify_all();
+    }
+}
+
 static NEXT_ACTIVE_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ActiveConnGuard {
     id: u64,
-    conns: Arc<Mutex<Vec<(u64, [u8; MLDSA87_PUBKEY_BYTES], P2pConnection)>>>,
+    conns: ActiveConnList,
 }
 
 impl Drop for ActiveConnGuard {
@@ -598,6 +643,8 @@ impl P2pHostBridge {
             lua_apply,
             on_node_id,
             None,
+            Arc::new(ClientKeySet::embedded()),
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
         )
     }
 
@@ -611,6 +658,8 @@ impl P2pHostBridge {
         lua_apply: Option<LuaApplyHandler>,
         on_node_id: Option<NodeIdChangeHandler>,
         hub_link_state: Option<Arc<Mutex<HubLinkUiState>>>,
+        client_keys: Arc<ClientKeySet>,
+        fallback_relay_map_url: Arc<String>,
     ) -> io::Result<Self> {
         set_local_utc_offset_minutes(env.probe.local_utc_offset_minutes());
         let creds_path = dir.join(env.credentials.credentials_filename());
@@ -641,11 +690,11 @@ impl P2pHostBridge {
         for peer in &blob.trusted_peers {
             if peer.validate().is_ok()
                 && !blob.is_peer_revoked(&peer.device_id, &peer.pubkey_sha384)
+                && let Ok(pk) =
+                    <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(peer.mldsa87_pubkey.as_slice())
             {
-                if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(peer.mldsa87_pubkey.as_slice()) {
-                    trusted_keys.push(pk);
-                    initial_peer_names.push((pk, peer.device_name.clone()));
-                }
+                trusted_keys.push(pk);
+                initial_peer_names.push((pk, peer.device_name.clone()));
             }
         }
         let trust_state = Arc::new(Mutex::new(ServerTrustState {
@@ -653,25 +702,41 @@ impl P2pHostBridge {
             active_pairing: None,
         }));
         let pc_device_name = env.probe.host_device_name();
+        let initial_signal_auth = build_signal_auth_from_blob(&blob, &client_keys);
+        let initial_peers = hub_peer_summaries_from_creds(&blob);
+        let lan_responder_state = Arc::new(Mutex::new(LanResponderState {
+            lan_discovery_key: blob.lan_discovery_key,
+            self_device_id: blob.device_id,
+            quic_port: 0,
+        }));
         let ctx = HostBridgeContext {
             env,
             dir: dir.to_path_buf(),
             creds_path,
             creds_lock,
+            client_keys,
+            fallback_relay_map_url,
             pc_device_id: Arc::new(Mutex::new(blob.device_id)),
             pc_device_name,
             pc_fp48: identity.fingerprint_sha384(),
             mdns_secret: Arc::new(Mutex::new(mdns_secret)),
             mdns_refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            lan_responder_state,
             trust_state: Arc::clone(&trust_state),
             pairing_ui: Arc::new(Mutex::new(PairingUiRuntime::default())),
-            hub_runtime: Arc::new(Mutex::new(HubRuntimeSnapshot::default())),
+            hub_runtime: Arc::new(Mutex::new(HubRuntimeSnapshot {
+                peers: initial_peers,
+                ..HubRuntimeSnapshot::default()
+            })),
             hub_link_state,
             pending_lua: Arc::new(Mutex::new(None)),
             crdt_sync,
             lua_apply,
             on_node_id,
             wake_hub: Arc::new((Mutex::new(false), Condvar::new())),
+            passport_refresh_requested: Arc::new(AtomicBool::new(false)),
+            relay_map_fallback_requested: Arc::new(AtomicBool::new(false)),
+            signal_auth_tx: tokio::sync::watch::channel(initial_signal_auth).0,
             hub_workers_alive: Arc::new((Mutex::new(0), Condvar::new())),
             clipboard_state: Arc::new(ClipboardSyncState::new(false)),
             clipboard_tx: tokio::sync::broadcast::channel(16).0,
@@ -772,16 +837,38 @@ impl P2pHostBridge {
                         *c.stun_mux_slot
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner) = Some(mux_handle);
+                        c.lan_responder_state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .quic_port = addr.port();
                     }
                     let _ = ready_tx.send(Ok((addr, is_dual_stack)));
                     let rt_handle = tokio::runtime::Handle::current();
                     if let Some(hub_ctx) = loop_ctx.clone() {
+                        // Best-effort L0 passive LAN UDP responder on port 41891 (zero idle traffic).
+                        if enable_mdns {
+                            let lan_state = Arc::clone(&hub_ctx.lan_responder_state);
+                            let lan_stop_rx = stop_rx.clone();
+                            if let Ok(lan_sock) = tokio::net::UdpSocket::bind(SocketAddr::from((
+                                Ipv4Addr::UNSPECIFIED,
+                                LAN_DISCOVERY_UDP_PORT,
+                            )))
+                            .await
+                            {
+                                tokio::spawn(run_lan_discovery_responder(
+                                    lan_sock,
+                                    lan_state,
+                                    lan_stop_rx,
+                                ));
+                            }
+                        }
                         spawn_hub_workers(
                             hub_ctx,
                             addr,
                             is_dual_stack,
                             rt_handle,
                             stop_flag_rt,
+                            stop_rx.clone(),
                         );
                     }
 
@@ -1179,6 +1266,17 @@ impl P2pHostBridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let connected_pubkeys: HashSet<[u8; MLDSA87_PUBKEY_BYTES]> = {
+            let conns = ctx
+                .active_conns
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            conns
+                .iter()
+                .filter(|(_, _, conn)| conn.close_reason().is_none())
+                .map(|(_, pk, _)| *pk)
+                .collect()
+        };
         let pending_lua = ctx
             .pending_lua
             .lock()
@@ -1191,19 +1289,25 @@ impl P2pHostBridge {
                 self_device_name: ctx.pc_device_name.clone(),
                 hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
                 stun_ipv4: rt.stun_ipv4,
-                online_peers: rt.online_peers,
+                nat_type: rt.nat_type,
+                relay_node_id: rt.relay_node_id,
+                online_peers: connected_pubkeys.len(),
                 peers: rt.peers,
                 pending_lua,
             });
         };
+        let peers = hub_peer_summaries_from_creds_with_online(&blob, &connected_pubkeys, &rt.peers);
+        let online_peers = peers.iter().filter(|p| p.online).count();
         Ok(HubAccountStatusView {
             linked: blob.device_token.is_some(),
             device_id_hex: format_uuid(&blob.device_id),
             self_device_name: ctx.pc_device_name.clone(),
             hub_base_url: blob.hub_base_url.clone(),
             stun_ipv4: rt.stun_ipv4,
-            online_peers: rt.online_peers,
-            peers: rt.peers,
+            nat_type: rt.nat_type,
+            relay_node_id: rt.relay_node_id,
+            online_peers,
+            peers,
             pending_lua,
         })
     }
@@ -1254,6 +1358,11 @@ impl P2pHostBridge {
             *ctx.hub_runtime
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = HubRuntimeSnapshot::default();
+            ctx.lan_responder_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .lan_discovery_key = None;
+            let _ = ctx.signal_auth_tx.send(None);
         }
     }
 
@@ -1265,6 +1374,14 @@ impl P2pHostBridge {
                     *ctx.pc_device_id
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner) = blob.device_id;
+                    sync_lan_responder_from_blob(ctx, &blob);
+                    let peers = hub_peer_summaries_from_creds(&blob);
+                    ctx.hub_runtime
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .peers = peers;
+                    let auth = build_signal_auth_from_blob(&blob, &ctx.client_keys);
+                    let _ = ctx.signal_auth_tx.send(auth);
                     sync_trust_state_from_creds(ctx, &blob, &[], &[])
                 } else {
                     Vec::new()
@@ -1293,7 +1410,7 @@ fn bind_p2p_server_with_fallback(
     trust_policy: TrustPolicy,
 ) -> io::Result<P2pServer> {
     match P2pServer::bind(bind_addr, identity, trust_policy.clone()) {
-        Ok(s) => return Ok(s),
+        Ok(s) => Ok(s),
         Err(first_err) => {
             let mut fallbacks: Vec<SocketAddr> = Vec::new();
             if bind_addr.is_ipv6() && bind_addr.ip().is_unspecified() {
@@ -1446,10 +1563,10 @@ impl MdnsAdvertiser {
 
 impl Drop for MdnsAdvertiser {
     fn drop(&mut self) {
-        if let Ok(mut st) = self.state.lock() {
-            if let Some(fullname) = st.1.take() {
-                let _ = self.daemon.unregister(&fullname);
-            }
+        if let Ok(mut st) = self.state.lock()
+            && let Some(fullname) = st.1.take()
+        {
+            let _ = self.daemon.unregister(&fullname);
         }
         let _ = self.daemon.shutdown();
     }
@@ -1464,6 +1581,8 @@ pub struct P2pSwitch {
     bind_addr: SocketAddr,
     env: P2pPlatformEnv,
     creds_lock: Arc<Mutex<()>>,
+    client_keys: Arc<ClientKeySet>,
+    fallback_relay_map_url: Arc<String>,
     crdt_sync: Option<CrdtSyncHandler>,
     lua_apply: Option<LuaApplyHandler>,
     on_node_id: Option<NodeIdChangeHandler>,
@@ -1476,7 +1595,7 @@ pub struct P2pSwitch {
 
 enum SwitchState {
     Off,
-    On(P2pHostBridge),
+    On(Box<P2pHostBridge>),
     /// Switched on, but the listener could not start; the next `apply(true)` tries again.
     Failed(String),
 }
@@ -1501,6 +1620,8 @@ impl P2pSwitch {
             bind_addr,
             env,
             creds_lock: Arc::new(Mutex::new(())),
+            client_keys: Arc::new(ClientKeySet::embedded()),
+            fallback_relay_map_url: Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
             crdt_sync,
             lua_apply,
             on_node_id,
@@ -1534,10 +1655,12 @@ impl P2pSwitch {
                 self.lua_apply.clone(),
                 self.on_node_id.clone(),
                 Some(Arc::clone(&self.hub_link_state)),
+                Arc::clone(&self.client_keys),
+                Arc::clone(&self.fallback_relay_map_url),
             ) {
                 Ok(bridge) => {
                     bridge.set_clipboard_sync_enabled(clipboard_sync);
-                    SwitchState::On(bridge)
+                    SwitchState::On(Box::new(bridge))
                 }
                 Err(error) => {
                     eprintln!("phone collaboration listener did not start: {error}");
@@ -1562,6 +1685,8 @@ impl P2pSwitch {
             bind_addr: self.bind_addr,
             env: self.env.clone(),
             creds_lock: Arc::clone(&self.creds_lock),
+            client_keys: Arc::clone(&self.client_keys),
+            fallback_relay_map_url: Arc::clone(&self.fallback_relay_map_url),
             crdt_sync: self.crdt_sync.clone(),
             lua_apply: self.lua_apply.clone(),
             on_node_id: self.on_node_id.clone(),
@@ -1622,10 +1747,12 @@ impl P2pSwitch {
             self.lua_apply.clone(),
             self.on_node_id.clone(),
             Some(Arc::clone(&self.hub_link_state)),
+            Arc::clone(&self.client_keys),
+            Arc::clone(&self.fallback_relay_map_url),
         ) {
             Ok(bridge) => {
                 bridge.set_clipboard_sync_enabled(self.clipboard_sync.load(Ordering::Acquire));
-                SwitchState::On(bridge)
+                SwitchState::On(Box::new(bridge))
             }
             Err(error) => {
                 eprintln!("phone collaboration listener failed to reload: {error}");
@@ -1781,19 +1908,24 @@ impl P2pSwitch {
                 self_device_name: pc_name,
                 hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
                 stun_ipv4: None,
+                nat_type: None,
+                relay_node_id: None,
                 online_peers: 0,
                 peers: Vec::new(),
                 pending_lua: None,
             });
         };
+        let peers = hub_peer_summaries_from_creds(&blob);
         Ok(HubAccountStatusView {
             linked: blob.device_token.is_some(),
             device_id_hex: format_uuid(&blob.device_id),
             self_device_name: pc_name,
             hub_base_url: blob.hub_base_url.clone(),
             stun_ipv4: None,
+            nat_type: None,
+            relay_node_id: None,
             online_peers: 0,
-            peers: Vec::new(),
+            peers,
             pending_lua: None,
         })
     }
@@ -1925,6 +2057,7 @@ impl P2pSwitch {
                 let link_state = Arc::clone(&self.hub_link_state);
                 let creds_lock = Arc::clone(&self.creds_lock);
                 let env_credentials = Arc::clone(&self.env.credentials);
+                let client_keys = Arc::clone(&self.client_keys);
                 let creds_path = self.directory.join(self.env.credentials.credentials_filename());
                 let switch_state = Arc::clone(&self.state);
                 let on_node_id = self.on_node_id.clone();
@@ -1949,6 +2082,7 @@ impl P2pSwitch {
                             slot: active_id,
                             mine: poll_id,
                         };
+                        let allow_dev = is_dev_loopback_hub_url(&base_url);
                         let client = match HubClient::new(&base_url) {
                             Ok(c) => c,
                             Err(e) => {
@@ -1959,7 +2093,7 @@ impl P2pSwitch {
                                 return;
                             }
                         };
-                        match client.poll_link(&session) {
+                        match client.poll_link(&session, &client_keys, allow_dev) {
                             Ok(HubLinkPollResult::Pending) => {}
                             Ok(HubLinkPollResult::Expired) => {
                                 let mut g = link_state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1968,16 +2102,22 @@ impl P2pSwitch {
                                 }
                             }
                             Ok(HubLinkPollResult::Linked {
+                                user_id,
                                 self_device_id,
                                 device_token,
-                                peers,
+                                passport,
+                                passport_expires_at_unix,
+                                peer_directory,
+                                relay_map,
+                                relay_map_envelope,
                             }) => {
                                 let token_zero = Zeroizing::new(device_token);
+                                let passport_zero = Zeroizing::new(passport);
                                 // Lock order: `switch_state` -> `creds_lock` -> `trust_state` / `hub_link_state`.
                                 let st = switch_state
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner);
-                                let save_res = (|| -> io::Result<Option<([u8; 16], Vec<[u8; MLDSA87_PUBKEY_BYTES]>)>> {
+                                let save_res = (|| -> io::Result<LinkedPeerSaveOutput> {
                                     let _g = creds_lock
                                         .lock()
                                         .unwrap_or_else(PoisonError::into_inner);
@@ -1991,7 +2131,7 @@ impl P2pSwitch {
                                                 if *cg == link_gen && cs.link_id == session.link_id
                                         );
                                         if !still_same_waiting {
-                                            // Session cancelled/replaced while polling: discard and zeroize token.
+                                            // Session cancelled/replaced while polling: discard and zeroize secrets.
                                             return Ok(None);
                                         }
                                     }
@@ -2001,17 +2141,40 @@ impl P2pSwitch {
                                             "device credentials missing",
                                         ));
                                     };
+                                    if peer_directory.uid != user_id {
+                                        return Err(io::Error::other(
+                                            "link/poll user_id disagrees with signed PeerDirectory uid",
+                                        ));
+                                    }
                                     if self_device_id != [0_u8; 16] {
                                         blob.device_id = self_device_id;
                                     }
                                     let final_id = blob.device_id;
                                     blob.device_token = Some(*token_zero);
-                                    let merged = merge_hub_peers_into_creds(
+                                    let outcome = apply_verified_peer_directory(
                                         &mut blob,
-                                        self_device_id,
-                                        &peers,
-                                        false,
+                                        &peer_directory,
+                                        true,
+                                    )
+                                    .map_err(|e| io::Error::other(e.to_string()))?;
+                                    let evicted_pubkeys = match outcome {
+                                        ApplyPeerDirOutcome::Applied { evicted_pubkeys, .. } => {
+                                            evicted_pubkeys
+                                        }
+                                        ApplyPeerDirOutcome::SelfRevoked { .. } => {
+                                            return Err(io::Error::other(
+                                                "initial PeerDirectory excluded local device",
+                                            ));
+                                        }
+                                    };
+                                    let _ = apply_verified_relay_map(
+                                        &mut blob,
+                                        &relay_map,
+                                        *relay_map_envelope,
                                     );
+                                    blob.passport = Some((*passport_zero).clone());
+                                    blob.passport_expires_at_unix = passport_expires_at_unix;
+                                    blob.passport_refreshed_at_unix = now_unix_secs();
                                     env_credentials.save(&creds_path, &blob)?;
                                     let to_disconnect = if let SwitchState::On(bridge) = &*st
                                         && let Some(ref ctx) = bridge.ctx
@@ -2019,11 +2182,12 @@ impl P2pSwitch {
                                         *ctx.pc_device_id
                                             .lock()
                                             .unwrap_or_else(PoisonError::into_inner) = final_id;
+                                        sync_lan_responder_from_blob(ctx, &blob);
                                         sync_trust_state_from_creds(
                                             ctx,
                                             &blob,
-                                            &merged.evicted_pubkeys,
-                                            &merged.accepted_names,
+                                            &evicted_pubkeys,
+                                            &[],
                                         )
                                     } else {
                                         Vec::new()
@@ -2101,23 +2265,16 @@ impl P2pSwitch {
                 return Ok(false);
             };
             let linked = blob.device_token.is_some();
-            if let Some(ref mut tok) = blob.device_token {
-                tok.zeroize();
-            }
-            blob.device_token = None;
             let mut removed = Vec::new();
-            blob.trusted_peers.retain(|peer| {
-                if peer.hub_only {
-                    if let Ok(pk) =
+            for peer in &blob.trusted_peers {
+                if peer.hub_only
+                    && let Ok(pk) =
                         <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(peer.mldsa87_pubkey.as_slice())
-                    {
-                        removed.push(pk);
-                    }
-                    false
-                } else {
-                    true
+                {
+                    removed.push(pk);
                 }
-            });
+            }
+            blob.clear_hub_account_state();
             self.env.credentials.save(&path, &blob)?;
             let disc = if let SwitchState::On(bridge) = &*state
                 && let Some(ref ctx) = bridge.ctx
@@ -3294,12 +3451,119 @@ async fn handle_peer_bi_stream(
     }
 }
 
-fn resolve_stun_probe_addr() -> Option<SocketAddr> {
-    let raw = std::env::var("CNIME_STUN_PROBE_ADDR")
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_STUN_PROBE_HOST.to_owned());
-    raw.to_socket_addrs().ok()?.find(SocketAddr::is_ipv4)
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+fn sync_lan_responder_from_blob(ctx: &HostBridgeContext, blob: &DeviceCredentialsBlob) {
+    let mut state = ctx
+        .lan_responder_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    state.lan_discovery_key = blob.lan_discovery_key;
+    state.self_device_id = blob.device_id;
+}
+
+fn hub_peer_summaries_from_creds(blob: &DeviceCredentialsBlob) -> Vec<HubPeerSummaryView> {
+    let empty = HashSet::new();
+    hub_peer_summaries_from_creds_with_online(blob, &empty, &[])
+}
+
+fn hub_peer_summaries_from_creds_with_online(
+    blob: &DeviceCredentialsBlob,
+    connected_pubkeys: &HashSet<[u8; MLDSA87_PUBKEY_BYTES]>,
+    runtime_peers: &[HubPeerSummaryView],
+) -> Vec<HubPeerSummaryView> {
+    blob.trusted_peers
+        .iter()
+        .filter(|p| {
+            p.device_id != blob.device_id
+                && p.validate().is_ok()
+                && !blob.is_peer_revoked(&p.device_id, &p.pubkey_sha384)
+        })
+        .map(|p| {
+            let id_hex = format_uuid(&p.device_id);
+            let is_connected =
+                <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(p.mldsa87_pubkey.as_slice())
+                    .is_ok_and(|pk| connected_pubkeys.contains(&pk));
+            let rt_peer = runtime_peers.iter().find(|rp| rp.device_id_hex == id_hex);
+            HubPeerSummaryView {
+                device_id_hex: id_hex,
+                device_name: p.device_name.clone(),
+                platform: platform_label(p.platform).to_owned(),
+                online: is_connected || rt_peer.is_some_and(|rp| rp.online),
+                can_serve_compute: p.can_serve_compute,
+                stun_ipv4: rt_peer.and_then(|rp| rp.stun_ipv4.clone()),
+            }
+        })
+        .collect()
+}
+
+fn build_signal_auth_from_blob(
+    blob: &DeviceCredentialsBlob,
+    keys: &ClientKeySet,
+) -> Option<SignalAuthState> {
+    blob.device_token?;
+    let passport = blob.passport.as_ref().filter(|p| !p.trim().is_empty())?;
+    let allow_dev = is_dev_loopback_hub_url(&blob.hub_base_url);
+    let relay_map = load_active_relay_map(blob, keys, allow_dev).ok()?;
+    Some(SignalAuthState {
+        passport: Zeroizing::new(passport.clone()),
+        relay_map,
+        allow_dev,
+    })
+}
+
+async fn resolve_host_stun_addrs(node: &RelayMapNode, allow_dev: bool) -> Vec<SocketAddr> {
+    if let Ok(raw) = std::env::var("CNIME_STUN_PROBE_ADDR") {
+        let hosts: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !hosts.is_empty() {
+            return resolve_stun_addrs_v4_only(&hosts).await;
+        }
+    }
+    if !node.stun_addrs.is_empty() {
+        return resolve_stun_addrs_v4_only(&node.stun_addrs).await;
+    }
+    if allow_dev {
+        return Vec::new();
+    }
+    let defaults: Vec<String> = DEFAULT_STUN_PROBE_HOSTS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    resolve_stun_addrs_v4_only(&defaults).await
+}
+
+async fn probe_host_dual_ipv4_nat(
+    ctx: &HostBridgeContext,
+    node: &RelayMapNode,
+    allow_dev: bool,
+) -> (Option<String>, NatType) {
+    let stun_addrs = resolve_host_stun_addrs(node, allow_dev).await;
+    if stun_addrs.is_empty() {
+        return (None, NatType::Unknown);
+    }
+    let Some(mux) = ctx
+        .stun_mux_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    else {
+        return (None, NatType::Unknown);
+    };
+    let res = mux
+        .probe_dual_ipv4_nat(&stun_addrs, Duration::from_millis(DUAL_STUN_TOTAL_TIMEOUT_MS))
+        .await;
+    (res.public_ipv4.map(|a| a.to_string()), res.nat_type)
 }
 
 fn collect_local_ips_for_socket(listen_addr: SocketAddr, is_dual_stack: bool) -> Vec<IpAddr> {
@@ -3350,181 +3614,6 @@ fn collect_local_addrs_for_socket(
         }
     }
     (lan, ipv6)
-}
-
-struct HubMergeOutcome {
-    changed: bool,
-    summaries: Vec<HubPeerSummaryView>,
-    online_cnt: usize,
-    evicted_pubkeys: Vec<[u8; MLDSA87_PUBKEY_BYTES]>,
-    accepted_names: Vec<([u8; MLDSA87_PUBKEY_BYTES], String)>,
-}
-
-/// Safely merges Hub-supplied peer entries into `cur` without ever allowing Hub to:
-/// 1) resurrect revoked device IDs or revoked pubkey SHA-384 digests,
-/// 2) overwrite a locally QR-paired (`!hub_only`) peer's pubkey or `device_id`,
-/// 3) promote any Hub-supplied pubkey to `hub_only = false`.
-fn merge_hub_peers_into_creds(
-    cur: &mut DeviceCredentialsBlob,
-    self_device_id: [u8; 16],
-    peers: &[HubPeerEntry],
-    prune_missing_hub_only: bool,
-) -> HubMergeOutcome {
-    let mut changed = false;
-    if self_device_id != [0_u8; 16] && cur.device_id == [0_u8; 16] {
-        cur.device_id = self_device_id;
-        changed = true;
-    }
-    let effective_self_id = cur.device_id;
-    let mut active_hub_ids = Vec::new();
-    let mut summaries = Vec::new();
-    let mut online_cnt = 0_usize;
-    let mut evicted_pubkeys = Vec::new();
-    let mut accepted_names = Vec::new();
-
-    for p in peers {
-        if p.device_id == effective_self_id
-            || (self_device_id != [0_u8; 16] && p.device_id == self_device_id)
-        {
-            continue;
-        }
-        if p.device_id != p.trusted_peer.device_id || p.trusted_peer.validate().is_err() {
-            continue;
-        }
-        if cur.is_peer_revoked(&p.device_id, &p.trusted_peer.pubkey_sha384) {
-            continue;
-        }
-        // Reject any Hub entry colliding with a locally QR-paired (`!hub_only`) peer whose
-        // pubkey OR device_id does not match identically.
-        let qr_conflict = cur.trusted_peers.iter().any(|t| {
-            !t.hub_only
-                && ((t.device_id == p.device_id
-                    && t.pubkey_sha384 != p.trusted_peer.pubkey_sha384)
-                    || (t.pubkey_sha384 == p.trusted_peer.pubkey_sha384
-                        && t.device_id != p.device_id))
-        });
-        if qr_conflict {
-            continue;
-        }
-
-        let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(p.trusted_peer.mldsa87_pubkey.as_slice())
-        else {
-            continue;
-        };
-        active_hub_ids.push(p.device_id);
-        if p.online {
-            online_cnt += 1;
-        }
-        summaries.push(HubPeerSummaryView {
-            device_id_hex: format_uuid(&p.device_id),
-            device_name: p.device_name.clone(),
-            platform: platform_label(p.platform).to_owned(),
-            online: p.online,
-            can_serve_compute: p.can_serve_compute,
-            stun_ipv4: p.stun_ipv4.clone(),
-        });
-        accepted_names.push((pk, p.trusted_peer.device_name.clone()));
-
-        if let Some(local_qr) = cur.trusted_peers.iter_mut().find(|t| {
-            !t.hub_only
-                && t.device_id == p.device_id
-                && t.pubkey_sha384 == p.trusted_peer.pubkey_sha384
-        }) {
-            if local_qr.device_name != p.trusted_peer.device_name
-                || local_qr.can_serve_compute != p.trusted_peer.can_serve_compute
-            {
-                local_qr.device_name = p.trusted_peer.device_name.clone();
-                local_qr.can_serve_compute = p.trusted_peer.can_serve_compute;
-                changed = true;
-            }
-            cur.trusted_peers.retain(|t| {
-                if t.hub_only
-                    && (t.device_id == p.device_id
-                        || t.pubkey_sha384 == p.trusted_peer.pubkey_sha384)
-                {
-                    if let Ok(old_pk) =
-                        <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(t.mldsa87_pubkey.as_slice())
-                    {
-                        evicted_pubkeys.push(old_pk);
-                    }
-                    changed = true;
-                    false
-                } else {
-                    true
-                }
-            });
-            continue;
-        }
-
-        let already_exact = cur.trusted_peers.iter().any(|t| {
-            t.hub_only
-                && t.device_id == p.device_id
-                && t.pubkey_sha384 == p.trusted_peer.pubkey_sha384
-                && t.device_name == p.trusted_peer.device_name
-                && t.can_serve_compute == p.trusted_peer.can_serve_compute
-        });
-        if !already_exact {
-            let existing_sec = cur
-                .trusted_peers
-                .iter()
-                .find(|t| {
-                    t.hub_only
-                        && t.device_id == p.device_id
-                        && t.pubkey_sha384 == p.trusted_peer.pubkey_sha384
-                })
-                .and_then(|t| t.mdns_secret);
-            cur.trusted_peers.retain(|t| {
-                if t.hub_only
-                    && (t.device_id == p.device_id
-                        || t.pubkey_sha384 == p.trusted_peer.pubkey_sha384)
-                {
-                    if t.mldsa87_pubkey != p.trusted_peer.mldsa87_pubkey
-                        && let Ok(old_pk) =
-                            <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(t.mldsa87_pubkey.as_slice())
-                    {
-                        evicted_pubkeys.push(old_pk);
-                    }
-                    false
-                } else {
-                    true
-                }
-            });
-            let mut tp = p.trusted_peer.clone();
-            if tp.mdns_secret.is_none() {
-                tp.mdns_secret = existing_sec;
-            }
-            tp.hub_only = true;
-            cur.trusted_peers.push(tp);
-            changed = true;
-        }
-    }
-
-    if prune_missing_hub_only {
-        cur.trusted_peers.retain(|t| {
-            if t.hub_only && !active_hub_ids.contains(&t.device_id) {
-                if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(t.mldsa87_pubkey.as_slice()) {
-                    evicted_pubkeys.push(pk);
-                }
-                changed = true;
-                false
-            } else {
-                true
-            }
-        });
-    }
-
-    evicted_pubkeys.retain(|ev| {
-        !cur.trusted_peers
-            .iter()
-            .any(|t| t.mldsa87_pubkey.as_slice() == ev.as_slice())
-    });
-    HubMergeOutcome {
-        changed,
-        summaries,
-        online_cnt,
-        evicted_pubkeys,
-        accepted_names,
-    }
 }
 
 /// Rebuilds `trust_state.pinned_pubkeys` and `peer_names` atomically from `cur` while caller holds
@@ -3610,22 +3699,18 @@ fn revoke_hub_token_and_hub_peers(ctx: &HostBridgeContext, failed_token: &[u8; D
         if !hub_token_matches(cur.device_token.as_ref(), failed_token) {
             return;
         }
-        if let Some(ref mut tok) = cur.device_token {
-            tok.zeroize();
-        }
-        cur.device_token = None;
         let mut evicted = Vec::new();
-        cur.trusted_peers.retain(|t| {
-            if t.hub_only {
-                if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(t.mldsa87_pubkey.as_slice()) {
-                    evicted.push(pk);
-                }
-                false
-            } else {
-                true
+        for t in &cur.trusted_peers {
+            if t.hub_only
+                && let Ok(pk) =
+                    <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(t.mldsa87_pubkey.as_slice())
+            {
+                evicted.push(pk);
             }
-        });
+        }
+        cur.clear_hub_account_state();
         let _ = ctx.env.credentials.save(&ctx.creds_path, &cur);
+        sync_lan_responder_from_blob(ctx, &cur);
         if let Some(ref link_state) = ctx.hub_link_state {
             let mut g = link_state.lock().unwrap_or_else(PoisonError::into_inner);
             if matches!(*g, HubLinkUiState::Linked) {
@@ -3634,6 +3719,7 @@ fn revoke_hub_token_and_hub_peers(ctx: &HostBridgeContext, failed_token: &[u8; D
         }
         sync_trust_state_from_creds(ctx, &cur, &evicted, &[])
     };
+    let _ = ctx.signal_auth_tx.send(None);
     ctx.cancel_all_relays();
     for pk in &to_disconnect {
         ctx.disconnect_pubkey(pk);
@@ -3641,6 +3727,86 @@ fn revoke_hub_token_and_hub_peers(ctx: &HostBridgeContext, failed_token: &[u8; D
     *ctx.hub_runtime
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = HubRuntimeSnapshot::default();
+}
+
+/// Verifies a ClientKey-signed `RevocationProof` from `/signal` (`peer_revoked` / `user_revoked`)
+/// against `ctx.client_keys` + local paired `user_id`, rejecting forged/cross-UID proofs without
+/// touching local state. On valid proof, immediately evicts the peer (or self), cancels relays,
+/// and terminates active direct P2P QUIC connections.
+fn handle_signed_revocation_proof(ctx: &HostBridgeContext, env: &SignedEnvelope) -> bool {
+    let local_uid = {
+        let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        ctx.env
+            .credentials
+            .load(&ctx.creds_path)
+            .ok()
+            .flatten()
+            .filter(|b| b.device_token.is_some())
+            .and_then(|b| b.user_id)
+            .filter(|u| *u != [0_u8; 16])
+    };
+    let Some(local_uid) = local_uid else {
+        return false;
+    };
+    let Ok(proof) = verify_revocation_proof(env, &ctx.client_keys, Some(local_uid)) else {
+        return false;
+    };
+    let (self_revoked, revoked_device_id, to_disconnect) = {
+        let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(Some(mut cur)) = ctx.env.credentials.load(&ctx.creds_path) else {
+            return false;
+        };
+        if cur.device_token.is_none() || cur.user_id != Some(local_uid) {
+            return false;
+        }
+        let Ok(outcome) = apply_verified_revocation_proof(&mut cur, &proof) else {
+            return false;
+        };
+        let _ = ctx.env.credentials.save(&ctx.creds_path, &cur);
+        sync_lan_responder_from_blob(ctx, &cur);
+        let peers_summary = hub_peer_summaries_from_creds(&cur);
+        match outcome {
+            ApplyPeerDirOutcome::SelfRevoked { evicted_pubkeys, .. } => {
+                if let Some(ref link_state) = ctx.hub_link_state {
+                    let mut g = link_state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if matches!(*g, HubLinkUiState::Linked) {
+                        *g = HubLinkUiState::Idle;
+                    }
+                }
+                let disc = sync_trust_state_from_creds(ctx, &cur, &evicted_pubkeys, &[]);
+                (true, None, disc)
+            }
+            ApplyPeerDirOutcome::Applied { evicted_pubkeys, .. } => {
+                ctx.hub_runtime
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .peers = peers_summary;
+                let disc = sync_trust_state_from_creds(ctx, &cur, &evicted_pubkeys, &[]);
+                let dev_id = match proof.kind {
+                    ime_p2p_quic::RevocationProofKind::DeviceRevoke { device_id } => Some(device_id),
+                    ime_p2p_quic::RevocationProofKind::UserRevoke { .. } => None,
+                };
+                (false, dev_id, disc)
+            }
+        }
+    };
+    if self_revoked {
+        let _ = ctx.signal_auth_tx.send(None);
+        ctx.cancel_all_relays();
+        *ctx.hub_runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = HubRuntimeSnapshot::default();
+    } else if let Some(dev_id) = revoked_device_id {
+        ctx.cancel_relays_for_device(&dev_id);
+        // `imehub` rotates `lan_discovery_key` and bumps `dir_seq` on every device revocation;
+        // trigger an immediate Passport/PeerDirectory refresh so L0 LAN discovery rotates off
+        // the revoked device's key without waiting up to 24h.
+        ctx.request_passport_refresh(false);
+    }
+    for pk in &to_disconnect {
+        ctx.disconnect_pubkey(pk);
+    }
+    true
 }
 
 fn allowed_punch_device_ids(blob: &DeviceCredentialsBlob) -> HashSet<[u8; 16]> {
@@ -3666,14 +3832,19 @@ fn allowed_relay_peers(
         .collect()
 }
 
-fn has_matching_hub_token(ctx: &HostBridgeContext, token: &[u8; DEVICE_TOKEN_BYTES]) -> bool {
+fn has_matching_linked_passport(ctx: &HostBridgeContext, passport: &str) -> bool {
     let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
     ctx.env
         .credentials
         .load(&ctx.creds_path)
         .ok()
         .flatten()
-        .is_some_and(|b| hub_token_matches(b.device_token.as_ref(), token))
+        .is_some_and(|b| {
+            b.device_token.is_some()
+                && b.passport
+                    .as_deref()
+                    .is_some_and(|cur| verify_slices_are_equal(cur.as_bytes(), passport.as_bytes()).is_ok())
+        })
 }
 
 fn is_allowed_punch_target_with_policy(addr: SocketAddr, allow_test_local: bool) -> bool {
@@ -3744,13 +3915,21 @@ fn filter_punch_targets(
     targets
 }
 
-fn apply_punch_signals(
-    signals: &[PunchSignal],
+fn apply_punch_signal_v2(
+    sig: &PunchSignal,
     allowed_ids: &HashSet<[u8; 16]>,
+    lan_discovery_key: Option<[u8; LAN_DISCOVERY_KEY_BYTES]>,
+    self_device_id: [u8; 16],
     stun_mux_slot: &Arc<Mutex<Option<P2pStunMuxHandle>>>,
     rt_handle: &tokio::runtime::Handle,
 ) {
-    if signals.is_empty() || allowed_ids.is_empty() {
+    if allowed_ids.is_empty() {
+        return;
+    }
+    let Ok(from_id) = parse_uuid_bytes(sig.from_device_id.trim()) else {
+        return;
+    };
+    if !allowed_ids.contains(&from_id) {
         return;
     }
     let Some(mux) = stun_mux_slot
@@ -3760,24 +3939,23 @@ fn apply_punch_signals(
     else {
         return;
     };
-    let targets: Vec<SocketAddr> = filter_punch_targets(signals, allowed_ids, cfg!(test))
-        .into_iter()
-        .filter(|addr| mux.supports_target(*addr))
-        .collect();
+    let targets: Vec<SocketAddr> =
+        filter_punch_targets(std::slice::from_ref(sig), allowed_ids, cfg!(test))
+            .into_iter()
+            .filter(|addr| mux.supports_target(*addr))
+            .collect();
     if targets.is_empty() {
         return;
     }
     rt_handle.spawn(async move {
-        mux.send_punch_burst(&targets).await;
+        if let Some(key) = lan_discovery_key {
+            let key_z = Zeroizing::new(key);
+            mux.send_punch_burst_v2(&targets, &key_z, &self_device_id, &from_id)
+                .await;
+        } else {
+            mux.send_punch_burst(&targets).await;
+        }
     });
-}
-
-fn wait_hub_or_stop(wake_hub: &(Mutex<bool>, Condvar), stop_flag: &AtomicBool, timeout: Duration) {
-    let (lock, cvar) = wake_hub;
-    let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    if !stop_flag.load(Ordering::Acquire) {
-        let _ = cvar.wait_timeout(guard, timeout);
-    }
 }
 
 struct HubWorkerAliveGuard(Arc<(Mutex<usize>, Condvar)>);
@@ -3837,16 +4015,20 @@ async fn wait_relay_cancelled(
     }
 }
 
-fn apply_relay_signals(
+fn apply_relay_invites(
     ctx: &HostBridgeContext,
-    signals: &[PunchSignal],
+    invites: &[RelayInviteSignal],
+    relay_map: &VerifiedRelayMap,
     allowed_peers: &HashMap<[u8; 16], [u8; MLDSA87_PUBKEY_BYTES]>,
-    hub_base_url: &str,
-    token: &[u8; DEVICE_TOKEN_BYTES],
+    passport: &str,
     rt_handle: &tokio::runtime::Handle,
     stop_flag: &Arc<AtomicBool>,
 ) {
-    if signals.is_empty() || allowed_peers.is_empty() || stop_flag.load(Ordering::Acquire) {
+    if invites.is_empty()
+        || allowed_peers.is_empty()
+        || passport.trim().is_empty()
+        || stop_flag.load(Ordering::Acquire)
+    {
         return;
     }
     let Some(mux) = ctx
@@ -3857,32 +4039,36 @@ fn apply_relay_signals(
     else {
         return;
     };
-    // Capture relay epoch strictly BEFORE checking the Hub token so a concurrent
+    // Capture relay epoch strictly BEFORE checking linked Passport credentials so a concurrent
     // unlink/revocation advancing the epoch aborts the entire batch.
     let start_epoch = *ctx.relay_epoch_tx.borrow();
-    let mut token_verified = false;
+    let mut passport_verified = false;
 
-    for sig in signals {
+    for invite in invites {
         if stop_flag.load(Ordering::Acquire) || *ctx.relay_epoch_tx.borrow() != start_epoch {
             return;
         }
-        let Some(raw_sid) = sig.relay_session_id.as_deref() else {
+        // Strictly resolve WSS base URL & validated ws_path from the ClientKey-verified RelayMap
+        // (`docs/ime-relay-design.md` §4.2): NEVER trust arbitrary URLs or unknown `relay_id`.
+        let Ok((ws_base_url, ws_path)) = relay_map.resolve_relay_ws_target(
+            invite.relay_id.trim(),
+            invite.session_id.trim(),
+            invite.ws_path.trim(),
+        ) else {
             continue;
         };
-        if raw_sid.trim().is_empty() || !is_valid_relay_session_id(raw_sid) {
-            continue;
-        }
-        let Ok(from_id) = parse_uuid_bytes(sig.from_device_id.trim()) else {
+        let raw_sid = invite.session_id.trim();
+        let Ok(from_id) = parse_uuid_bytes(invite.from_device_id.trim()) else {
             continue;
         };
         let Some(&peer_pubkey) = allowed_peers.get(&from_id) else {
             continue;
         };
-        if !token_verified {
-            if !has_matching_hub_token(ctx, token) {
+        if !passport_verified {
+            if !has_matching_linked_passport(ctx, passport) {
                 return;
             }
-            token_verified = true;
+            passport_verified = true;
         }
         if *ctx.relay_epoch_tx.borrow() != start_epoch {
             return;
@@ -3983,9 +4169,8 @@ fn apply_relay_signals(
         relay_ctx.lua_apply = None;
         relay_ctx.on_node_id = None;
         let mux_task = mux.clone();
-        let ws_path = format!("{RELAY_WS_PATH_PREFIX}{raw_sid}");
-        let base_url = hub_base_url.to_owned();
-        let token_task = Zeroizing::new(*token);
+        let base_url = ws_base_url.to_owned();
+        let passport_task = Zeroizing::new(passport.to_owned());
         let sid_owned = raw_sid.to_owned();
         let mut epoch_cancel_rx = ctx.relay_epoch_tx.subscribe();
         let stop_flag_task = Arc::clone(stop_flag);
@@ -4004,16 +4189,15 @@ fn apply_relay_signals(
                     drop(slot);
                     return;
                 }
-                res = RelayWsConn::connect_with_timeout(&base_url, &ws_path, &token_task, RELAY_CONNECT_TIMEOUT) => {
+                res = RelayWsConn::connect_with_timeout(&base_url, &ws_path, &passport_task, RELAY_CONNECT_TIMEOUT) => {
                     match res {
                         Ok(ws) => ws,
-                        Err(RelayError::HttpStatus(401)) => {
+                        Err(err) if err.auth_reject_kind().is_some() => {
+                            // Zero-trust rule: a cloud relay node returning 401/4002/4003/1008
+                            // triggers an authoritative Passport refresh against `imehub`, NEVER
+                            // blindly wiping local credentials offline.
                             drop(slot);
-                            let revoke_ctx = relay_ctx.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                revoke_hub_token_and_hub_peers(&revoke_ctx, &token_task);
-                            })
-                            .await;
+                            relay_ctx.request_passport_refresh(false);
                             return;
                         }
                         Err(_) => {
@@ -4023,7 +4207,7 @@ fn apply_relay_signals(
                     }
                 }
             };
-            drop(token_task);
+            drop(passport_task);
             if *session_cancel_rx.borrow()
                 || *epoch_cancel_rx.borrow() != start_epoch
                 || *slot_closed_rx.borrow()
@@ -4058,336 +4242,694 @@ fn spawn_hub_workers(
     is_dual_stack: bool,
     rt_handle: tokio::runtime::Handle,
     stop_flag: Arc<AtomicBool>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    // Strip unused CRDT/Lua callbacks so detached Hub threads NEVER extend the lifetime of
+    // Strip unused CRDT/Lua callbacks so detached Hub threads/tasks NEVER extend the lifetime of
     // `PersonalizationState` or pin `user-data.dpapi` directory handles after `stop()`.
-    let mut hb_ctx = ctx.clone();
-    hb_ctx.crdt_sync = None;
-    hb_ctx.lua_apply = None;
-    let hb_rt = rt_handle.clone();
-    let hb_stop = Arc::clone(&stop_flag);
-    let hb_alive = HubWorkerAliveGuard::enter(&hb_ctx.hub_workers_alive);
+    let mut pass_ctx = ctx.clone();
+    pass_ctx.crdt_sync = None;
+    pass_ctx.lua_apply = None;
+    let pass_stop = Arc::clone(&stop_flag);
+    let pass_alive = HubWorkerAliveGuard::enter(&pass_ctx.hub_workers_alive);
     if thread::Builder::new()
-        .name("cnime-hub-heartbeat".to_owned())
+        .name("cnime-hub-passport".to_owned())
         .spawn(move || {
-            let _alive = hb_alive;
-            let mut last_peers_sync: Option<Instant> = None;
-            while !hb_stop.load(Ordering::Acquire) {
-                let maybe_creds = {
-                    let _g = hb_ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    hb_ctx.env.credentials.load(&hb_ctx.creds_path).ok().flatten()
-                };
-                if let Some(blob) = maybe_creds {
-                    if let Some(raw_token) = blob.device_token {
-                        let token = Zeroizing::new(raw_token);
-                        let stun_ipv4 = resolve_stun_probe_addr().and_then(|probe| {
-                            let mux = hb_ctx
-                                .stun_mux_slot
-                                .lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .clone()?;
-                            if !mux.supports_target(probe) {
-                                return None;
-                            }
-                            hb_rt
-                                .block_on(mux.probe_public_addr(
-                                    probe,
-                                    Duration::from_millis(STUN_PROBE_TIMEOUT_MS),
-                                ))
-                                .ok()
-                                .map(|a| a.to_string())
-                        });
-                        let (lan, ipv6) = collect_local_addrs_for_socket(listen_addr, is_dual_stack);
-                        if let Ok(client) = HubClient::new(&blob.hub_base_url) {
-                            let mut unauthorized = false;
-                            match client.heartbeat(
-                                &token,
-                                &lan,
-                                &ipv6,
-                                stun_ipv4.as_deref(),
-                                i16::try_from(HOST_COMPUTE_TELEMETRY.infer_benchmark_ms())
-                                    .unwrap_or(200),
-                                hb_ctx.env.probe.is_on_ac_power(),
-                            ) {
-                                Ok(signals) => {
-                                    if !signals.is_empty() && !hb_stop.load(Ordering::Acquire) {
-                                        let (allowed_ids, allowed_peers) = {
-                                            let _g = hb_ctx
-                                                .creds_lock
-                                                .lock()
-                                                .unwrap_or_else(PoisonError::into_inner);
-                                            hb_ctx
-                                                .env
-                                                .credentials
-                                                .load(&hb_ctx.creds_path)
-                                                .ok()
-                                                .flatten()
-                                                .filter(|b| {
-                                                    hub_token_matches(b.device_token.as_ref(), &token)
-                                                })
-                                                .map(|b| {
-                                                    (
-                                                        allowed_punch_device_ids(&b),
-                                                        allowed_relay_peers(&b),
-                                                    )
-                                                })
-                                                .unwrap_or_default()
-                                        };
-                                        apply_punch_signals(
-                                            &signals,
-                                            &allowed_ids,
-                                            &hb_ctx.stun_mux_slot,
-                                            &hb_rt,
-                                        );
-                                        apply_relay_signals(
-                                            &hb_ctx,
-                                            &signals,
-                                            &allowed_peers,
-                                            &blob.hub_base_url,
-                                            &token,
-                                            &hb_rt,
-                                            &hb_stop,
-                                        );
-                                    }
-                                }
-                                Err(err) if err.is_unauthorized() => {
-                                    unauthorized = true;
-                                    revoke_hub_token_and_hub_peers(&hb_ctx, &token);
-                                }
-                                Err(_) => {}
-                            }
-                            let due_peers = !unauthorized
-                                && last_peers_sync
-                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
-                            if due_peers {
-                                match client.get_peers(&token) {
-                                    Ok(snapshot) => {
-                                        last_peers_sync = Some(Instant::now());
-                                        let mut new_device_id: Option<[u8; 16]> = None;
-                                        let mut to_disconnect = Vec::new();
-                                        if !hb_stop.load(Ordering::Acquire) {
-                                            let _g = hb_ctx
-                                                .creds_lock
-                                                .lock()
-                                                .unwrap_or_else(PoisonError::into_inner);
-                                            if let Ok(Some(mut cur)) =
-                                                hb_ctx.env.credentials.load(&hb_ctx.creds_path)
-                                                && cur.device_token.as_ref() == Some(&*token)
-                                                && !hb_stop.load(Ordering::Acquire)
-                                            {
-                                                let prev_id = cur.device_id;
-                                                let merged = merge_hub_peers_into_creds(
-                                                    &mut cur,
-                                                    snapshot.self_device_id,
-                                                    &snapshot.peers,
-                                                    true,
-                                                );
-                                                let saved_ok = if merged.changed {
-                                                    hb_ctx
-                                                        .env
-                                                        .credentials
-                                                        .save(&hb_ctx.creds_path, &cur)
-                                                        .is_ok()
-                                                } else {
-                                                    true
-                                                };
-                                                if saved_ok {
-                                                    if cur.device_id != prev_id {
-                                                        *hb_ctx
-                                                            .pc_device_id
-                                                            .lock()
-                                                            .unwrap_or_else(PoisonError::into_inner) =
-                                                            cur.device_id;
-                                                        new_device_id = Some(cur.device_id);
-                                                    }
-                                                    to_disconnect = sync_trust_state_from_creds(
-                                                        &hb_ctx,
-                                                        &cur,
-                                                        &merged.evicted_pubkeys,
-                                                        &merged.accepted_names,
-                                                    );
-                                                    let mut rt_snap = hb_ctx
-                                                        .hub_runtime
-                                                        .lock()
-                                                        .unwrap_or_else(PoisonError::into_inner);
-                                                    rt_snap.stun_ipv4 = stun_ipv4;
-                                                    rt_snap.online_peers = merged.online_cnt;
-                                                    rt_snap.peers = merged.summaries;
-                                                }
-                                            }
-                                        }
-                                        for pk in &to_disconnect {
-                                            hb_ctx.disconnect_pubkey(pk);
-                                        }
-                                        if let (Some(new_id), Some(cb)) =
-                                            (new_device_id, hb_ctx.on_node_id.as_ref())
-                                        {
-                                            cb(ime_user_data::derive_node_id(&new_id));
-                                        }
-                                    }
-                                    Err(err) if err.is_unauthorized() => {
-                                        revoke_hub_token_and_hub_peers(&hb_ctx, &token);
-                                    }
-                                    Err(_) => {}
-                                }
-                            } else if !unauthorized {
-                                let _g = hb_ctx
+            let _alive = pass_alive;
+            run_passport_refresh_worker(pass_ctx, pass_stop);
+        })
+        .is_err()
+    {
+        eprintln!("failed to spawn cnime-hub-passport thread");
+    }
+
+    let mut sig_ctx = ctx;
+    sig_ctx.crdt_sync = None;
+    sig_ctx.lua_apply = None;
+    sig_ctx.on_node_id = None;
+    let sig_alive = HubWorkerAliveGuard::enter(&sig_ctx.hub_workers_alive);
+    let sig_rt = rt_handle.clone();
+    rt_handle.spawn(async move {
+        let _alive = sig_alive;
+        run_signal_ws_supervisor(sig_ctx, listen_addr, is_dual_stack, sig_rt, stop_flag, stop_rx)
+            .await;
+    });
+}
+
+fn run_passport_refresh_worker(ctx: HostBridgeContext, stop_flag: Arc<AtomicBool>) {
+    let mut last_attempt: Option<Instant> = None;
+    while !stop_flag.load(Ordering::Acquire) {
+        let maybe_creds = {
+            let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            ctx.env.credentials.load(&ctx.creds_path).ok().flatten()
+        };
+        let mut next_wait = Duration::from_secs(60);
+        if let Some(blob) = maybe_creds
+            && let Some(raw_token) = blob.device_token
+        {
+            let token = Zeroizing::new(raw_token);
+            let allow_dev = is_dev_loopback_hub_url(&blob.hub_base_url);
+            let now = now_unix_secs();
+            let force_requested = ctx.passport_refresh_requested.load(Ordering::Acquire);
+            let missing_passport = blob
+                .passport
+                .as_deref()
+                .is_none_or(|p| p.trim().is_empty());
+            let expiring_soon = blob.passport_expires_at_unix > 0
+                && blob.passport_expires_at_unix.saturating_sub(now) < PASSPORT_MIN_REMAINING_SECS;
+            let stale_24h = blob.passport_refreshed_at_unix == 0
+                || now.saturating_sub(blob.passport_refreshed_at_unix)
+                    >= PASSPORT_REFRESH_INTERVAL_SECS;
+            let due = force_requested || missing_passport || expiring_soon || stale_24h;
+            let gap_ok =
+                last_attempt.is_none_or(|t| t.elapsed() >= PASSPORT_EMERGENCY_MIN_GAP);
+
+            if due && gap_ok {
+                ctx.passport_refresh_requested
+                    .store(false, Ordering::Release);
+                last_attempt = Some(Instant::now());
+                let bench_ms = i16::try_from(HOST_COMPUTE_TELEMETRY.infer_benchmark_ms())
+                    .unwrap_or(200)
+                    .clamp(0, i16::MAX);
+                let mut refresh_ok = false;
+                if let Ok(client) = HubClient::new(&blob.hub_base_url) {
+                    match client.refresh_passport(
+                        &token,
+                        blob.user_id,
+                        Some(bench_ms),
+                        &ctx.client_keys,
+                        allow_dev,
+                    ) {
+                        Ok(resp) => {
+                            refresh_ok = true;
+                            let mut self_revoked = false;
+                            let mut to_disconnect = Vec::new();
+                            let mut new_auth: Option<SignalAuthState> = None;
+                            if !stop_flag.load(Ordering::Acquire) {
+                                let _g = ctx
                                     .creds_lock
                                     .lock()
                                     .unwrap_or_else(PoisonError::into_inner);
-                                if let Ok(Some(cur)) =
-                                    hb_ctx.env.credentials.load(&hb_ctx.creds_path)
-                                    && cur.device_token.as_ref() == Some(&*token)
+                                if let Ok(Some(mut cur)) = ctx.env.credentials.load(&ctx.creds_path)
+                                    && hub_token_matches(cur.device_token.as_ref(), &token)
+                                    && !stop_flag.load(Ordering::Acquire)
                                 {
-                                    let mut rt_snap = hb_ctx
-                                        .hub_runtime
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner);
-                                    rt_snap.stun_ipv4 = stun_ipv4;
+                                    match apply_verified_peer_directory(
+                                        &mut cur,
+                                        &resp.peer_directory,
+                                        false,
+                                    ) {
+                                        Ok(ApplyPeerDirOutcome::SelfRevoked {
+                                            evicted_pubkeys,
+                                            ..
+                                        }) => {
+                                            self_revoked = true;
+                                            let _ = ctx.env.credentials.save(&ctx.creds_path, &cur);
+                                            sync_lan_responder_from_blob(&ctx, &cur);
+                                            if let Some(ref link_state) = ctx.hub_link_state {
+                                                let mut g = link_state
+                                                    .lock()
+                                                    .unwrap_or_else(PoisonError::into_inner);
+                                                if matches!(*g, HubLinkUiState::Linked) {
+                                                    *g = HubLinkUiState::Idle;
+                                                }
+                                            }
+                                            to_disconnect = sync_trust_state_from_creds(
+                                                &ctx,
+                                                &cur,
+                                                &evicted_pubkeys,
+                                                &[],
+                                            );
+                                        }
+                                        Ok(ApplyPeerDirOutcome::Applied {
+                                            evicted_pubkeys,
+                                            ..
+                                        }) => {
+                                            let _ = apply_verified_relay_map(
+                                                &mut cur,
+                                                &resp.relay_map,
+                                                resp.relay_map_envelope,
+                                            );
+                                            cur.passport = Some(resp.passport);
+                                            cur.passport_expires_at_unix =
+                                                resp.passport_expires_at_unix;
+                                            cur.passport_refreshed_at_unix = now;
+                                            if ctx.env.credentials.save(&ctx.creds_path, &cur).is_ok()
+                                            {
+                                                sync_lan_responder_from_blob(&ctx, &cur);
+                                                to_disconnect = sync_trust_state_from_creds(
+                                                    &ctx,
+                                                    &cur,
+                                                    &evicted_pubkeys,
+                                                    &[],
+                                                );
+                                                let peers = hub_peer_summaries_from_creds(&cur);
+                                                ctx.hub_runtime
+                                                    .lock()
+                                                    .unwrap_or_else(PoisonError::into_inner)
+                                                    .peers = peers;
+                                                new_auth = build_signal_auth_from_blob(
+                                                    &cur,
+                                                    &ctx.client_keys,
+                                                );
+                                            }
+                                        }
+                                        Err(_) => {}
+                                    }
                                 }
                             }
+                            if self_revoked {
+                                let _ = ctx.signal_auth_tx.send(None);
+                                ctx.cancel_all_relays();
+                                *ctx.hub_runtime
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner) =
+                                    HubRuntimeSnapshot::default();
+                            } else if let Some(auth) = new_auth {
+                                let _ = ctx.signal_auth_tx.send(Some(auth));
+                            }
+                            for pk in &to_disconnect {
+                                ctx.disconnect_pubkey(pk);
+                            }
+                        }
+                        Err(err) if err.is_unauthorized() => {
+                            revoke_hub_token_and_hub_peers(&ctx, &token);
+                        }
+                        Err(_) => {
+                            next_wait = PASSPORT_EMERGENCY_MIN_GAP;
                         }
                     }
                 }
-
-                let (lock, cvar) = &*hb_ctx.wake_hub;
-                let mut wake = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                if !*wake && !hb_stop.load(Ordering::Acquire) {
-                    let (w, _) = cvar
-                        .wait_timeout(wake, Duration::from_secs(45))
-                        .unwrap_or_else(PoisonError::into_inner);
-                    wake = w;
+                // Offline disaster-recovery fallback: if `imehub` is unreachable and cloud nodes
+                // requested a RelayMap refresh, fetch the signed static mirror from Cloudflare Pages.
+                if !refresh_ok
+                    && ctx
+                        .relay_map_fallback_requested
+                        .swap(false, Ordering::AcqRel)
+                    && let Ok((verified_rm, env)) = fetch_signed_relay_map_url(
+                        &ctx.fallback_relay_map_url,
+                        &ctx.client_keys,
+                        allow_dev,
+                        Duration::from_secs(5),
+                    )
+                {
+                    let updated_auth = {
+                        let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Ok(Some(mut cur)) = ctx.env.credentials.load(&ctx.creds_path)
+                            && hub_token_matches(cur.device_token.as_ref(), &token)
+                            && matches!(
+                                apply_verified_relay_map(&mut cur, &verified_rm, env),
+                                Ok(true)
+                            )
+                            && ctx.env.credentials.save(&ctx.creds_path, &cur).is_ok()
+                        {
+                            build_signal_auth_from_blob(&cur, &ctx.client_keys)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(auth) = updated_auth {
+                        let _ = ctx.signal_auth_tx.send(Some(auth));
+                    }
                 }
-                *wake = false;
+            } else if due {
+                let remaining = last_attempt
+                    .map(|t| PASSPORT_EMERGENCY_MIN_GAP.saturating_sub(t.elapsed()))
+                    .unwrap_or(Duration::from_millis(50));
+                next_wait = remaining.max(Duration::from_millis(50));
             }
-        })
-        .is_err()
-    {
-        eprintln!("failed to spawn cnime-hub-heartbeat thread");
-    }
+        }
 
-    let mut punch_ctx = ctx;
-    punch_ctx.crdt_sync = None;
-    punch_ctx.lua_apply = None;
-    punch_ctx.on_node_id = None;
-    let punch_alive = HubWorkerAliveGuard::enter(&punch_ctx.hub_workers_alive);
-    if thread::Builder::new()
-        .name("cnime-hub-punch-wait".to_owned())
-        .spawn(move || {
-            let _alive = punch_alive;
-            let mut recent_bursts: VecDeque<Instant> = VecDeque::new();
-            while !stop_flag.load(Ordering::Acquire) {
-                let creds = {
-                    let _g = punch_ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
-                    punch_ctx
-                        .env
-                        .credentials
-                        .load(&punch_ctx.creds_path)
-                        .ok()
-                        .flatten()
-                };
-                let Some((raw_token, base_url)) =
-                    creds.and_then(|b| b.device_token.map(|t| (t, b.hub_base_url.clone())))
-                else {
-                    wait_hub_or_stop(&punch_ctx.wake_hub, &stop_flag, Duration::from_secs(2));
-                    continue;
-                };
-                let token = Zeroizing::new(raw_token);
-                let Ok(client) = HubClient::new(&base_url) else {
-                    wait_hub_or_stop(&punch_ctx.wake_hub, &stop_flag, Duration::from_secs(5));
-                    continue;
-                };
-                let call_started = Instant::now();
-                match client.wait_punch(&token, 25) {
-                    Ok(signals) => {
-                        if !signals.is_empty() && !stop_flag.load(Ordering::Acquire) {
-                            let has_punch_addrs = signals.iter().any(|sig| {
-                                !sig.stun_ipv4.trim().is_empty()
-                                    || !sig.lan_addrs.is_empty()
-                                    || !sig.ipv6_addrs.is_empty()
-                            });
-                            let has_relay_signals = signals.iter().any(|sig| {
-                                sig.relay_session_id
-                                    .as_deref()
-                                    .is_some_and(|s| !s.trim().is_empty())
-                            });
-                            let now = Instant::now();
-                            while recent_bursts
-                                .front()
-                                .is_some_and(|ts| now.saturating_duration_since(*ts) >= PUNCH_RATE_WINDOW)
-                            {
-                                recent_bursts.pop_front();
-                            }
-                            let allow_punch =
-                                has_punch_addrs && recent_bursts.len() < MAX_PUNCH_BURSTS_PER_WINDOW;
-                            if allow_punch || has_relay_signals {
-                                let (allowed_ids, allowed_peers) = {
-                                    let _g = punch_ctx
-                                        .creds_lock
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner);
-                                    punch_ctx
-                                        .env
-                                        .credentials
-                                        .load(&punch_ctx.creds_path)
-                                        .ok()
-                                        .flatten()
-                                        .filter(|b| {
-                                            hub_token_matches(b.device_token.as_ref(), &token)
-                                        })
-                                        .map(|b| {
-                                            (
-                                                allowed_punch_device_ids(&b),
-                                                allowed_relay_peers(&b),
-                                            )
-                                        })
-                                        .unwrap_or_default()
-                                };
-                                if allow_punch {
-                                    recent_bursts.push_back(now);
-                                    apply_punch_signals(
-                                        &signals,
-                                        &allowed_ids,
-                                        &punch_ctx.stun_mux_slot,
-                                        &rt_handle,
-                                    );
-                                }
-                                if has_relay_signals {
-                                    apply_relay_signals(
-                                        &punch_ctx,
-                                        &signals,
-                                        &allowed_peers,
-                                        &base_url,
-                                        &token,
-                                        &rt_handle,
-                                        &stop_flag,
-                                    );
-                                }
+        let (lock, cvar) = &*ctx.wake_hub;
+        let mut wake = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*wake && !stop_flag.load(Ordering::Acquire) {
+            let (w, _) = cvar
+                .wait_timeout(wake, next_wait)
+                .unwrap_or_else(PoisonError::into_inner);
+            wake = w;
+        }
+        *wake = false;
+    }
+}
+
+struct ActiveSignalSession {
+    ws: SignalWsConn,
+    node_id: String,
+    node: RelayMapNode,
+    auth: SignalAuthState,
+}
+
+async fn build_host_presence_frame(
+    ctx: &HostBridgeContext,
+    node: &RelayMapNode,
+    allow_dev: bool,
+    listen_addr: SocketAddr,
+    is_dual_stack: bool,
+) -> SignalPresenceFrame {
+    let (stun_ipv4, nat_type) = probe_host_dual_ipv4_nat(ctx, node, allow_dev).await;
+    {
+        let mut rt = ctx
+            .hub_runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        rt.stun_ipv4 = stun_ipv4.clone();
+        rt.nat_type = Some(nat_type.as_str().to_owned());
+    }
+    let (lan_addrs, ipv6_addrs) = collect_local_addrs_for_socket(listen_addr, is_dual_stack);
+    let infer_benchmark_ms = i16::try_from(HOST_COMPUTE_TELEMETRY.infer_benchmark_ms())
+        .unwrap_or(200)
+        .clamp(0, i16::MAX);
+    SignalPresenceFrame {
+        kind: "presence",
+        lan_addrs,
+        ipv6_addrs,
+        stun_ipv4: stun_ipv4.unwrap_or_default(),
+        nat_type: nat_type.as_str().to_owned(),
+        infer_benchmark_ms,
+        on_ac_power: ctx.env.probe.is_on_ac_power(),
+    }
+}
+
+async fn connect_signal_and_send_presence(
+    ctx: &HostBridgeContext,
+    auth: &SignalAuthState,
+    node: &RelayMapNode,
+    listen_addr: SocketAddr,
+    is_dual_stack: bool,
+) -> Result<ActiveSignalSession, RelayError> {
+    let presence =
+        build_host_presence_frame(ctx, node, auth.allow_dev, listen_addr, is_dual_stack).await;
+    let mut ws = SignalWsConn::connect_with_timeout(
+        &node.signal_base_url,
+        &auth.passport,
+        SIGNAL_CONNECT_TIMEOUT,
+    )
+    .await?;
+    ws.send_presence(&presence).await?;
+    ctx.hub_runtime
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .relay_node_id = Some(node.id.clone());
+    Ok(ActiveSignalSession {
+        ws,
+        node_id: node.id.clone(),
+        node: node.clone(),
+        auth: auth.clone(),
+    })
+}
+
+async fn sleep_or_signal_wakeup(
+    dur: Duration,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+    auth_rx: &mut tokio::sync::watch::Receiver<Option<SignalAuthState>>,
+) {
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => {}
+        _ = wait_watch_true(stop_rx) => {}
+        _ = auth_rx.changed() => {}
+    }
+}
+
+async fn run_signal_ws_supervisor(
+    ctx: HostBridgeContext,
+    listen_addr: SocketAddr,
+    is_dual_stack: bool,
+    rt_handle: tokio::runtime::Handle,
+    stop_flag: Arc<AtomicBool>,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut auth_rx = ctx.signal_auth_tx.subscribe();
+    let mut active: Option<ActiveSignalSession> = None;
+    let mut pending_rotation_auth: Option<SignalAuthState> = None;
+    let mut recent_bursts: VecDeque<Instant> = VecDeque::new();
+    let mut node_cursor: usize = 0;
+    let mut consecutive_node_failures: usize = 0;
+    let mut failed_nodes_in_cycle: usize = 0;
+    let mut backoff = SIGNAL_RECONNECT_INITIAL_BACKOFF;
+    let mut presence_tick = tokio::time::interval(SIGNAL_PRESENCE_REFRESH_INTERVAL);
+    presence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    presence_tick.tick().await;
+
+    loop {
+        if stop_flag.load(Ordering::Acquire) || *stop_rx.borrow() {
+            break;
+        }
+
+        let Some(ref mut sess) = active else {
+            pending_rotation_auth = None;
+            let current_auth = auth_rx.borrow_and_update().clone();
+            let Some(auth) = current_auth else {
+                tokio::select! {
+                    _ = wait_watch_true(&mut stop_rx) => break,
+                    res = auth_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            };
+            let nodes = auth.relay_map.sorted_nodes();
+            if nodes.is_empty() {
+                ctx.request_passport_refresh(true);
+                sleep_or_signal_wakeup(backoff, &mut stop_rx, &mut auth_rx).await;
+                backoff = (backoff * 2).min(SIGNAL_RECONNECT_MAX_BACKOFF);
+                continue;
+            }
+            let chosen = nodes[node_cursor % nodes.len()].clone();
+            let connect_res = tokio::select! {
+                biased;
+                _ = wait_watch_true(&mut stop_rx) => break,
+                res = connect_signal_and_send_presence(&ctx, &auth, &chosen, listen_addr, is_dual_stack) => res,
+            };
+            match connect_res {
+                Ok(new_sess) => {
+                    consecutive_node_failures = 0;
+                    failed_nodes_in_cycle = 0;
+                    backoff = SIGNAL_RECONNECT_INITIAL_BACKOFF;
+                    presence_tick.reset();
+                    active = Some(new_sess);
+                }
+                Err(err) => {
+                    ctx.hub_runtime
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .relay_node_id = None;
+                    if let Some(reject) = err.auth_reject_kind() {
+                        match reject {
+                            AuthRejectKind::PassportExpired
+                            | AuthRejectKind::PassportSuperseded
+                            | AuthRejectKind::AuthRevoked
+                            | AuthRejectKind::Unauthorized => {
+                                ctx.request_passport_refresh(false);
                             }
                         }
-                        let elapsed = call_started.elapsed();
-                        if elapsed < PUNCH_WAIT_COOLDOWN && !stop_flag.load(Ordering::Acquire) {
-                            wait_hub_or_stop(
-                                &punch_ctx.wake_hub,
-                                &stop_flag,
-                                PUNCH_WAIT_COOLDOWN - elapsed,
+                        sleep_or_signal_wakeup(backoff, &mut stop_rx, &mut auth_rx).await;
+                        backoff = (backoff * 2).min(SIGNAL_RECONNECT_MAX_BACKOFF);
+                    } else {
+                        consecutive_node_failures += 1;
+                        if consecutive_node_failures >= 2 {
+                            consecutive_node_failures = 0;
+                            node_cursor = node_cursor.wrapping_add(1);
+                            failed_nodes_in_cycle += 1;
+                            if failed_nodes_in_cycle >= nodes.len() {
+                                failed_nodes_in_cycle = 0;
+                                ctx.request_passport_refresh(true);
+                            }
+                        }
+                        sleep_or_signal_wakeup(backoff, &mut stop_rx, &mut auth_rx).await;
+                        backoff = (backoff * 2).min(SIGNAL_RECONNECT_MAX_BACKOFF);
+                    }
+                }
+            }
+            continue;
+        };
+
+        tokio::select! {
+            biased;
+            _ = wait_watch_true(&mut stop_rx) => {
+                break;
+            }
+            changed = auth_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let next_auth = auth_rx.borrow_and_update().clone();
+                match next_auth {
+                    None => {
+                        pending_rotation_auth = None;
+                        if let Some(mut old_sess) = active.take() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(200),
+                                old_sess.ws.close(1000, b"unlinked"),
+                            )
+                            .await;
+                        }
+                        ctx.hub_runtime
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .relay_node_id = None;
+                    }
+                    Some(new_auth) => {
+                        let passport_changed = new_auth.passport.as_str() != sess.auth.passport.as_str();
+                        let node_still_exists = new_auth.relay_map.find_node(&sess.node_id).is_some();
+                        if passport_changed || !node_still_exists {
+                            // Seamless rotation (`docs/ime-relay-design.md` §4.2): open a NEW
+                            // `/signal` WS with the fresh Passport FIRST while keeping the old
+                            // connection open so the server atomically migrates presence and
+                            // closes the old socket with `4001 superseded` (zero offline gap!).
+                            let target_node = new_auth
+                                .relay_map
+                                .find_node(&sess.node_id)
+                                .cloned()
+                                .or_else(|| new_auth.relay_map.sorted_nodes().first().copied().cloned());
+                            if let Some(target_node) = target_node {
+                                let rot_res = tokio::select! {
+                                    biased;
+                                    _ = wait_watch_true(&mut stop_rx) => break,
+                                    res = connect_signal_and_send_presence(
+                                        &ctx,
+                                        &new_auth,
+                                        &target_node,
+                                        listen_addr,
+                                        is_dual_stack,
+                                    ) => res,
+                                };
+                                match rot_res {
+                                    Ok(new_sess) => {
+                                        pending_rotation_auth = None;
+                                        presence_tick.reset();
+                                        let migrated = new_sess.node_id != sess.node_id;
+                                        if let Some(mut old_sess) = active.replace(new_sess)
+                                            && migrated
+                                        {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(200),
+                                                old_sess.ws.close(1000, b"migrated"),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if err.auth_reject_kind().is_some() {
+                                            ctx.request_passport_refresh(false);
+                                        }
+                                        if !node_still_exists {
+                                            pending_rotation_auth = None;
+                                            if let Some(mut old_sess) = active.take() {
+                                                let _ = tokio::time::timeout(
+                                                    Duration::from_millis(200),
+                                                    old_sess.ws.close(1000, b"node_removed"),
+                                                )
+                                                .await;
+                                            }
+                                            ctx.hub_runtime
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner)
+                                                .relay_node_id = None;
+                                        } else {
+                                            // Keep existing healthy connection alive and retry
+                                            // seamless Passport rotation on the next presence tick.
+                                            sess.auth.relay_map = new_auth.relay_map.clone();
+                                            pending_rotation_auth = Some(new_auth);
+                                        }
+                                    }
+                                }
+                            } else if !node_still_exists {
+                                pending_rotation_auth = None;
+                                active = None;
+                                ctx.hub_runtime
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .relay_node_id = None;
+                            }
+                        } else {
+                            sess.auth.relay_map = new_auth.relay_map;
+                        }
+                    }
+                }
+            }
+            _ = presence_tick.tick() => {
+                if let Some(rot_auth) = pending_rotation_auth.clone() {
+                    let target_node = rot_auth
+                        .relay_map
+                        .find_node(&sess.node_id)
+                        .cloned()
+                        .or_else(|| rot_auth.relay_map.sorted_nodes().first().copied().cloned());
+                    if let Some(target_node) = target_node {
+                        let rot_res = tokio::select! {
+                            biased;
+                            _ = wait_watch_true(&mut stop_rx) => break,
+                            res = connect_signal_and_send_presence(
+                                &ctx,
+                                &rot_auth,
+                                &target_node,
+                                listen_addr,
+                                is_dual_stack,
+                            ) => res,
+                        };
+                        if let Ok(new_sess) = rot_res {
+                            pending_rotation_auth = None;
+                            presence_tick.reset();
+                            let migrated = new_sess.node_id != sess.node_id;
+                            if let Some(mut old_sess) = active.replace(new_sess)
+                                && migrated
+                            {
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(200),
+                                    old_sess.ws.close(1000, b"migrated"),
+                                )
+                                .await;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let frame = build_host_presence_frame(
+                    &ctx,
+                    &sess.node,
+                    sess.auth.allow_dev,
+                    listen_addr,
+                    is_dual_stack,
+                )
+                .await;
+                if sess.ws.send_presence(&frame).await.is_err() {
+                    active = None;
+                    ctx.hub_runtime
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .relay_node_id = None;
+                }
+            }
+            ev = sess.ws.next_event() => {
+                match ev {
+                    Ok(SignalServerEvent::Welcome { node_id, .. }) => {
+                        ctx.hub_runtime
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .relay_node_id = Some(node_id);
+                    }
+                    Ok(SignalServerEvent::Punch(sig)) => {
+                        let now = Instant::now();
+                        while recent_bursts
+                            .front()
+                            .is_some_and(|ts| now.saturating_duration_since(*ts) >= PUNCH_RATE_WINDOW)
+                        {
+                            recent_bursts.pop_front();
+                        }
+                        if recent_bursts.len() < MAX_PUNCH_BURSTS_PER_WINDOW {
+                            recent_bursts.push_back(now);
+                            let (allowed_ids, lan_key, self_id) = {
+                                let _g = ctx
+                                    .creds_lock
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                ctx.env
+                                    .credentials
+                                    .load(&ctx.creds_path)
+                                    .ok()
+                                    .flatten()
+                                    .filter(|b| b.device_token.is_some())
+                                    .map(|b| {
+                                        (
+                                            allowed_punch_device_ids(&b),
+                                            b.lan_discovery_key,
+                                            b.device_id,
+                                        )
+                                    })
+                                    .unwrap_or_default()
+                            };
+                            apply_punch_signal_v2(
+                                &sig,
+                                &allowed_ids,
+                                lan_key,
+                                self_id,
+                                &ctx.stun_mux_slot,
+                                &rt_handle,
                             );
                         }
                     }
-                    Err(err) if err.is_unauthorized() => {
-                        revoke_hub_token_and_hub_peers(&punch_ctx, &token);
-                        wait_hub_or_stop(&punch_ctx.wake_hub, &stop_flag, Duration::from_secs(2));
+                    Ok(SignalServerEvent::RelayInvite(invite)) => {
+                        let allowed_peers = {
+                            let _g = ctx
+                                .creds_lock
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner);
+                            ctx.env
+                                .credentials
+                                .load(&ctx.creds_path)
+                                .ok()
+                                .flatten()
+                                .filter(|b| b.device_token.is_some())
+                                .map(|b| allowed_relay_peers(&b))
+                                .unwrap_or_default()
+                        };
+                        apply_relay_invites(
+                            &ctx,
+                            std::slice::from_ref(&invite),
+                            &sess.auth.relay_map,
+                            &allowed_peers,
+                            &sess.auth.passport,
+                            &rt_handle,
+                            &stop_flag,
+                        );
                     }
-                    Err(_) => {
-                        wait_hub_or_stop(&punch_ctx.wake_hub, &stop_flag, Duration::from_secs(3));
+                    Ok(SignalServerEvent::PeerRevoked { proof: env })
+                    | Ok(SignalServerEvent::UserRevoked { proof: env }) => {
+                        let rev_ctx = ctx.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            handle_signed_revocation_proof(&rev_ctx, &env);
+                        })
+                        .await;
+                    }
+                    Ok(SignalServerEvent::Unknown) => {}
+                    Err(err) => {
+                        active = None;
+                        ctx.hub_runtime
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .relay_node_id = None;
+                        match &err {
+                            RelayError::Closed {
+                                code: Some(WS_CLOSE_SUPERSEDED),
+                                ..
+                            } => {
+                                sleep_or_signal_wakeup(
+                                    Duration::from_millis(800),
+                                    &mut stop_rx,
+                                    &mut auth_rx,
+                                )
+                                .await;
+                            }
+                            RelayError::Closed {
+                                code: Some(WS_CLOSE_PASSPORT_EXPIRED | WS_CLOSE_PASSPORT_SUPERSEDED),
+                                ..
+                            } => {
+                                ctx.request_passport_refresh(false);
+                                sleep_or_signal_wakeup(backoff, &mut stop_rx, &mut auth_rx).await;
+                                backoff = (backoff * 2).min(SIGNAL_RECONNECT_MAX_BACKOFF);
+                            }
+                            RelayError::Closed {
+                                code: Some(WS_CLOSE_POLICY_VIOLATION),
+                                reason,
+                            } => {
+                                if !reason.contains("presence_timeout") {
+                                    // Zero-trust: verify revocation with authoritative `imehub`.
+                                    ctx.request_passport_refresh(false);
+                                }
+                                sleep_or_signal_wakeup(backoff, &mut stop_rx, &mut auth_rx).await;
+                                backoff = (backoff * 2).min(SIGNAL_RECONNECT_MAX_BACKOFF);
+                            }
+                            _ => {
+                                sleep_or_signal_wakeup(backoff, &mut stop_rx, &mut auth_rx).await;
+                                backoff = (backoff * 2).min(SIGNAL_RECONNECT_MAX_BACKOFF);
+                            }
+                        }
                     }
                 }
             }
-        })
-        .is_err()
-    {
-        eprintln!("failed to spawn cnime-hub-punch-wait thread");
+        }
     }
+    drop(active);
 }
 
 pub fn score_rank_request(req: &RankRequestPayload) -> RankResponsePayload {
@@ -4546,41 +5088,166 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ime_p2p_quic::{P2pClient, compute_pair_request_proof, export_pairing_ekm};
+    use ime_p2p_quic::{
+        ClientSigningKey, DOMAIN_PEER_DIRECTORY, DOMAIN_RELAY_MAP, DOMAIN_REVOCATION_PROOF,
+        EnvelopeError, P2pClient, PeerDirectoryDeviceWire, PeerDirectoryWire, RELAY_WS_PATH_PREFIX,
+        RelayMapWire, RevocationProofWire, compute_pair_request_proof, encode_b64url,
+        export_pairing_ekm, is_valid_relay_session_id, sign_envelope, verify_peer_directory,
+        verify_relay_map,
+    };
 
-    fn make_hub_peer(
+    fn make_hub_trusted_peer(
         id: [u8; 16],
         name: &str,
         pk_id: &MlDsa87Identity,
-    ) -> HubPeerEntry {
+    ) -> TrustedPeer {
         let pk = pk_id.public_key_bytes().to_vec();
         let sha = sha384_bytes(&pk).to_vec();
-        HubPeerEntry {
+        TrustedPeer {
             device_id: id,
             device_name: name.to_owned(),
             platform: PlatformKind::Android,
             can_serve_compute: false,
-            online: true,
-            lan_addrs: Vec::new(),
-            ipv6_addrs: Vec::new(),
-            stun_ipv4: None,
-            infer_benchmark_ms: 10,
-            on_ac_power: true,
-            trusted_peer: TrustedPeer {
-                device_id: id,
-                device_name: name.to_owned(),
-                platform: PlatformKind::Android,
-                can_serve_compute: false,
-                pubkey_sha384: sha,
-                mldsa87_pubkey: pk,
-                mdns_secret: None,
-                hub_only: true,
-            },
+            pubkey_sha384: sha,
+            mldsa87_pubkey: pk,
+            mdns_secret: None,
+            hub_only: true,
         }
     }
 
+    fn make_dir_device(
+        id: [u8; 16],
+        name: &str,
+        platform: &str,
+        can_serve_compute: bool,
+        pk_id: &MlDsa87Identity,
+    ) -> PeerDirectoryDeviceWire {
+        PeerDirectoryDeviceWire {
+            device_id: format_uuid(&id),
+            device_name: name.to_owned(),
+            platform: platform.to_owned(),
+            can_serve_compute,
+            mldsa87_pubkey_b64: BASE64_STD.encode(pk_id.public_key_bytes()),
+            pubkey_sha384_hex: encode_hex(&pk_id.fingerprint_sha384()),
+            passport_gen: 1,
+        }
+    }
+
+    fn make_test_passport(tag: &str, exp_unix: i64) -> String {
+        let payload = format!(
+            r#"{{"v":1,"kid":"rk-1","uid":"{}","did":"{}","srv":true,"ep":1,"gen":1,"iat":{},"exp":{}}}"#,
+            format_uuid(&[0x09; 16]),
+            format_uuid(&[0x01; 16]),
+            exp_unix.saturating_sub(86_400),
+            exp_unix
+        );
+        let mut sig = [0x2A_u8; 64];
+        for (i, b) in tag.as_bytes().iter().take(16).enumerate() {
+            sig[i] ^= *b;
+        }
+        format!(
+            "v1.rk-1.{}.{}",
+            encode_b64url(payload.as_bytes()),
+            encode_b64url(&sig)
+        )
+    }
+
+    fn make_signed_test_relay_map(
+        sk: &ClientSigningKey,
+        node_id: &str,
+        http_base_url: &str,
+        map_seq: i64,
+    ) -> (VerifiedRelayMap, SignedEnvelope) {
+        let ws_base = http_base_url.replacen("http://", "ws://", 1);
+        let wire = RelayMapWire {
+            v: 1,
+            map_seq,
+            generated_at: now_unix_secs(),
+            nodes: vec![RelayMapNode {
+                id: node_id.to_owned(),
+                region: "test-local".to_owned(),
+                signal_base_url: http_base_url.to_owned(),
+                relay_ws_base_url: ws_base,
+                stun_addrs: Vec::new(),
+                priority: 100,
+            }],
+        };
+        let env = sign_envelope(DOMAIN_RELAY_MAP, &wire, &[sk]).unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let verified = verify_relay_map(&env, &ks, true).unwrap();
+        (verified, env)
+    }
+
+    fn write_mock_ws_upgrade(stream: &mut std::net::TcpStream, ws_key: &str) {
+        let accept = mock_ws_accept_header(ws_key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\
+             \r\n"
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        let _ = stream.flush();
+    }
+
+    fn write_mock_ws_text(stream: &mut std::net::TcpStream, text: &str) {
+        let bytes = text.as_bytes();
+        let mut frame = Vec::with_capacity(4 + bytes.len());
+        frame.push(0x81);
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        let _ = stream.write_all(&frame);
+        let _ = stream.flush();
+    }
+
+    fn write_mock_ws_close(stream: &mut std::net::TcpStream, code: u16, reason: &str) {
+        let mut payload = Vec::with_capacity(2 + reason.len());
+        payload.extend_from_slice(&code.to_be_bytes());
+        payload.extend_from_slice(reason.as_bytes());
+        let mut frame = Vec::with_capacity(2 + payload.len());
+        frame.push(0x88);
+        frame.push(payload.len() as u8);
+        frame.extend_from_slice(&payload);
+        let _ = stream.write_all(&frame);
+        let _ = stream.flush();
+    }
+
+    fn read_mock_ws_client_text(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let mut hdr = [0_u8; 2];
+        stream.read_exact(&mut hdr).ok()?;
+        let masked = (hdr[1] & 0x80) != 0;
+        let mut len = usize::from(hdr[1] & 0x7F);
+        if len == 126 {
+            let mut ext = [0_u8; 2];
+            stream.read_exact(&mut ext).ok()?;
+            len = usize::from(u16::from_be_bytes(ext));
+        }
+        let mut mask = [0_u8; 4];
+        if masked {
+            stream.read_exact(&mut mask).ok()?;
+        }
+        let mut data = vec![0_u8; len];
+        stream.read_exact(&mut data).ok()?;
+        if masked {
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        String::from_utf8(data).ok()
+    }
+
     #[test]
-    fn hub_sync_protects_qr_peer_filters_revoked_and_evicts_replaced_hub_only_keys() {
+    fn peer_directory_sync_protects_qr_peer_filters_revoked_and_rejects_rollback_and_cross_uid() {
+        let sk = ClientSigningKey::generate("ck-test").unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
         let self_id = MlDsa87Identity::generate().unwrap();
         let qr_id = MlDsa87Identity::generate().unwrap();
         let attacker_id = MlDsa87Identity::generate().unwrap();
@@ -4588,11 +5255,17 @@ mod tests {
         let hub_new_id = MlDsa87Identity::generate().unwrap();
         let revoked_id = MlDsa87Identity::generate().unwrap();
 
-        let mut creds = DeviceCredentialsBlob::new_unlinked([0; 16], &self_id);
+        let uid = [0x09; 16];
+        let other_uid = [0x0A; 16];
+        let real_self_uuid = [0x99; 16];
         let qr_uuid = [0x11; 16];
         let hub_uuid = [0x22; 16];
         let rev_uuid = [0x33; 16];
-        let real_self_uuid = [0x99; 16];
+
+        let mut creds = DeviceCredentialsBlob::new_unlinked(real_self_uuid, &self_id);
+        creds.user_id = Some(uid);
+        creds.user_epoch = 1;
+        creds.dir_seq = 1;
 
         let qr_secret = [0x77; MDNS_SECRET_BYTES];
         creds.trusted_peers.push(TrustedPeer {
@@ -4605,33 +5278,42 @@ mod tests {
             mdns_secret: Some(qr_secret),
             hub_only: false,
         });
-        let mut hub_old = make_hub_peer(hub_uuid, "Hub-Old", &hub_old_id).trusted_peer;
-        hub_old.hub_only = true;
-        creds.trusted_peers.push(hub_old);
+        creds
+            .trusted_peers
+            .push(make_hub_trusted_peer(hub_uuid, "Hub-Old", &hub_old_id));
         creds.record_revoked_peer(rev_uuid, &revoked_id.fingerprint_sha384());
 
-        let mut mismatched_id_peer = make_hub_peer([0x66; 16], "Mismatch-ID", &attacker_id);
-        mismatched_id_peer.trusted_peer.device_id = [0x67; 16];
+        let dir_wire = PeerDirectoryWire {
+            v: 1,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 2,
+            lan_discovery_key_b64: encode_b64url(&[0x55; 32]),
+            issued_at: now_unix_secs(),
+            devices: vec![
+                make_dir_device(real_self_uuid, "My-PC", "windows", true, &self_id),
+                // Attacker tries to overwrite QR-paired device_id with attacker's pubkey -> REJECTED!
+                make_dir_device(qr_uuid, "Evil-Overwrite", "android", false, &attacker_id),
+                // Attacker tries to hijack QR-paired pubkey under a different device_id -> REJECTED!
+                make_dir_device([0x44; 16], "Evil-Clone", "android", false, &qr_id),
+                // Revoked pubkey under brand-new device_id -> REJECTED!
+                make_dir_device([0x55; 16], "Revoked-Reborn", "android", false, &revoked_id),
+                // Legitimate Hub-only peer rotates its pubkey -> old pubkey evicted, stays hub_only=true!
+                make_dir_device(hub_uuid, "Hub-New", "android", false, &hub_new_id),
+            ],
+        };
+        let env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_wire, &[&sk]).unwrap();
+        let verified = verify_peer_directory(&env, &ks, Some(uid)).unwrap();
 
-        let incoming = vec![
-            // Attacker tries to overwrite QR-paired device_id with attacker's pubkey -> REJECTED!
-            make_hub_peer(qr_uuid, "Evil-Overwrite", &attacker_id),
-            // Attacker tries to hijack QR-paired pubkey under a different device_id -> REJECTED!
-            make_hub_peer([0x44; 16], "Evil-Clone", &qr_id),
-            // Revoked pubkey under brand-new device_id -> REJECTED!
-            make_hub_peer([0x55; 16], "Revoked-Reborn", &revoked_id),
-            // Outer device_id disagrees with embedded trusted_peer.device_id -> REJECTED!
-            mismatched_id_peer,
-            // Legitimate Hub-only peer rotates its pubkey -> old pubkey evicted, stays hub_only=true!
-            make_hub_peer(hub_uuid, "Hub-New", &hub_new_id),
-        ];
-
-        let out = merge_hub_peers_into_creds(&mut creds, real_self_uuid, &incoming, true);
-        assert!(out.changed);
-        assert_eq!(creds.device_id, real_self_uuid);
-        assert!(out.evicted_pubkeys.contains(&hub_old_id.public_key_array()));
-        assert!(!out.evicted_pubkeys.contains(&qr_id.public_key_array()));
+        let out = apply_verified_peer_directory(&mut creds, &verified, false).unwrap();
+        let ApplyPeerDirOutcome::Applied { evicted_pubkeys, .. } = out else {
+            panic!("expected Applied outcome");
+        };
+        assert!(evicted_pubkeys.contains(&hub_old_id.public_key_array()));
+        assert!(!evicted_pubkeys.contains(&qr_id.public_key_array()));
         assert_eq!(creds.trusted_peers.len(), 2);
+        assert_eq!(creds.dir_seq, 2);
+        assert_eq!(creds.lan_discovery_key, Some([0x55; 32]));
 
         let qr_after = creds.trusted_peers.iter().find(|p| p.device_id == qr_uuid).unwrap();
         assert!(!qr_after.hub_only);
@@ -4641,6 +5323,26 @@ mod tests {
         let hub_after = creds.trusted_peers.iter().find(|p| p.device_id == hub_uuid).unwrap();
         assert!(hub_after.hub_only);
         assert_eq!(hub_after.mldsa87_pubkey, hub_new_id.public_key_bytes());
+
+        // Rollback (`dir_seq = 1 < 2`) MUST be rejected!
+        let mut stale_wire = dir_wire.clone();
+        stale_wire.dir_seq = 1;
+        let stale_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &stale_wire, &[&sk]).unwrap();
+        let stale_dir = verify_peer_directory(&stale_env, &ks, Some(uid)).unwrap();
+        assert_eq!(
+            apply_verified_peer_directory(&mut creds, &stale_dir, false),
+            Err(EnvelopeError::RollbackRejected)
+        );
+
+        // Cross-UID MUST be rejected!
+        let mut other_wire = dir_wire;
+        other_wire.uid = format_uuid(&other_uid);
+        other_wire.dir_seq = 3;
+        let other_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &other_wire, &[&sk]).unwrap();
+        assert_eq!(
+            verify_peer_directory(&other_env, &ks, Some(uid)),
+            Err(EnvelopeError::UidMismatch)
+        );
     }
 
     #[test]
@@ -4965,7 +5667,8 @@ mod tests {
                 lan_addrs: vec!["203.0.113.10:41890".to_owned()],
                 ipv6_addrs: Vec::new(),
                 stun_ipv4: String::new(),
-                relay_session_id: None,
+                nat_type: "cone".to_owned(),
+                sent_at: String::new(),
             },
             PunchSignal {
                 from_device_id: format_uuid(&trusted_id),
@@ -4996,7 +5699,8 @@ mod tests {
                     "[2001:db8::5]:41890".to_owned(),
                 ],
                 stun_ipv4: "198.51.100.7:50000".to_owned(),
-                relay_session_id: None,
+                nat_type: "cone".to_owned(),
+                sent_at: String::new(),
             },
         ];
         let targets = filter_punch_targets(&signals, &allowed, false);
@@ -5104,15 +5808,15 @@ mod tests {
         let mut expected_total: Option<usize> = None;
         let mut chunked_body_start: Option<usize> = None;
         loop {
-            if let Some(target) = expected_total {
-                if raw.len() >= target {
-                    break;
-                }
+            if let Some(target) = expected_total
+                && raw.len() >= target
+            {
+                break;
             }
-            if let Some(start) = chunked_body_start {
-                if raw[start..].windows(5).any(|w| w == b"0\r\n\r\n") {
-                    break;
-                }
+            if let Some(start) = chunked_body_start
+                && raw[start..].windows(5).any(|w| w == b"0\r\n\r\n")
+            {
+                break;
             }
             if raw.len() >= 128 * 1024 {
                 break;
@@ -5124,29 +5828,30 @@ mod tests {
                 break;
             }
             raw.extend_from_slice(&chunk[..n]);
-            if expected_total.is_none() && chunked_body_start.is_none() {
-                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
-                    let is_chunked = hdr_text.lines().any(|l| {
-                        l.split_once(':').is_some_and(|(k, v)| {
-                            k.trim().eq_ignore_ascii_case("Transfer-Encoding")
-                                && v.to_ascii_lowercase().contains("chunked")
+            if expected_total.is_none()
+                && chunked_body_start.is_none()
+                && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+                let is_chunked = hdr_text.lines().any(|l| {
+                    l.split_once(':').is_some_and(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("Transfer-Encoding")
+                            && v.to_ascii_lowercase().contains("chunked")
+                    })
+                });
+                if is_chunked {
+                    chunked_body_start = Some(hdr_end + 4);
+                } else {
+                    let content_len = hdr_text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("Content-Length")
+                                .then(|| v.trim().parse::<usize>().ok())?
                         })
-                    });
-                    if is_chunked {
-                        chunked_body_start = Some(hdr_end + 4);
-                    } else {
-                        let content_len = hdr_text
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.trim()
-                                    .eq_ignore_ascii_case("Content-Length")
-                                    .then(|| v.trim().parse::<usize>().ok())?
-                            })
-                            .unwrap_or(0);
-                        expected_total = Some(hdr_end + 4 + content_len);
-                    }
+                        .unwrap_or(0);
+                    expected_total = Some(hdr_end + 4 + content_len);
                 }
             }
         }
@@ -5202,7 +5907,8 @@ mod tests {
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &self_id);
         blob.hub_base_url = base_url;
         blob.device_token = Some([0x7E; DEVICE_TOKEN_BYTES]);
-        blob.trusted_peers.push(make_hub_peer([0x22; 16], "HubPeer", &hub_peer_id).trusted_peer);
+        blob.trusted_peers
+            .push(make_hub_trusted_peer([0x22; 16], "HubPeer", &hub_peer_id));
         blob.trusted_peers.push(TrustedPeer {
             device_id: [0x33; 16],
             device_name: "QrPeer".to_owned(),
@@ -5303,58 +6009,148 @@ mod tests {
         assert_eq!(Arc::strong_count(&lua_marker), 1);
     }
 
-    #[test]
-    fn hub_punch_wait_enforces_cooldown_on_empty_200_responses() {
+    #[tokio::test]
+    async fn signal_ws_revocation_proof_verifies_signature_evicts_peer_and_drops_forged_proof() {
         use std::net::TcpListener;
+
+        let sk = ClientSigningKey::generate("ck-rev-test").unwrap();
+        let bad_sk = ClientSigningKey::generate("ck-rev-test").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+
+        let uid = [0x09; 16];
+        let self_uuid = [0x01; 16];
+        let phone_uuid = [0x22; 16];
+        let phone_id = MlDsa87Identity::generate().unwrap();
+        let self_id = MlDsa87Identity::generate().unwrap();
+
+        let forged_proof = sign_envelope(
+            DOMAIN_REVOCATION_PROOF,
+            &RevocationProofWire {
+                v: 1,
+                kind: "device_revoke".to_owned(),
+                uid: format_uuid(&uid),
+                did: format_uuid(&phone_uuid),
+                min_epoch: 0,
+                revoked_at: now_unix_secs(),
+                expires_at: now_unix_secs() + 86_400,
+            },
+            &[&bad_sk],
+        )
+        .unwrap();
+        let valid_proof = sign_envelope(
+            DOMAIN_REVOCATION_PROOF,
+            &RevocationProofWire {
+                v: 1,
+                kind: "device_revoke".to_owned(),
+                uid: format_uuid(&uid),
+                did: format_uuid(&phone_uuid),
+                min_epoch: 0,
+                revoked_at: now_unix_secs(),
+                expires_at: now_unix_secs() + 86_400,
+            },
+            &[&sk],
+        )
+        .unwrap();
+
+        let (send_valid_tx, send_valid_rx) = std::sync::mpsc::channel::<()>();
+        let send_valid_rx = Arc::new(Mutex::new(Some(send_valid_rx)));
+        let forged_sent = Arc::new(AtomicBool::new(false));
+        let forged_sent_srv = Arc::clone(&forged_sent);
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let done = Arc::new(AtomicBool::new(false));
         let done_srv = Arc::clone(&done);
-        let wait_hits = Arc::new(AtomicU64::new(0));
-        let wait_hits_srv = Arc::clone(&wait_hits);
-        let self_uuid_str = format_uuid(&[0x01; 16]);
+        let forged_json = format!(
+            r#"{{"type":"peer_revoked","proof":{}}}"#,
+            serde_json::to_string(&forged_proof).unwrap()
+        );
+        let valid_json = format!(
+            r#"{{"type":"peer_revoked","proof":{}}}"#,
+            serde_json::to_string(&valid_proof).unwrap()
+        );
         let srv = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut conns = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
             while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let req = read_mock_http_request(&mut stream);
-                        let body = if req.contains("/api/v1/ime/punch/wait") {
-                            wait_hits_srv.fetch_add(1, Ordering::Relaxed);
-                            r#"{"punch_signals":[]}"#.to_owned()
-                        } else if req.contains("/api/v1/ime/peers") {
-                            format!(r#"{{"self_device_id":"{self_uuid_str}","peers":[]}}"#)
+                        let raw = read_mock_http_request(&mut stream);
+                        let (req_line, headers) = parse_mock_request_line_and_headers(&raw);
+                        if req_line.contains("/api/v1/ime/signal") {
+                            let ws_key = headers
+                                .iter()
+                                .find(|(k, _)| k == "sec-websocket-key")
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default();
+                            write_mock_ws_upgrade(&mut stream, &ws_key);
+                            let _ = read_mock_ws_client_text(&mut stream);
+                            write_mock_ws_text(
+                                &mut stream,
+                                r#"{"type":"welcome","node_id":"jp-test-1","server_time":"2026-12-28T00:00:00Z","ping_interval_s":25}"#,
+                            );
+                            // Push forged proof FIRST -> PC MUST drop it!
+                            write_mock_ws_text(&mut stream, &forged_json);
+                            forged_sent_srv.store(true, Ordering::Release);
+                            let rx_opt = send_valid_rx.lock().unwrap().take();
+                            let valid_msg = valid_json.clone();
+                            let done_c = Arc::clone(&done_srv);
+                            conns.push(thread::spawn(move || {
+                                if let Some(rx) = rx_opt {
+                                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                                    write_mock_ws_text(&mut stream, &valid_msg);
+                                }
+                                while !done_c.load(Ordering::Acquire) {
+                                    thread::sleep(Duration::from_millis(20));
+                                }
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            }));
                         } else {
-                            r#"{"punch_signals":[]}"#.to_owned()
-                        };
-                        write_mock_http_response(&mut stream, "200 OK", &body);
+                            write_mock_http_response(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                r#"{"error":{"code":"unavailable","message":"offline"}}"#,
+                            );
+                        }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        thread::sleep(Duration::from_millis(10));
                     }
                     Err(_) => break,
                 }
             }
+            for h in conns {
+                let _ = h.join();
+            }
         });
 
+        let (_verified_rm, rm_env) = make_signed_test_relay_map(&sk, "jp-test-1", &base_url, 1);
         let store = Arc::new(InMemoryCredentialsStore::default());
-        let dir = PathBuf::from("mem-punch-cooldown-test");
-        let self_id = MlDsa87Identity::generate().unwrap();
-        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &self_id);
+        let dir = PathBuf::from(format!("mem-sig-rev-test-{}", std::process::id()));
+        let mut blob = DeviceCredentialsBlob::new_unlinked(self_uuid, &self_id);
         blob.hub_base_url = base_url;
+        blob.user_id = Some(uid);
+        blob.user_epoch = 1;
+        blob.dir_seq = 1;
         blob.device_token = Some([0x5C; DEVICE_TOKEN_BYTES]);
+        blob.passport = Some(make_test_passport("p1", now_unix_secs() + 86_400 * 10));
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_unix_secs();
+        blob.relay_map_envelope = Some(rm_env);
+        blob.relay_map_seq = 1;
+        blob.trusted_peers
+            .push(make_hub_trusted_peer(phone_uuid, "Phone", &phone_id));
         let creds_path = dir.join(store.credentials_filename());
         store.save(&creds_path, &blob).unwrap();
 
         let env = P2pPlatformEnv {
             probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
-            credentials: store,
+            credentials: store.clone(),
             clipboard: Arc::new(NoopClipboardAdapter),
         };
-        let mut bridge = P2pHostBridge::start_from_dir_with_env(
+        let mut bridge = P2pHostBridge::start_from_dir_with_env_inner(
             &dir,
             "127.0.0.1:0".parse().unwrap(),
             env,
@@ -5362,22 +6158,221 @@ mod tests {
             None,
             None,
             None,
+            None,
+            ks,
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+        )
+        .unwrap();
+
+        // Establish a live direct P2P QUIC connection from the phone BEFORE revocation arrives.
+        let client = P2pClient::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &phone_id,
+            TrustPolicy::PinnedPubkeys(vec![self_id.public_key_array()]),
+        )
+        .unwrap();
+        let conn = client.connect(bridge.listen_addr()).await.unwrap();
+
+        // Wait until forged proof was delivered and verify the peer & live QUIC connection survived!
+        for _ in 0..80 {
+            if forged_sent.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(forged_sent.load(Ordering::Acquire));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            conn.close_reason().is_none(),
+            "forged RevocationProof must NOT disconnect live P2P QUIC connection"
+        );
+        assert_eq!(store.load(&creds_path).unwrap().unwrap().trusted_peers.len(), 1);
+
+        // Now deliver the ClientKey-signed valid RevocationProof -> peer MUST be evicted AND live
+        // QUIC connection MUST close immediately!
+        let _ = send_valid_tx.send(());
+        let closed = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+        assert!(
+            closed.is_ok(),
+            "valid signed peer_revoked proof must terminate active P2P QUIC connection"
+        );
+        let cur = store.load(&creds_path).unwrap().unwrap();
+        assert!(cur.trusted_peers.is_empty());
+        assert!(cur.is_peer_revoked(&phone_uuid, &phone_id.fingerprint_sha384()));
+
+        client.close();
+        bridge.stop();
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn signal_ws_passport_refresh_rotates_seamlessly_and_distinguishes_4002_4003_vs_1008() {
+        use std::net::TcpListener;
+
+        let sk = ClientSigningKey::generate("ck-rot-test").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+        let uid = [0x09; 16];
+        let self_uuid = [0x01; 16];
+        let self_id = MlDsa87Identity::generate().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (_rm, rm_env) = make_signed_test_relay_map(&sk, "jp-rot-1", &base_url, 1);
+
+        let p1 = make_test_passport("p1", now_unix_secs() + 86_400 * 10);
+        let p2 = make_test_passport("p2", now_unix_secs() + 86_400 * 11);
+        let p3 = make_test_passport("p3", now_unix_secs() + 86_400 * 12);
+
+        let dir_wire = PeerDirectoryWire {
+            v: 1,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 2,
+            lan_discovery_key_b64: encode_b64url(&[0x33; 32]),
+            issued_at: now_unix_secs(),
+            devices: vec![make_dir_device(self_uuid, "RotPC", "windows", true, &self_id)],
+        };
+        let dir_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_wire, &[&sk]).unwrap();
+
+        let signal_auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let signal_auths_srv = Arc::clone(&signal_auths);
+        let refresh_count = Arc::new(AtomicU64::new(0));
+        let refresh_count_srv = Arc::clone(&refresh_count);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let p2_srv = p2.clone();
+        let p3_srv = p3.clone();
+        let dir_env_srv = dir_env.clone();
+        let rm_env_srv = rm_env.clone();
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut conns = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw = read_mock_http_request(&mut stream);
+                        let (req_line, headers) = parse_mock_request_line_and_headers(&raw);
+                        let auth_hdr = headers
+                            .iter()
+                            .find(|(k, _)| k == "authorization")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        if req_line.contains("/api/v1/ime/signal") {
+                            let ws_key = headers
+                                .iter()
+                                .find(|(k, _)| k == "sec-websocket-key")
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default();
+                            let idx = {
+                                let mut g = signal_auths_srv.lock().unwrap();
+                                g.push(auth_hdr.clone());
+                                g.len()
+                            };
+                            write_mock_ws_upgrade(&mut stream, &ws_key);
+                            let _ = read_mock_ws_client_text(&mut stream);
+                            write_mock_ws_text(
+                                &mut stream,
+                                r#"{"type":"welcome","node_id":"jp-rot-1","server_time":"2026-12-28T00:00:00Z","ping_interval_s":25}"#,
+                            );
+                            if idx == 1 {
+                                // 1st signal conn closed with `4002 passport_expired` -> must refresh without unlinking!
+                                write_mock_ws_close(&mut stream, WS_CLOSE_PASSPORT_EXPIRED, "passport_expired");
+                            } else if idx == 2 {
+                                // 2nd signal conn closed with `1008 auth_revoked` -> zero-trust verifies against imehub!
+                                write_mock_ws_close(&mut stream, WS_CLOSE_POLICY_VIOLATION, "auth_revoked");
+                            } else {
+                                let done_c = Arc::clone(&done_srv);
+                                conns.push(thread::spawn(move || {
+                                    while !done_c.load(Ordering::Acquire) {
+                                        thread::sleep(Duration::from_millis(15));
+                                    }
+                                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                                }));
+                            }
+                        } else if req_line.contains("/api/v1/ime/passport/refresh") {
+                            let n = refresh_count_srv.fetch_add(1, Ordering::AcqRel);
+                            let next_p = if n == 0 { &p2_srv } else { &p3_srv };
+                            let body = serde_json::json!({
+                                "passport": next_p,
+                                "passport_expires_at": "2027-01-10T00:00:00Z",
+                                "peer_directory": dir_env_srv,
+                                "relay_map": rm_env_srv,
+                            })
+                            .to_string();
+                            write_mock_http_response(&mut stream, "200 OK", &body);
+                        } else {
+                            write_mock_http_response(&mut stream, "404 Not Found", "{}");
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-sig-rot-test-{}", std::process::id()));
+        let mut blob = DeviceCredentialsBlob::new_unlinked(self_uuid, &self_id);
+        blob.hub_base_url = base_url;
+        blob.user_id = Some(uid);
+        blob.user_epoch = 1;
+        blob.dir_seq = 1;
+        blob.device_token = Some([0x7A; DEVICE_TOKEN_BYTES]);
+        blob.passport = Some(p1.clone());
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_unix_secs();
+        blob.relay_map_envelope = Some(rm_env);
+        blob.relay_map_seq = 1;
+        let creds_path = dir.join(store.credentials_filename());
+        store.save(&creds_path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge = P2pHostBridge::start_from_dir_with_env_inner(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            ks,
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
         )
         .unwrap();
 
         let started = Instant::now();
-        while wait_hits.load(Ordering::Relaxed) == 0 && started.elapsed() < Duration::from_secs(2) {
-            thread::sleep(Duration::from_millis(10));
+        while started.elapsed() < Duration::from_secs(8) {
+            if signal_auths.lock().unwrap().len() >= 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
-        assert!(wait_hits.load(Ordering::Relaxed) >= 1, "mock /punch/wait must be hit");
-        let before = wait_hits.load(Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(750));
-        let delta = wait_hits.load(Ordering::Relaxed).saturating_sub(before);
-        // With a 500ms cooldown after each instant empty 200 response, 750ms allows at most 2 polls.
+        let seen = signal_auths.lock().unwrap().clone();
         assert!(
-            delta <= 2,
-            "empty 200 /punch/wait must respect cooldown (expected <= 2 extra polls in 750ms, got {delta})"
+            seen.len() >= 3,
+            "expected >=3 signal WS connects (p1 -> 4002 -> p2 -> 1008 verify -> p3), got {seen:?}"
         );
+        assert_eq!(seen[0], format!("Bearer {p1}"));
+        assert_eq!(seen[1], format!("Bearer {p2}"));
+        assert_eq!(seen[2], format!("Bearer {p3}"));
+        // Because `imehub` returned 200 on refresh, `1008` from cloud did NOT wipe `device_token`!
+        let cur = store.load(&creds_path).unwrap().unwrap();
+        assert_eq!(cur.device_token, Some([0x7A; DEVICE_TOKEN_BYTES]));
+        assert_eq!(cur.passport.as_deref(), Some(p3.as_str()));
 
         bridge.stop();
         done.store(true, Ordering::Release);
@@ -5934,15 +6929,17 @@ mod tests {
     }
 
     #[test]
-    fn apply_relay_signals_enforces_sender_auth_dedup_concurrency_and_rate_limits() {
+    fn apply_relay_invites_enforces_relay_map_sender_auth_dedup_concurrency_and_rate_limits() {
         use std::net::TcpListener;
 
+        let sk = ClientSigningKey::generate("ck-rl").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (relay_map, rm_env) = make_signed_test_relay_map(&sk, "jp-test-1", &base_url, 1);
         let done = Arc::new(AtomicBool::new(false));
         let done_srv = Arc::clone(&done);
-        let ws_paths: Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type WsPathRecord = (String, Option<String>, Option<String>);
+        let ws_paths: Arc<Mutex<Vec<WsPathRecord>>> = Arc::new(Mutex::new(Vec::new()));
         let ws_paths_srv = Arc::clone(&ws_paths);
         let release_ws = Arc::new(AtomicBool::new(false));
         let release_ws_srv = Arc::clone(&release_ws);
@@ -5984,15 +6981,12 @@ mod tests {
                                 }
                                 let _ = stream.shutdown(std::net::Shutdown::Both);
                             }));
-                        } else if req_line.contains("/api/v1/ime/peers") {
-                            // Keep peer sync neutral (503) so background heartbeat does not evict seeded hub_only peers.
+                        } else {
                             write_mock_http_response(
                                 &mut stream,
                                 "503 Service Unavailable",
                                 r#"{"error":{"code":"unavailable","message":"test"}}"#,
                             );
-                        } else {
-                            write_mock_http_response(&mut stream, "200 OK", r#"{"punch_signals":[]}"#);
                         }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -6007,7 +7001,8 @@ mod tests {
         });
 
         let token = [0x42; DEVICE_TOKEN_BYTES];
-        let expected_auth = format!("Bearer {}", BASE64_STD.encode(token));
+        let passport = make_test_passport("rl-p1", now_unix_secs() + 86_400 * 10);
+        let expected_auth = format!("Bearer {passport}");
         let peer_a_id = MlDsa87Identity::generate().unwrap();
         let peer_b_id = MlDsa87Identity::generate().unwrap();
         let revoked_id = MlDsa87Identity::generate().unwrap();
@@ -6015,12 +7010,17 @@ mod tests {
         let peer_b_uuid = [0x22; 16];
         let revoked_uuid = [0x33; 16];
         let unknown_uuid = [0x99; 16];
-        let peer_a = make_hub_peer(peer_a_uuid, "PhoneA", &peer_a_id).trusted_peer;
-        let peer_b = make_hub_peer(peer_b_uuid, "PhoneB", &peer_b_id).trusted_peer;
+        let peer_a = make_hub_trusted_peer(peer_a_uuid, "PhoneA", &peer_a_id);
+        let peer_b = make_hub_trusted_peer(peer_b_uuid, "PhoneB", &peer_b_id);
 
         let (mut bridge, store, creds_path) =
-            start_test_bridge_with_store("relay-limits", base_url.clone(), token, vec![peer_a, peer_b]);
+            start_test_bridge_with_store("relay-limits", base_url, token, vec![peer_a, peer_b]);
         let mut blob = store.load(&creds_path).unwrap().unwrap();
+        blob.passport = Some(passport.clone());
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_unix_secs();
+        blob.relay_map_envelope = Some(rm_env);
+        blob.relay_map_seq = 1;
         blob.record_revoked_peer(revoked_uuid, &revoked_id.fingerprint_sha384());
         store.save(&creds_path, &blob).unwrap();
         let allowed_peers = allowed_relay_peers(&blob);
@@ -6033,37 +7033,37 @@ mod tests {
             .unwrap();
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        // 1. Unknown, revoked, and malformed session IDs are ignored before touching dedup/rate limits.
-        let bad_signals = vec![
-            PunchSignal {
-                from_device_id: format_uuid(&unknown_uuid),
-                lan_addrs: Vec::new(),
-                ipv6_addrs: Vec::new(),
-                stun_ipv4: String::new(),
-                relay_session_id: Some(make_valid_sid(1)),
-            },
-            PunchSignal {
-                from_device_id: format_uuid(&revoked_uuid),
-                lan_addrs: Vec::new(),
-                ipv6_addrs: Vec::new(),
-                stun_ipv4: String::new(),
-                relay_session_id: Some(make_valid_sid(2)),
-            },
-            PunchSignal {
-                from_device_id: format_uuid(&peer_a_uuid),
-                lan_addrs: Vec::new(),
-                ipv6_addrs: Vec::new(),
-                stun_ipv4: String::new(),
-                relay_session_id: Some("short-invalid".to_owned()),
-            },
+        let mk_invite = |from: [u8; 16], relay_id: &str, sid: String| RelayInviteSignal {
+            session_id: sid.clone(),
+            from_device_id: format_uuid(&from),
+            relay_id: relay_id.to_owned(),
+            ws_path: format!("{RELAY_WS_PATH_PREFIX}{sid}"),
+            expires_in_s: 10,
+            sent_at: String::new(),
+        };
+
+        // 1. Unknown sender, revoked sender, unknown relay_id, and malformed session ID are ignored.
+        let bad_invites = vec![
+            mk_invite(unknown_uuid, "jp-test-1", make_valid_sid(1)),
+            mk_invite(revoked_uuid, "jp-test-1", make_valid_sid(2)),
+            mk_invite(peer_a_uuid, "evil-unknown-node", make_valid_sid(3)),
+            mk_invite(peer_a_uuid, "jp-test-1", "short-invalid".to_owned()),
         ];
-        apply_relay_signals(&ctx, &bad_signals, &allowed_peers, &base_url, &token, rt.handle(), &stop_flag);
+        apply_relay_invites(
+            &ctx,
+            &bad_invites,
+            &relay_map,
+            &allowed_peers,
+            &passport,
+            rt.handle(),
+            &stop_flag,
+        );
         thread::sleep(Duration::from_millis(80));
         assert_eq!(ws_paths.lock().unwrap().len(), 0);
 
         // 2. Duplicate sid is deduplicated; 5th concurrent session is rejected by MAX_HOST_RELAY_SESSIONS=4.
         let dup_sid = make_valid_sid(10);
-        let batch: Vec<PunchSignal> = [
+        let batch: Vec<RelayInviteSignal> = [
             (peer_a_uuid, dup_sid.clone()),
             (peer_a_uuid, dup_sid.clone()),
             (peer_a_uuid, make_valid_sid(11)),
@@ -6072,15 +7072,17 @@ mod tests {
             (peer_b_uuid, make_valid_sid(14)), // 5th distinct -> over concurrency cap 4
         ]
         .into_iter()
-        .map(|(from, sid)| PunchSignal {
-            from_device_id: format_uuid(&from),
-            lan_addrs: Vec::new(),
-            ipv6_addrs: Vec::new(),
-            stun_ipv4: String::new(),
-            relay_session_id: Some(sid),
-        })
+        .map(|(from, sid)| mk_invite(from, "jp-test-1", sid))
         .collect();
-        apply_relay_signals(&ctx, &batch, &allowed_peers, &base_url, &token, rt.handle(), &stop_flag);
+        apply_relay_invites(
+            &ctx,
+            &batch,
+            &relay_map,
+            &allowed_peers,
+            &passport,
+            rt.handle(),
+            &stop_flag,
+        );
         for _ in 0..40 {
             if ws_paths.lock().unwrap().len() >= 4 {
                 break;
@@ -6093,7 +7095,11 @@ mod tests {
             assert_eq!(seen.len(), 4, "must connect exactly 4 concurrent relays");
             for (path, auth, origin) in seen.iter() {
                 assert!(path.starts_with(RELAY_WS_PATH_PREFIX));
-                assert_eq!(auth.as_deref(), Some(expected_auth.as_str()));
+                assert_eq!(
+                    auth.as_deref(),
+                    Some(expected_auth.as_str()),
+                    "relay WS must authenticate with Passport, NEVER device_token"
+                );
                 assert!(origin.is_none(), "WS upgrade must not send Origin header");
             }
         }
@@ -6112,17 +7118,20 @@ mod tests {
         assert_eq!(mux.active_relay_slots(), 2);
 
         // 4. Rate limit: 4 already joined in window; send 3 more distinct sids -> only 2 more connect (total 6).
-        let extra: Vec<PunchSignal> = [make_valid_sid(15), make_valid_sid(16), make_valid_sid(17)]
-            .into_iter()
-            .map(|sid| PunchSignal {
-                from_device_id: format_uuid(&peer_b_uuid),
-                lan_addrs: Vec::new(),
-                ipv6_addrs: Vec::new(),
-                stun_ipv4: String::new(),
-                relay_session_id: Some(sid),
-            })
-            .collect();
-        apply_relay_signals(&ctx, &extra, &allowed_peers, &base_url, &token, rt.handle(), &stop_flag);
+        let extra: Vec<RelayInviteSignal> =
+            [make_valid_sid(15), make_valid_sid(16), make_valid_sid(17)]
+                .into_iter()
+                .map(|sid| mk_invite(peer_b_uuid, "jp-test-1", sid))
+                .collect();
+        apply_relay_invites(
+            &ctx,
+            &extra,
+            &relay_map,
+            &allowed_peers,
+            &passport,
+            rt.handle(),
+            &stop_flag,
+        );
         for _ in 0..40 {
             if ws_paths.lock().unwrap().len() >= MAX_RELAY_JOINS_PER_WINDOW {
                 break;
@@ -6137,18 +7146,12 @@ mod tests {
         );
 
         // 5. Replaying dup_sid after peer_a disconnect must still be deduplicated.
-        apply_relay_signals(
+        apply_relay_invites(
             &ctx,
-            &[PunchSignal {
-                from_device_id: format_uuid(&peer_a_uuid),
-                lan_addrs: Vec::new(),
-                ipv6_addrs: Vec::new(),
-                stun_ipv4: String::new(),
-                relay_session_id: Some(dup_sid),
-            }],
+            &[mk_invite(peer_a_uuid, "jp-test-1", dup_sid)],
+            &relay_map,
             &allowed_peers,
-            &base_url,
-            &token,
+            &passport,
             rt.handle(),
             &stop_flag,
         );
@@ -6167,25 +7170,34 @@ mod tests {
     }
 
     #[test]
-    fn hub_heartbeat_and_wait_punch_both_trigger_relay_even_when_punch_window_saturated() {
+    fn signal_ws_delivers_presence_punch_v2_and_relay_invite_even_when_punch_window_saturated() {
         use std::net::TcpListener;
 
+        let sk = ClientSigningKey::generate("ck-sig").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (_rm, rm_env) = make_signed_test_relay_map(&sk, "jp-sig-1", &base_url, 1);
+
         let done = Arc::new(AtomicBool::new(false));
         let done_srv = Arc::clone(&done);
-        let hb_sid = make_valid_sid(0x21);
-        let wait_sid = make_valid_sid(0x22);
-        let hb_sid_srv = hb_sid.clone();
-        let wait_sid_srv = wait_sid.clone();
+        let sid1 = make_valid_sid(0x21);
+        let sid2 = make_valid_sid(0x22);
+        let sid1_srv = sid1.clone();
+        let sid2_srv = sid2.clone();
         let peer_uuid = [0x55; 16];
         let peer_uuid_str = format_uuid(&peer_uuid);
         let ws_sids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let ws_sids_srv = Arc::clone(&ws_sids);
-        let hb_sent = Arc::new(AtomicBool::new(false));
-        let hb_sent_srv = Arc::clone(&hb_sent);
-        let wait_calls = Arc::new(AtomicU64::new(0));
-        let wait_calls_srv = Arc::clone(&wait_calls);
+        let saw_presence: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let saw_presence_srv = Arc::clone(&saw_presence);
+
+        // Bind a local UDP socket to observe authenticated `CNHP` v2 punch packets from PC!
+        let punch_rx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let punch_rx_addr = punch_rx_sock.local_addr().unwrap();
+        let punch_rx_addr_str = punch_rx_addr.to_string();
+        let lan_key = [0xAB; LAN_DISCOVERY_KEY_BYTES];
+        let self_uuid = [0x01; 16];
 
         let srv = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
@@ -6217,40 +7229,51 @@ mod tests {
                                 }
                                 let _ = stream.shutdown(std::net::Shutdown::Both);
                             }));
-                        } else if req_line.contains("/api/v1/ime/heartbeat") {
-                            let body = if !hb_sent_srv.swap(true, Ordering::AcqRel) {
-                                format!(
-                                    r#"{{"punch_signals":[{{"from_device_id":"{peer_uuid_str}","relay_session_id":"{hb_sid_srv}"}}]}}"#
-                                )
-                            } else {
-                                r#"{"punch_signals":[]}"#.to_owned()
-                            };
-                            write_mock_http_response(&mut stream, "200 OK", &body);
-                        } else if req_line.contains("/api/v1/ime/punch/wait") {
-                            let n = wait_calls_srv.fetch_add(1, Ordering::Relaxed);
-                            let body = if n < MAX_PUNCH_BURSTS_PER_WINDOW as u64 {
-                                // Saturate `recent_bursts` with pure STUN punch signals.
-                                format!(
-                                    r#"{{"punch_signals":[{{"from_device_id":"{peer_uuid_str}","lan_addrs":["192.0.2.1:41890"]}}]}}"#
-                                )
-                            } else if n == MAX_PUNCH_BURSTS_PER_WINDOW as u64 {
-                                // Deliver duplicate hb_sid AND brand-new wait_sid while punch window is saturated.
-                                format!(
-                                    r#"{{"punch_signals":[{{"from_device_id":"{peer_uuid_str}","relay_session_id":"{hb_sid_srv}"}},{{"from_device_id":"{peer_uuid_str}","relay_session_id":"{wait_sid_srv}"}}]}}"#
-                                )
-                            } else {
-                                r#"{"punch_signals":[]}"#.to_owned()
-                            };
-                            write_mock_http_response(&mut stream, "200 OK", &body);
-                        } else if req_line.contains("/api/v1/ime/peers") {
-                            // Keep peer sync neutral (503) so background heartbeat does not evict seeded hub_only peers.
+                        } else if req_line.contains("/api/v1/ime/signal") {
+                            let ws_key = headers
+                                .iter()
+                                .find(|(k, _)| k == "sec-websocket-key")
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default();
+                            write_mock_ws_upgrade(&mut stream, &ws_key);
+                            if let Some(p_frame) = read_mock_ws_client_text(&mut stream) {
+                                *saw_presence_srv.lock().unwrap() = Some(p_frame);
+                            }
+                            write_mock_ws_text(
+                                &mut stream,
+                                r#"{"type":"welcome","node_id":"jp-sig-1","server_time":"2026-12-28T00:00:00Z","ping_interval_s":25}"#,
+                            );
+                            // Saturate `recent_bursts` with pure punch signals first.
+                            for _ in 0..MAX_PUNCH_BURSTS_PER_WINDOW {
+                                write_mock_ws_text(
+                                    &mut stream,
+                                    &format!(
+                                        r#"{{"type":"punch","from_device_id":"{peer_uuid_str}","lan_addrs":["{punch_rx_addr_str}"],"ipv6_addrs":[],"stun_ipv4":"","nat_type":"cone"}}"#
+                                    ),
+                                );
+                            }
+                            // Then send duplicate sid1 + fresh sid2 -> both MUST connect once despite punch saturation!
+                            for sid in [&sid1_srv, &sid1_srv, &sid2_srv] {
+                                write_mock_ws_text(
+                                    &mut stream,
+                                    &format!(
+                                        r#"{{"type":"relay_invite","session_id":"{sid}","from_device_id":"{peer_uuid_str}","relay_id":"jp-sig-1","ws_path":"{RELAY_WS_PATH_PREFIX}{sid}","expires_in_s":10}}"#
+                                    ),
+                                );
+                            }
+                            let done_c = Arc::clone(&done_srv);
+                            ws_threads.push(thread::spawn(move || {
+                                while !done_c.load(Ordering::Acquire) {
+                                    thread::sleep(Duration::from_millis(15));
+                                }
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            }));
+                        } else {
                             write_mock_http_response(
                                 &mut stream,
                                 "503 Service Unavailable",
                                 r#"{"error":{"code":"unavailable","message":"test"}}"#,
                             );
-                        } else {
-                            write_mock_http_response(&mut stream, "200 OK", r#"{"punch_signals":[]}"#);
                         }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -6264,10 +7287,11 @@ mod tests {
             }
         });
 
+        let self_id = MlDsa87Identity::generate().unwrap();
         let peer_id = MlDsa87Identity::generate().unwrap();
         let peer = TrustedPeer {
             device_id: peer_uuid,
-            device_name: "DualPathPhone".to_owned(),
+            device_name: "SignalPhone".to_owned(),
             platform: PlatformKind::Android,
             can_serve_compute: false,
             pubkey_sha384: peer_id.fingerprint_sha384().to_vec(),
@@ -6275,31 +7299,77 @@ mod tests {
             mdns_secret: None,
             hub_only: false,
         };
-        let (mut bridge, _, _) =
-            start_test_bridge_with_store("relay-dual-entry", base_url, [0x61; DEVICE_TOKEN_BYTES], vec![peer]);
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-signal-punch-relay-{}", std::process::id()));
+        let mut blob = DeviceCredentialsBlob::new_unlinked(self_uuid, &self_id);
+        blob.hub_base_url = base_url;
+        blob.user_id = Some([0x09; 16]);
+        blob.user_epoch = 1;
+        blob.dir_seq = 1;
+        blob.lan_discovery_key = Some(lan_key);
+        blob.device_token = Some([0x61; DEVICE_TOKEN_BYTES]);
+        blob.passport = Some(make_test_passport("sig-p1", now_unix_secs() + 86_400 * 10));
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_unix_secs();
+        blob.relay_map_envelope = Some(rm_env);
+        blob.relay_map_seq = 1;
+        blob.trusted_peers.push(peer);
+        let creds_path = dir.join(store.credentials_filename());
+        store.save(&creds_path, &blob).unwrap();
 
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store,
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge = P2pHostBridge::start_from_dir_with_env_inner(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            ks,
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+        )
+        .unwrap();
+
+        // 1. Verify authenticated `CNHP` v2 punch packet arrived from PC QUIC port!
+        punch_rx_sock
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut pkt = [0_u8; 64];
+        let (n, _) = punch_rx_sock.recv_from(&mut pkt).unwrap();
+        assert_eq!(n, ime_p2p_quic::PUNCH_V2_PACKET_BYTES);
+        assert!(ime_p2p_quic::verify_punch_packet_v2(
+            &pkt[..n],
+            &lan_key,
+            &self_uuid,
+            &peer_uuid,
+            now_unix_secs() as u64,
+        ));
+
+        // 2. Verify initial `presence` frame strictly conformed to server schema.
+        let p_txt = saw_presence.lock().unwrap().clone().expect("presence sent");
+        assert!(p_txt.contains(r#""type":"presence""#));
+        assert!(p_txt.contains(r#""nat_type":"#));
+
+        // 3. Verify sid1 connected exactly once (deduped) and sid2 connected despite punch saturation.
         let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(10) {
+        while started.elapsed() < Duration::from_secs(5) {
             let sids = ws_sids.lock().unwrap();
-            if sids.contains(&hb_sid) && sids.contains(&wait_sid) {
+            if sids.contains(&sid1) && sids.contains(&sid2) {
                 break;
             }
             drop(sids);
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(20));
         }
-        // Allow a short window to verify duplicate hb_sid from wait_punch does not double-connect.
-        thread::sleep(Duration::from_millis(120));
+        thread::sleep(Duration::from_millis(80));
         let sids = ws_sids.lock().unwrap().clone();
-        assert_eq!(
-            sids.iter().filter(|s| s.as_str() == hb_sid).count(),
-            1,
-            "heartbeat relay_session_id must connect exactly once across both workers, got {sids:?}"
-        );
-        assert_eq!(
-            sids.iter().filter(|s| s.as_str() == wait_sid).count(),
-            1,
-            "wait_punch relay_session_id must connect even when recent_bursts is saturated, got {sids:?}"
-        );
+        assert_eq!(sids.iter().filter(|s| s.as_str() == sid1).count(), 1);
+        assert_eq!(sids.iter().filter(|s| s.as_str() == sid2).count(), 1);
 
         bridge.stop();
         done.store(true, Ordering::Release);
@@ -6307,22 +7377,29 @@ mod tests {
     }
 
     #[test]
-    fn relay_ws_401_revokes_token_and_allows_relink_while_other_statuses_preserve_token() {
+    fn relay_ws_401_triggers_imehub_verification_and_only_imehub_401_revokes_token() {
         use std::net::TcpListener;
 
+        let sk = ClientSigningKey::generate("ck-401").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (relay_map, rm_env) = make_signed_test_relay_map(&sk, "jp-401-1", &base_url, 1);
         let done = Arc::new(AtomicBool::new(false));
         let done_srv = Arc::clone(&done);
-        let next_status = Arc::new(Mutex::new("403 Forbidden".to_owned()));
-        let next_status_srv = Arc::clone(&next_status);
+        let next_relay_status = Arc::new(Mutex::new("403 Forbidden".to_owned()));
+        let next_relay_status_srv = Arc::clone(&next_relay_status);
+        let imehub_refresh_status = Arc::new(Mutex::new("503 Service Unavailable".to_owned()));
+        let imehub_refresh_status_srv = Arc::clone(&imehub_refresh_status);
         let relay_hits = Arc::new(AtomicU64::new(0));
         let relay_hits_srv = Arc::clone(&relay_hits);
+        let refresh_hits = Arc::new(AtomicU64::new(0));
+        let refresh_hits_srv = Arc::clone(&refresh_hits);
 
         let srv = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             let mut ws_threads = Vec::new();
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(12);
             while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -6331,7 +7408,7 @@ mod tests {
                         let (req_line, headers) = parse_mock_request_line_and_headers(&raw);
                         if req_line.contains("/api/v1/ime/relay?session=") {
                             relay_hits_srv.fetch_add(1, Ordering::Relaxed);
-                            let status = next_status_srv.lock().unwrap().clone();
+                            let status = next_relay_status_srv.lock().unwrap().clone();
                             if status == "101" {
                                 let ws_key = headers
                                     .iter()
@@ -6350,18 +7427,23 @@ mod tests {
                                 write_mock_http_response(
                                     &mut stream,
                                     &status,
-                                    r#"{"error":{"code":"err","message":"rejected"}}"#,
+                                    r#"{"error":{"code":"auth_revoked","message":"rejected"}}"#,
                                 );
                             }
-                        } else if req_line.contains("/api/v1/ime/peers") {
-                            // Keep peer sync neutral (503) so background heartbeat does not evict seeded hub_only peers.
+                        } else if req_line.contains("/api/v1/ime/passport/refresh") {
+                            refresh_hits_srv.fetch_add(1, Ordering::Relaxed);
+                            let st = imehub_refresh_status_srv.lock().unwrap().clone();
+                            write_mock_http_response(
+                                &mut stream,
+                                &st,
+                                r#"{"error":{"code":"unauthorized","message":"checked"}}"#,
+                            );
+                        } else {
                             write_mock_http_response(
                                 &mut stream,
                                 "503 Service Unavailable",
                                 r#"{"error":{"code":"unavailable","message":"test"}}"#,
                             );
-                        } else {
-                            write_mock_http_response(&mut stream, "200 OK", r#"{"punch_signals":[]}"#);
                         }
                     }
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -6376,11 +7458,13 @@ mod tests {
         });
 
         let token1 = [0x71; DEVICE_TOKEN_BYTES];
+        let passport1 = make_test_passport("st-p1", now_unix_secs() + 86_400 * 10);
         let hub_peer_id = MlDsa87Identity::generate().unwrap();
         let qr_peer_id = MlDsa87Identity::generate().unwrap();
+        let self_id = MlDsa87Identity::generate().unwrap();
         let hub_uuid = [0x44; 16];
         let qr_uuid = [0x45; 16];
-        let hub_peer = make_hub_peer(hub_uuid, "HubPhone", &hub_peer_id).trusted_peer;
+        let hub_peer = make_hub_trusted_peer(hub_uuid, "HubPhone", &hub_peer_id);
         let qr_peer = TrustedPeer {
             device_id: qr_uuid,
             device_name: "QrPhone".to_owned(),
@@ -6391,8 +7475,41 @@ mod tests {
             mdns_secret: None,
             hub_only: false,
         };
-        let (mut bridge, store, creds_path) =
-            start_test_bridge_with_store("relay-status", base_url.clone(), token1, vec![hub_peer, qr_peer.clone()]);
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-relay-status-{}", std::process::id()));
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &self_id);
+        blob.hub_base_url = base_url;
+        blob.user_id = Some([0x09; 16]);
+        blob.user_epoch = 1;
+        blob.dir_seq = 1;
+        blob.device_token = Some(token1);
+        blob.passport = Some(passport1.clone());
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_unix_secs();
+        blob.relay_map_envelope = Some(rm_env);
+        blob.relay_map_seq = 1;
+        blob.trusted_peers = vec![hub_peer, qr_peer];
+        let creds_path = dir.join(store.credentials_filename());
+        store.save(&creds_path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge = P2pHostBridge::start_from_dir_with_env_inner(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            ks,
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+        )
+        .unwrap();
         let ctx = bridge.ctx.as_ref().unwrap().clone();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -6402,7 +7519,16 @@ mod tests {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let allowed_peers = allowed_relay_peers(&store.load(&creds_path).unwrap().unwrap());
 
-        // Non-401 statuses must NEVER revoke device_token or evict hub_only peers.
+        let mk_invite = |from: [u8; 16], sid: String| RelayInviteSignal {
+            session_id: sid.clone(),
+            from_device_id: format_uuid(&from),
+            relay_id: "jp-401-1".to_owned(),
+            ws_path: format!("{RELAY_WS_PATH_PREFIX}{sid}"),
+            expires_in_s: 10,
+            sent_at: String::new(),
+        };
+
+        // 1. Non-401 statuses must NEVER revoke device_token or evict hub_only peers.
         for (idx, status) in [
             "403 Forbidden",
             "404 Not Found",
@@ -6413,20 +7539,14 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            *next_status.lock().unwrap() = status.to_owned();
+            *next_relay_status.lock().unwrap() = status.to_owned();
             let before_hits = relay_hits.load(Ordering::Relaxed);
-            apply_relay_signals(
+            apply_relay_invites(
                 &ctx,
-                &[PunchSignal {
-                    from_device_id: format_uuid(&hub_uuid),
-                    lan_addrs: Vec::new(),
-                    ipv6_addrs: Vec::new(),
-                    stun_ipv4: String::new(),
-                    relay_session_id: Some(make_valid_sid(0x40 + idx as u8)),
-                }],
+                &[mk_invite(hub_uuid, make_valid_sid(0x40 + idx as u8))],
+                &relay_map,
                 &allowed_peers,
-                &base_url,
-                &token1,
+                &passport1,
                 rt.handle(),
                 &stop_flag,
             );
@@ -6443,60 +7563,82 @@ mod tests {
             assert_eq!(cur.trusted_peers.len(), 2, "status {status} must not evict hub_only peer");
         }
 
-        // 401 MUST revoke device_token, evict hub_only peer, preserve QR peer, and bump relay_epoch.
-        let epoch_before = *ctx.relay_epoch_tx.borrow();
-        *next_status.lock().unwrap() = "401 Unauthorized".to_owned();
-        apply_relay_signals(
+        // 2. Relay WS 401 while `imehub` is offline (503) MUST trigger a refresh check but NOT
+        //    blindly wipe local credentials offline!
+        *next_relay_status.lock().unwrap() = "401 Unauthorized".to_owned();
+        let before_refreshes = refresh_hits.load(Ordering::Relaxed);
+        apply_relay_invites(
             &ctx,
-            &[PunchSignal {
-                from_device_id: format_uuid(&hub_uuid),
-                lan_addrs: Vec::new(),
-                ipv6_addrs: Vec::new(),
-                stun_ipv4: String::new(),
-                relay_session_id: Some(make_valid_sid(0x50)),
-            }],
+            &[mk_invite(hub_uuid, make_valid_sid(0x50))],
+            &relay_map,
             &allowed_peers,
-            &base_url,
-            &token1,
+            &passport1,
             rt.handle(),
             &stop_flag,
         );
-        let mut revoked = false;
         for _ in 0..40 {
-            let cur = store.load(&creds_path).unwrap().unwrap();
-            if cur.device_token.is_none() {
-                assert_eq!(cur.trusted_peers.len(), 1);
-                assert_eq!(cur.trusted_peers[0].device_id, qr_uuid);
-                revoked = true;
+            if refresh_hits.load(Ordering::Relaxed) > before_refreshes {
                 break;
             }
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(revoked, "HTTP 401 from relay WS must revoke Hub token and hub_only peers");
+        assert!(refresh_hits.load(Ordering::Relaxed) > before_refreshes);
+        let cur_offline = store.load(&creds_path).unwrap().unwrap();
+        assert_eq!(
+            cur_offline.device_token,
+            Some(token1),
+            "untrusted relay 401 alone while imehub is unreachable must NOT wipe local creds"
+        );
+
+        // 3. When authoritative `imehub /passport/refresh` returns 401, local token & hub_only
+        //    peers MUST be revoked while QR peer survives!
+        ctx.relay_state.lock().unwrap().recent_joins.clear();
+        let epoch_before = *ctx.relay_epoch_tx.borrow();
+        *imehub_refresh_status.lock().unwrap() = "401 Unauthorized".to_owned();
+        apply_relay_invites(
+            &ctx,
+            &[mk_invite(hub_uuid, make_valid_sid(0x51))],
+            &relay_map,
+            &allowed_peers,
+            &passport1,
+            rt.handle(),
+            &stop_flag,
+        );
+        let mut revoked = false;
+        for _ in 0..60 {
+            let cur = store.load(&creds_path).unwrap().unwrap();
+            if cur.device_token.is_none() {
+                assert_eq!(cur.trusted_peers.len(), 1);
+                assert_eq!(cur.trusted_peers[0].device_id, qr_uuid);
+                assert!(cur.passport.is_none());
+                assert!(cur.lan_discovery_key.is_none());
+                revoked = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(revoked, "authoritative imehub 401 must revoke Hub token and hub_only peers");
         assert_ne!(*ctx.relay_epoch_tx.borrow(), epoch_before);
 
-        // Re-linking a new token must still allow new Tier-4 relays without restarting bridge.
-        // Clear the 10s test rate window because the 5 non-401 probes + 1 401 probe already hit 6/6.
+        // 4. Re-linking with a new token + Passport allows new Tier-4 relays without restarting bridge.
         ctx.relay_state.lock().unwrap().recent_joins.clear();
         let token2 = [0x88; DEVICE_TOKEN_BYTES];
+        let passport2 = make_test_passport("st-p2", now_unix_secs() + 86_400 * 10);
         let mut relinked = store.load(&creds_path).unwrap().unwrap();
         relinked.device_token = Some(token2);
+        relinked.passport = Some(passport2.clone());
+        relinked.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        relinked.passport_refreshed_at_unix = now_unix_secs();
         store.save(&creds_path, &relinked).unwrap();
         let qr_allowed = allowed_relay_peers(&relinked);
-        *next_status.lock().unwrap() = "101".to_owned();
+        *next_relay_status.lock().unwrap() = "101".to_owned();
         let before_relink_hits = relay_hits.load(Ordering::Relaxed);
-        apply_relay_signals(
+        apply_relay_invites(
             &ctx,
-            &[PunchSignal {
-                from_device_id: format_uuid(&qr_uuid),
-                lan_addrs: Vec::new(),
-                ipv6_addrs: Vec::new(),
-                stun_ipv4: String::new(),
-                relay_session_id: Some(make_valid_sid(0x60)),
-            }],
+            &[mk_invite(qr_uuid, make_valid_sid(0x60))],
+            &relay_map,
             &qr_allowed,
-            &base_url,
-            &token2,
+            &passport2,
             rt.handle(),
             &stop_flag,
         );
@@ -6510,7 +7652,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(relink_connected, "re-linked Hub token must be able to establish new relays");
+        assert!(relink_connected, "re-linked Passport must establish new relays");
 
         bridge.stop();
         done.store(true, Ordering::Release);
@@ -6530,10 +7672,10 @@ mod tests {
         }
 
         fn load(&self, path: &Path) -> io::Result<Option<DeviceCredentialsBlob>> {
-            if thread::current().id() == self.target_thread {
-                if let Some(cb) = self.on_load.lock().unwrap().take() {
-                    cb();
-                }
+            if thread::current().id() == self.target_thread
+                && let Some(cb) = self.on_load.lock().unwrap().take()
+            {
+                cb();
             }
             self.inner.load(path)
         }
@@ -6548,11 +7690,13 @@ mod tests {
     }
 
     #[test]
-    fn apply_relay_signals_aborts_when_epoch_advances_during_token_check() {
+    fn apply_relay_invites_aborts_when_epoch_advances_during_passport_check() {
         use std::net::TcpListener;
 
+        let sk = ClientSigningKey::generate("ck-toctou").unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (relay_map, rm_env) = make_signed_test_relay_map(&sk, "jp-toctou-1", &base_url, 1);
         let done = Arc::new(AtomicBool::new(false));
         let done_srv = Arc::clone(&done);
         let ws_hits = Arc::new(AtomicU64::new(0));
@@ -6591,12 +7735,18 @@ mod tests {
         });
         let dir = PathBuf::from(format!("mem-relay-epoch-toctou-{}", std::process::id()));
         let token = [0x9A; DEVICE_TOKEN_BYTES];
+        let passport = make_test_passport("toctou-p1", now_unix_secs() + 86_400 * 10);
         let self_id = MlDsa87Identity::generate().unwrap();
         let peer_id = MlDsa87Identity::generate().unwrap();
         let peer_uuid = [0x77; 16];
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &self_id);
-        blob.hub_base_url = base_url.clone();
+        blob.hub_base_url = base_url;
         blob.device_token = Some(token);
+        blob.passport = Some(passport.clone());
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_unix_secs();
+        blob.relay_map_envelope = Some(rm_env);
+        blob.relay_map_seq = 1;
         blob.trusted_peers.push(TrustedPeer {
             device_id: peer_uuid,
             device_name: "ToctouPhone".to_owned(),
@@ -6635,27 +7785,26 @@ mod tests {
             .unwrap();
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        // Simulate concurrent `unlink_hub_account` / `cancel_all_relays` advancing the epoch
-        // right inside `has_matching_hub_token` (after `start_epoch` is read, while token check
-        // still observes the old token and returns true).
         let ctx_bump = ctx.clone();
         *store.on_load.lock().unwrap() = Some(Box::new(move || {
             ctx_bump.cancel_all_relays();
         }));
         let epoch_before = *ctx.relay_epoch_tx.borrow();
 
-        apply_relay_signals(
+        let sid = make_valid_sid(0x70);
+        apply_relay_invites(
             &ctx,
-            &[PunchSignal {
+            &[RelayInviteSignal {
+                session_id: sid.clone(),
                 from_device_id: format_uuid(&peer_uuid),
-                lan_addrs: Vec::new(),
-                ipv6_addrs: Vec::new(),
-                stun_ipv4: String::new(),
-                relay_session_id: Some(make_valid_sid(0x70)),
+                relay_id: "jp-toctou-1".to_owned(),
+                ws_path: format!("{RELAY_WS_PATH_PREFIX}{sid}"),
+                expires_in_s: 10,
+                sent_at: String::new(),
             }],
+            &relay_map,
             &allowed_peers,
-            &base_url,
-            &token,
+            &passport,
             rt.handle(),
             &stop_flag,
         );
@@ -6921,6 +8070,514 @@ mod tests {
         assert_eq!(base_resp.model_id, "cnime-host-base");
         assert!((base_resp.scores[0].score - 0.0).abs() < 1e-6);
         assert!((base_resp.scores[1].score - -1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn passport_refresh_same_seq_fresh_timestamps_rotates_signal_ws_seamlessly() {
+        use std::net::TcpListener;
+
+        let sk = ClientSigningKey::generate("ck-ts-test").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+        let uid = [0x19; 16];
+        let self_uuid = [0x11; 16];
+        let self_id = MlDsa87Identity::generate().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let base_ts = now_unix_secs().saturating_sub(86_400 * 2);
+        let p1 = make_test_passport("p-ts-1", now_unix_secs() + 86_400 * 10);
+        let p2 = make_test_passport("p-ts-2", now_unix_secs() + 86_400 * 11);
+
+        let make_dir = |issued_at: i64| {
+            let wire = PeerDirectoryWire {
+                v: 1,
+                uid: format_uuid(&uid),
+                user_epoch: 2,
+                dir_seq: 5,
+                lan_discovery_key_b64: encode_b64url(&[0x44; 32]),
+                issued_at,
+                devices: vec![make_dir_device(self_uuid, "TsPC", "windows", true, &self_id)],
+            };
+            let env = sign_envelope(DOMAIN_PEER_DIRECTORY, &wire, &[&sk]).unwrap();
+            let verified = verify_peer_directory(&env, &ks, Some(uid)).unwrap();
+            (verified, env)
+        };
+        let make_rm = |generated_at: i64| {
+            let wire = RelayMapWire {
+                v: 1,
+                map_seq: 3,
+                generated_at,
+                nodes: vec![RelayMapNode {
+                    id: "jp-ts-1".to_owned(),
+                    region: "jp".to_owned(),
+                    signal_base_url: base_url.clone(),
+                    relay_ws_base_url: base_url.replacen("http://", "ws://", 1),
+                    stun_addrs: Vec::new(),
+                    priority: 100,
+                }],
+            };
+            let env = sign_envelope(DOMAIN_RELAY_MAP, &wire, &[&sk]).unwrap();
+            let verified = verify_relay_map(&env, &ks, true).unwrap();
+            (verified, env)
+        };
+
+        let (v_dir_t0, _dir_env_t0) = make_dir(base_ts);
+        let (v_rm_t0, rm_env_t0) = make_rm(base_ts);
+        let (_v_dir_t1, dir_env_t1) = make_dir(base_ts + 86_400);
+        let (_v_rm_t1, rm_env_t1) = make_rm(base_ts + 86_400);
+        assert_ne!(
+            v_dir_t0.raw_sha384,
+            verify_peer_directory(&dir_env_t1, &ks, Some(uid)).unwrap().raw_sha384,
+            "raw envelope bytes must differ when issued_at advances"
+        );
+        assert_ne!(
+            v_rm_t0.raw_sha384,
+            verify_relay_map(&rm_env_t1, &ks, true).unwrap().raw_sha384,
+            "raw envelope bytes must differ when generated_at advances"
+        );
+
+        let signal_auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let signal_auths_srv = Arc::clone(&signal_auths);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let p2_srv = p2.clone();
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut conns = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw = read_mock_http_request(&mut stream);
+                        let (req_line, headers) = parse_mock_request_line_and_headers(&raw);
+                        let auth_hdr = headers
+                            .iter()
+                            .find(|(k, _)| k == "authorization")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        if req_line.contains("/api/v1/ime/signal") {
+                            let ws_key = headers
+                                .iter()
+                                .find(|(k, _)| k == "sec-websocket-key")
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default();
+                            signal_auths_srv.lock().unwrap().push(auth_hdr);
+                            write_mock_ws_upgrade(&mut stream, &ws_key);
+                            let _ = read_mock_ws_client_text(&mut stream);
+                            write_mock_ws_text(
+                                &mut stream,
+                                r#"{"type":"welcome","node_id":"jp-ts-1","server_time":"2026-12-28T00:00:00Z","ping_interval_s":25}"#,
+                            );
+                            let done_c = Arc::clone(&done_srv);
+                            conns.push(thread::spawn(move || {
+                                while !done_c.load(Ordering::Acquire) {
+                                    thread::sleep(Duration::from_millis(15));
+                                }
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
+                            }));
+                        } else if req_line.contains("/api/v1/ime/passport/refresh") {
+                            // Delay slightly so `/signal` establishes `p1` first, then seamless rotation runs!
+                            thread::sleep(Duration::from_millis(80));
+                            let body = serde_json::json!({
+                                "passport": p2_srv,
+                                "passport_expires_at": "2027-01-12T00:00:00Z",
+                                "peer_directory": dir_env_t1,
+                                "relay_map": rm_env_t1,
+                            })
+                            .to_string();
+                            write_mock_http_response(&mut stream, "200 OK", &body);
+                        } else {
+                            write_mock_http_response(&mut stream, "404 Not Found", "{}");
+                        }
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-ts-refresh-test-{}", std::process::id()));
+        let mut blob = DeviceCredentialsBlob::new_unlinked(self_uuid, &self_id);
+        blob.hub_base_url = base_url;
+        blob.user_id = Some(uid);
+        blob.user_epoch = 2;
+        blob.dir_seq = 5;
+        blob.peer_directory_sha384 = Some(v_dir_t0.content_sha384.to_vec());
+        blob.device_token = Some([0x6D; DEVICE_TOKEN_BYTES]);
+        blob.passport = Some(p1.clone());
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        // Force immediate 24h refresh on startup.
+        blob.passport_refreshed_at_unix = 0;
+        blob.relay_map_envelope = Some(rm_env_t0);
+        blob.relay_map_seq = 3;
+        blob.relay_map_sha384 = Some(v_rm_t0.content_sha384.to_vec());
+        let creds_path = dir.join(store.credentials_filename());
+        store.save(&creds_path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge = P2pHostBridge::start_from_dir_with_env_inner(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            ks,
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+        )
+        .unwrap();
+
+        let mut rotated = false;
+        for _ in 0..80 {
+            let cur = store.load(&creds_path).unwrap().unwrap();
+            let auths = signal_auths.lock().unwrap().clone();
+            if cur.passport.as_deref() == Some(p2.as_str())
+                && auths.iter().any(|h| h == &format!("Bearer {p2}"))
+            {
+                rotated = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            rotated,
+            "24h Passport refresh at same dir_seq/map_seq with newer issued_at/generated_at must succeed and seamlessly rotate /signal WS; auths={:?}",
+            signal_auths.lock().unwrap()
+        );
+
+        bridge.stop();
+        done.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn revocation_proof_rejects_unlinked_nil_uid_and_valid_device_revoke_triggers_passport_refresh()
+    {
+        let sk = ClientSigningKey::generate("ck-niluid-test").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+        let uid = [0x42; 16];
+        let self_uuid = [0x01; 16];
+        let peer_uuid = [0x77; 16];
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let peer_id = MlDsa87Identity::generate().unwrap();
+
+        let proof = sign_envelope(
+            DOMAIN_REVOCATION_PROOF,
+            &RevocationProofWire {
+                v: 1,
+                kind: "device_revoke".to_owned(),
+                uid: format_uuid(&uid),
+                did: format_uuid(&peer_uuid),
+                min_epoch: 0,
+                revoked_at: now_unix_secs(),
+                expires_at: now_unix_secs() + 86_400,
+            },
+            &[&sk],
+        )
+        .unwrap();
+
+        // Part A: Unlinked device (`user_id == None`, `device_token == None`) with a QR peer.
+        // A signed `RevocationProof` from another account MUST be ignored completely!
+        let store_a = Arc::new(InMemoryCredentialsStore::default());
+        let dir_a = PathBuf::from(format!("mem-niluid-a-{}", std::process::id()));
+        let mut blob_a = DeviceCredentialsBlob::new_unlinked(self_uuid, &self_id);
+        blob_a.trusted_peers.push(TrustedPeer {
+            device_id: peer_uuid,
+            device_name: "QrOnly".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: peer_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: peer_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        });
+        let path_a = dir_a.join(store_a.credentials_filename());
+        store_a.save(&path_a, &blob_a).unwrap();
+
+        let env_a = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store_a.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge_a = P2pHostBridge::start_from_dir_with_env_inner(
+            &dir_a,
+            "127.0.0.1:0".parse().unwrap(),
+            env_a,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            Arc::clone(&ks),
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+        )
+        .unwrap();
+        let ctx_a = bridge_a.ctx.as_ref().unwrap().clone();
+        assert!(!handle_signed_revocation_proof(&ctx_a, &proof));
+        let after_a = store_a.load(&path_a).unwrap().unwrap();
+        assert_eq!(after_a.trusted_peers.len(), 1);
+        assert!(!after_a.is_peer_revoked(&peer_uuid, &peer_id.fingerprint_sha384()));
+        bridge_a.stop();
+
+        // Part B: Linked device (`user_id == Some(uid)`, `device_token == Some(...)`) receives a
+        // valid non-self `DeviceRevoke` -> evicts peer AND triggers immediate passport refresh
+        // (to pull rotated `lan_discovery_key` and bumped `dir_seq`).
+        let store_b = Arc::new(InMemoryCredentialsStore::default());
+        let dir_b = PathBuf::from(format!("mem-niluid-b-{}", std::process::id()));
+        let mut blob_b = DeviceCredentialsBlob::new_unlinked(self_uuid, &self_id);
+        blob_b.hub_base_url = "http://127.0.0.1:1".to_owned();
+        blob_b.user_id = Some(uid);
+        blob_b.user_epoch = 1;
+        blob_b.dir_seq = 1;
+        blob_b.device_token = Some([0x55; DEVICE_TOKEN_BYTES]);
+        blob_b.passport = Some(make_test_passport("p-b", now_unix_secs() + 86_400 * 10));
+        blob_b.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob_b.passport_refreshed_at_unix = now_unix_secs();
+        blob_b
+            .trusted_peers
+            .push(make_hub_trusted_peer(peer_uuid, "HubPhone", &peer_id));
+        let path_b = dir_b.join(store_b.credentials_filename());
+        store_b.save(&path_b, &blob_b).unwrap();
+
+        let env_b = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store_b.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge_b = P2pHostBridge::start_from_dir_with_env_inner(
+            &dir_b,
+            "127.0.0.1:0".parse().unwrap(),
+            env_b,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            ks,
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+        )
+        .unwrap();
+        let ctx_b = bridge_b.ctx.as_ref().unwrap().clone();
+        // Reset wake flag after startup settles, then deliver proof.
+        thread::sleep(Duration::from_millis(40));
+        ctx_b
+            .passport_refresh_requested
+            .store(false, Ordering::Release);
+        assert!(handle_signed_revocation_proof(&ctx_b, &proof));
+        let after_b = store_b.load(&path_b).unwrap().unwrap();
+        assert!(after_b.trusted_peers.is_empty());
+        assert!(after_b.is_peer_revoked(&peer_uuid, &peer_id.fingerprint_sha384()));
+        bridge_b.stop();
+        // Re-save peer and run with stopped worker so `passport_refresh_requested` stays observable.
+        store_b.save(&path_b, &blob_b).unwrap();
+        ctx_b
+            .passport_refresh_requested
+            .store(false, Ordering::Release);
+        assert!(handle_signed_revocation_proof(&ctx_b, &proof));
+        assert!(
+            ctx_b.passport_refresh_requested.load(Ordering::Acquire),
+            "valid non-self DeviceRevoke must request immediate Passport/PeerDirectory refresh to rotate lan_discovery_key"
+        );
+    }
+
+    #[test]
+    fn hub_account_status_tracks_live_connected_peers_deduped_and_clears_on_disconnect() {
+        let sk = ClientSigningKey::generate("ck-online-peers").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let phone_a_id = MlDsa87Identity::generate().unwrap();
+        let phone_b_id = MlDsa87Identity::generate().unwrap();
+        let uid = [0x61; 16];
+        let pc_uuid = [0x62; 16];
+        let phone_a_uuid = [0x63; 16];
+        let phone_b_uuid = [0x64; 16];
+
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-online-peers-{}", std::process::id()));
+        let mut blob = DeviceCredentialsBlob::new_unlinked(pc_uuid, &pc_id);
+        blob.hub_base_url = "http://127.0.0.1:1".to_owned();
+        blob.user_id = Some(uid);
+        blob.user_epoch = 1;
+        blob.dir_seq = 1;
+        blob.device_token = Some([0x77; DEVICE_TOKEN_BYTES]);
+        blob.passport = Some(make_test_passport("p-on", now_unix_secs() + 86_400 * 10));
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_unix_secs();
+        blob.trusted_peers
+            .push(make_hub_trusted_peer(phone_a_uuid, "PhoneA", &phone_a_id));
+        blob.trusted_peers
+            .push(make_hub_trusted_peer(phone_b_uuid, "PhoneB", &phone_b_id));
+        let path = dir.join(store.credentials_filename());
+        store.save(&path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store,
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge = P2pHostBridge::start_from_dir_with_env_inner(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            ks,
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+        )
+        .unwrap();
+        let addr = bridge.listen_addr();
+        let phone_a_hex = format_uuid(&phone_a_uuid);
+        let phone_b_hex = format_uuid(&phone_b_uuid);
+
+        let st0 = bridge.hub_account_status().unwrap();
+        assert!(st0.linked);
+        assert_eq!(st0.online_peers, 0);
+        assert_eq!(st0.peers.len(), 2);
+        assert!(st0.peers.iter().all(|p| !p.online));
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let client_a = {
+            let _g = rt.enter();
+            P2pClient::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &phone_a_id,
+                TrustPolicy::PinnedPubkeys(vec![pc_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let client_b = {
+            let _g = rt.enter();
+            P2pClient::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &phone_b_id,
+                TrustPolicy::PinnedPubkeys(vec![pc_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+
+        // 1) Phone A connects -> online_peers == 1, only PhoneA online.
+        let conn_a1 = rt.block_on(client_a.connect(addr)).unwrap();
+        let mut st1 = bridge.hub_account_status().unwrap();
+        for _ in 0..40 {
+            if st1.online_peers == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+            st1 = bridge.hub_account_status().unwrap();
+        }
+        assert_eq!(st1.online_peers, 1);
+        assert!(st1.peers.iter().any(|p| p.device_id_hex == phone_a_hex && p.online));
+        assert!(st1.peers.iter().any(|p| p.device_id_hex == phone_b_hex && !p.online));
+
+        // 2) Second concurrent connection from SAME Phone A -> deduplicated, still online_peers == 1!
+        let conn_a2 = rt.block_on(client_a.connect(addr)).unwrap();
+        thread::sleep(Duration::from_millis(60));
+        let st_dup = bridge.hub_account_status().unwrap();
+        assert_eq!(st_dup.online_peers, 1);
+
+        // 3) Phone B connects -> online_peers == 2, both online.
+        let conn_b = rt.block_on(client_b.connect(addr)).unwrap();
+        let mut st2 = bridge.hub_account_status().unwrap();
+        for _ in 0..40 {
+            if st2.online_peers == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+            st2 = bridge.hub_account_status().unwrap();
+        }
+        assert_eq!(st2.online_peers, 2);
+        assert!(st2.peers.iter().all(|p| p.online));
+
+        // 4) Close both Phone A connections -> online_peers drops to 1 (Phone B stays online).
+        conn_a1.close(0u32.into(), b"bye-a1");
+        conn_a2.close(0u32.into(), b"bye-a2");
+        client_a.close();
+        let mut st3 = bridge.hub_account_status().unwrap();
+        for _ in 0..80 {
+            if st3.online_peers == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+            st3 = bridge.hub_account_status().unwrap();
+        }
+        assert_eq!(st3.online_peers, 1);
+        assert!(st3.peers.iter().any(|p| p.device_id_hex == phone_a_hex && !p.online));
+        assert!(st3.peers.iter().any(|p| p.device_id_hex == phone_b_hex && p.online));
+
+        // 5) Close Phone B -> online_peers drops back to 0.
+        conn_b.close(0u32.into(), b"bye-b");
+        client_b.close();
+        let mut st4 = bridge.hub_account_status().unwrap();
+        for _ in 0..80 {
+            if st4.online_peers == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+            st4 = bridge.hub_account_status().unwrap();
+        }
+        assert_eq!(st4.online_peers, 0);
+        assert!(st4.peers.iter().all(|p| !p.online));
+
+        // 6) Revoking an actively connected peer immediately removes it from both `peers` and `online_peers`.
+        let client_b2 = {
+            let _g = rt.enter();
+            P2pClient::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &phone_b_id,
+                TrustPolicy::PinnedPubkeys(vec![pc_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let _conn_b2 = rt.block_on(client_b2.connect(addr)).unwrap();
+        let mut st5 = bridge.hub_account_status().unwrap();
+        for _ in 0..40 {
+            if st5.online_peers == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+            st5 = bridge.hub_account_status().unwrap();
+        }
+        assert_eq!(st5.online_peers, 1);
+        bridge.remove_pinned_pubkey(phone_b_id.public_key_bytes());
+        // Simulate credentials already saved without PhoneB while verifying `online_peers` strictly
+        // matches active trusted `peers` (never inflated by non-trusted/removed pubkeys).
+        if let Some(ref ctx) = bridge.ctx {
+            let _g = ctx.creds_lock.lock().unwrap();
+            let mut cur = ctx.env.credentials.load(&ctx.creds_path).unwrap().unwrap();
+            cur.trusted_peers.retain(|p| p.device_id != phone_b_uuid);
+            cur.record_revoked_peer(phone_b_uuid, &phone_b_id.fingerprint_sha384());
+            ctx.env.credentials.save(&ctx.creds_path, &cur).unwrap();
+        }
+        let st6 = bridge.hub_account_status().unwrap();
+        assert_eq!(st6.online_peers, 0);
+        assert_eq!(st6.peers.len(), 1);
+        assert_eq!(st6.peers.iter().filter(|p| p.online).count(), st6.online_peers);
+        client_b2.close();
+
+        bridge.stop();
+        drop(rt);
     }
 }
 

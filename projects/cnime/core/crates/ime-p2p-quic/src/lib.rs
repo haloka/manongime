@@ -2,36 +2,69 @@
 
 pub mod crypto;
 pub mod hub;
+pub mod lan_discovery;
 pub mod mdns;
 pub mod pairing;
+pub mod passport;
 pub mod relay_ws;
 pub mod selection;
+pub mod signal_ws;
 pub mod stun_mux;
 pub mod stun_probe;
 pub mod transport;
 
 pub use crypto::{
-    CryptoError, DEFAULT_HUB_BASE_URL, DEVICE_TOKEN_BYTES, DeviceCredentialsBlob,
-    MAX_REVOKED_ENTRIES, MDNS_SECRET_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES,
-    MLDSA87_SIG_BYTES, MlDsa87Identity, POP_DOMAIN_PREFIX, PlatformKind, PqcManifestPayload,
-    PqcSignedManifest, SHA384_BYTES, TrustedPeer, encode_hex, extract_mldsa87_pubkey_from_cert,
-    generate_device_id, generate_mdns_secret, sha384_bytes, verify_link_pop, verify_mldsa87,
+    CachedLanPeerAddrs, CryptoError, DEFAULT_HUB_BASE_URL, DEVICE_TOKEN_BYTES,
+    DeviceCredentialsBlob, MAX_CACHED_LAN_ADDRS_PER_PEER, MAX_REVOKED_ENTRIES, MDNS_SECRET_BYTES,
+    MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MLDSA87_SIG_BYTES, MlDsa87Identity,
+    POP_DOMAIN_PREFIX, PlatformKind, PqcManifestPayload, PqcSignedManifest, SHA384_BYTES,
+    TrustedPeer, encode_hex, extract_mldsa87_pubkey_from_cert, generate_device_id,
+    generate_mdns_secret, sha384_bytes, verify_link_pop, verify_mldsa87,
 };
 pub use hub::{
-    DEFAULT_STUN_PROBE_HOST, HubClient, HubError, HubLinkPollResult, HubLinkSession,
-    HubPeerEntry, HubPeersSnapshot, MAX_RELAY_MAX_FRAME_BYTES, MIN_RELAY_MAX_FRAME_BYTES,
-    PunchSignal, RELAY_SESSION_ID_LEN, RELAY_WS_PATH_PREFIX, RelayOpenResponse, format_uuid,
+    AuthRejectKind, CloudOnlinePeer, CloudPeersSnapshot, HubClient, HubError, HubLinkPollResult,
+    HubLinkSession, HubPeerEntry, MAX_RELAY_MAX_FRAME_BYTES, MIN_RELAY_MAX_FRAME_BYTES,
+    PassportRefreshResult, PunchAckResponse, PunchSignal, RELAY_SESSION_ID_LEN,
+    RELAY_WS_PATH_PREFIX, RelayInviteSignal, RelayNodeClient, RelayOpenResponse,
+    RelayPingResponse, classify_http_401_code, fetch_signed_relay_map_url, format_uuid,
     is_valid_relay_session_id, is_valid_relay_ws_path, parse_uuid_bytes, validate_hub_verify_url,
+};
+pub use lan_discovery::{
+    LAN_DISCOVERY_ROTATION_SECS, LAN_DISCOVERY_UDP_PORT, LAN_PROBE_PACKET_BYTES,
+    LAN_RESP_PACKET_BYTES, LanResponderState, MAX_LAN_DISCOVERY_CANDIDATES_PER_PEER,
+    compute_lan_discovery_tag8, decode_and_verify_lan_response, decode_lan_probe,
+    default_lan_probe_destinations, encode_lan_probe, encode_lan_response, probe_lan_peers,
+    run_lan_discovery_responder, verify_lan_discovery_tag8,
+};
+pub use passport::{
+    ClientKeySet, ClientPublicKey, ClientSigningKey, DEFAULT_FALLBACK_RELAY_MAP_URL,
+    DEFAULT_STUN_PROBE_HOSTS, DOMAIN_PEER_DIRECTORY, DOMAIN_RELAY_MAP, DOMAIN_REVOCATION_PROOF,
+    EMBEDDED_CLIENT_PUBKEYS, EMBEDDED_RELAY_MAP_JSON, EnvelopeError, EnvelopeSignature,
+    LAN_DISCOVERY_KEY_BYTES, NatType, PeerDirectoryDeviceWire, PeerDirectoryWire, RelayMapNode,
+    RelayMapWire, RevocationProofKind, RevocationProofWire, SignedEnvelope, VerifiedPeerDirectory,
+    ApplyPeerDirOutcome, VerifiedPeerDirectoryDevice, VerifiedRelayMap, VerifiedRevocationProof,
+    apply_verified_peer_directory, apply_verified_relay_map, apply_verified_revocation_proof,
+    decode_strict_b64url, embedded_relay_map, encode_b64url, inspect_passport_expiry_unix,
+    is_dev_loopback_hub_url, is_valid_cached_lan_addr, load_active_relay_map,
+    parse_canonical_uuid, parse_rfc3339_unix_secs, sign_envelope, validate_ed25519_pubkey,
+    validate_kid, validate_relay_node_urls, verify_envelope, verify_peer_directory,
+    verify_relay_map, verify_revocation_proof,
 };
 pub use relay_ws::{
     MAX_RELAY_DATAGRAM_BYTES, RELAY_IDLE_PING_INTERVAL, RELAY_PONG_TIMEOUT, RELAY_READY_TIMEOUT,
-    RelayError, RelayWsConn, open_relay_async,
+    RelayError, RelayWsConn, WS_CLOSE_PASSPORT_EXPIRED, WS_CLOSE_PASSPORT_SUPERSEDED,
+    WS_CLOSE_POLICY_VIOLATION, WS_CLOSE_SUPERSEDED, open_relay_async,
+};
+pub use signal_ws::{
+    SIGNAL_CONNECT_TIMEOUT, SIGNAL_WS_PATH, SignalPresenceFrame, SignalServerEvent, SignalWsConn,
 };
 pub use stun_mux::{
+    CNHP_V2_ROTATION_SECS, DUAL_STUN_TOTAL_TIMEOUT_MS, DualStunResult, MAX_PRFLX_CANDIDATES,
     MAX_RELAY_SLOTS_PER_SOCKET, MAX_RELAY_SLOT_RX_FRAMES, MAX_RELAY_SLOT_TX_FRAMES,
-    P2pStunMuxHandle, P2pStunMuxSocket, PUNCH_BURST_DELAYS_MS, PUNCH_PACKET_BYTES, RelaySlotGuard,
-    RelayStatsSnapshot, VIRTUAL_RELAY_PORT, encode_punch_packet, is_virtual_relay_addr,
-    is_virtual_relay_ip, spawn_relay_bridge,
+    P2pStunMuxHandle, P2pStunMuxSocket, PUNCH_BURST_DELAYS_MS, PUNCH_PACKET_BYTES,
+    PUNCH_V2_PACKET_BYTES, PrflxWatchGuard, RelaySlotGuard, RelayStatsSnapshot, VIRTUAL_RELAY_PORT,
+    encode_punch_packet, encode_punch_packet_v2, is_valid_prflx_addr, is_virtual_relay_addr,
+    is_virtual_relay_ip, resolve_stun_addrs_v4_only, spawn_relay_bridge, verify_punch_packet_v2,
 };
 pub use mdns::{
     MDNS_ROTATION_SECS, MDNS_SERVICE_TYPE, compute_mdns_tag16, compute_mdns_tag16_from_secret,
@@ -430,10 +463,22 @@ mod tests {
 
         assert_eq!(tag_now.len(), 16);
         assert_ne!(tag_now, tag_prev);
-        assert_eq!(match_mdns_tag16(&tag_now, &[peer.clone()], base_secs), Some(&peer));
-        assert_eq!(match_mdns_tag16(&tag_prev, &[peer.clone()], base_secs), Some(&peer));
-        assert_eq!(match_mdns_tag16(&tag_next, &[peer.clone()], base_secs), Some(&peer));
-        assert_eq!(match_mdns_tag16(&tag_old, &[peer.clone()], base_secs), None);
+        assert_eq!(
+            match_mdns_tag16(&tag_now, std::slice::from_ref(&peer), base_secs),
+            Some(&peer)
+        );
+        assert_eq!(
+            match_mdns_tag16(&tag_prev, std::slice::from_ref(&peer), base_secs),
+            Some(&peer)
+        );
+        assert_eq!(
+            match_mdns_tag16(&tag_next, std::slice::from_ref(&peer), base_secs),
+            Some(&peer)
+        );
+        assert_eq!(
+            match_mdns_tag16(&tag_old, std::slice::from_ref(&peer), base_secs),
+            None
+        );
         assert_eq!(match_mdns_tag16(&tag_other, &[peer], base_secs), None);
     }
 
@@ -818,15 +863,15 @@ mod tests {
         let mut expected_total: Option<usize> = None;
         let mut chunked_body_start: Option<usize> = None;
         loop {
-            if let Some(target) = expected_total {
-                if raw.len() >= target {
-                    break;
-                }
+            if let Some(target) = expected_total
+                && raw.len() >= target
+            {
+                break;
             }
-            if let Some(start) = chunked_body_start {
-                if raw[start..].windows(5).any(|w| w == b"0\r\n\r\n") {
-                    break;
-                }
+            if let Some(start) = chunked_body_start
+                && raw[start..].windows(5).any(|w| w == b"0\r\n\r\n")
+            {
+                break;
             }
             if raw.len() >= 128 * 1024 {
                 break;
@@ -838,29 +883,30 @@ mod tests {
                 break;
             }
             raw.extend_from_slice(&chunk[..n]);
-            if expected_total.is_none() && chunked_body_start.is_none() {
-                if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
-                    let is_chunked = hdr_text.lines().any(|l| {
-                        l.split_once(':').is_some_and(|(k, v)| {
-                            k.trim().eq_ignore_ascii_case("Transfer-Encoding")
-                                && v.to_ascii_lowercase().contains("chunked")
+            if expected_total.is_none()
+                && chunked_body_start.is_none()
+                && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let hdr_text = String::from_utf8_lossy(&raw[..hdr_end]);
+                let is_chunked = hdr_text.lines().any(|l| {
+                    l.split_once(':').is_some_and(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("Transfer-Encoding")
+                            && v.to_ascii_lowercase().contains("chunked")
+                    })
+                });
+                if is_chunked {
+                    chunked_body_start = Some(hdr_end + 4);
+                } else {
+                    let content_len = hdr_text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("Content-Length")
+                                .then(|| v.trim().parse::<usize>().ok())?
                         })
-                    });
-                    if is_chunked {
-                        chunked_body_start = Some(hdr_end + 4);
-                    } else {
-                        let content_len = hdr_text
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.trim()
-                                    .eq_ignore_ascii_case("Content-Length")
-                                    .then(|| v.trim().parse::<usize>().ok())?
-                            })
-                            .unwrap_or(0);
-                        expected_total = Some(hdr_end + 4 + content_len);
-                    }
+                        .unwrap_or(0);
+                    expected_total = Some(hdr_end + 4 + content_len);
                 }
             }
         }
@@ -883,33 +929,112 @@ mod tests {
         while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
     }
 
+    fn make_test_passport(kid: &str, exp: i64) -> String {
+        let payload = serde_json::json!({
+            "v": 1,
+            "kid": kid,
+            "uid": "11111111-1111-7111-8111-111111111111",
+            "did": "22222222-2222-7222-8222-222222222222",
+            "srv": false,
+            "pk": encode_b64url(&[0xAA_u8; 48]),
+            "gen": 1,
+            "ue": 1,
+            "iat": exp - 86400,
+            "exp": exp,
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        format!(
+            "v1.{kid}.{}.{}",
+            encode_b64url(&raw),
+            encode_b64url(&[0x11_u8; 64])
+        )
+    }
+
     #[test]
-    fn hub_client_link_poll_peers_and_punch_wait_mock_flow() {
+    fn hub_client_link_poll_passport_refresh_and_cloud_relay_node_client_flow() {
         use base64::Engine as _;
         use base64::engine::general_purpose::STANDARD as B64;
         use std::net::TcpListener;
 
         let pc_id = MlDsa87Identity::generate().unwrap();
         let phone_id = MlDsa87Identity::generate().unwrap();
+        let uid = [0x01_u8; 16];
         let pc_uuid = [0x11_u8; 16];
         let phone_uuid = [0x22_u8; 16];
         let tok = [0x5A_u8; DEVICE_TOKEN_BYTES];
         let link_uuid = [0x33_u8; 16];
         let challenge = [0x44_u8; SHA384_BYTES];
+        let lan_key = [0x88_u8; 32];
+
+        let client_sk = ClientSigningKey::generate("ck-test").unwrap();
+        let client_ks = ClientKeySet::new(vec![client_sk.public_key()]).unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let ws_base_url = format!("ws://{}", listener.local_addr().unwrap());
         let mock_verify_url = format!("{base_url}/link?code=ABCD-2345");
+        let passport_tok = make_test_passport("rk-test", 1_900_000_000);
 
-        let pc_pk_b64 = B64.encode(pc_id.public_key_bytes());
-        let pc_sha_hex = encode_hex(&pc_id.fingerprint_sha384());
+        let peer_dir_env = sign_envelope(
+            DOMAIN_PEER_DIRECTORY,
+            &PeerDirectoryWire {
+                v: 1,
+                uid: format_uuid(&uid),
+                user_epoch: 1,
+                dir_seq: 3,
+                lan_discovery_key_b64: encode_b64url(&lan_key),
+                issued_at: 1_798_400_000,
+                devices: vec![
+                    PeerDirectoryDeviceWire {
+                        device_id: format_uuid(&pc_uuid),
+                        device_name: "Sam-PC".to_owned(),
+                        platform: "windows".to_owned(),
+                        can_serve_compute: true,
+                        mldsa87_pubkey_b64: B64.encode(pc_id.public_key_bytes()),
+                        pubkey_sha384_hex: encode_hex(&pc_id.fingerprint_sha384()),
+                        passport_gen: 1,
+                    },
+                    PeerDirectoryDeviceWire {
+                        device_id: format_uuid(&phone_uuid),
+                        device_name: "SH-51C".to_owned(),
+                        platform: "android".to_owned(),
+                        can_serve_compute: false,
+                        mldsa87_pubkey_b64: B64.encode(phone_id.public_key_bytes()),
+                        pubkey_sha384_hex: encode_hex(&phone_id.fingerprint_sha384()),
+                        passport_gen: 1,
+                    },
+                ],
+            },
+            &[&client_sk],
+        )
+        .unwrap();
+        let relay_map_env = sign_envelope(
+            DOMAIN_RELAY_MAP,
+            &RelayMapWire {
+                v: 1,
+                map_seq: 2,
+                generated_at: 1_798_400_000,
+                nodes: vec![RelayMapNode {
+                    id: "jp-osaka-1".to_owned(),
+                    region: "ap-osaka".to_owned(),
+                    signal_base_url: base_url.clone(),
+                    relay_ws_base_url: ws_base_url,
+                    stun_addrs: vec!["127.0.0.1:3478".to_owned()],
+                    priority: 100,
+                }],
+            },
+            &[&client_sk],
+        )
+        .unwrap();
+
         let phone_pk_raw = phone_id.public_key_bytes().to_vec();
-        let phone_pk_b64 = B64.encode(&phone_pk_raw);
-        let phone_sha_hex = encode_hex(&phone_id.fingerprint_sha384());
+        let passport_srv = passport_tok.clone();
+        let dir_srv = peer_dir_env.clone();
+        let rmap_srv = relay_map_env.clone();
 
         let srv = std::thread::spawn(move || {
             let mut poll_calls = 0_u32;
-            for _ in 0..7 {
+            for _ in 0..8 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let text = read_mock_http_request(&mut stream);
                 let first_line = text.lines().next().unwrap_or("");
@@ -939,62 +1064,62 @@ mod tests {
                             "200 OK",
                             serde_json::json!({
                                 "status": "linked",
+                                "user_id": format_uuid(&uid),
+                                "self_device_id": format_uuid(&phone_uuid),
                                 "device_token_b64": B64.encode(tok),
-                                "peers": [],
+                                "passport": passport_srv,
+                                "passport_expires_at": "2030-03-17T00:00:00Z",
+                                "peer_directory": dir_srv,
+                                "relay_map": rmap_srv,
                             })
                             .to_string(),
                         )
                     }
-                } else if first_line.starts_with("GET /api/v1/ime/peers") {
+                } else if first_line.starts_with("POST /api/v1/ime/passport/refresh") {
                     assert!(text.contains(&format!("Bearer {}", B64.encode(tok))));
+                    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                    assert_eq!(v["infer_benchmark_ms"].as_i64(), Some(19));
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "passport": passport_srv,
+                            "passport_expires_at": "2030-03-17T00:00:00Z",
+                            "peer_directory": dir_srv,
+                            "relay_map": rmap_srv,
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with("GET /ping") {
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"ready":true,"node_id":"jp-osaka-1"}"#.to_owned(),
+                    )
+                } else if first_line.starts_with("GET /api/v1/ime/peers") {
+                    assert!(text.contains(&format!("Bearer {passport_srv}")));
+                    assert!(!text.contains(&B64.encode(tok)));
                     (
                         "200 OK",
                         serde_json::json!({
                             "self_device_id": format_uuid(&phone_uuid),
-                            "peers": [
-                                {
-                                    "device_id": format_uuid(&pc_uuid),
-                                    "device_name": "Sam-PC",
-                                    "platform": "windows",
-                                    "can_serve_compute": true,
-                                    "mldsa87_pubkey_b64": pc_pk_b64,
-                                    "pubkey_sha384_hex": pc_sha_hex,
-                                    "infer_benchmark_ms": 4,
-                                    "online": true,
-                                    "lan_addrs": ["192.168.1.50:41890"],
-                                    "ipv6_addrs": ["[2001:db8::1]:41890"],
-                                    "stun_ipv4": "203.0.113.10:41890",
-                                    "on_ac_power": true
-                                },
-                                {
-                                    "device_id": format_uuid(&phone_uuid),
-                                    "device_name": "SH-51C",
-                                    "platform": "android",
-                                    "can_serve_compute": false,
-                                    "mldsa87_pubkey_b64": phone_pk_b64,
-                                    "pubkey_sha384_hex": phone_sha_hex,
-                                    "online": true
-                                }
-                            ]
-                        })
-                        .to_string(),
-                    )
-                } else if first_line.starts_with("POST /api/v1/ime/punch") {
-                    ("200 OK", r#"{"queued":true}"#.to_owned())
-                } else if first_line.starts_with("GET /api/v1/ime/punch/wait") {
-                    (
-                        "200 OK",
-                        serde_json::json!({
-                            "ok": true,
-                            "punch_signals": [{
-                                "from_device_id": format_uuid(&phone_uuid),
-                                "lan_addrs": ["192.168.1.88:50000"],
-                                "ipv6_addrs": [],
-                                "stun_ipv4": "198.51.100.2:50000"
+                            "node_id": "jp-osaka-1",
+                            "peers": [{
+                                "device_id": format_uuid(&pc_uuid),
+                                "lan_addrs": ["192.168.1.50:41890"],
+                                "ipv6_addrs": ["[2001:db8::1]:41890"],
+                                "stun_ipv4": "203.0.113.10:41890",
+                                "nat_type": "cone",
+                                "infer_benchmark_ms": 4,
+                                "on_ac_power": true,
+                                "relay_id": "jp-osaka-1",
+                                "signal_ready": true,
+                                "updated_at": "2026-12-28T00:00:00Z"
                             }]
                         })
                         .to_string(),
                     )
+                } else if first_line.starts_with("POST /api/v1/ime/punch") {
+                    assert!(text.contains(&format!("Bearer {passport_srv}")));
+                    ("200 OK", r#"{"delivered":true,"target_nat_type":"cone"}"#.to_owned())
                 } else {
                     ("404 Not Found", r#"{"error":"not_found"}"#.to_owned())
                 };
@@ -1003,28 +1128,64 @@ mod tests {
         });
 
         let client = HubClient::new(&base_url).unwrap();
-        let sess = client.start_link(&phone_id, "SH-51C", PlatformKind::Android, false).unwrap();
+        let sess = client
+            .start_link(&phone_id, "SH-51C", PlatformKind::Android, false)
+            .unwrap();
         assert_eq!(sess.user_code, "ABCD-2345");
-        assert_eq!(client.poll_link(&sess).unwrap(), HubLinkPollResult::Pending);
-        let linked = client.poll_link(&sess).unwrap();
+        assert_eq!(
+            client.poll_link(&sess, &client_ks, true).unwrap(),
+            HubLinkPollResult::Pending
+        );
+        let linked = client.poll_link(&sess, &client_ks, true).unwrap();
         let HubLinkPollResult::Linked {
+            user_id,
             self_device_id,
             device_token,
-            peers,
+            passport,
+            peer_directory,
+            relay_map,
+            ..
         } = linked
         else {
             panic!("expected linked outcome");
         };
+        assert_eq!(user_id, uid);
         assert_eq!(self_device_id, phone_uuid);
         assert_eq!(device_token, tok);
-        assert_eq!(peers.len(), 2);
-        assert_eq!(peers[0].stun_ipv4.as_deref(), Some("203.0.113.10:41890"));
-        client
-            .request_punch(&tok, &pc_uuid, &["192.168.1.88:50000".to_owned()], &[], Some("198.51.100.2:50000"))
+        assert_eq!(peer_directory.dir_seq, 3);
+        assert_eq!(peer_directory.lan_discovery_key, lan_key);
+        assert_eq!(relay_map.map_seq, 2);
+
+        let refreshed = client
+            .refresh_passport(&tok, Some(uid), Some(19), &client_ks, true)
             .unwrap();
-        let signals = client.wait_punch(&tok, 5).unwrap();
-        assert_eq!(signals.len(), 1);
-        assert_eq!(signals[0].stun_ipv4, "198.51.100.2:50000");
+        assert_eq!(refreshed.passport, passport);
+
+        let node_client = RelayNodeClient::new(&relay_map.nodes[0].signal_base_url).unwrap();
+        let ping = node_client.ping().unwrap();
+        assert!(ping.ok && ping.ready && ping.node_id == "jp-osaka-1");
+
+        let peers_snap = node_client.get_peers(&passport).unwrap();
+        assert_eq!(peers_snap.peers.len(), 1);
+        assert_eq!(peers_snap.peers[0].nat_type, NatType::Cone);
+        assert_eq!(peers_snap.peers[0].relay_id, "jp-osaka-1");
+        assert_eq!(
+            peers_snap.peers[0].stun_ipv4.as_deref(),
+            Some("203.0.113.10:41890")
+        );
+
+        let punch_ack = node_client
+            .request_punch(
+                &passport,
+                &pc_uuid,
+                &["192.168.1.88:50000".to_owned()],
+                &[],
+                Some("198.51.100.2:50000"),
+                NatType::Cone,
+            )
+            .unwrap();
+        assert!(punch_ack.delivered);
+        assert_eq!(punch_ack.target_nat_type, NatType::Cone);
 
         srv.join().unwrap();
     }
@@ -1155,7 +1316,10 @@ mod tests {
         let secret_tag = compute_mdns_tag16_from_secret(&secret, now);
         let legacy_tag = compute_mdns_tag16(&pk, now);
         assert_ne!(secret_tag, legacy_tag);
-        assert_eq!(match_mdns_tag16(&secret_tag, &[peer.clone()], now), Some(&peer));
+        assert_eq!(
+            match_mdns_tag16(&secret_tag, std::slice::from_ref(&peer), now),
+            Some(&peer)
+        );
         // Peer with `mdns_secret` must NOT match publicly derivable legacy pubkey tag.
         assert_eq!(match_mdns_tag16(&legacy_tag, &[peer], now), None);
 
@@ -1224,7 +1388,7 @@ mod tests {
         assert!(parse_uuid_bytes("1-1111111-2222-3333-4444-55555555555").is_err());
         assert!(parse_uuid_bytes("11111111-2222-3333-4444-555555555555-").is_err());
 
-        // Mock Hub returning null `punch_signals` and nested buildplay 401 error body.
+        // Mock cloud node returning exact 401 passport_expired / passport_superseded / passport_revoked.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let srv = std::thread::spawn(move || {
@@ -1232,26 +1396,34 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let _ = read_mock_http_request(&mut stream);
                 let (status, body) = match idx {
-                    0 => ("200 OK", r#"{"punch_signals":null}"#),
-                    1 => ("200 OK", r#"{"punch_signals":null}"#),
+                    0 => (
+                        "401 Unauthorized",
+                        r#"{"error":{"code":"passport_expired","message":"expired"}}"#,
+                    ),
+                    1 => (
+                        "401 Unauthorized",
+                        r#"{"error":{"code":"passport_superseded","message":"superseded"}}"#,
+                    ),
                     _ => (
                         "401 Unauthorized",
-                        "{\"error\":{\"code\":\"unauthorized\\u202e\",\"message\":\"bad\\u0007token\"}}",
+                        "{\"error\":{\"code\":\"passport_revoked\\u202e\",\"message\":\"bad\\u0007token\"}}",
                     ),
                 };
                 write_mock_http_response(&mut stream, status, body);
             }
         });
-        let client = HubClient::new_with_timeout(&base_url, Duration::from_secs(3)).unwrap();
-        let tok = [0x42; DEVICE_TOKEN_BYTES];
-        assert!(client.heartbeat(&tok, &[], &[], None, 10, true).unwrap().is_empty());
-        assert!(client.wait_punch(&tok, 1).unwrap().is_empty());
-        let err = client.get_peers(&tok).unwrap_err();
-        assert!(err.is_unauthorized());
-        match err {
+        let node = RelayNodeClient::new_with_timeout(&base_url, Duration::from_secs(3)).unwrap();
+        let pass = make_test_passport("rk-1", 1_900_000_000);
+        let e1 = node.get_peers(&pass).unwrap_err();
+        assert_eq!(e1.auth_reject_kind(), Some(AuthRejectKind::PassportExpired));
+        let e2 = node.get_peers(&pass).unwrap_err();
+        assert_eq!(e2.auth_reject_kind(), Some(AuthRejectKind::PassportSuperseded));
+        let e3 = node.get_peers(&pass).unwrap_err();
+        assert_eq!(e3.auth_reject_kind(), Some(AuthRejectKind::AuthRevoked));
+        match e3 {
             HubError::Status { status, code, message } => {
                 assert_eq!(status, 401);
-                assert_eq!(code, "unauthorized");
+                assert_eq!(code, "passport_revoked");
                 assert_eq!(message, "badtoken");
             }
             other => panic!("unexpected error: {other:?}"),
@@ -1338,25 +1510,17 @@ mod tests {
     fn hub_punch_signal_compat_and_open_relay_validation() {
         use std::net::TcpListener;
 
-        let legacy_json = r#"{
+        let punch_json = r#"{
             "from_device_id": "11111111-2222-3333-4444-555555555555",
             "lan_addrs": ["192.168.1.2:41890"],
             "ipv6_addrs": [],
-            "stun_ipv4": "203.0.113.1:41890"
+            "stun_ipv4": "203.0.113.1:41890",
+            "nat_type": "cone"
         }"#;
-        let legacy: PunchSignal = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(legacy.relay_session_id, None);
+        let punch: PunchSignal = serde_json::from_str(punch_json).unwrap();
+        assert_eq!(punch.nat_type, "cone");
 
         let sid = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789_";
-        let relay_json = format!(
-            r#"{{
-                "from_device_id": "11111111-2222-3333-4444-555555555555",
-                "relay_session_id": "{sid}"
-            }}"#
-        );
-        let with_relay: PunchSignal = serde_json::from_str(&relay_json).unwrap();
-        assert_eq!(with_relay.relay_session_id.as_deref(), Some(sid));
-
         assert!(is_valid_relay_session_id(sid));
         assert!(!is_valid_relay_session_id("too-short"));
         assert!(!is_valid_relay_session_id(&format!("{}=", &sid[..42])));
@@ -1372,6 +1536,7 @@ mod tests {
                     "200 OK",
                     serde_json::json!({
                         "session_id": sid,
+                        "relay_id": "jp-osaka-1",
                         "ws_path": format!("{RELAY_WS_PATH_PREFIX}{sid}"),
                         "expires_at": "2026-12-22T03:10:00Z",
                         "max_frame_bytes": 2048,
@@ -1385,6 +1550,7 @@ mod tests {
                     "200 OK",
                     serde_json::json!({
                         "session_id": "bad-id",
+                        "relay_id": "jp-osaka-1",
                         "ws_path": "/api/v1/ime/relay?session=bad-id",
                         "max_frame_bytes": 2048,
                         "pair_timeout_s": 10,
@@ -1397,6 +1563,7 @@ mod tests {
                     "200 OK",
                     serde_json::json!({
                         "session_id": sid,
+                        "relay_id": "jp-osaka-1",
                         "ws_path": "https://evil.example.com/relay",
                         "max_frame_bytes": 2048,
                         "pair_timeout_s": 10,
@@ -1405,7 +1572,21 @@ mod tests {
                     })
                     .to_string(),
                 ),
-                ("401 Unauthorized", r#"{"error":"unauthorized"}"#.to_owned()),
+                (
+                    "200 OK",
+                    serde_json::json!({
+                        "session_id": sid,
+                        "relay_id": "jp-osaka-1",
+                        "ws_path": format!("{RELAY_WS_PATH_PREFIX}{sid}"),
+                        "relay_ws_url": "wss://evil.example.com/relay",
+                        "max_frame_bytes": 2048,
+                        "pair_timeout_s": 10,
+                        "idle_timeout_s": 60,
+                        "max_lifetime_s": 1800
+                    })
+                    .to_string(),
+                ),
+                ("401 Unauthorized", r#"{"error":{"code":"passport_expired","message":"expired"}}"#.to_owned()),
                 ("403 Forbidden", r#"{"error":"target_not_compute"}"#.to_owned()),
                 ("404 Not Found", r#"{"error":"peer_offline"}"#.to_owned()),
                 ("405 Method Not Allowed", r#"{"error":"method_not_allowed"}"#.to_owned()),
@@ -1420,24 +1601,27 @@ mod tests {
             }
         });
 
-        let client = HubClient::new_with_timeout(&format!("{base_url}/"), Duration::from_secs(3)).unwrap();
+        let client = RelayNodeClient::new_with_timeout(&format!("{base_url}/"), Duration::from_secs(3)).unwrap();
         assert_eq!(client.base_url(), base_url);
-        let tok = [0x33; DEVICE_TOKEN_BYTES];
+        let pass = make_test_passport("rk-1", 1_900_000_000);
         let target = [0x77; 16];
 
-        let ok = client.open_relay(&tok, &target).unwrap();
+        let ok = client.open_relay(&pass, &target).unwrap();
         assert_eq!(ok.session_id, sid);
+        assert_eq!(ok.relay_id, "jp-osaka-1");
         assert_eq!(ok.max_frame_bytes, 2048);
         let dbg = format!("{ok:?}");
         assert!(!dbg.contains(sid));
         assert!(dbg.contains("<redacted>"));
 
-        assert!(client.open_relay(&tok, &target).is_err());
-        assert!(client.open_relay(&tok, &target).is_err());
+        assert!(client.open_relay(&pass, &target).is_err());
+        assert!(client.open_relay(&pass, &target).is_err());
+        assert!(client.open_relay(&pass, &target).is_err());
 
-        assert!(client.open_relay(&tok, &target).unwrap_err().is_unauthorized());
+        let err_401 = client.open_relay(&pass, &target).unwrap_err();
+        assert_eq!(err_401.auth_reject_kind(), Some(AuthRejectKind::PassportExpired));
         for _ in 0..5 {
-            let err = client.open_relay(&tok, &target).unwrap_err();
+            let err = client.open_relay(&pass, &target).unwrap_err();
             assert!(!err.is_unauthorized(), "non-401 error must not trigger unauthorized: {err}");
         }
         srv.join().unwrap();
@@ -1579,9 +1763,9 @@ mod tests {
         )
         .unwrap();
 
-        let tok = [0x42; DEVICE_TOKEN_BYTES];
-        let mut srv_ws = RelayWsConn::connect(&hub_url, &ws_path, &tok).await.unwrap();
-        let mut cli_ws = RelayWsConn::connect(&hub_url, &ws_path, &tok).await.unwrap();
+        let pass = make_test_passport("rk-1", 1_900_000_000);
+        let mut srv_ws = RelayWsConn::connect(&hub_url, &ws_path, &pass).await.unwrap();
+        let mut cli_ws = RelayWsConn::connect(&hub_url, &ws_path, &pass).await.unwrap();
         srv_ws.wait_ready(Duration::from_secs(2)).await.unwrap();
         cli_ws.wait_ready(Duration::from_secs(2)).await.unwrap();
 
@@ -1687,21 +1871,21 @@ mod tests {
                         Ok(0) => break,
                         Ok(n) => {
                             raw.extend_from_slice(&tmp[..n]);
-                            if expected_total.is_none() {
-                                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                                    let hdr = String::from_utf8_lossy(&raw[..pos]);
-                                    let cl = hdr
-                                        .lines()
-                                        .find_map(|l| {
-                                            let (k, v) = l.split_once(':')?;
-                                            k.trim()
-                                                .eq_ignore_ascii_case("content-length")
-                                                .then(|| v.trim().parse::<usize>().ok())
-                                                .flatten()
-                                        })
-                                        .unwrap_or(0);
-                                    expected_total = Some(pos + 4 + cl);
-                                }
+                            if expected_total.is_none()
+                                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                let cl = hdr
+                                    .lines()
+                                    .find_map(|l| {
+                                        let (k, v) = l.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(pos + 4 + cl);
                             }
                             if expected_total.is_some_and(|need| raw.len() >= need) {
                                 break;
@@ -1723,17 +1907,17 @@ mod tests {
             }
         });
 
-        let client = HubClient::new_with_timeout(&format!("http://{addr}"), Duration::from_secs(3))
+        let client = RelayNodeClient::new_with_timeout(&format!("http://{addr}"), Duration::from_secs(3))
             .unwrap();
-        let token = [0xAB_u8; DEVICE_TOKEN_BYTES];
+        let pass = make_test_passport("rk-1", 1_900_000_000);
         let target_id = [0x11_u8; 16];
 
         client
-            .report_link_state(&token, Some(&target_id), "connected", "LAN", 5, "")
+            .report_link_state(&pass, Some(&target_id), "connected", "LAN", 5, "", NatType::Cone)
             .expect("200 link-state");
 
         let err = client
-            .report_link_state(&token, None, "offline", "", 0, "peer_offline")
+            .report_link_state(&pass, None, "offline", "", 0, "peer_offline", NatType::Blocked)
             .expect_err("401 must fail");
         assert!(err.is_unauthorized(), "expected 401 unauthorized, got {err:?}");
 
@@ -1745,7 +1929,187 @@ mod tests {
         assert!(reqs[0].contains("\"state\":\"connected\""));
         assert!(reqs[0].contains("\"channel\":\"LAN\""));
         assert!(reqs[0].contains("\"rtt_ms\":5"));
+        assert!(reqs[0].contains("\"nat_type\":\"cone\""));
         assert!(reqs[0].contains(&format!("\"target_device_id\":\"{}\"", format_uuid(&target_id))));
         assert!(reqs[1].contains("\"direct_fail_reason\":\"peer_offline\""));
+        assert!(reqs[1].contains("\"nat_type\":\"blocked\""));
+    }
+
+    #[tokio::test]
+    async fn dual_ipv4_stun_classifies_cone_symmetric_unknown_blocked_and_retransmits() {
+        use tokio::net::UdpSocket as TokioUdp;
+
+        let cli_id = MlDsa87Identity::generate().unwrap();
+        let client = P2pClient::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &cli_id,
+            TrustPolicy::PinnedPubkeys(vec![]),
+        )
+        .unwrap();
+        let mux = client.stun_mux().clone();
+
+        // 1. Cone NAT (server 2 drops first packet to verify t=200ms retransmit recovery).
+        let s1 = TokioUdp::bind("127.0.0.1:0").await.unwrap();
+        let s2 = TokioUdp::bind("127.0.0.1:0").await.unwrap();
+        let a1 = s1.local_addr().unwrap();
+        let a2 = s2.local_addr().unwrap();
+        let t1 = tokio::spawn(async move {
+            let mut buf = [0_u8; 64];
+            let (n, peer) = s1.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, STUN_REQ_BYTES);
+            let tx: [u8; 16] = buf[8..24].try_into().unwrap();
+            let resp = encode_probe_response(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 45000)), tx);
+            s1.send_to(&resp, peer).await.unwrap();
+        });
+        let t2 = tokio::spawn(async move {
+            let mut buf = [0_u8; 64];
+            let _ = s2.recv_from(&mut buf).await.unwrap();
+            let (n, peer) = s2.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, STUN_REQ_BYTES);
+            let tx: [u8; 16] = buf[8..24].try_into().unwrap();
+            let resp = encode_probe_response(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 45000)), tx);
+            s2.send_to(&resp, peer).await.unwrap();
+        });
+        let cone = mux.probe_dual_ipv4_nat(&[a1, a2], Duration::from_millis(800)).await;
+        assert_eq!(cone.nat_type, NatType::Cone);
+        assert_eq!(cone.public_ipv4, Some(SocketAddr::from((Ipv4Addr::new(203, 0, 113, 10), 45000))));
+        t1.await.unwrap();
+        t2.await.unwrap();
+
+        // 2. Symmetric NAT (two STUN servers observe different ports from the same UDP socket).
+        let s3 = TokioUdp::bind("127.0.0.1:0").await.unwrap();
+        let s4 = TokioUdp::bind("127.0.0.1:0").await.unwrap();
+        let a3 = s3.local_addr().unwrap();
+        let a4 = s4.local_addr().unwrap();
+        let t3 = tokio::spawn(async move {
+            let mut buf = [0_u8; 64];
+            let (_, peer) = s3.recv_from(&mut buf).await.unwrap();
+            let tx: [u8; 16] = buf[8..24].try_into().unwrap();
+            let resp = encode_probe_response(SocketAddr::from((Ipv4Addr::new(104, 28, 206, 119), 41670)), tx);
+            s3.send_to(&resp, peer).await.unwrap();
+        });
+        let t4 = tokio::spawn(async move {
+            let mut buf = [0_u8; 64];
+            let (_, peer) = s4.recv_from(&mut buf).await.unwrap();
+            let tx: [u8; 16] = buf[8..24].try_into().unwrap();
+            let resp = encode_probe_response(SocketAddr::from((Ipv4Addr::new(104, 28, 206, 119), 41574)), tx);
+            s4.send_to(&resp, peer).await.unwrap();
+        });
+        let sym = mux.probe_dual_ipv4_nat(&[a3, a4], Duration::from_millis(800)).await;
+        assert_eq!(sym.nat_type, NatType::Symmetric);
+        assert!(sym.public_ipv4.is_some());
+        t3.await.unwrap();
+        t4.await.unwrap();
+
+        // 3. Unknown (only 1 responds) and Blocked (0 respond).
+        let s5 = TokioUdp::bind("127.0.0.1:0").await.unwrap();
+        let s_silent = TokioUdp::bind("127.0.0.1:0").await.unwrap();
+        let a5 = s5.local_addr().unwrap();
+        let a_silent = s_silent.local_addr().unwrap();
+        let t5 = tokio::spawn(async move {
+            let mut buf = [0_u8; 64];
+            let (_, peer) = s5.recv_from(&mut buf).await.unwrap();
+            let tx: [u8; 16] = buf[8..24].try_into().unwrap();
+            let resp = encode_probe_response(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 9), 50001)), tx);
+            s5.send_to(&resp, peer).await.unwrap();
+        });
+        let unk = mux
+            .probe_dual_ipv4_nat(&[a5, a_silent], Duration::from_millis(300))
+            .await;
+        assert_eq!(unk.nat_type, NatType::Unknown);
+        assert!(unk.public_ipv4.is_some());
+        t5.await.unwrap();
+
+        let blk = mux
+            .probe_dual_ipv4_nat(&[a_silent], Duration::from_millis(120))
+            .await;
+        assert_eq!(blk.nat_type, NatType::Blocked);
+        assert!(blk.public_ipv4.is_none());
+
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn cnhp_v2_authenticates_prflx_drops_forged_and_enforces_4_candidate_cap() {
+        use tokio::net::UdpSocket as TokioUdp;
+
+        let cli_id = MlDsa87Identity::generate().unwrap();
+        let client = P2pClient::new(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            &cli_id,
+            TrustPolicy::PinnedPubkeys(vec![]),
+        )
+        .unwrap();
+        let mux = client.stun_mux().clone();
+        let cli_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, mux.local_addr().unwrap().port()));
+
+        let lan_key = [0x3C_u8; LAN_DISCOVERY_KEY_BYTES];
+        let wrong_key = [0x99_u8; LAN_DISCOVERY_KEY_BYTES];
+        let pc_id = [0xAA_u8; 16];
+        let phone_id = [0xBB_u8; 16];
+
+        let (_guard, mut prflx_rx) = mux.register_prflx_listener(lan_key, pc_id, phone_id, true);
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        // 1. Forged CNHP v1, wrong-key CNHP v2, swapped-direction CNHP v2, tampered MAC -> ALL ignored!
+        let attacker = TokioUdp::bind("127.0.0.1:0").await.unwrap();
+        attacker.send_to(&encode_punch_packet(), cli_addr).await.unwrap();
+        attacker
+            .send_to(&encode_punch_packet_v2(&wrong_key, &pc_id, &phone_id, now_secs), cli_addr)
+            .await
+            .unwrap();
+        attacker
+            .send_to(&encode_punch_packet_v2(&lan_key, &phone_id, &pc_id, now_secs), cli_addr)
+            .await
+            .unwrap();
+        let mut tampered = encode_punch_packet_v2(&lan_key, &pc_id, &phone_id, now_secs);
+        tampered[20] ^= 0x01;
+        attacker.send_to(&tampered, cli_addr).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), prflx_rx.recv())
+                .await
+                .is_err(),
+            "forged or unauthenticated CNHP packets must NEVER emit prflx candidates"
+        );
+
+        // 2. Five distinct legitimate sockets send authenticated CNHP v2 -> exactly 4 emitted!
+        let mut expected_addrs = Vec::new();
+        for _ in 0..5 {
+            let s = TokioUdp::bind("127.0.0.1:0").await.unwrap();
+            expected_addrs.push(s.local_addr().unwrap());
+            let pkt = encode_punch_packet_v2(&lan_key, &pc_id, &phone_id, now_secs);
+            s.send_to(&pkt, cli_addr).await.unwrap();
+        }
+        let mut observed = Vec::new();
+        for _ in 0..MAX_PRFLX_CANDIDATES {
+            let addr = tokio::time::timeout(Duration::from_secs(1), prflx_rx.recv())
+                .await
+                .expect("expected authenticated prflx candidate")
+                .expect("channel open");
+            observed.push(addr);
+        }
+        assert_eq!(observed.len(), MAX_PRFLX_CANDIDATES);
+        for a in &observed {
+            assert!(expected_addrs.contains(a));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), prflx_rx.recv())
+                .await
+                .is_err(),
+            "5th distinct source address must be suppressed by 4-candidate cap"
+        );
+
+        // 3. Address filter rejects privileged ports, 198.18/15, loopback (in prod), multicast, link-local.
+        assert!(!is_valid_prflx_addr("203.0.113.1:53".parse().unwrap(), false));
+        assert!(!is_valid_prflx_addr("198.18.0.1:41890".parse().unwrap(), false));
+        assert!(!is_valid_prflx_addr("127.0.0.1:41890".parse().unwrap(), false));
+        assert!(!is_valid_prflx_addr("169.254.1.2:41890".parse().unwrap(), false));
+        assert!(!is_valid_prflx_addr("224.0.0.1:41890".parse().unwrap(), false));
+        assert!(is_valid_prflx_addr("203.0.113.1:41890".parse().unwrap(), false));
+
+        client.close();
     }
 }

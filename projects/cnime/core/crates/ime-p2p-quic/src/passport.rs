@@ -1,0 +1,2029 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::{self, Display, Formatter};
+use std::net::{IpAddr, SocketAddr};
+
+use aws_lc_rs::rand as aws_rand;
+use aws_lc_rs::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD as BASE64_URL};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+use crate::crypto::{
+    DeviceCredentialsBlob, MLDSA87_PUBKEY_BYTES, PlatformKind, SHA384_BYTES, TrustedPeer,
+    encode_hex, sha384_bytes,
+};
+use crate::hub::{
+    RELAY_WS_PATH_PREFIX, extract_authority, format_uuid, is_valid_authority, is_valid_port,
+    is_valid_relay_session_id, is_valid_relay_ws_path, parse_uuid_bytes,
+};
+use crate::pairing::sanitize_device_name;
+use crate::stun_mux::is_virtual_relay_ip;
+
+pub const ENVELOPE_VERSION: u32 = 1;
+pub const MAX_ENVELOPE_SIGS: usize = 2;
+pub const MAX_KEY_SET_SIZE: usize = 4;
+pub const MAX_KID_LEN: usize = 32;
+pub const RAW_ED25519_KEY_B64_LEN: usize = 43;
+pub const ED25519_SIG_B64_LEN: usize = 86;
+pub const ED25519_KEY_BYTES: usize = 32;
+pub const ED25519_SIG_BYTES: usize = 64;
+pub const LAN_DISCOVERY_KEY_BYTES: usize = 32;
+pub const MAX_PASSPORT_BYTES: usize = 1024;
+pub const MAX_PEER_DIRECTORY_BYTES: usize = 256 * 1024;
+pub const MAX_RELAY_MAP_BYTES: usize = 64 * 1024;
+pub const MAX_REVOCATION_PROOF_BYTES: usize = 8 * 1024;
+
+/// Domain separation prefixes strictly matching `buildplay/internal/ime/passport`.
+pub const DOMAIN_PEER_DIRECTORY: &[u8] = b"mnime-peers-v1\0";
+pub const DOMAIN_RELAY_MAP: &[u8] = b"mnime-relaymap-v1\0";
+pub const DOMAIN_REVOCATION_PROOF: &[u8] = b"mnime-revoke-v1\0";
+
+/// Embedded ClientKey trust root public key(s) (`<kid>:<43-char-b64url-ed25519-pub>`).
+/// Derived from production `ime.client_key` and verified against `projects/cnime-website/site/relay-map.json`.
+pub const EMBEDDED_CLIENT_PUBKEYS: &[&str] =
+    &["ck-202612:Fo0ZQhgtVGLAEToQGE8AY819c5uawGRqvR4qHzxpquM"];
+
+/// Factory-signed `relay-map.json` directly reused from `projects/cnime-website/site/relay-map.json`.
+pub const EMBEDDED_RELAY_MAP_JSON: &str =
+    include_str!("../../../../../cnime-website/site/relay-map.json");
+
+/// Offline disaster-recovery mirror hosted on Cloudflare Pages when `imehub` is unreachable.
+pub const DEFAULT_FALLBACK_RELAY_MAP_URL: &str = "https://ime.socie.link/relay-map.json";
+
+/// Dual-IP pure-IPv4 stateless STUN-lite endpoints (`relay-jp1` + `bpprobe` `v4.p.socie.link`).
+pub const DEFAULT_STUN_PROBE_HOSTS: [&str; 2] = [
+    "relay-jp1.socie.link:3478",
+    "v4.p.socie.link:3478",
+];
+
+/// Edwards25519 field prime `p = 2^255 - 19` in little-endian.
+const ED25519_P_LE: [u8; 32] = [
+    0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x7f,
+];
+
+/// All 5 compressed y-coordinates (bit 255 cleared) of the 8 Ed25519 small-order torsion points.
+const ED25519_SMALL_ORDER_Y: [[u8; 32]; 5] = [
+    [0x00; 32],
+    [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+    ],
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0x7f,
+    ],
+    [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
+        0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
+        0x92, 0xac, 0x03, 0x7a,
+    ],
+    [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
+        0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
+        0x6d, 0x53, 0xfc, 0x05,
+    ],
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvelopeError {
+    InvalidKey(String),
+    InvalidEnvelope(String),
+    BadSignature,
+    InvalidPayload(String),
+    UidMismatch,
+    RollbackRejected,
+    UnknownRelayNode(String),
+}
+
+impl Display for EnvelopeError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidKey(m) => write!(f, "invalid Ed25519 key: {m}"),
+            Self::InvalidEnvelope(m) => write!(f, "invalid signed envelope: {m}"),
+            Self::BadSignature => write!(f, "envelope Ed25519 signature verification failed"),
+            Self::InvalidPayload(m) => write!(f, "invalid envelope payload: {m}"),
+            Self::UidMismatch => write!(f, "envelope uid does not match local paired user"),
+            Self::RollbackRejected => write!(f, "envelope sequence rollback or equivocation rejected"),
+            Self::UnknownRelayNode(id) => write!(f, "relay node {id:?} not present in verified RelayMap"),
+        }
+    }
+}
+
+impl std::error::Error for EnvelopeError {}
+
+/// NAT traversal behavior classified by dual-IP pure-IPv4 STUN-lite probing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NatType {
+    Cone,
+    Symmetric,
+    Blocked,
+    #[default]
+    Unknown,
+}
+
+impl NatType {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cone => "cone",
+            Self::Symmetric => "symmetric",
+            Self::Blocked => "blocked",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire_str(raw: &str) -> Self {
+        match raw.trim() {
+            "cone" => Self::Cone,
+            "symmetric" => Self::Symmetric,
+            "blocked" => Self::Blocked,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` when Tier-3 IPv4 UDP hole-punching is physically doomed and must be skipped:
+    /// both endpoints `symmetric`, or either endpoint `blocked`.
+    #[must_use]
+    pub const fn should_skip_ipv4_punch(self, peer: Self) -> bool {
+        matches!(
+            (self, peer),
+            (Self::Blocked, _) | (_, Self::Blocked) | (Self::Symmetric, Self::Symmetric)
+        )
+    }
+
+    /// Returns `true` when one side is `symmetric` and the other is not `blocked`/`symmetric`
+    /// (e.g. one-sided `symmetric` + `cone`), enabling authenticated `CNHP` v2 + `prflx` learning
+    /// with a tightened 400ms relay headstart window.
+    #[must_use]
+    pub const fn is_one_sided_symmetric(self, peer: Self) -> bool {
+        !self.should_skip_ipv4_punch(peer)
+            && (matches!(self, Self::Symmetric) || matches!(peer, Self::Symmetric))
+    }
+}
+
+/// Validates `^[a-zA-Z0-9_-]{1,32}$`.
+pub fn validate_kid(kid: &str) -> Result<(), EnvelopeError> {
+    if kid.is_empty() || kid.len() > MAX_KID_LEN {
+        return Err(EnvelopeError::InvalidKey(format!(
+            "invalid kid length {}",
+            kid.len()
+        )));
+    }
+    if !kid
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(EnvelopeError::InvalidKey(format!("invalid kid {kid:?}")));
+    }
+    Ok(())
+}
+
+/// Decodes unpadded base64url strictly, rejecting padding, whitespace, and non-canonical trailing bits.
+pub fn decode_strict_b64url(s: &str) -> Result<Vec<u8>, EnvelopeError> {
+    if s.is_empty()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "invalid base64url characters".to_owned(),
+        ));
+    }
+    BASE64_URL
+        .decode(s)
+        .map_err(|_| EnvelopeError::InvalidEnvelope("invalid strict base64url".to_owned()))
+}
+
+#[must_use]
+pub fn encode_b64url(bytes: &[u8]) -> String {
+    BASE64_URL.encode(bytes)
+}
+
+/// Rejects wrong-length, all-zero, small-order torsion points, and non-canonical `y >= p` keys.
+pub fn validate_ed25519_pubkey(pub_bytes: &[u8]) -> Result<[u8; ED25519_KEY_BYTES], EnvelopeError> {
+    let arr: [u8; ED25519_KEY_BYTES] = pub_bytes
+        .try_into()
+        .map_err(|_| EnvelopeError::InvalidKey("pubkey must be 32 bytes".to_owned()))?;
+    let mut y_le = arr;
+    y_le[31] &= 0x7F;
+    if ED25519_SMALL_ORDER_Y.iter().any(|bad| bad == &y_le) {
+        return Err(EnvelopeError::InvalidKey(
+            "small-order or zero Ed25519 public key rejected".to_owned(),
+        ));
+    }
+    // Check y < p = 2^255 - 19 (compare most-significant byte first).
+    let mut cmp = std::cmp::Ordering::Equal;
+    for i in (0..32).rev() {
+        cmp = y_le[i].cmp(&ED25519_P_LE[i]);
+        if cmp != std::cmp::Ordering::Equal {
+            break;
+        }
+    }
+    if cmp != std::cmp::Ordering::Less {
+        return Err(EnvelopeError::InvalidKey(
+            "non-canonical Ed25519 public key (y >= p)".to_owned(),
+        ));
+    }
+    Ok(arr)
+}
+
+/// Parses a canonical 36-char lowercase non-nil RFC 4122 UUID.
+pub fn parse_canonical_uuid(s: &str) -> Result<[u8; 16], EnvelopeError> {
+    if s.len() != 36
+        || s.bytes()
+            .any(|b| !(b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-'))
+    {
+        return Err(EnvelopeError::InvalidPayload(format!(
+            "uuid must be 36-char lowercase canonical form: {s:?}"
+        )));
+    }
+    let bytes = parse_uuid_bytes(s)
+        .map_err(|_| EnvelopeError::InvalidPayload(format!("invalid uuid: {s:?}")))?;
+    if bytes == [0_u8; 16] || format_uuid(&bytes) != s {
+        return Err(EnvelopeError::InvalidPayload(
+            "uuid must be canonical lowercase non-nil".to_owned(),
+        ));
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientPublicKey {
+    pub kid: String,
+    pub pubkey: [u8; ED25519_KEY_BYTES],
+}
+
+impl ClientPublicKey {
+    pub fn parse(raw: &str) -> Result<Self, EnvelopeError> {
+        let trimmed = raw.trim();
+        let Some((kid, b64)) = trimmed.split_once(':') else {
+            return Err(EnvelopeError::InvalidKey(
+                "public key must have format <kid>:<b64url_32B_pub>".to_owned(),
+            ));
+        };
+        if b64.contains(':') {
+            return Err(EnvelopeError::InvalidKey(
+                "public key contains extra ':'".to_owned(),
+            ));
+        }
+        validate_kid(kid)?;
+        if b64.len() != RAW_ED25519_KEY_B64_LEN {
+            return Err(EnvelopeError::InvalidKey(format!(
+                "public key b64 must be {RAW_ED25519_KEY_B64_LEN} chars"
+            )));
+        }
+        let decoded = decode_strict_b64url(b64)?;
+        let pubkey = validate_ed25519_pubkey(&decoded)?;
+        Ok(Self {
+            kid: kid.to_owned(),
+            pubkey,
+        })
+    }
+
+    #[must_use]
+    pub fn format_wire(&self) -> String {
+        format!("{}:{}", self.kid, encode_b64url(&self.pubkey))
+    }
+}
+
+/// Verified key set of 1..=4 distinct Ed25519 ClientKey public keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientKeySet {
+    keys: HashMap<String, [u8; ED25519_KEY_BYTES]>,
+}
+
+impl ClientKeySet {
+    pub fn new(pubkeys: Vec<ClientPublicKey>) -> Result<Self, EnvelopeError> {
+        if pubkeys.is_empty() || pubkeys.len() > MAX_KEY_SET_SIZE {
+            return Err(EnvelopeError::InvalidKey(format!(
+                "key set must contain 1..={MAX_KEY_SET_SIZE} keys"
+            )));
+        }
+        let mut keys = HashMap::with_capacity(pubkeys.len());
+        for pk in pubkeys {
+            validate_kid(&pk.kid)?;
+            validate_ed25519_pubkey(&pk.pubkey)?;
+            if keys.insert(pk.kid.clone(), pk.pubkey).is_some() {
+                return Err(EnvelopeError::InvalidKey(format!(
+                    "duplicate kid {:?}",
+                    pk.kid
+                )));
+            }
+        }
+        Ok(Self { keys })
+    }
+
+    pub fn parse_entries(entries: &[&str]) -> Result<Self, EnvelopeError> {
+        let mut out = Vec::with_capacity(entries.len());
+        for &raw in entries {
+            out.push(ClientPublicKey::parse(raw)?);
+        }
+        Self::new(out)
+    }
+
+    /// Loads the embedded production ClientKey trust root(s).
+    /// Respects optional compile-time `MNIME_CLIENT_PUBKEY` (comma-separated `<kid>:<b64url_32B_pub>`),
+    /// falling back to `EMBEDDED_CLIENT_PUBKEYS`.
+    #[must_use]
+    pub fn embedded() -> Self {
+        if let Some(raw) = option_env!("MNIME_CLIENT_PUBKEY") {
+            let entries: Vec<&str> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !entries.is_empty() {
+                return Self::parse_entries(&entries)
+                    .expect("MNIME_CLIENT_PUBKEY must be valid");
+            }
+        }
+        Self::parse_entries(EMBEDDED_CLIENT_PUBKEYS)
+            .expect("EMBEDDED_CLIENT_PUBKEYS must be valid")
+    }
+
+    #[must_use]
+    pub fn lookup(&self, kid: &str) -> Option<&[u8; ED25519_KEY_BYTES]> {
+        self.keys.get(kid)
+    }
+}
+
+/// Ed25519 signing key helper (used by cross-crate integration & adversarial security tests).
+pub struct ClientSigningKey {
+    kid: String,
+    seed: [u8; ED25519_KEY_BYTES],
+    key_pair: Ed25519KeyPair,
+}
+
+impl Drop for ClientSigningKey {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl ClientSigningKey {
+    pub fn generate(kid: &str) -> Result<Self, EnvelopeError> {
+        validate_kid(kid)?;
+        let mut seed = [0_u8; ED25519_KEY_BYTES];
+        aws_rand::fill(&mut seed)
+            .map_err(|_| EnvelopeError::InvalidKey("rng failure".to_owned()))?;
+        let res = Self::from_seed(kid, seed);
+        seed.zeroize();
+        res
+    }
+
+    pub fn from_seed(kid: &str, seed: [u8; ED25519_KEY_BYTES]) -> Result<Self, EnvelopeError> {
+        validate_kid(kid)?;
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(&seed)
+            .map_err(|_| EnvelopeError::InvalidKey("ed25519 seed init failed".to_owned()))?;
+        validate_ed25519_pubkey(key_pair.public_key().as_ref())?;
+        Ok(Self {
+            kid: kid.to_owned(),
+            seed,
+            key_pair,
+        })
+    }
+
+    #[must_use]
+    pub fn public_key(&self) -> ClientPublicKey {
+        let pubkey: [u8; ED25519_KEY_BYTES] = self
+            .key_pair
+            .public_key()
+            .as_ref()
+            .try_into()
+            .expect("32-byte Ed25519 pubkey");
+        ClientPublicKey {
+            kid: self.kid.clone(),
+            pubkey,
+        }
+    }
+
+    pub fn sign_domain(&self, domain: &[u8], raw_payload: &[u8]) -> [u8; ED25519_SIG_BYTES] {
+        let mut msg = Vec::with_capacity(domain.len() + raw_payload.len());
+        msg.extend_from_slice(domain);
+        msg.extend_from_slice(raw_payload);
+        let sig = self.key_pair.sign(&msg);
+        sig.as_ref()
+            .try_into()
+            .expect("64-byte Ed25519 signature")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeSignature {
+    pub kid: String,
+    pub sig_b64: String,
+}
+
+/// Single-representation signed envelope (`v`, `payload_b64`, `sigs` — strictly NO shadow `payload`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedEnvelope {
+    pub v: u32,
+    pub payload_b64: String,
+    pub sigs: Vec<EnvelopeSignature>,
+}
+
+/// Signs `payload` under `domain` with 1..=2 signing keys.
+pub fn sign_envelope<T: Serialize>(
+    domain: &[u8],
+    payload: &T,
+    keys: &[&ClientSigningKey],
+) -> Result<SignedEnvelope, EnvelopeError> {
+    if keys.is_empty() || keys.len() > MAX_ENVELOPE_SIGS {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "envelope requires 1..=2 signing keys".to_owned(),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(keys.len());
+    for k in keys {
+        if !seen.insert(k.kid.as_str()) {
+            return Err(EnvelopeError::InvalidKey(format!(
+                "duplicate signing kid {:?}",
+                k.kid
+            )));
+        }
+    }
+    let raw = serde_json::to_vec(payload)
+        .map_err(|e| EnvelopeError::InvalidPayload(e.to_string()))?;
+    let sigs = keys
+        .iter()
+        .map(|k| EnvelopeSignature {
+            kid: k.kid.clone(),
+            sig_b64: encode_b64url(&k.sign_domain(domain, &raw)),
+        })
+        .collect();
+    Ok(SignedEnvelope {
+        v: ENVELOPE_VERSION,
+        payload_b64: encode_b64url(&raw),
+        sigs,
+    })
+}
+
+/// Verifies `env` under `domain` against `keys` FIRST, and ONLY THEN deserializes `T` from the
+/// verified raw bytes. Returns `(parsed, raw_bytes, sha384(raw_bytes))`.
+pub fn verify_envelope<T: for<'de> Deserialize<'de>>(
+    env: &SignedEnvelope,
+    domain: &[u8],
+    keys: &ClientKeySet,
+    max_payload_bytes: usize,
+) -> Result<(T, Vec<u8>, [u8; SHA384_BYTES]), EnvelopeError> {
+    if env.v != ENVELOPE_VERSION {
+        return Err(EnvelopeError::InvalidEnvelope(format!(
+            "unsupported envelope version {}",
+            env.v
+        )));
+    }
+    if env.sigs.is_empty() || env.sigs.len() > MAX_ENVELOPE_SIGS {
+        return Err(EnvelopeError::InvalidEnvelope(format!(
+            "invalid envelope signature count {}",
+            env.sigs.len()
+        )));
+    }
+    // Check base64url length upper bound before allocating decode buffer.
+    let max_b64 = (max_payload_bytes.saturating_mul(4) / 3).saturating_add(4);
+    if env.payload_b64.len() > max_b64 {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "payload_b64 exceeds size limit".to_owned(),
+        ));
+    }
+    let raw = decode_strict_b64url(&env.payload_b64)?;
+    if raw.len() > max_payload_bytes {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "decoded payload exceeds size limit".to_owned(),
+        ));
+    }
+
+    let mut msg = Vec::with_capacity(domain.len() + raw.len());
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(&raw);
+
+    let mut seen_kids = HashSet::with_capacity(env.sigs.len());
+    let mut verified = false;
+    for s in &env.sigs {
+        validate_kid(&s.kid)?;
+        if !seen_kids.insert(s.kid.as_str()) {
+            return Err(EnvelopeError::InvalidEnvelope(format!(
+                "duplicate sig kid {:?}",
+                s.kid
+            )));
+        }
+        if s.sig_b64.len() != ED25519_SIG_B64_LEN {
+            return Err(EnvelopeError::InvalidEnvelope(
+                "invalid sig_b64 length".to_owned(),
+            ));
+        }
+        let sig_bytes = decode_strict_b64url(&s.sig_b64)?;
+        if sig_bytes.len() != ED25519_SIG_BYTES {
+            return Err(EnvelopeError::InvalidEnvelope(
+                "invalid sig_b64 byte length".to_owned(),
+            ));
+        }
+        if let Some(pub_bytes) = keys.lookup(&s.kid) {
+            let verifier = UnparsedPublicKey::new(&ED25519, pub_bytes);
+            if verifier.verify(&msg, &sig_bytes).is_ok() {
+                verified = true;
+            }
+        }
+    }
+    if !verified {
+        return Err(EnvelopeError::BadSignature);
+    }
+    let parsed: T = serde_json::from_slice(&raw)
+        .map_err(|e| EnvelopeError::InvalidPayload(format!("json decode: {e}")))?;
+    let raw_sha384 = sha384_bytes(&raw);
+    Ok((parsed, raw, raw_sha384))
+}
+
+// ---------------------------------------------------------------------------
+// PeerDirectory (`mnime-peers-v1\0`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerDirectoryDeviceWire {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub can_serve_compute: bool,
+    pub mldsa87_pubkey_b64: String,
+    pub pubkey_sha384_hex: String,
+    pub passport_gen: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerDirectoryWire {
+    pub v: u32,
+    pub uid: String,
+    pub user_epoch: i64,
+    pub dir_seq: i64,
+    pub lan_discovery_key_b64: String,
+    pub issued_at: i64,
+    pub devices: Vec<PeerDirectoryDeviceWire>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedPeerDirectoryDevice {
+    pub device_id: [u8; 16],
+    pub device_name: String,
+    pub platform: PlatformKind,
+    pub can_serve_compute: bool,
+    pub passport_gen: u64,
+    pub trusted_peer: TrustedPeer,
+}
+
+impl fmt::Debug for VerifiedPeerDirectoryDevice {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedPeerDirectoryDevice")
+            .field("device_id", &format_uuid(&self.device_id))
+            .field("device_name", &self.device_name)
+            .field("platform", &self.platform)
+            .field("can_serve_compute", &self.can_serve_compute)
+            .field("passport_gen", &self.passport_gen)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct VerifiedPeerDirectory {
+    pub uid: [u8; 16],
+    pub user_epoch: u64,
+    pub dir_seq: u64,
+    pub lan_discovery_key: [u8; LAN_DISCOVERY_KEY_BYTES],
+    pub issued_at: i64,
+    pub devices: Vec<VerifiedPeerDirectoryDevice>,
+    pub raw_sha384: [u8; SHA384_BYTES],
+    /// Canonical SHA-384 over all semantic trust fields excluding the per-response `issued_at`
+    /// timestamp (so repeated `/passport/refresh` responses at the same `dir_seq` match while
+    /// any equivocation in `uid`/`user_epoch`/`lan_discovery_key`/`devices` is rejected).
+    pub content_sha384: [u8; SHA384_BYTES],
+}
+
+impl fmt::Debug for VerifiedPeerDirectory {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedPeerDirectory")
+            .field("uid", &format_uuid(&self.uid))
+            .field("user_epoch", &self.user_epoch)
+            .field("dir_seq", &self.dir_seq)
+            .field("lan_discovery_key", &"<redacted>")
+            .field("issued_at", &self.issued_at)
+            .field("devices_len", &self.devices.len())
+            .finish()
+    }
+}
+
+impl Drop for VerifiedPeerDirectory {
+    fn drop(&mut self) {
+        self.lan_discovery_key.zeroize();
+    }
+}
+
+impl VerifiedPeerDirectory {
+    /// Checks monotonic `dir_seq` anti-rollback: accepts `new.dir_seq > local_dir_seq`, or
+    /// `new.dir_seq == local_dir_seq` ONLY when the canonical semantic content hash matches
+    /// identically (tolerating refreshed `issued_at` timestamps at unchanged `dir_seq` while
+    /// strictly rejecting any equivocation in trust fields or device list).
+    pub fn check_anti_rollback(
+        &self,
+        local_dir_seq: u64,
+        local_sha384: Option<&[u8]>,
+    ) -> Result<(), EnvelopeError> {
+        if local_dir_seq == 0 {
+            return Ok(());
+        }
+        if self.dir_seq > local_dir_seq {
+            return Ok(());
+        }
+        if self.dir_seq == local_dir_seq
+            && local_sha384.is_some_and(|h| {
+                h == self.content_sha384.as_slice() || h == self.raw_sha384.as_slice()
+            })
+        {
+            return Ok(());
+        }
+        Err(EnvelopeError::RollbackRejected)
+    }
+
+    /// Returns `true` if `self_device_id` is absent from `devices` or `user_epoch` advanced beyond
+    /// our paired `local_user_epoch` (when `local_user_epoch >= 1`).
+    #[must_use]
+    pub fn is_self_revoked(&self, self_device_id: &[u8; 16], local_user_epoch: u64) -> bool {
+        if local_user_epoch >= 1 && self.user_epoch > local_user_epoch {
+            return true;
+        }
+        !self.devices.iter().any(|d| &d.device_id == self_device_id)
+    }
+}
+
+pub fn verify_peer_directory(
+    env: &SignedEnvelope,
+    keys: &ClientKeySet,
+    expected_uid: Option<[u8; 16]>,
+) -> Result<VerifiedPeerDirectory, EnvelopeError> {
+    let (wire, _raw, raw_sha384): (PeerDirectoryWire, _, _) =
+        verify_envelope(env, DOMAIN_PEER_DIRECTORY, keys, MAX_PEER_DIRECTORY_BYTES)?;
+    if wire.v != ENVELOPE_VERSION {
+        return Err(EnvelopeError::InvalidPayload(
+            "peer_directory version must be 1".to_owned(),
+        ));
+    }
+    let uid = parse_canonical_uuid(&wire.uid)?;
+    if let Some(exp) = expected_uid
+        && exp != [0_u8; 16]
+        && uid != exp
+    {
+        return Err(EnvelopeError::UidMismatch);
+    }
+    if wire.user_epoch < 1 || wire.dir_seq < 1 {
+        return Err(EnvelopeError::InvalidPayload(
+            "user_epoch and dir_seq must be >= 1".to_owned(),
+        ));
+    }
+    if wire.lan_discovery_key_b64.len() != RAW_ED25519_KEY_B64_LEN {
+        return Err(EnvelopeError::InvalidPayload(
+            "lan_discovery_key_b64 must be 43 chars".to_owned(),
+        ));
+    }
+    let lan_key_vec = decode_strict_b64url(&wire.lan_discovery_key_b64)?;
+    let lan_discovery_key: [u8; LAN_DISCOVERY_KEY_BYTES] = lan_key_vec.try_into().map_err(|_| {
+        EnvelopeError::InvalidPayload("lan_discovery_key must decode to 32 bytes".to_owned())
+    })?;
+
+    let mut seen_ids = HashSet::with_capacity(wire.devices.len());
+    let mut seen_pks = HashSet::with_capacity(wire.devices.len());
+    let mut devices = Vec::with_capacity(wire.devices.len());
+    for d in wire.devices {
+        let device_id = parse_canonical_uuid(&d.device_id)?;
+        if !seen_ids.insert(device_id) {
+            return Err(EnvelopeError::InvalidPayload(format!(
+                "duplicate device_id {}",
+                d.device_id
+            )));
+        }
+        if d.passport_gen < 1 {
+            return Err(EnvelopeError::InvalidPayload(
+                "device passport_gen must be >= 1".to_owned(),
+            ));
+        }
+        if d.pubkey_sha384_hex.len() != 96
+            || !d
+                .pubkey_sha384_hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(EnvelopeError::InvalidPayload(
+                "pubkey_sha384_hex must be 96 lowercase hex chars".to_owned(),
+            ));
+        }
+        if !seen_pks.insert(d.pubkey_sha384_hex.clone()) {
+            return Err(EnvelopeError::InvalidPayload(
+                "duplicate pubkey_sha384_hex in peer_directory".to_owned(),
+            ));
+        }
+        if d.mldsa87_pubkey_b64.len() != 3456
+            || d.mldsa87_pubkey_b64.contains('\r')
+            || d.mldsa87_pubkey_b64.contains('\n')
+        {
+            return Err(EnvelopeError::InvalidPayload(
+                "invalid mldsa87_pubkey_b64 length or format".to_owned(),
+            ));
+        }
+        let pk_bytes = BASE64_STD.decode(&d.mldsa87_pubkey_b64).map_err(|_| {
+            EnvelopeError::InvalidPayload("invalid mldsa87_pubkey_b64 base64".to_owned())
+        })?;
+        if pk_bytes.len() != MLDSA87_PUBKEY_BYTES {
+            return Err(EnvelopeError::InvalidPayload(
+                "mldsa87_pubkey_b64 must decode to 2592 bytes".to_owned(),
+            ));
+        }
+        let actual_sha = sha384_bytes(&pk_bytes);
+        if encode_hex(&actual_sha) != d.pubkey_sha384_hex {
+            return Err(EnvelopeError::InvalidPayload(
+                "peer_directory pubkey_sha384_hex mismatch".to_owned(),
+            ));
+        }
+        let platform = match d.platform.as_str() {
+            "windows" => PlatformKind::Windows,
+            "macos" => PlatformKind::MacOS,
+            "android" => PlatformKind::Android,
+            other => {
+                return Err(EnvelopeError::InvalidPayload(format!(
+                    "unknown device platform {other:?}"
+                )));
+            }
+        };
+        let clean_name = sanitize_device_name(&d.device_name)
+            .unwrap_or_else(|_| "Peer".to_owned());
+        let trusted_peer = TrustedPeer {
+            device_id,
+            device_name: clean_name.clone(),
+            platform,
+            can_serve_compute: d.can_serve_compute,
+            pubkey_sha384: actual_sha.to_vec(),
+            mldsa87_pubkey: pk_bytes,
+            mdns_secret: None,
+            hub_only: true,
+        };
+        trusted_peer
+            .validate()
+            .map_err(|e| EnvelopeError::InvalidPayload(e.to_string()))?;
+        devices.push(VerifiedPeerDirectoryDevice {
+            device_id,
+            device_name: clean_name,
+            platform,
+            can_serve_compute: d.can_serve_compute,
+            passport_gen: u64::try_from(d.passport_gen).unwrap_or(1),
+            trusted_peer,
+        });
+    }
+
+    let user_epoch = u64::try_from(wire.user_epoch).unwrap_or(1);
+    let dir_seq = u64::try_from(wire.dir_seq).unwrap_or(1);
+    let content_sha384 = compute_peer_directory_content_sha384(
+        wire.v,
+        &uid,
+        user_epoch,
+        dir_seq,
+        &lan_discovery_key,
+        &devices,
+    );
+
+    Ok(VerifiedPeerDirectory {
+        uid,
+        user_epoch,
+        dir_seq,
+        lan_discovery_key,
+        issued_at: wire.issued_at,
+        devices,
+        raw_sha384,
+        content_sha384,
+    })
+}
+
+fn compute_peer_directory_content_sha384(
+    v: u32,
+    uid: &[u8; 16],
+    user_epoch: u64,
+    dir_seq: u64,
+    lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
+    devices: &[VerifiedPeerDirectoryDevice],
+) -> [u8; SHA384_BYTES] {
+    let mut sorted: Vec<&VerifiedPeerDirectoryDevice> = devices.iter().collect();
+    sorted.sort_by_key(|d| d.device_id);
+    let mut buf = Vec::with_capacity(128 + sorted.len() * 128);
+    buf.extend_from_slice(b"mnime-peerdir-content-v1\0");
+    buf.extend_from_slice(&v.to_le_bytes());
+    buf.extend_from_slice(uid);
+    buf.extend_from_slice(&user_epoch.to_le_bytes());
+    buf.extend_from_slice(&dir_seq.to_le_bytes());
+    buf.extend_from_slice(lan_discovery_key);
+    buf.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+    for d in sorted {
+        buf.extend_from_slice(&d.device_id);
+        let name_bytes = d.device_name.as_bytes();
+        buf.extend_from_slice(&(name_bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(name_bytes);
+        let plat_b: u8 = match d.platform {
+            PlatformKind::Windows => 1,
+            PlatformKind::MacOS => 2,
+            PlatformKind::Android => 3,
+        };
+        buf.push(plat_b);
+        buf.push(u8::from(d.can_serve_compute));
+        buf.extend_from_slice(&d.passport_gen.to_le_bytes());
+        buf.extend_from_slice(&d.trusted_peer.pubkey_sha384);
+    }
+    let out = sha384_bytes(&buf);
+    buf.zeroize();
+    out
+}
+
+// ---------------------------------------------------------------------------
+// RelayMap (`mnime-relaymap-v1\0`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayMapNode {
+    pub id: String,
+    pub region: String,
+    pub signal_base_url: String,
+    pub relay_ws_base_url: String,
+    #[serde(default)]
+    pub stun_addrs: Vec<String>,
+    pub priority: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayMapWire {
+    pub v: u32,
+    pub map_seq: i64,
+    pub generated_at: i64,
+    pub nodes: Vec<RelayMapNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRelayMap {
+    pub map_seq: u64,
+    pub generated_at: i64,
+    pub nodes: Vec<RelayMapNode>,
+    pub raw_sha384: [u8; SHA384_BYTES],
+    /// Canonical SHA-384 over all routing fields (`v`, `map_seq`, sorted `nodes`) excluding
+    /// per-response `generated_at` so `imehub/api/v1/ime/relay-map` and static
+    /// `ime.socie.link/relay-map.json` at identical `map_seq` interoperate cleanly while
+    /// rejecting any equivocation in node definitions.
+    pub content_sha384: [u8; SHA384_BYTES],
+}
+
+impl VerifiedRelayMap {
+    /// Checks monotonic `map_seq` anti-rollback (tolerating different `generated_at` timestamps
+    /// when `map_seq` and all routing fields match identically, rejecting any equivocation).
+    pub fn check_anti_rollback(
+        &self,
+        local_map_seq: u64,
+        local_sha384: Option<&[u8]>,
+    ) -> Result<(), EnvelopeError> {
+        if local_map_seq == 0 {
+            return Ok(());
+        }
+        if self.map_seq > local_map_seq {
+            return Ok(());
+        }
+        if self.map_seq == local_map_seq
+            && local_sha384.is_some_and(|h| {
+                h == self.content_sha384.as_slice() || h == self.raw_sha384.as_slice()
+            })
+        {
+            return Ok(());
+        }
+        Err(EnvelopeError::RollbackRejected)
+    }
+
+    /// Returns nodes ordered by `priority` descending (higher numeric priority first).
+    #[must_use]
+    pub fn sorted_nodes(&self) -> Vec<&RelayMapNode> {
+        let mut out: Vec<&RelayMapNode> = self.nodes.iter().collect();
+        out.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    #[must_use]
+    pub fn find_node(&self, relay_id: &str) -> Option<&RelayMapNode> {
+        self.nodes.iter().find(|n| n.id == relay_id)
+    }
+
+    /// Resolves `(relay_ws_base_url, validated_ws_path)` strictly from this verified `RelayMap`
+    /// for `relay_id`, validating `session_id` (`^[A-Za-z0-9_-]{43}$`) and exact `ws_path` match.
+    pub fn resolve_relay_ws_target(
+        &self,
+        relay_id: &str,
+        session_id: &str,
+        ws_path: &str,
+    ) -> Result<(&str, String), EnvelopeError> {
+        if !is_valid_relay_session_id(session_id)
+            || !is_valid_relay_ws_path(ws_path)
+            || ws_path.strip_prefix(RELAY_WS_PATH_PREFIX) != Some(session_id)
+        {
+            return Err(EnvelopeError::InvalidPayload(
+                "invalid relay session_id or ws_path".to_owned(),
+            ));
+        }
+        let node = self
+            .find_node(relay_id)
+            .ok_or_else(|| EnvelopeError::UnknownRelayNode(relay_id.to_owned()))?;
+        Ok((node.relay_ws_base_url.as_str(), ws_path.to_owned()))
+    }
+
+    /// Returns STUN probe host list from the preferred node (or default dual-IP STUN hosts).
+    #[must_use]
+    pub fn preferred_stun_hosts(&self) -> Vec<String> {
+        for node in self.sorted_nodes() {
+            if !node.stun_addrs.is_empty() {
+                return node.stun_addrs.clone();
+            }
+        }
+        DEFAULT_STUN_PROBE_HOSTS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    }
+}
+
+pub fn verify_relay_map(
+    env: &SignedEnvelope,
+    keys: &ClientKeySet,
+    allow_dev: bool,
+) -> Result<VerifiedRelayMap, EnvelopeError> {
+    let (wire, _raw, raw_sha384): (RelayMapWire, _, _) =
+        verify_envelope(env, DOMAIN_RELAY_MAP, keys, MAX_RELAY_MAP_BYTES)?;
+    validate_relay_map_wire(&wire, allow_dev)?;
+    let map_seq = u64::try_from(wire.map_seq).unwrap_or(1);
+    let content_sha384 = compute_relay_map_content_sha384(wire.v, map_seq, &wire.nodes);
+    Ok(VerifiedRelayMap {
+        map_seq,
+        generated_at: wire.generated_at,
+        nodes: wire.nodes,
+        raw_sha384,
+        content_sha384,
+    })
+}
+
+fn compute_relay_map_content_sha384(
+    v: u32,
+    map_seq: u64,
+    nodes: &[RelayMapNode],
+) -> [u8; SHA384_BYTES] {
+    let mut sorted: Vec<&RelayMapNode> = nodes.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut buf = Vec::with_capacity(128 + sorted.len() * 192);
+    buf.extend_from_slice(b"mnime-relaymap-content-v1\0");
+    buf.extend_from_slice(&v.to_le_bytes());
+    buf.extend_from_slice(&map_seq.to_le_bytes());
+    buf.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+    for n in sorted {
+        for field in [
+            n.id.as_str(),
+            n.region.as_str(),
+            n.signal_base_url.as_str(),
+            n.relay_ws_base_url.as_str(),
+        ] {
+            let bytes = field.as_bytes();
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        buf.extend_from_slice(&(n.stun_addrs.len() as u64).to_le_bytes());
+        for sa in &n.stun_addrs {
+            let bytes = sa.as_bytes();
+            buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            buf.extend_from_slice(bytes);
+        }
+        buf.extend_from_slice(&n.priority.to_le_bytes());
+    }
+    sha384_bytes(&buf)
+}
+
+/// Parses and cryptographically verifies the embedded factory-signed `relay-map.json`.
+pub fn embedded_relay_map() -> Result<(VerifiedRelayMap, SignedEnvelope), EnvelopeError> {
+    let env: SignedEnvelope = serde_json::from_str(EMBEDDED_RELAY_MAP_JSON)
+        .map_err(|e| EnvelopeError::InvalidEnvelope(format!("embedded relay-map json: {e}")))?;
+    let keys = ClientKeySet::embedded();
+    let verified = verify_relay_map(&env, &keys, false)?;
+    Ok((verified, env))
+}
+
+fn validate_relay_map_wire(wire: &RelayMapWire, allow_dev: bool) -> Result<(), EnvelopeError> {
+    if wire.v != ENVELOPE_VERSION {
+        return Err(EnvelopeError::InvalidPayload(
+            "relay_map version must be 1".to_owned(),
+        ));
+    }
+    if wire.map_seq < 1 {
+        return Err(EnvelopeError::InvalidPayload(
+            "relay_map map_seq must be >= 1".to_owned(),
+        ));
+    }
+    if wire.nodes.is_empty() {
+        return Err(EnvelopeError::InvalidPayload(
+            "relay_map must contain at least one node".to_owned(),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(wire.nodes.len());
+    for node in &wire.nodes {
+        validate_kid(&node.id)?;
+        if !seen.insert(node.id.as_str()) {
+            return Err(EnvelopeError::InvalidPayload(format!(
+                "duplicate relay node id {:?}",
+                node.id
+            )));
+        }
+        if node.region.trim().is_empty() {
+            return Err(EnvelopeError::InvalidPayload(format!(
+                "relay node {:?} has empty region",
+                node.id
+            )));
+        }
+        validate_relay_node_urls(node, allow_dev)?;
+    }
+    Ok(())
+}
+
+pub fn validate_relay_node_urls(node: &RelayMapNode, allow_dev: bool) -> Result<(), EnvelopeError> {
+    let (sig_scheme, sig_auth) =
+        validate_single_relay_base_url(&node.signal_base_url, "https", "http", allow_dev)?;
+    let (ws_scheme, ws_auth) =
+        validate_single_relay_base_url(&node.relay_ws_base_url, "wss", "ws", allow_dev)?;
+    if !sig_auth.eq_ignore_ascii_case(ws_auth) {
+        return Err(EnvelopeError::InvalidPayload(format!(
+            "signal_base_url host {sig_auth:?} != relay_ws_base_url host {ws_auth:?}"
+        )));
+    }
+    if (sig_scheme == "https") != (ws_scheme == "wss") {
+        return Err(EnvelopeError::InvalidPayload(
+            "signal_base_url and relay_ws_base_url must both use TLS or both use dev loopback"
+                .to_owned(),
+        ));
+    }
+    for sa in &node.stun_addrs {
+        validate_stun_addr_spec(sa, allow_dev)?;
+    }
+    Ok(())
+}
+
+fn validate_single_relay_base_url<'a>(
+    raw: &'a str,
+    prod_scheme: &str,
+    dev_scheme: &str,
+    allow_dev: bool,
+) -> Result<(&'a str, &'a str), EnvelopeError> {
+    if raw.is_empty()
+        || raw.contains('\\')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(EnvelopeError::InvalidPayload(
+            "relay URL contains disallowed characters".to_owned(),
+        ));
+    }
+    let Some((scheme, authority)) = extract_authority(raw) else {
+        return Err(EnvelopeError::InvalidPayload(
+            "relay URL missing scheme or authority".to_owned(),
+        ));
+    };
+    if !is_valid_authority(authority) {
+        return Err(EnvelopeError::InvalidPayload(
+            "relay URL has invalid authority".to_owned(),
+        ));
+    }
+    let after_origin = &raw[scheme.len() + 3 + authority.len()..];
+    if !after_origin.is_empty() {
+        return Err(EnvelopeError::InvalidPayload(
+            "relay base URL must not contain path, query, or fragment".to_owned(),
+        ));
+    }
+    let host = extract_host_from_authority(authority);
+    if scheme == prod_scheme {
+        if !allow_dev {
+            reject_non_public_literal_host(host)?;
+        }
+        Ok((scheme, authority))
+    } else if scheme == dev_scheme {
+        if !allow_dev {
+            return Err(EnvelopeError::InvalidPayload(format!(
+                "scheme {scheme:?} is forbidden outside dev mode"
+            )));
+        }
+        let Some((h, port)) = authority.split_once(':') else {
+            return Err(EnvelopeError::InvalidPayload(
+                "dev loopback relay URL must include explicit port".to_owned(),
+            ));
+        };
+        if h != "127.0.0.1" || !is_valid_port(port) {
+            return Err(EnvelopeError::InvalidPayload(
+                "dev relay URL must target 127.0.0.1:<port>".to_owned(),
+            ));
+        }
+        Ok((scheme, authority))
+    } else {
+        Err(EnvelopeError::InvalidPayload(format!(
+            "unsupported relay URL scheme {scheme:?}"
+        )))
+    }
+}
+
+fn extract_host_from_authority(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        rest.split_once(']').map_or(authority, |(h, _)| h)
+    } else {
+        authority.split_once(':').map_or(authority, |(h, _)| h)
+    }
+}
+
+fn validate_stun_addr_spec(sa: &str, allow_dev: bool) -> Result<(), EnvelopeError> {
+    if sa.is_empty() || sa.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(EnvelopeError::InvalidPayload(
+            "invalid stun_addr".to_owned(),
+        ));
+    }
+    let (host, port_str) = if let Some(rest) = sa.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once("]:") else {
+            return Err(EnvelopeError::InvalidPayload(
+                "malformed IPv6 stun_addr".to_owned(),
+            ));
+        };
+        (h, after)
+    } else {
+        let Some((h, p)) = sa.rsplit_once(':') else {
+            return Err(EnvelopeError::InvalidPayload(
+                "stun_addr must be host:port".to_owned(),
+            ));
+        };
+        (h, p)
+    };
+    if host.is_empty() || !is_valid_port(port_str) {
+        return Err(EnvelopeError::InvalidPayload(format!(
+            "stun_addr {sa:?} has invalid host or port"
+        )));
+    }
+    if !allow_dev {
+        reject_non_public_literal_host(host)?;
+    }
+    Ok(())
+}
+
+fn reject_non_public_literal_host(host: &str) -> Result<(), EnvelopeError> {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return Err(EnvelopeError::InvalidPayload(
+            "loopback hostname forbidden in production".to_owned(),
+        ));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        let normalized = match ip {
+            IpAddr::V4(v4) => IpAddr::V4(v4),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        };
+        let forbidden = match normalized {
+            IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || is_virtual_relay_ip(IpAddr::V4(v4))
+            }
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                let is_ll = (seg0 & 0xffc0) == 0xfe80;
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_ula
+                    || is_ll
+                    || is_virtual_relay_ip(IpAddr::V6(v6))
+            }
+        };
+        if forbidden {
+            return Err(EnvelopeError::InvalidPayload(format!(
+                "non-public IP literal {host:?} forbidden in production"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// RevocationProof (`mnime-revoke-v1\0`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevocationProofWire {
+    pub v: u32,
+    pub kind: String,
+    pub uid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub did: String,
+    #[serde(default)]
+    pub min_epoch: i64,
+    pub revoked_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevocationProofKind {
+    DeviceRevoke { device_id: [u8; 16] },
+    UserRevoke { min_epoch: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRevocationProof {
+    pub uid: [u8; 16],
+    pub kind: RevocationProofKind,
+    pub revoked_at: i64,
+    pub expires_at: i64,
+}
+
+pub fn verify_revocation_proof(
+    env: &SignedEnvelope,
+    keys: &ClientKeySet,
+    expected_uid: Option<[u8; 16]>,
+) -> Result<VerifiedRevocationProof, EnvelopeError> {
+    let (wire, _raw, _sha): (RevocationProofWire, _, _) =
+        verify_envelope(env, DOMAIN_REVOCATION_PROOF, keys, MAX_REVOCATION_PROOF_BYTES)?;
+    if wire.v != ENVELOPE_VERSION {
+        return Err(EnvelopeError::InvalidPayload(
+            "revocation proof version must be 1".to_owned(),
+        ));
+    }
+    let uid = parse_canonical_uuid(&wire.uid)?;
+    if let Some(exp) = expected_uid
+        && exp != [0_u8; 16]
+        && uid != exp
+    {
+        return Err(EnvelopeError::UidMismatch);
+    }
+    if wire.expires_at <= wire.revoked_at {
+        return Err(EnvelopeError::InvalidPayload(
+            "revocation proof expires_at must be after revoked_at".to_owned(),
+        ));
+    }
+    let kind = match wire.kind.as_str() {
+        "device_revoke" => {
+            let device_id = parse_canonical_uuid(&wire.did)?;
+            if wire.min_epoch != 0 {
+                return Err(EnvelopeError::InvalidPayload(
+                    "device_revoke must have min_epoch == 0".to_owned(),
+                ));
+            }
+            RevocationProofKind::DeviceRevoke { device_id }
+        }
+        "user_revoke" => {
+            if !wire.did.is_empty() {
+                return Err(EnvelopeError::InvalidPayload(
+                    "user_revoke must omit did".to_owned(),
+                ));
+            }
+            if wire.min_epoch < 1 {
+                return Err(EnvelopeError::InvalidPayload(
+                    "user_revoke must have min_epoch >= 1".to_owned(),
+                ));
+            }
+            RevocationProofKind::UserRevoke {
+                min_epoch: u64::try_from(wire.min_epoch).unwrap_or(1),
+            }
+        }
+        other => {
+            return Err(EnvelopeError::InvalidPayload(format!(
+                "unsupported revocation proof kind {other:?}"
+            )));
+        }
+    };
+    Ok(VerifiedRevocationProof {
+        uid,
+        kind,
+        revoked_at: wire.revoked_at,
+        expires_at: wire.expires_at,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Passport format & RFC3339 timestamp utilities
+// ---------------------------------------------------------------------------
+
+/// Validates basic client-side structural sanity of a Passport (`v1.<kid>.<payload>.<sig>`)
+/// and extracts its `exp` Unix timestamp (note: signature is verified by cloud nodes holding RelayKey).
+pub fn inspect_passport_expiry_unix(token: &str) -> Result<i64, EnvelopeError> {
+    if token.is_empty()
+        || token.len() > MAX_PASSPORT_BYTES
+        || token.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "invalid passport length or characters".to_owned(),
+        ));
+    }
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 4 || parts[0] != "v1" {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "passport must have 4 dot-separated v1 parts".to_owned(),
+        ));
+    }
+    validate_kid(parts[1])?;
+    if parts[3].len() != ED25519_SIG_B64_LEN {
+        return Err(EnvelopeError::InvalidEnvelope(
+            "invalid passport signature length".to_owned(),
+        ));
+    }
+    let _ = decode_strict_b64url(parts[3])?;
+    let raw = decode_strict_b64url(parts[2])?;
+    #[derive(Deserialize)]
+    struct PassportExpOnly {
+        v: u32,
+        kid: String,
+        exp: i64,
+    }
+    let parsed: PassportExpOnly = serde_json::from_slice(&raw)
+        .map_err(|_| EnvelopeError::InvalidPayload("invalid passport payload json".to_owned()))?;
+    if parsed.v != 1 || parsed.kid != parts[1] || parsed.exp <= 0 {
+        return Err(EnvelopeError::InvalidPayload(
+            "invalid passport payload claims".to_owned(),
+        ));
+    }
+    Ok(parsed.exp)
+}
+
+/// Parses an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)`) to Unix seconds.
+pub fn parse_rfc3339_unix_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &after_dot[digits..];
+    }
+    let tz_offset_secs: i64 = if rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() == 6 && (rest.starts_with('+') || rest.starts_with('-')) && rest.as_bytes()[3] == b':' {
+        let sign = if rest.starts_with('+') { 1_i64 } else { -1_i64 };
+        let th: i64 = rest[1..3].parse().ok()?;
+        let tm: i64 = rest[4..6].parse().ok()?;
+        if th > 23 || tm > 59 {
+            return None;
+        }
+        sign * (th * 3600 + tm * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(year, month, day)?;
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+/// Validates whether an IP address is a clean non-virtual socket address usable for LAN cache.
+#[must_use]
+pub fn is_valid_cached_lan_addr(addr: SocketAddr, allow_test_local: bool) -> bool {
+    if addr.port() < 1024 {
+        return false;
+    }
+    let ip = match addr.ip() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+    };
+    if is_virtual_relay_ip(ip) || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            if allow_test_local && v4.is_loopback() {
+                return true;
+            }
+            v4.is_private() && !v4.is_broadcast() && !v4.is_link_local()
+        }
+        IpAddr::V6(v6) => {
+            if allow_test_local && v6.is_loopback() {
+                return true;
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_ll = (seg0 & 0xffc0) == 0xfe80;
+            is_ula || is_ll
+        }
+    }
+}
+
+/// Returns `true` when `base_url` points to a local HTTP loopback test hub (`http://127.0.0.1:...`
+/// or `http://localhost:...`), allowing dev loopback `RelayMap` URLs exclusively in test/dev setups.
+#[must_use]
+pub fn is_dev_loopback_hub_url(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    trimmed.starts_with("http://127.0.0.1:")
+        || trimmed.starts_with("http://[::1]:")
+        || trimmed.starts_with("http://localhost:")
+}
+
+/// Outcome of applying a verified `PeerDirectory` or `RevocationProof` to local credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyPeerDirOutcome {
+    /// Directory/proof applied cleanly; evicted pubkeys must be disconnected immediately and
+    /// purged from QUIC session caches.
+    Applied {
+        evicted_pubkeys: Vec<[u8; MLDSA87_PUBKEY_BYTES]>,
+        evicted_pubkey_sha384: Vec<Vec<u8>>,
+    },
+    /// The local device itself (or its account epoch) was revoked; all Hub credentials and
+    /// `hub_only` peers have already been zeroized and cleared from `blob`.
+    SelfRevoked {
+        evicted_pubkeys: Vec<[u8; MLDSA87_PUBKEY_BYTES]>,
+        evicted_pubkey_sha384: Vec<Vec<u8>>,
+    },
+}
+
+fn collect_hub_only_evictions(
+    blob: &DeviceCredentialsBlob,
+) -> (Vec<[u8; MLDSA87_PUBKEY_BYTES]>, Vec<Vec<u8>>) {
+    let mut pks = Vec::new();
+    let mut shas = Vec::new();
+    for p in &blob.trusted_peers {
+        if p.hub_only {
+            if let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(p.mldsa87_pubkey.as_slice()) {
+                pks.push(pk);
+            }
+            shas.push(p.pubkey_sha384.clone());
+        }
+    }
+    (pks, shas)
+}
+
+/// Applies a ClientKey-verified `VerifiedPeerDirectory` to `blob`, enforcing `uid` binding,
+/// `dir_seq` anti-rollback, self-revocation detection, and strict QR (`!hub_only`) peer protection.
+pub fn apply_verified_peer_directory(
+    blob: &mut DeviceCredentialsBlob,
+    dir: &VerifiedPeerDirectory,
+    is_initial_link: bool,
+) -> Result<ApplyPeerDirOutcome, EnvelopeError> {
+    if is_initial_link {
+        if !dir.devices.iter().any(|d| d.device_id == blob.device_id) {
+            return Err(EnvelopeError::InvalidPayload(
+                "initial peer_directory missing self device_id".to_owned(),
+            ));
+        }
+    } else {
+        if let Some(local_uid) = blob.user_id
+            && local_uid != [0_u8; 16]
+            && dir.uid != local_uid
+        {
+            return Err(EnvelopeError::UidMismatch);
+        }
+        dir.check_anti_rollback(blob.dir_seq, blob.peer_directory_sha384.as_deref())?;
+        if dir.is_self_revoked(&blob.device_id, blob.user_epoch) {
+            let (evicted_pubkeys, evicted_pubkey_sha384) = collect_hub_only_evictions(blob);
+            blob.clear_hub_account_state();
+            return Ok(ApplyPeerDirOutcome::SelfRevoked {
+                evicted_pubkeys,
+                evicted_pubkey_sha384,
+            });
+        }
+    }
+
+    blob.user_id = Some(dir.uid);
+    blob.user_epoch = dir.user_epoch;
+    blob.dir_seq = dir.dir_seq;
+    blob.peer_directory_sha384 = Some(dir.content_sha384.to_vec());
+    blob.lan_discovery_key = Some(dir.lan_discovery_key);
+
+    let dir_by_id: HashMap<[u8; 16], &VerifiedPeerDirectoryDevice> = dir
+        .devices
+        .iter()
+        .filter(|d| d.device_id != blob.device_id)
+        .map(|d| (d.device_id, d))
+        .collect();
+
+    let mut evicted_pubkeys = Vec::new();
+    let mut evicted_pubkey_sha384 = Vec::new();
+    let mut evicted_ids = Vec::new();
+    let revoked_peer_ids = &blob.revoked_peer_ids;
+    let revoked_pubkey_sha384 = &blob.revoked_pubkey_sha384;
+    blob.trusted_peers.retain(|existing| {
+        if !existing.hub_only {
+            return true;
+        }
+        let is_revoked = revoked_peer_ids.contains(&existing.device_id)
+            || revoked_pubkey_sha384
+                .iter()
+                .any(|h| h.as_slice() == existing.pubkey_sha384.as_slice());
+        let still_active = dir_by_id
+            .get(&existing.device_id)
+            .is_some_and(|d| d.trusted_peer.pubkey_sha384 == existing.pubkey_sha384)
+            && !is_revoked;
+        if !still_active {
+            if let Ok(pk) =
+                <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(existing.mldsa87_pubkey.as_slice())
+            {
+                evicted_pubkeys.push(pk);
+            }
+            evicted_pubkey_sha384.push(existing.pubkey_sha384.clone());
+            evicted_ids.push(existing.device_id);
+        }
+        still_active
+    });
+    if !evicted_ids.is_empty() {
+        blob.cached_lan_addrs
+            .retain(|c| !evicted_ids.contains(&c.device_id));
+    }
+
+    for d in dir.devices.iter().filter(|d| d.device_id != blob.device_id) {
+        if blob.is_peer_revoked(&d.device_id, &d.trusted_peer.pubkey_sha384) {
+            continue;
+        }
+        // Reject any Hub entry colliding with a locally QR-paired (`!hub_only`) peer whose
+        // pubkey OR device_id disagrees.
+        let qr_conflict = blob.trusted_peers.iter().any(|t| {
+            !t.hub_only
+                && ((t.device_id == d.device_id
+                    && t.pubkey_sha384 != d.trusted_peer.pubkey_sha384)
+                    || (t.pubkey_sha384 == d.trusted_peer.pubkey_sha384
+                        && t.device_id != d.device_id))
+        });
+        if qr_conflict {
+            continue;
+        }
+        if let Some(local_qr) = blob.trusted_peers.iter_mut().find(|t| {
+            !t.hub_only
+                && t.device_id == d.device_id
+                && t.pubkey_sha384 == d.trusted_peer.pubkey_sha384
+        }) {
+            local_qr.device_name = d.device_name.clone();
+            local_qr.platform = d.platform;
+            local_qr.can_serve_compute = d.can_serve_compute;
+            continue;
+        }
+        if let Some(existing) = blob.trusted_peers.iter_mut().find(|p| {
+            p.hub_only
+                && (p.device_id == d.device_id || p.pubkey_sha384 == d.trusted_peer.pubkey_sha384)
+        }) {
+            if existing.mldsa87_pubkey != d.trusted_peer.mldsa87_pubkey
+                && let Ok(old_pk) =
+                    <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(existing.mldsa87_pubkey.as_slice())
+            {
+                evicted_pubkeys.push(old_pk);
+                evicted_pubkey_sha384.push(existing.pubkey_sha384.clone());
+            }
+            *existing = d.trusted_peer.clone();
+        } else {
+            blob.trusted_peers.push(d.trusted_peer.clone());
+        }
+    }
+
+    evicted_pubkeys.retain(|ev| {
+        !blob
+            .trusted_peers
+            .iter()
+            .any(|t| t.mldsa87_pubkey.as_slice() == ev.as_slice())
+    });
+    evicted_pubkey_sha384.retain(|ev| {
+        !blob
+            .trusted_peers
+            .iter()
+            .any(|t| t.pubkey_sha384.as_slice() == ev.as_slice())
+    });
+
+    Ok(ApplyPeerDirOutcome::Applied {
+        evicted_pubkeys,
+        evicted_pubkey_sha384,
+    })
+}
+
+/// Applies a ClientKey-verified `VerifiedRelayMap` to `blob` with monotonic `map_seq` anti-rollback.
+/// Returns `Ok(true)` if the stored envelope was updated, `Ok(false)` if unchanged.
+pub fn apply_verified_relay_map(
+    blob: &mut DeviceCredentialsBlob,
+    verified: &VerifiedRelayMap,
+    env: SignedEnvelope,
+) -> Result<bool, EnvelopeError> {
+    verified.check_anti_rollback(blob.relay_map_seq, blob.relay_map_sha384.as_deref())?;
+    if verified.map_seq > blob.relay_map_seq || blob.relay_map_envelope.is_none() {
+        blob.relay_map_envelope = Some(env);
+        blob.relay_map_seq = verified.map_seq;
+        blob.relay_map_sha384 = Some(verified.content_sha384.to_vec());
+        return Ok(true);
+    }
+    // Upgrade legacy raw_sha384 -> content_sha384 when same seq passes check_anti_rollback.
+    if blob.relay_map_sha384.as_deref() != Some(verified.content_sha384.as_slice()) {
+        blob.relay_map_sha384 = Some(verified.content_sha384.to_vec());
+    }
+    Ok(false)
+}
+
+/// Applies a ClientKey-verified `VerifiedRevocationProof` to `blob`, revoking either the local
+/// account session (`SelfRevoked`) or a specific peer's P2P trust (`Applied` + evicted pubkeys).
+/// Strictly requires `blob.user_id` to be present (non-nil) and equal to `proof.uid` to prevent
+/// cross-account revocation or post-unlink mutation.
+pub fn apply_verified_revocation_proof(
+    blob: &mut DeviceCredentialsBlob,
+    proof: &VerifiedRevocationProof,
+) -> Result<ApplyPeerDirOutcome, EnvelopeError> {
+    let Some(local_uid) = blob.user_id.filter(|u| *u != [0_u8; 16]) else {
+        return Err(EnvelopeError::UidMismatch);
+    };
+    if proof.uid != local_uid {
+        return Err(EnvelopeError::UidMismatch);
+    }
+    match proof.kind {
+        RevocationProofKind::UserRevoke { min_epoch } => {
+            if blob.user_epoch == 0 || min_epoch > blob.user_epoch {
+                let (evicted_pubkeys, evicted_pubkey_sha384) = collect_hub_only_evictions(blob);
+                blob.clear_hub_account_state();
+                Ok(ApplyPeerDirOutcome::SelfRevoked {
+                    evicted_pubkeys,
+                    evicted_pubkey_sha384,
+                })
+            } else {
+                Ok(ApplyPeerDirOutcome::Applied {
+                    evicted_pubkeys: Vec::new(),
+                    evicted_pubkey_sha384: Vec::new(),
+                })
+            }
+        }
+        RevocationProofKind::DeviceRevoke { device_id } => {
+            if device_id == blob.device_id {
+                let (evicted_pubkeys, evicted_pubkey_sha384) = collect_hub_only_evictions(blob);
+                blob.clear_hub_account_state();
+                return Ok(ApplyPeerDirOutcome::SelfRevoked {
+                    evicted_pubkeys,
+                    evicted_pubkey_sha384,
+                });
+            }
+            let mut evicted_pubkeys = Vec::new();
+            let mut evicted_pubkey_sha384 = Vec::new();
+            for p in &blob.trusted_peers {
+                if p.device_id == device_id {
+                    if let Ok(pk) =
+                        <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(p.mldsa87_pubkey.as_slice())
+                    {
+                        evicted_pubkeys.push(pk);
+                    }
+                    evicted_pubkey_sha384.push(p.pubkey_sha384.clone());
+                }
+            }
+            if evicted_pubkey_sha384.is_empty() {
+                blob.record_revoked_peer(device_id, &[]);
+            } else {
+                for sha in &evicted_pubkey_sha384 {
+                    blob.record_revoked_peer(device_id, sha);
+                }
+            }
+            blob.trusted_peers.retain(|p| p.device_id != device_id);
+            blob.cached_lan_addrs.retain(|c| c.device_id != device_id);
+            Ok(ApplyPeerDirOutcome::Applied {
+                evicted_pubkeys,
+                evicted_pubkey_sha384,
+            })
+        }
+    }
+}
+
+/// Loads and verifies the active `VerifiedRelayMap` from `blob.relay_map_envelope`, falling back
+/// to the embedded factory-signed `relay-map.json` when absent or unverifiable.
+pub fn load_active_relay_map(
+    blob: &DeviceCredentialsBlob,
+    keys: &ClientKeySet,
+    allow_dev: bool,
+) -> Result<VerifiedRelayMap, EnvelopeError> {
+    if let Some(env) = &blob.relay_map_envelope
+        && let Ok(verified) = verify_relay_map(env, keys, allow_dev)
+    {
+        return Ok(verified);
+    }
+    let env: SignedEnvelope = serde_json::from_str(EMBEDDED_RELAY_MAP_JSON)
+        .map_err(|e| EnvelopeError::InvalidEnvelope(format!("embedded relay-map json: {e}")))?;
+    verify_relay_map(&env, keys, allow_dev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::MlDsa87Identity;
+
+    #[test]
+    fn embedded_client_pubkey_verifies_factory_relay_map_json() {
+        let (rm, env) = embedded_relay_map().expect("embedded relay-map.json must verify");
+        assert_eq!(env.v, 1);
+        assert_eq!(rm.map_seq, 1);
+        assert_eq!(rm.nodes.len(), 1);
+        assert_eq!(rm.nodes[0].id, "jp-osaka-1");
+        assert_eq!(rm.nodes[0].signal_base_url, "https://relay-jp1.socie.link");
+        assert_eq!(rm.nodes[0].relay_ws_base_url, "wss://relay-jp1.socie.link");
+        assert_eq!(
+            rm.nodes[0].stun_addrs,
+            vec![
+                "relay-jp1.socie.link:3478".to_owned(),
+                "v4.p.socie.link:3478".to_owned()
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_small_order_and_non_canonical_ed25519_pubkeys() {
+        for bad in &ED25519_SMALL_ORDER_Y {
+            assert!(validate_ed25519_pubkey(bad).is_err());
+            let mut flipped_sign = *bad;
+            flipped_sign[31] |= 0x80;
+            assert!(validate_ed25519_pubkey(&flipped_sign).is_err());
+        }
+        assert!(validate_ed25519_pubkey(&ED25519_P_LE).is_err());
+        let mut over_p = ED25519_P_LE;
+        over_p[0] = 0xee;
+        assert!(validate_ed25519_pubkey(&over_p).is_err());
+        assert!(ClientPublicKey::parse(&format!("k1:{}", encode_b64url(&[0_u8; 32]))).is_err());
+    }
+
+    #[test]
+    fn signed_envelopes_reject_tampering_domain_swap_cross_uid_shadow_payload_and_rollback() {
+        let sk1 = ClientSigningKey::generate("ck-1").unwrap();
+        let sk2 = ClientSigningKey::generate("ck-2").unwrap();
+        let ks = ClientKeySet::new(vec![sk1.public_key(), sk2.public_key()]).unwrap();
+
+        let id_pc = MlDsa87Identity::generate().unwrap();
+        let uid_a = [0x11_u8; 16];
+        let uid_b = [0x22_u8; 16];
+        let did_pc = [0x33_u8; 16];
+        let lan_key = [0x77_u8; 32];
+
+        let dir_wire = PeerDirectoryWire {
+            v: 1,
+            uid: format_uuid(&uid_a),
+            user_epoch: 1,
+            dir_seq: 5,
+            lan_discovery_key_b64: encode_b64url(&lan_key),
+            issued_at: 1_798_400_000,
+            devices: vec![PeerDirectoryDeviceWire {
+                device_id: format_uuid(&did_pc),
+                device_name: "Office-PC".to_owned(),
+                platform: "windows".to_owned(),
+                can_serve_compute: true,
+                mldsa87_pubkey_b64: BASE64_STD.encode(id_pc.public_key_bytes()),
+                pubkey_sha384_hex: encode_hex(&id_pc.fingerprint_sha384()),
+                passport_gen: 1,
+            }],
+        };
+
+        // Dual-signed with rotation keys verifies cleanly.
+        let env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_wire, &[&sk1, &sk2]).unwrap();
+        let verified = verify_peer_directory(&env, &ks, Some(uid_a)).unwrap();
+        assert_eq!(verified.uid, uid_a);
+        assert_eq!(verified.dir_seq, 5);
+        assert_eq!(verified.lan_discovery_key, lan_key);
+        assert!(!verified.is_self_revoked(&did_pc, 1));
+        assert!(verified.is_self_revoked(&[0x99_u8; 16], 1));
+
+        // Cross-UID rejected!
+        assert_eq!(
+            verify_peer_directory(&env, &ks, Some(uid_b)),
+            Err(EnvelopeError::UidMismatch)
+        );
+
+        // Tampered payload rejected!
+        let mut tampered = env.clone();
+        let mut bytes = decode_strict_b64url(&tampered.payload_b64).unwrap();
+        bytes[10] ^= 0x01;
+        tampered.payload_b64 = encode_b64url(&bytes);
+        assert_eq!(
+            verify_peer_directory(&tampered, &ks, Some(uid_a)),
+            Err(EnvelopeError::BadSignature)
+        );
+
+        // Domain swap rejected (signed under RelayMap domain cannot verify as PeerDirectory)!
+        let wrong_domain = sign_envelope(DOMAIN_RELAY_MAP, &dir_wire, &[&sk1]).unwrap();
+        assert_eq!(
+            verify_peer_directory(&wrong_domain, &ks, Some(uid_a)),
+            Err(EnvelopeError::BadSignature)
+        );
+
+        // Shadow outer `payload` field rejected by deny_unknown_fields!
+        let shadow_json = format!(
+            r#"{{"v":1,"payload":{{"uid":"{}"}},"payload_b64":"{}","sigs":{}}}"#,
+            format_uuid(&uid_b),
+            env.payload_b64,
+            serde_json::to_string(&env.sigs).unwrap()
+        );
+        assert!(serde_json::from_str::<SignedEnvelope>(&shadow_json).is_err());
+
+        // Anti-rollback: equal seq with same hash ok, different hash or lower seq rejected!
+        assert!(verified.check_anti_rollback(5, Some(&verified.raw_sha384)).is_ok());
+        assert_eq!(
+            verified.check_anti_rollback(5, Some(&[0xFF_u8; 48])),
+            Err(EnvelopeError::RollbackRejected)
+        );
+        assert_eq!(
+            verified.check_anti_rollback(6, Some(&verified.raw_sha384)),
+            Err(EnvelopeError::RollbackRejected)
+        );
+
+        // RevocationProof verification + cross-UID rejection.
+        let rev = RevocationProofWire {
+            v: 1,
+            kind: "device_revoke".to_owned(),
+            uid: format_uuid(&uid_a),
+            did: format_uuid(&did_pc),
+            min_epoch: 0,
+            revoked_at: 1_798_400_100,
+            expires_at: 1_801_510_500,
+        };
+        let rev_env = sign_envelope(DOMAIN_REVOCATION_PROOF, &rev, &[&sk1]).unwrap();
+        let vrev = verify_revocation_proof(&rev_env, &ks, Some(uid_a)).unwrap();
+        assert_eq!(vrev.kind, RevocationProofKind::DeviceRevoke { device_id: did_pc });
+        assert_eq!(
+            verify_revocation_proof(&rev_env, &ks, Some(uid_b)),
+            Err(EnvelopeError::UidMismatch)
+        );
+    }
+
+    #[test]
+    fn nat_type_decision_matrix_matches_track_a2_policy() {
+        assert!(NatType::Symmetric.should_skip_ipv4_punch(NatType::Symmetric));
+        assert!(NatType::Blocked.should_skip_ipv4_punch(NatType::Cone));
+        assert!(NatType::Cone.should_skip_ipv4_punch(NatType::Blocked));
+        assert!(!NatType::Symmetric.should_skip_ipv4_punch(NatType::Cone));
+        assert!(!NatType::Cone.should_skip_ipv4_punch(NatType::Symmetric));
+        assert!(NatType::Symmetric.is_one_sided_symmetric(NatType::Cone));
+        assert!(NatType::Cone.is_one_sided_symmetric(NatType::Symmetric));
+        assert!(!NatType::Symmetric.is_one_sided_symmetric(NatType::Symmetric));
+        assert!(!NatType::Cone.is_one_sided_symmetric(NatType::Cone));
+    }
+
+    #[test]
+    fn rfc3339_timestamp_parser_matches_known_epochs() {
+        assert_eq!(parse_rfc3339_unix_secs("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_unix_secs("2026-12-28T04:00:00Z"), Some(1_798_430_400));
+        assert_eq!(
+            parse_rfc3339_unix_secs("2026-12-28T13:00:00+09:00"),
+            Some(1_798_430_400)
+        );
+        assert_eq!(parse_rfc3339_unix_secs("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn anti_rollback_allows_refreshed_timestamps_at_same_seq_but_rejects_equivocation_and_nil_uid_revoke() {
+        let sk = ClientSigningKey::generate("ck-ts").unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let id_pc = MlDsa87Identity::generate().unwrap();
+        let uid_a = [0x41_u8; 16];
+        let did_pc = [0x42_u8; 16];
+        let lan_key = [0x43_u8; 32];
+
+        let mut dir1 = PeerDirectoryWire {
+            v: 1,
+            uid: format_uuid(&uid_a),
+            user_epoch: 1,
+            dir_seq: 3,
+            lan_discovery_key_b64: encode_b64url(&lan_key),
+            issued_at: 1_798_419_674,
+            devices: vec![PeerDirectoryDeviceWire {
+                device_id: format_uuid(&did_pc),
+                device_name: "Office-PC".to_owned(),
+                platform: "windows".to_owned(),
+                can_serve_compute: true,
+                mldsa87_pubkey_b64: BASE64_STD.encode(id_pc.public_key_bytes()),
+                pubkey_sha384_hex: encode_hex(&id_pc.fingerprint_sha384()),
+                passport_gen: 1,
+            }],
+        };
+        let env1 = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir1, &[&sk]).unwrap();
+        let v1 = verify_peer_directory(&env1, &ks, Some(uid_a)).unwrap();
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(did_pc, &id_pc);
+        apply_verified_peer_directory(&mut blob, &v1, true).unwrap();
+        assert_eq!(blob.dir_seq, 3);
+
+        // 24h later: same dir_seq=3, identical devices & lan_discovery_key, newer issued_at -> MUST succeed!
+        dir1.issued_at += 86_400;
+        let env_24h = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir1, &[&sk]).unwrap();
+        let v_24h = verify_peer_directory(&env_24h, &ks, Some(uid_a)).unwrap();
+        assert_ne!(v1.raw_sha384, v_24h.raw_sha384);
+        assert_eq!(v1.content_sha384, v_24h.content_sha384);
+        apply_verified_peer_directory(&mut blob, &v_24h, false)
+            .expect("same dir_seq with refreshed issued_at must pass anti-rollback");
+
+        // Same dir_seq=3 with altered lan_discovery_key (equivocation) -> MUST fail!
+        let mut equiv = dir1.clone();
+        equiv.lan_discovery_key_b64 = encode_b64url(&[0x99_u8; 32]);
+        let env_equiv = sign_envelope(DOMAIN_PEER_DIRECTORY, &equiv, &[&sk]).unwrap();
+        let v_equiv = verify_peer_directory(&env_equiv, &ks, Some(uid_a)).unwrap();
+        assert_eq!(
+            apply_verified_peer_directory(&mut blob, &v_equiv, false),
+            Err(EnvelopeError::RollbackRejected)
+        );
+
+        // RelayMap: same map_seq=1 across static CDN vs imehub with different generated_at -> MUST succeed!
+        let make_rm = |gen_at: i64, prio: i32| RelayMapWire {
+            v: 1,
+            map_seq: 1,
+            generated_at: gen_at,
+            nodes: vec![RelayMapNode {
+                id: "jp-osaka-1".to_owned(),
+                region: "ap-osaka".to_owned(),
+                signal_base_url: "https://relay-jp1.socie.link".to_owned(),
+                relay_ws_base_url: "wss://relay-jp1.socie.link".to_owned(),
+                stun_addrs: vec![
+                    "relay-jp1.socie.link:3478".to_owned(),
+                    "v4.p.socie.link:3478".to_owned(),
+                ],
+                priority: prio,
+            }],
+        };
+        let rm_cdn_env = sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_419_674, 100), &[&sk]).unwrap();
+        let rm_cdn = verify_relay_map(&rm_cdn_env, &ks, false).unwrap();
+        assert_eq!(apply_verified_relay_map(&mut blob, &rm_cdn, rm_cdn_env), Ok(true));
+
+        let rm_hub_env = sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_436_136, 100), &[&sk]).unwrap();
+        let rm_hub = verify_relay_map(&rm_hub_env, &ks, false).unwrap();
+        assert_ne!(rm_cdn.raw_sha384, rm_hub.raw_sha384);
+        assert_eq!(rm_cdn.content_sha384, rm_hub.content_sha384);
+        assert_eq!(apply_verified_relay_map(&mut blob, &rm_hub, rm_hub_env), Ok(false));
+
+        // Same map_seq=1 with altered priority (equivocation) -> MUST fail!
+        let rm_equiv_env = sign_envelope(DOMAIN_RELAY_MAP, &make_rm(1_798_436_200, 99), &[&sk]).unwrap();
+        let rm_equiv = verify_relay_map(&rm_equiv_env, &ks, false).unwrap();
+        assert_eq!(
+            apply_verified_relay_map(&mut blob, &rm_equiv, rm_equiv_env),
+            Err(EnvelopeError::RollbackRejected)
+        );
+
+        // RevocationProof against unlinked blob (user_id == None) MUST be rejected with UidMismatch!
+        let mut unlinked = DeviceCredentialsBlob::new_unlinked(did_pc, &id_pc);
+        let rev_env = sign_envelope(
+            DOMAIN_REVOCATION_PROOF,
+            &RevocationProofWire {
+                v: 1,
+                kind: "user_revoke".to_owned(),
+                uid: format_uuid(&uid_a),
+                did: String::new(),
+                min_epoch: 2,
+                revoked_at: 1_798_436_000,
+                expires_at: 1_801_500_000,
+            },
+            &[&sk],
+        )
+        .unwrap();
+        let vrev = verify_revocation_proof(&rev_env, &ks, None).unwrap();
+        assert_eq!(
+            apply_verified_revocation_proof(&mut unlinked, &vrev),
+            Err(EnvelopeError::UidMismatch)
+        );
+    }
+}

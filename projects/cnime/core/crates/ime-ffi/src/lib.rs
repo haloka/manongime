@@ -37,23 +37,28 @@ use ime_p2p_quic::selection::{
     fuse_remote_candidates,
 };
 use ime_p2p_quic::{
-    CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_LATEST_KIND, CLIPBOARD_SYNC_KIND,
-    ClipboardSyncItemV1, ClipboardSyncLatestReqV1, ComputePeerProbe, DEFAULT_HUB_BASE_URL,
-    DEFAULT_STUN_PROBE_HOST, DEVICE_TOKEN_BYTES, DeviceCredentialsBlob, HubClient,
-    HubLinkPollResult, HubLinkSession, HubPeerEntry, MAX_CLIPBOARD_ENVELOPE_BYTES,
-    MAX_CLIPBOARD_TEXT_BYTES, MAX_DATAGRAM_FRAME_BYTES, MAX_PAIRING_ENVELOPE_BYTES,
-    MAX_PROBE_ENVELOPE_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MlDsa87Identity,
+    ApplyPeerDirOutcome, CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_LATEST_KIND,
+    CLIPBOARD_SYNC_KIND, CachedLanPeerAddrs, ClientKeySet, ClipboardSyncItemV1,
+    ClipboardSyncLatestReqV1, CloudOnlinePeer, ComputePeerProbe, DEFAULT_FALLBACK_RELAY_MAP_URL,
+    DEFAULT_HUB_BASE_URL, DEFAULT_STUN_PROBE_HOSTS, DEVICE_TOKEN_BYTES, DUAL_STUN_TOTAL_TIMEOUT_MS,
+    DeviceCredentialsBlob, DualStunResult, HubClient, HubLinkPollResult, HubLinkSession,
+    LAN_DISCOVERY_KEY_BYTES, MAX_CLIPBOARD_ENVELOPE_BYTES,
+    MAX_CLIPBOARD_TEXT_BYTES,
+    MAX_DATAGRAM_FRAME_BYTES, MAX_PAIRING_ENVELOPE_BYTES, MAX_PRFLX_CANDIDATES,
+    MAX_PROBE_ENVELOPE_BYTES, MLDSA87_PUBKEY_BYTES, MLDSA87_SEED_BYTES, MlDsa87Identity, NatType,
     P2pClient, P2pConnection, P2pRecvStream, P2pStunMuxHandle, PairAckV2, PairRequestV2,
-    PlatformKind, QrPairingTicket, RELAY_READY_TIMEOUT, RelayError, RelayWsConn, SHA384_BYTES,
-    ServerTrustState, SyncEnvelope, TransportError, TrustPolicy, TrustedPeer,
-    compute_pair_request_proof, decode_mdns_secret_b64, decode_proof_b64, derive_sas_code,
+    PlatformKind, QrPairingTicket, RELAY_READY_TIMEOUT, RelayError, RelayNodeClient, RelayWsConn,
+    SHA384_BYTES, ServerTrustState, SignedEnvelope, SyncEnvelope, TransportError, TrustPolicy,
+    TrustedPeer, VerifiedRelayMap, apply_verified_peer_directory, apply_verified_relay_map,
+    compute_pair_request_proof, decode_mdns_secret_b64, decode_proof_b64,
+    default_lan_probe_destinations, derive_sas_code,
     encode_hex, encode_proof_b64, export_pairing_ekm, extract_peer_mldsa87_pubkey,
-    format_sas_grouped, format_uuid, generate_device_id, is_virtual_relay_addr,
-    is_virtual_relay_ip, match_mdns_tag16, open_relay_async, parse_uuid_bytes, probe_peer_rtt,
-    read_envelope_frame,
-    recv_cnip_datagram, sanitize_device_name, select_best_compute_peer, send_cnip_datagram,
-    sha384_bytes, spawn_relay_bridge, verify_pair_ack_proof, write_envelope_frame,
-    write_envelope_frame_with_limit,
+    fetch_signed_relay_map_url, format_sas_grouped, format_uuid, generate_device_id,
+    is_dev_loopback_hub_url, is_virtual_relay_addr, is_virtual_relay_ip, load_active_relay_map,
+    match_mdns_tag16, open_relay_async, parse_uuid_bytes, probe_lan_peers, probe_peer_rtt,
+    read_envelope_frame, recv_cnip_datagram, resolve_stun_addrs_v4_only, sanitize_device_name,
+    select_best_compute_peer, send_cnip_datagram, sha384_bytes, spawn_relay_bridge,
+    verify_pair_ack_proof, write_envelope_frame, write_envelope_frame_with_limit,
 };
 use ime_user_data::{LearningOutcome, TermOrigin, UserData};
 use serde::{Deserialize, Serialize};
@@ -239,10 +244,20 @@ pub struct ClipboardSyncItemFfi {
     pub text: String,
 }
 
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0)
+}
+
 #[derive(uniffi::Object)]
 pub struct HubLinkPendingSession {
     client: HubClient,
     session: HubLinkSession,
+    client_keys: ClientKeySet,
+    allow_dev: bool,
     blob: Mutex<Option<DeviceCredentialsBlob>>,
 }
 
@@ -263,6 +278,7 @@ pub fn start_hub_link(
     } else {
         blob.hub_base_url.trim()
     };
+    let allow_dev = is_dev_loopback_hub_url(base_url);
     let client = HubClient::new(base_url).map_err(|e| FfiError::Engine(e.to_string()))?;
     let session = client
         .start_link(&identity, &clean_name, PlatformKind::Android, false)
@@ -270,6 +286,8 @@ pub fn start_hub_link(
     Ok(Arc::new(HubLinkPendingSession {
         client,
         session,
+        client_keys: ClientKeySet::embedded(),
+        allow_dev,
         blob: Mutex::new(Some(blob)),
     }))
 }
@@ -287,16 +305,26 @@ impl HubLinkPendingSession {
     pub fn poll_once(&self) -> Result<HubLinkPollOutcome, FfiError> {
         match self
             .client
-            .poll_link(&self.session)
+            .poll_link(&self.session, &self.client_keys, self.allow_dev)
             .map_err(|e| FfiError::Engine(format!("poll_link failed: {e}")))?
         {
             HubLinkPollResult::Pending => Ok(HubLinkPollOutcome::Pending),
             HubLinkPollResult::Expired => Ok(HubLinkPollOutcome::Expired),
             HubLinkPollResult::Linked {
+                user_id,
                 self_device_id,
                 device_token,
-                peers,
+                passport,
+                passport_expires_at_unix,
+                peer_directory,
+                relay_map,
+                relay_map_envelope,
             } => {
+                if peer_directory.uid != user_id {
+                    return Err(FfiError::Engine(
+                        "link/poll user_id disagrees with signed PeerDirectory uid".to_owned(),
+                    ));
+                }
                 let mut slot = self
                     .blob
                     .lock()
@@ -309,66 +337,26 @@ impl HubLinkPendingSession {
                 }
                 let final_self_id = blob.device_id;
                 blob.device_token = Some(device_token);
-                let mut merged_count = 0_u32;
-                for entry in peers {
-                    if entry.device_id == final_self_id {
-                        continue;
-                    }
-                    if entry.trusted_peer.validate().is_err()
-                        || blob.is_peer_revoked(&entry.device_id, &entry.trusted_peer.pubkey_sha384)
-                    {
-                        continue;
-                    }
-                    // Never allow Hub to overwrite a QR-paired (`!hub_only`) peer's pubkey or device_id.
-                    let qr_conflict = blob.trusted_peers.iter().any(|existing| {
-                        !existing.hub_only
-                            && ((existing.device_id == entry.trusted_peer.device_id
-                                && existing.pubkey_sha384 != entry.trusted_peer.pubkey_sha384)
-                                || (existing.pubkey_sha384 == entry.trusted_peer.pubkey_sha384
-                                    && existing.device_id != entry.trusted_peer.device_id))
-                    });
-                    if qr_conflict {
-                        continue;
-                    }
-                    if let Some(local_qr) = blob.trusted_peers.iter_mut().find(|existing| {
-                        !existing.hub_only
-                            && existing.device_id == entry.trusted_peer.device_id
-                            && existing.pubkey_sha384 == entry.trusted_peer.pubkey_sha384
-                    }) {
-                        local_qr.device_name = entry.trusted_peer.device_name.clone();
-                        local_qr.can_serve_compute = entry.trusted_peer.can_serve_compute;
-                        merged_count = merged_count.saturating_add(1);
-                        continue;
-                    }
-                    let existing_secret = blob
-                        .trusted_peers
+                apply_verified_peer_directory(&mut blob, &peer_directory, true)
+                    .map_err(|e| FfiError::Engine(format!("verify peer_directory: {e}")))?;
+                let _ = apply_verified_relay_map(&mut blob, &relay_map, *relay_map_envelope);
+                blob.passport = Some(passport);
+                blob.passport_expires_at_unix = passport_expires_at_unix;
+                blob.passport_refreshed_at_unix = now_unix_secs();
+                let peer_count = u32::try_from(
+                    blob.trusted_peers
                         .iter()
-                        .find(|existing| {
-                            existing.hub_only
-                                && existing.device_id == entry.trusted_peer.device_id
-                                && existing.pubkey_sha384 == entry.trusted_peer.pubkey_sha384
-                        })
-                        .and_then(|p| p.mdns_secret);
-                    let mut peer = entry.trusted_peer;
-                    if peer.mdns_secret.is_none() {
-                        peer.mdns_secret = existing_secret;
-                    }
-                    peer.hub_only = true;
-                    blob.trusted_peers.retain(|existing| {
-                        !(existing.hub_only
-                            && (existing.device_id == peer.device_id
-                                || existing.pubkey_sha384 == peer.pubkey_sha384))
-                    });
-                    blob.trusted_peers.push(peer);
-                    merged_count = merged_count.saturating_add(1);
-                }
+                        .filter(|p| p.device_id != final_self_id)
+                        .count(),
+                )
+                .unwrap_or(u32::MAX);
                 let updated_credentials_json = blob
                     .to_json_bytes()
                     .map_err(|e| FfiError::Engine(e.to_string()))?;
                 Ok(HubLinkPollOutcome::Linked {
                     updated_credentials_json,
                     self_device_id_hex: format_uuid(&final_self_id),
-                    peer_count: merged_count,
+                    peer_count,
                 })
             }
         }
@@ -401,11 +389,7 @@ pub fn unlink_hub_account(mut credentials_json: Vec<u8>) -> Result<Vec<u8>, FfiE
     credentials_json.zeroize();
     let mut blob =
         blob_res.map_err(|e| FfiError::Engine(format!("invalid credentials json: {e}")))?;
-    if let Some(ref mut tok) = blob.device_token {
-        tok.zeroize();
-    }
-    blob.device_token = None;
-    blob.trusted_peers.retain(|p| !p.hub_only);
+    blob.clear_hub_account_state();
     blob.to_json_bytes()
         .map_err(|e| FfiError::Engine(e.to_string()))
 }
@@ -430,15 +414,292 @@ pub fn unlink_hub_account_if_token_sha384_matches(
     if !matches {
         return Ok(None);
     }
-    if let Some(ref mut tok) = blob.device_token {
-        tok.zeroize();
-    }
-    blob.device_token = None;
-    blob.trusted_peers.retain(|p| !p.hub_only);
+    blob.clear_hub_account_state();
     let updated = blob
         .to_json_bytes()
         .map_err(|e| FfiError::Engine(e.to_string()))?;
     Ok(Some(updated))
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct HubCredentialsUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected_token_sha384_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_id: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dir_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_directory_sha384: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lan_discovery_key: Option<[u8; LAN_DISCOVERY_KEY_BYTES]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passport_expires_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    passport_refreshed_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_map_envelope: Option<SignedEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_map_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_map_sha384: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hub_trusted_peers: Option<Vec<TrustedPeer>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authenticated_lan_addr: Option<([u8; 16], String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    authenticated_lan_addrs: Vec<([u8; 16], String)>,
+}
+
+impl HubCredentialsUpdate {
+    fn merge_from(&mut self, incoming: Self) {
+        if incoming.expected_token_sha384_hex.is_some() {
+            self.expected_token_sha384_hex = incoming.expected_token_sha384_hex.clone();
+        }
+        if let Some(new_dir_seq) = incoming.dir_seq {
+            if self.dir_seq.is_none_or(|cur| new_dir_seq >= cur) {
+                self.dir_seq = Some(new_dir_seq);
+                if incoming.user_id.is_some() {
+                    self.user_id = incoming.user_id;
+                }
+                if incoming.user_epoch.is_some() {
+                    self.user_epoch = incoming.user_epoch;
+                }
+                if incoming.peer_directory_sha384.is_some() {
+                    self.peer_directory_sha384 = incoming.peer_directory_sha384.clone();
+                }
+                if incoming.lan_discovery_key.is_some() {
+                    self.lan_discovery_key = incoming.lan_discovery_key;
+                }
+                if incoming.hub_trusted_peers.is_some() {
+                    self.hub_trusted_peers = incoming.hub_trusted_peers.clone();
+                }
+            }
+        }
+        if let Some(ref pass) = incoming.passport {
+            if !pass.is_empty() {
+                self.passport = Some(pass.clone());
+                self.passport_expires_at_unix = incoming.passport_expires_at_unix;
+                self.passport_refreshed_at_unix = incoming.passport_refreshed_at_unix;
+            }
+        }
+        if let (Some(env), Some(new_seq)) = (&incoming.relay_map_envelope, incoming.relay_map_seq) {
+            if self.relay_map_seq.is_none_or(|cur| new_seq >= cur) {
+                self.relay_map_envelope = Some(env.clone());
+                self.relay_map_seq = Some(new_seq);
+                self.relay_map_sha384 = incoming.relay_map_sha384.clone();
+            }
+        }
+        let mut push_lan = |pair: ([u8; 16], String)| {
+            if !self.authenticated_lan_addrs.contains(&pair) {
+                if self.authenticated_lan_addrs.len() >= 16 {
+                    self.authenticated_lan_addrs.remove(0);
+                }
+                self.authenticated_lan_addrs.push(pair);
+            }
+        };
+        if let Some(prev_single) = self.authenticated_lan_addr.take() {
+            push_lan(prev_single);
+        }
+        if let Some(single) = incoming.authenticated_lan_addr.clone() {
+            push_lan(single);
+        }
+        for pair in &incoming.authenticated_lan_addrs {
+            push_lan(pair.clone());
+        }
+        if self.authenticated_lan_addrs.len() == 1 {
+            self.authenticated_lan_addr = self.authenticated_lan_addrs.first().cloned();
+        }
+    }
+}
+
+impl Drop for HubCredentialsUpdate {
+    fn drop(&mut self) {
+        if let Some(key) = &mut self.lan_discovery_key {
+            key.zeroize();
+        }
+        if let Some(pass) = &mut self.passport {
+            pass.zeroize();
+        }
+    }
+}
+
+/// Atomically merges an in-memory refreshed `Passport` / `PeerDirectory` / `RelayMap` /
+/// ML-DSA-87-authenticated LAN address cache delta produced by `MobileImeSession` into the
+/// Android Keystore-backed `DeviceCredentialsBlob` JSON without lost updates.
+#[uniffi::export]
+pub fn merge_hub_credentials_update(
+    mut current_credentials_json: Vec<u8>,
+    mut update_json: Vec<u8>,
+) -> Result<Option<Vec<u8>>, FfiError> {
+    let blob_res = DeviceCredentialsBlob::from_json_bytes(&current_credentials_json);
+    current_credentials_json.zeroize();
+    let upd_res = serde_json::from_slice::<HubCredentialsUpdate>(&update_json);
+    update_json.zeroize();
+    let mut blob =
+        blob_res.map_err(|e| FfiError::Engine(format!("invalid credentials json: {e}")))?;
+    let upd = upd_res.map_err(|e| FfiError::Engine(format!("invalid credentials update: {e}")))?;
+
+    let mut changed = false;
+    let token_ok = match upd.expected_token_sha384_hex.as_deref() {
+        Some(expected) => {
+            let exp_lower = expected.trim().to_ascii_lowercase();
+            blob.device_token.as_ref().is_some_and(|tok| {
+                let actual = encode_hex(&sha384_bytes(tok));
+                constant_time_eq(actual.as_bytes(), exp_lower.as_bytes())
+            })
+        }
+        None => true,
+    };
+
+    if token_ok {
+        if let Some(new_dir_seq) = upd.dir_seq {
+            let dir_seq_allowed = new_dir_seq > blob.dir_seq
+                || (new_dir_seq == blob.dir_seq
+                    && (blob.peer_directory_sha384.is_none()
+                        || upd.peer_directory_sha384.as_deref()
+                            == blob.peer_directory_sha384.as_deref()));
+            if dir_seq_allowed {
+                if let Some(uid) = upd.user_id {
+                    if blob.user_id.is_none_or(|u| u == [0_u8; 16] || u == uid)
+                        && blob.user_id != Some(uid)
+                    {
+                        blob.user_id = Some(uid);
+                        changed = true;
+                    }
+                }
+                if let Some(ep) = upd.user_epoch {
+                    if ep > blob.user_epoch {
+                        blob.user_epoch = ep;
+                        changed = true;
+                    }
+                }
+                if new_dir_seq > blob.dir_seq {
+                    blob.dir_seq = new_dir_seq;
+                    changed = true;
+                }
+                if let Some(sha) = upd.peer_directory_sha384.clone() {
+                    if blob.peer_directory_sha384.as_deref() != Some(sha.as_slice()) {
+                        blob.peer_directory_sha384 = Some(sha);
+                        changed = true;
+                    }
+                }
+                if let Some(key) = upd.lan_discovery_key {
+                    if blob.lan_discovery_key != Some(key) {
+                        blob.lan_discovery_key = Some(key);
+                        changed = true;
+                    }
+                }
+                if let Some(hub_peers) = &upd.hub_trusted_peers {
+                    let mut next_peers: Vec<TrustedPeer> = blob
+                        .trusted_peers
+                        .iter()
+                        .filter(|p| !p.hub_only)
+                        .cloned()
+                        .collect();
+                    for p in hub_peers {
+                        if p.device_id == blob.device_id
+                            || p.validate().is_err()
+                            || blob.is_peer_revoked(&p.device_id, &p.pubkey_sha384)
+                        {
+                            continue;
+                        }
+                        let qr_conflict = next_peers.iter().any(|t| {
+                            !t.hub_only
+                                && ((t.device_id == p.device_id
+                                    && t.pubkey_sha384 != p.pubkey_sha384)
+                                    || (t.pubkey_sha384 == p.pubkey_sha384
+                                        && t.device_id != p.device_id))
+                        });
+                        if qr_conflict {
+                            continue;
+                        }
+                        if let Some(qr) = next_peers.iter_mut().find(|t| {
+                            !t.hub_only
+                                && t.device_id == p.device_id
+                                && t.pubkey_sha384 == p.pubkey_sha384
+                        }) {
+                            qr.device_name = p.device_name.clone();
+                            qr.can_serve_compute = p.can_serve_compute;
+                            continue;
+                        }
+                        let mut tp = p.clone();
+                        tp.hub_only = true;
+                        next_peers.push(tp);
+                    }
+                    if next_peers != blob.trusted_peers {
+                        blob.trusted_peers = next_peers;
+                        let valid_ids: HashSet<[u8; 16]> =
+                            blob.trusted_peers.iter().map(|p| p.device_id).collect();
+                        blob.cached_lan_addrs
+                            .retain(|c| valid_ids.contains(&c.device_id));
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(ref pass) = upd.passport {
+            if !pass.is_empty() {
+                let new_exp = upd.passport_expires_at_unix.unwrap_or(0);
+                let new_ref = upd.passport_refreshed_at_unix.unwrap_or(0);
+                let is_newer_or_fresh = new_exp > blob.passport_expires_at_unix
+                    || (new_exp == blob.passport_expires_at_unix
+                        && blob.passport.as_deref() != Some(pass.as_str()));
+                if is_newer_or_fresh {
+                    blob.passport = Some(pass.clone());
+                    blob.passport_expires_at_unix = new_exp;
+                    blob.passport_refreshed_at_unix = new_ref;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if let (Some(env), Some(new_seq)) = (&upd.relay_map_envelope, upd.relay_map_seq) {
+        if new_seq > blob.relay_map_seq
+            || (blob.relay_map_envelope.is_none() && new_seq >= blob.relay_map_seq)
+        {
+            blob.relay_map_envelope = Some(env.clone());
+            blob.relay_map_seq = new_seq;
+            blob.relay_map_sha384 = upd.relay_map_sha384.clone();
+            changed = true;
+        }
+    }
+
+    let mut lan_updates: Vec<([u8; 16], &str)> = Vec::new();
+    if let Some((dev_id, ref addr_str)) = upd.authenticated_lan_addr {
+        lan_updates.push((dev_id, addr_str.as_str()));
+    }
+    for (dev_id, addr_str) in &upd.authenticated_lan_addrs {
+        lan_updates.push((*dev_id, addr_str.as_str()));
+    }
+    for (dev_id, addr_str) in lan_updates {
+        let peer_is_active = blob.trusted_peers.iter().any(|p| {
+            p.device_id == dev_id
+                && p.device_id != blob.device_id
+                && p.validate().is_ok()
+                && !blob.is_peer_revoked(&p.device_id, &p.pubkey_sha384)
+        });
+        if peer_is_active {
+            if let Ok(sa) = addr_str.parse::<SocketAddr>() {
+                if blob.record_authenticated_lan_addr(dev_id, sa, cfg!(test)) {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if !changed {
+        return Ok(None);
+    }
+    let out = blob
+        .to_json_bytes()
+        .map_err(|e| FfiError::Engine(e.to_string()))?;
+    Ok(Some(out))
 }
 
 struct PendingPairingInner {
@@ -859,22 +1120,12 @@ impl PairingPendingSession {
     }
 }
 
+#[derive(Default)]
 struct MobileUserDataState {
     data: UserData,
     local_node_id: Option<[u8; 8]>,
     dirty_seq: u64,
     saved_seq: u64,
-}
-
-impl Default for MobileUserDataState {
-    fn default() -> Self {
-        Self {
-            data: UserData::default(),
-            local_node_id: None,
-            dirty_seq: 0,
-            saved_seq: 0,
-        }
-    }
 }
 
 fn current_learning_time_bucket() -> u32 {
@@ -1384,13 +1635,25 @@ const MAX_SYNC_CHUNKS_RECV: usize = 2_048;
 const MAX_LUA_PROPOSAL_BYTES: usize = 64 * 1024;
 const P2P_COOLDOWN_BACKOFF_SECS: [u64; 4] = [5, 15, 30, 60];
 const HUB_PEERS_CACHE_SECS: u64 = 60;
+const STUN_NAT_CACHE_SECS: u64 = 60;
+const PASSPORT_REFRESH_INTERVAL_SECS: i64 = 24 * 60 * 60;
+const PASSPORT_MIN_REMAINING_SECS: i64 = 60 * 60;
+const MAX_CONCURRENT_RELAY_NODES: usize = 4;
 const P2P_LAN_RACE_BUDGET_MS: u64 = 1_500;
 const P2P_WAN_RACE_BUDGET_MS: u64 = 7_000;
-const P2P_LAN_HEADSTART_MS: u64 = 200;
+const P2P_LAN_HEADSTART_MS: u64 = 150;
 const P2P_RELAY_HEADSTART_MS: u64 = 1_200;
+const P2P_TIGHT_RELAY_HEADSTART_MS: u64 = 400;
+const L0_LAN_PROBE_TIMEOUT_MS: u64 = 120;
 const HUB_GET_PEERS_TIMEOUT_MS: u64 = 1_500;
-const STUN_PROBE_TIMEOUT_MS: u64 = 1_000;
 const PUNCH_DIAL_DELAY_MS: u64 = 120;
+const PUNCH_PRFLX_LISTEN_WINDOW_MS: u64 = 1_500;
+const PUNCH_CONNECT_TIMEOUT_MS: u64 = 2_200;
+const LAN_CONNECT_TIMEOUT_MS: u64 = 1_200;
+const IPV6_PUNCH_DIAL_DELAY_MS: u64 = 80;
+const IPV6_PUNCH_RETRY_DELAY_MS: u64 = 180;
+const IPV6_PUNCH_CONNECT_TIMEOUT_MS: u64 = 900;
+const IPV6_DIRECT_CONNECT_TIMEOUT_MS: u64 = 1_200;
 const RELAY_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const RELAY_WAIT_READY_TIMEOUT: Duration = Duration::from_secs(4);
@@ -1430,27 +1693,57 @@ struct LuaProposeReq {
     script: String,
 }
 
-async fn resolve_stun_probe_addr() -> Option<SocketAddr> {
-    let raw = std::env::var("CNIME_STUN_PROBE_ADDR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_STUN_PROBE_HOST.to_owned());
-    tokio::net::lookup_host(raw)
-        .await
-        .ok()?
-        .find(SocketAddr::is_ipv4)
+async fn resolve_mobile_stun_addrs(
+    relay_map: Option<&VerifiedRelayMap>,
+    allow_dev: bool,
+    stun_probe_override: Option<&[SocketAddr]>,
+) -> Vec<SocketAddr> {
+    if let Some(ov) = stun_probe_override {
+        return ov
+            .iter()
+            .copied()
+            .filter(|a| a.is_ipv4() && !is_virtual_relay_addr(*a))
+            .collect();
+    }
+    if let Ok(raw) = std::env::var("CNIME_STUN_PROBE_ADDR") {
+        let hosts: Vec<String> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !hosts.is_empty() {
+            return resolve_stun_addrs_v4_only(&hosts).await;
+        }
+    }
+    if let Some(rm) = relay_map {
+        for node in rm.sorted_nodes() {
+            if !node.stun_addrs.is_empty() {
+                return resolve_stun_addrs_v4_only(&node.stun_addrs).await;
+            }
+        }
+        if allow_dev {
+            return Vec::new();
+        }
+    }
+    if allow_dev {
+        return Vec::new();
+    }
+    let defaults: Vec<String> = DEFAULT_STUN_PROBE_HOSTS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    resolve_stun_addrs_v4_only(&defaults).await
 }
 
 fn truncate_left_context_tail(raw: &str, max_chars: usize, max_bytes: usize) -> String {
-    let mut chars_kept = 0_usize;
     let mut bytes_kept = 0_usize;
     let mut start_byte = raw.len();
-    for (idx, ch) in raw.char_indices().rev() {
+    for (chars_kept, (idx, ch)) in raw.char_indices().rev().enumerate() {
         let ch_len = ch.len_utf8();
-        if chars_kept + 1 > max_chars || bytes_kept + ch_len > max_bytes {
+        if chars_kept >= max_chars || bytes_kept + ch_len > max_bytes {
             break;
         }
-        chars_kept += 1;
         bytes_kept += ch_len;
         start_byte = idx;
     }
@@ -1773,10 +2066,27 @@ fn close_probed_candidates(candidates: Vec<ProbedCandidate>, reason: &[u8]) {
     }
 }
 
+#[derive(Clone, Debug)]
+struct MergedCloudPeer {
+    device_id: [u8; 16],
+    device_name: String,
+    can_serve_compute: bool,
+    online: bool,
+    lan_addrs: Vec<String>,
+    ipv6_addrs: Vec<String>,
+    stun_ipv4: Option<String>,
+    nat_type: NatType,
+    infer_benchmark_ms: i16,
+    on_ac_power: bool,
+    signal_base_url: String,
+}
+
 #[derive(Clone)]
 struct DialTarget {
     device_id: Option<[u8; 16]>,
     relay_target: Option<[u8; 16]>,
+    signal_base_url: Option<String>,
+    peer_nat_type: NatType,
     fallback_name: String,
     lan_addrs: Vec<SocketAddr>,
     ipv6_addrs: Vec<SocketAddr>,
@@ -1791,7 +2101,15 @@ struct ProbedCandidate {
     info: ActivePeerInfoFfi,
     relay: Option<ActiveRelayResources>,
     telemetry: Arc<DialAttemptTelemetry>,
+    signal_base_url: Option<String>,
 }
+
+type TrustedPeerMeta = ([u8; SHA384_BYTES], [u8; 16], String);
+type TrustedPeerMetaList = Arc<Vec<TrustedPeerMeta>>;
+type CloudNodePeersEntry = (String, String, i32, Vec<CloudOnlinePeer>);
+type MultinodePeersResult = (bool, bool, Vec<CloudNodePeersEntry>);
+type PassportRefreshOutcome =
+    Result<ime_p2p_quic::PassportRefreshResult, ime_p2p_quic::HubError>;
 
 async fn connect_via_client(
     addr: SocketAddr,
@@ -1805,12 +2123,68 @@ async fn connect_via_client(
     }
 }
 
+async fn connect_any_v6(
+    c6: &Arc<P2pClient>,
+    addrs: &[SocketAddr],
+    per_connect_timeout: Duration,
+) -> Option<P2pConnection> {
+    if addrs.is_empty() {
+        return None;
+    }
+    let mut set: tokio::task::JoinSet<Option<P2pConnection>> = tokio::task::JoinSet::new();
+    for &addr6 in addrs.iter().take(6) {
+        let c6_i = Arc::clone(c6);
+        set.spawn(async move {
+            tokio::time::timeout(per_connect_timeout, c6_i.connect(addr6))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(conn)) = joined {
+            set.abort_all();
+            return Some(conn);
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct DialAttemptTelemetry {
     attempted_lan: AtomicBool,
     attempted_punch: AtomicBool,
+    skipped_symmetric_nat: AtomicBool,
     stun_probe_failed: AtomicBool,
     relay_pair_timeout: AtomicBool,
+    relay_unreachable: AtomicBool,
+}
+
+#[derive(Clone)]
+struct DialCloudContext {
+    self_device_id: [u8; 16],
+    passport: Zeroizing<String>,
+    relay_map: VerifiedRelayMap,
+    lan_discovery_key: Option<[u8; LAN_DISCOVERY_KEY_BYTES]>,
+    allow_dev: bool,
+}
+
+impl Drop for DialCloudContext {
+    fn drop(&mut self) {
+        if let Some(ref mut key) = self.lan_discovery_key {
+            key.zeroize();
+        }
+    }
+}
+
+fn has_local_ipv6_udp_route(addr: SocketAddr) -> bool {
+    if !addr.is_ipv6() {
+        return false;
+    }
+    let Ok(sock) = std::net::UdpSocket::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))) else {
+        return false;
+    };
+    sock.connect(addr).is_ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1818,29 +2192,60 @@ async fn dial_single_target(
     target: DialTarget,
     client_v4: Arc<P2pClient>,
     client_v6: Option<Arc<P2pClient>>,
-    hub_client: Option<HubClient>,
-    device_token: Option<[u8; DEVICE_TOKEN_BYTES]>,
-    trusted_meta: Arc<Vec<([u8; SHA384_BYTES], [u8; 16], String)>>,
-    hub_unauthorized_flag: Arc<AtomicBool>,
+    cloud_ctx: Option<Arc<DialCloudContext>>,
+    trusted_meta: TrustedPeerMetaList,
+    cloud_auth_rejected_flag: Arc<AtomicBool>,
     telemetry: Arc<DialAttemptTelemetry>,
-    stun_probe_override: Option<SocketAddr>,
+    shared_stun: Arc<tokio::sync::OnceCell<DualStunResult>>,
+    stun_probe_override: Option<Arc<Vec<SocketAddr>>>,
+    initial_self_nat: Option<DualStunResult>,
     mut cancel_rx: tokio::sync::watch::Receiver<u64>,
     start_cancel_gen: u64,
 ) -> Option<ProbedCandidate> {
+    let dial_started = Instant::now();
     let has_lan = !target.lan_addrs.is_empty();
     if has_lan {
         telemetry.attempted_lan.store(true, Ordering::Release);
     }
-    let has_any_direct = has_lan || !target.ipv6_addrs.is_empty() || target.stun_v4.is_some();
+    let peer_nat = target.peer_nat_type;
+    let initial_skip_v4 = peer_nat == NatType::Blocked
+        || initial_self_nat.is_some_and(|s| s.nat_type.should_skip_ipv4_punch(peer_nat));
+    let initial_one_sided_sym =
+        initial_self_nat.is_some_and(|s| s.nat_type.is_one_sided_symmetric(peer_nat));
+    let has_v6 = !target.ipv6_addrs.is_empty() && client_v6.is_some();
+    let has_viable_v4 = target.stun_v4.is_some() && !initial_skip_v4;
+    let has_any_direct = has_lan || has_v6 || has_viable_v4;
+
     let (lan_failed_tx, mut lan_failed_rx) = tokio::sync::watch::channel(false);
+    let (wan_failed_tx, mut wan_failed_rx) = tokio::sync::watch::channel(false);
     let (direct_failed_tx, mut direct_failed_rx) = tokio::sync::watch::channel(false);
+    let (tight_relay_tx, mut tight_relay_rx) = tokio::sync::watch::channel(initial_one_sided_sym);
 
     let lan_addrs = target.lan_addrs.clone();
     let c4_lan = Arc::clone(&client_v4);
     let c6_lan = client_v6.clone();
     let lan_fut = async move {
-        for addr in lan_addrs {
-            if let Some(conn) = connect_via_client(addr, &c4_lan, c6_lan.as_deref()).await {
+        if lan_addrs.is_empty() {
+            let _ = lan_failed_tx.send(true);
+            return None;
+        }
+        let mut set: tokio::task::JoinSet<Option<P2pConnection>> = tokio::task::JoinSet::new();
+        for addr in lan_addrs.into_iter().take(6) {
+            let c4_i = Arc::clone(&c4_lan);
+            let c6_i = c6_lan.clone();
+            set.spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_millis(LAN_CONNECT_TIMEOUT_MS),
+                    connect_via_client(addr, &c4_i, c6_i.as_deref()),
+                )
+                .await
+                .ok()
+                .flatten()
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Some(conn)) = joined {
+                set.abort_all();
                 return Some((conn, "LAN", true, None));
             }
         }
@@ -1850,13 +2255,18 @@ async fn dial_single_target(
 
     let ipv6_addrs = target.ipv6_addrs.clone();
     let stun_v4 = target.stun_v4;
+    let target_device_id = target.device_id;
+    let target_signal_url = target.signal_base_url.clone();
     let c4_wan = Arc::clone(&client_v4);
     let c6_wan = client_v6.clone();
-    let hub_for_punch_outer = hub_client.clone();
-    let unauth_for_punch = Arc::clone(&hub_unauthorized_flag);
-    let telemetry_for_punch = Arc::clone(&telemetry);
+    let cloud_for_wan = cloud_ctx.clone();
+    let auth_rej_for_wan = Arc::clone(&cloud_auth_rejected_flag);
+    let telemetry_for_wan = Arc::clone(&telemetry);
+    let shared_stun_wan = Arc::clone(&shared_stun);
+    let stun_override_wan = stun_probe_override.clone();
     let wan_fut = async move {
         if ipv6_addrs.is_empty() && stun_v4.is_none() {
+            let _ = wan_failed_tx.send(true);
             return None;
         }
         if has_lan {
@@ -1866,93 +2276,418 @@ async fn dial_single_target(
             )
             .await;
         }
-        let c4_v6 = Arc::clone(&c4_wan);
+
+        // Track A-1: IPv6 bidirectional hole-punching completely decoupled from `stun_v4`!
         let c6_v6 = c6_wan.clone();
+        let cloud_for_v6 = cloud_for_wan.clone();
+        let auth_rej_for_v6 = Arc::clone(&auth_rej_for_wan);
+        let signal_url_for_v6 = target_signal_url.clone();
         let v6_fut = async move {
-            for addr6 in ipv6_addrs {
-                if let Some(conn) = connect_via_client(addr6, &c4_v6, c6_v6.as_deref()).await {
-                    return Some((conn, "IPv6", false, None));
-                }
-            }
-            None
-        };
-        let punch_fut = async move {
-            let (target_id, pc_v4) = stun_v4?;
-            let hub = hub_for_punch_outer?;
-            let token = Zeroizing::new(device_token?);
-            if unauth_for_punch.load(Ordering::Acquire) {
+            if ipv6_addrs.is_empty() {
                 return None;
             }
-            let stun_probe_addr = match stun_probe_override {
-                Some(addr) => Some(addr),
-                None => resolve_stun_probe_addr().await,
-            };
-            // On STUN timeout/failure (e.g. UDP 3478 blocked by carrier), degrade to
-            // `stun_ipv4 = None` and still signal the peer & attempt direct connect to `pc_v4`.
-            let public_v4_str = match stun_probe_addr {
-                Some(probe_addr) => c4_wan
-                    .stun_mux()
-                    .probe_public_addr(probe_addr, Duration::from_millis(STUN_PROBE_TIMEOUT_MS))
+            let c6 = c6_v6?;
+            let c6_port = c6.stun_mux().local_addr().ok().map(|a| a.port());
+            let mut my_v6 = collect_local_punch_addrs(0, c6_port).1;
+            let allow_test_local = cfg!(test)
+                || cloud_for_v6.as_ref().is_some_and(|c| c.allow_dev);
+            if allow_test_local
+                && my_v6.is_empty()
+                && ipv6_addrs.iter().any(|a| a.ip().is_loopback())
+            {
+                if let Some(port) = c6_port.filter(|&p| p != 0) {
+                    my_v6.push(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port).to_string());
+                }
+            }
+
+            let can_v6_punch = !my_v6.is_empty()
+                && !auth_rej_for_v6.load(Ordering::Acquire)
+                && target_device_id.is_some()
+                && signal_url_for_v6.is_some()
+                && cloud_for_v6.is_some();
+
+            if can_v6_punch {
+                let target_id = target_device_id.unwrap();
+                let sig_url = signal_url_for_v6.unwrap();
+                let cctx = cloud_for_v6.unwrap();
+                let passport = Zeroizing::new((*cctx.passport).clone());
+                let known_nat = initial_self_nat.map_or(NatType::Unknown, |s| s.nat_type);
+                let my_v6_for_req = my_v6.clone();
+                let auth_rej_bg = Arc::clone(&auth_rej_for_v6);
+                // Fire `/punch` with `my_v6` asynchronously without blocking on `stun_v4`!
+                let punch_req_handle = tokio::task::spawn_blocking(move || {
+                    if let Ok(node_client) =
+                        RelayNodeClient::new_with_timeout(&sig_url, HUB_CLIENT_SHORT_TIMEOUT)
+                    {
+                        if let Err(err) = node_client.request_punch(
+                            &passport,
+                            &target_id,
+                            &[],
+                            &my_v6_for_req,
+                            None,
+                            known_nat,
+                        ) {
+                            if err.is_unauthorized() {
+                                auth_rej_bg.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                });
+                let burst_targets = ipv6_addrs.clone();
+                let c6_mux = c6.stun_mux().clone();
+                let lan_key = cctx.lan_discovery_key;
+                let self_id = cctx.self_device_id;
+                let burst_handle = tokio::spawn(async move {
+                    if let Some(key) = lan_key {
+                        if self_id != [0_u8; 16] {
+                            c6_mux
+                                .send_punch_burst_v2(&burst_targets, &key, &self_id, &target_id)
+                                .await;
+                        } else {
+                            c6_mux.send_punch_burst(&burst_targets).await;
+                        }
+                    } else {
+                        c6_mux.send_punch_burst(&burst_targets).await;
+                    }
+                });
+
+                tokio::time::sleep(Duration::from_millis(IPV6_PUNCH_DIAL_DELAY_MS)).await;
+                let mut connected = None;
+                for attempt in 0..2 {
+                    if attempt == 1 {
+                        if let Some(key) = lan_key.filter(|_| self_id != [0_u8; 16]) {
+                            c6.stun_mux()
+                                .send_punch_once_v2(&ipv6_addrs, &key, &self_id, &target_id)
+                                .await;
+                        } else {
+                            c6.stun_mux().send_punch_once(&ipv6_addrs).await;
+                        }
+                    }
+                    if let Some(conn) = connect_any_v6(
+                        &c6,
+                        &ipv6_addrs,
+                        Duration::from_millis(IPV6_PUNCH_CONNECT_TIMEOUT_MS),
+                    )
                     .await
-                    .ok()
-                    .map(|a| a.to_string()),
-                None => None,
-            };
-            if public_v4_str.is_none() {
-                telemetry_for_punch
+                    {
+                        connected = Some(conn);
+                        break;
+                    }
+                    if attempt == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(IPV6_PUNCH_RETRY_DELAY_MS)).await;
+                }
+                burst_handle.abort();
+                drop(punch_req_handle);
+                connected.map(|conn| (conn, "IPv6", false, None))
+            } else {
+                let routable_v6: Vec<SocketAddr> = if my_v6.is_empty() {
+                    ipv6_addrs
+                        .iter()
+                        .copied()
+                        .filter(|&a| has_local_ipv6_udp_route(a))
+                        .collect()
+                } else {
+                    ipv6_addrs
+                };
+                if routable_v6.is_empty() {
+                    return None;
+                }
+                connect_any_v6(
+                    &c6,
+                    &routable_v6,
+                    Duration::from_millis(IPV6_DIRECT_CONNECT_TIMEOUT_MS),
+                )
+                .await
+                .map(|conn| (conn, "IPv6", false, None))
+            }
+        };
+
+        // Track A-2: Dual-IP pure-IPv4 STUN + Refined NAT Decision Matrix + Authenticated CNHP v2 + prflx.
+        let punch_fut = async move {
+            let (target_id, pc_v4) = stun_v4?;
+            let sig_url = target_signal_url?;
+            let cctx = cloud_for_wan?;
+            if auth_rej_for_wan.load(Ordering::Acquire) {
+                return None;
+            }
+            if peer_nat == NatType::Blocked {
+                telemetry_for_wan
+                    .stun_probe_failed
+                    .store(true, Ordering::Release);
+                return None;
+            }
+            if let Some(cached) = initial_self_nat {
+                if cached.nat_type.should_skip_ipv4_punch(peer_nat) {
+                    if cached.nat_type == NatType::Blocked {
+                        telemetry_for_wan
+                            .stun_probe_failed
+                            .store(true, Ordering::Release);
+                    } else {
+                        telemetry_for_wan
+                            .skipped_symmetric_nat
+                            .store(true, Ordering::Release);
+                    }
+                    return None;
+                }
+            }
+
+            // Probe dual-IP pure-IPv4 STUN at most ONCE per election on this exact QUIC UDP socket.
+            let dual_stun = *shared_stun_wan
+                .get_or_init(|| async {
+                    if let Some(cached) = initial_self_nat {
+                        return cached;
+                    }
+                    let stun_addrs = resolve_mobile_stun_addrs(
+                        Some(&cctx.relay_map),
+                        cctx.allow_dev,
+                        stun_override_wan.as_deref().map(Vec::as_slice),
+                    )
+                    .await;
+                    if stun_addrs.is_empty() {
+                        return DualStunResult {
+                            public_ipv4: None,
+                            nat_type: NatType::Unknown,
+                        };
+                    }
+                    c4_wan
+                        .stun_mux()
+                        .probe_dual_ipv4_nat(
+                            &stun_addrs,
+                            Duration::from_millis(DUAL_STUN_TOTAL_TIMEOUT_MS),
+                        )
+                        .await
+                })
+                .await;
+
+            if dual_stun.public_ipv4.is_none() {
+                telemetry_for_wan
                     .stun_probe_failed
                     .store(true, Ordering::Release);
             }
-            if unauth_for_punch.load(Ordering::Acquire) {
+            if dual_stun.nat_type.should_skip_ipv4_punch(peer_nat) {
+                if dual_stun.nat_type == NatType::Symmetric {
+                    telemetry_for_wan
+                        .skipped_symmetric_nat
+                        .store(true, Ordering::Release);
+                }
+                // If IPv6 is still running in parallel (e.g. cold STUN cache on 5G CGNAT),
+                // tighten the Tier-4 relay headstart from 1200ms down to 400ms (§4.2(1)).
+                let _ = tight_relay_tx.send(true);
                 return None;
             }
-            let v4_port = c4_wan.stun_mux().local_addr().ok().map(|a| a.port()).unwrap_or(0);
+            if dual_stun.nat_type.is_one_sided_symmetric(peer_nat) {
+                let _ = tight_relay_tx.send(true);
+            }
+            if auth_rej_for_wan.load(Ordering::Acquire) {
+                return None;
+            }
+
+            let allow_test_local = cfg!(test) || cctx.allow_dev;
+            // Arm authenticated `CNHP` v2 `prflx` listener BEFORE calling `/punch` so the peer's
+            // first returning punch packet from a Symmetric NAT port is captured cleanly!
+            let prflx_slot = cctx
+                .lan_discovery_key
+                .filter(|_| cctx.self_device_id != [0_u8; 16])
+                .map(|key| {
+                    c4_wan.stun_mux().register_prflx_listener(
+                        key,
+                        target_id,
+                        cctx.self_device_id,
+                        allow_test_local,
+                    )
+                });
+            let (mut prflx_guard_inner, mut prflx_rx) = match prflx_slot {
+                Some((g, rx)) => (Some(g), Some(rx)),
+                None => (None, None),
+            };
+
+            // Pre-open mobile's outbound NAT pinhole toward `pc_v4` BEFORE `POST /api/v1/ime/punch`
+            // reaches the PC so that under an Address-Restricted Cone NAT against a Symmetric PC,
+            // the PC's first returning `CNHP` v2 packet (from its new Symmetric port) is admitted
+            // instead of dropped while the HTTP `/punch` response is still in flight.
+            let pre_targets = [pc_v4];
+            if let Some(key) = cctx
+                .lan_discovery_key
+                .filter(|_| cctx.self_device_id != [0_u8; 16])
+            {
+                c4_wan
+                    .stun_mux()
+                    .send_punch_once_v2(&pre_targets, &key, &cctx.self_device_id, &target_id)
+                    .await;
+            } else {
+                c4_wan.stun_mux().send_punch_once(&pre_targets).await;
+            }
+
+            let v4_port = c4_wan
+                .stun_mux()
+                .local_addr()
+                .ok()
+                .map(|a| a.port())
+                .unwrap_or(0);
             let v6_port = c6_wan
                 .as_ref()
                 .and_then(|c6| c6.stun_mux().local_addr().ok().map(|a| a.port()));
             let (my_lan, my_v6) = collect_local_punch_addrs(v4_port, v6_port);
-            let hub_for_punch = hub.clone();
+            let public_v4_str = dual_stun.public_ipv4.map(|a| a.to_string());
+            let passport_req = Zeroizing::new((*cctx.passport).clone());
+            let sig_url_req = sig_url.clone();
+            let self_nat = dual_stun.nat_type;
             let punch_res = tokio::task::spawn_blocking(move || {
-                hub_for_punch.request_punch(
-                    &token,
+                let node_client =
+                    RelayNodeClient::new_with_timeout(&sig_url_req, HUB_CLIENT_SHORT_TIMEOUT)?;
+                node_client.request_punch(
+                    &passport_req,
                     &target_id,
                     &my_lan,
                     &my_v6,
                     public_v4_str.as_deref(),
+                    self_nat,
                 )
             })
             .await
             .ok()?;
-            if let Err(err) = punch_res {
-                if err.is_unauthorized() {
-                    unauth_for_punch.store(true, Ordering::Release);
+            let ack = match punch_res {
+                Ok(ack) => ack,
+                Err(err) => {
+                    if err.is_unauthorized() {
+                        auth_rej_for_wan.store(true, Ordering::Release);
+                    }
+                    return None;
                 }
+            };
+            if self_nat.should_skip_ipv4_punch(ack.target_nat_type) {
+                telemetry_for_wan
+                    .skipped_symmetric_nat
+                    .store(true, Ordering::Release);
+                let _ = tight_relay_tx.send(true);
                 return None;
             }
-            telemetry_for_punch
+            if self_nat.is_one_sided_symmetric(ack.target_nat_type) {
+                let _ = tight_relay_tx.send(true);
+            }
+
+            telemetry_for_wan
                 .attempted_punch
                 .store(true, Ordering::Release);
-            let targets = [pc_v4];
-            let burst = c4_wan.stun_mux().send_punch_burst(&targets);
-            let dial = async {
-                tokio::time::sleep(Duration::from_millis(PUNCH_DIAL_DELAY_MS)).await;
-                c4_wan.connect(pc_v4).await
-            };
-            tokio::pin!(burst);
-            tokio::pin!(dial);
-            let mut burst_done = false;
-            loop {
-                tokio::select! {
-                    res = &mut dial => {
-                        return res.ok().map(|conn| (conn, "STUN", false, None));
+
+            // Spawn authenticated `CNHP` v2 burst (falling back to v1 only if no lan_discovery_key).
+            let burst_mux = c4_wan.stun_mux().clone();
+            let burst_key = cctx.lan_discovery_key;
+            let burst_self_id = cctx.self_device_id;
+            let burst_handle = tokio::spawn(async move {
+                let targets = [pc_v4];
+                if let Some(key) = burst_key {
+                    if burst_self_id != [0_u8; 16] {
+                        burst_mux
+                            .send_punch_burst_v2(&targets, &key, &burst_self_id, &target_id)
+                            .await;
+                    } else {
+                        burst_mux.send_punch_burst(&targets).await;
                     }
-                    () = &mut burst, if !burst_done => {
-                        burst_done = true;
+                } else {
+                    burst_mux.send_punch_burst(&targets).await;
+                }
+            });
+
+            // Concurrently race `pc_v4` (after `PUNCH_DIAL_DELAY_MS`) AND up to 4 verified `prflx`
+            // observed source ports emitted by `stun_mux` on constant-time HMAC-SHA-384 match!
+            let mut dial_set: tokio::task::JoinSet<Option<P2pConnection>> =
+                tokio::task::JoinSet::new();
+            let mut dialed_addrs: HashSet<SocketAddr> = HashSet::new();
+            dialed_addrs.insert(pc_v4);
+            {
+                let c4_primary = Arc::clone(&c4_wan);
+                dial_set.spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(PUNCH_DIAL_DELAY_MS)).await;
+                    tokio::time::timeout(
+                        Duration::from_millis(PUNCH_CONNECT_TIMEOUT_MS),
+                        c4_primary.connect(pc_v4),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                });
+            }
+            let mut prflx_spawned = 0_usize;
+            let mut winner_conn: Option<P2pConnection> = None;
+            let prflx_deadline = Instant::now() + Duration::from_millis(PUNCH_PRFLX_LISTEN_WINDOW_MS);
+
+            loop {
+                let prflx_active = prflx_rx.is_some();
+                if dial_set.is_empty() && !prflx_active {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    joined = dial_set.join_next(), if !dial_set.is_empty() => {
+                        match joined {
+                            Some(Ok(Some(conn))) => {
+                                winner_conn = Some(conn);
+                                break;
+                            }
+                            Some(_) => {
+                                if dial_set.is_empty() && prflx_rx.is_none() {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    maybe_prflx = async {
+                        match prflx_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if prflx_active => {
+                        match maybe_prflx {
+                            Some(prflx_addr) => {
+                                if prflx_spawned < MAX_PRFLX_CANDIDATES
+                                    && dialed_addrs.insert(prflx_addr)
+                                {
+                                    prflx_spawned += 1;
+                                    let c4_p = Arc::clone(&c4_wan);
+                                    dial_set.spawn(async move {
+                                        tokio::time::timeout(
+                                            Duration::from_millis(PUNCH_CONNECT_TIMEOUT_MS),
+                                            c4_p.connect(prflx_addr),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(Result::ok)
+                                    });
+                                }
+                            }
+                            None => {
+                                prflx_rx = None;
+                                prflx_guard_inner = None;
+                                if dial_set.is_empty() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(prflx_deadline)), if prflx_active => {
+                        prflx_rx = None;
+                        prflx_guard_inner = None;
+                        if dial_set.is_empty() {
+                            break;
+                        }
                     }
                 }
             }
+            drop(prflx_guard_inner);
+            dial_set.abort_all();
+            burst_handle.abort();
+            winner_conn.map(|conn| (conn, "STUN", false, None))
         };
-        race_two_tagged(v6_fut, punch_fut).await
+
+        let wan_res = race_two_tagged(v6_fut, punch_fut).await;
+        if wan_res.is_none() {
+            let _ = wan_failed_tx.send(true);
+        }
+        wan_res
     };
 
     let direct_fut = async move {
@@ -1964,34 +2699,86 @@ async fn dial_single_target(
     };
 
     let relay_target = target.relay_target;
+    let relay_signal_url = target.signal_base_url.clone();
     let c4_relay = Arc::clone(&client_v4);
-    let unauth_for_relay = Arc::clone(&hub_unauthorized_flag);
+    let cloud_for_relay = cloud_ctx.clone();
+    let auth_rej_for_relay = Arc::clone(&cloud_auth_rejected_flag);
     let telemetry_for_relay = Arc::clone(&telemetry);
     let cancel_rx_relay = cancel_rx.clone();
     let relay_fut = async move {
         let target_id = relay_target?;
-        let hub = hub_client?;
-        let token = Zeroizing::new(device_token?);
+        let sig_url = relay_signal_url?;
+        let cctx = cloud_for_relay?;
         if has_any_direct {
-            wait_flag_or_timeout(
-                &mut direct_failed_rx,
-                Duration::from_millis(P2P_RELAY_HEADSTART_MS),
-            )
-            .await;
+            let initial_ms = if !has_v6 && !has_viable_v4 {
+                // Only LAN exists (e.g. double-symmetric or blocked WAN with PC's LAN IP present):
+                // give LAN its 150ms headstart, then cut to relay immediately instead of waiting 1200ms!
+                P2P_LAN_HEADSTART_MS
+            } else if initial_one_sided_sym || (initial_skip_v4 && has_v6) {
+                P2P_TIGHT_RELAY_HEADSTART_MS
+            } else {
+                P2P_RELAY_HEADSTART_MS
+            };
+            let mut deadline = dial_started + Duration::from_millis(initial_ms);
+            loop {
+                if *direct_failed_rx.borrow() {
+                    break;
+                }
+                if *wan_failed_rx.borrow() {
+                    // All WAN direct paths (IPv6 + IPv4 STUN/punch) have concluded impossible:
+                    // cap remaining wait to the 150ms LAN headstart (or cut over immediately if
+                    // elapsed or no LAN exists) instead of stalling on a 3s unreachable LAN IP!
+                    let wan_done_cap = if has_lan {
+                        dial_started + Duration::from_millis(P2P_LAN_HEADSTART_MS)
+                    } else {
+                        dial_started
+                    };
+                    if wan_done_cap < deadline {
+                        deadline = wan_done_cap;
+                    }
+                }
+                if *tight_relay_rx.borrow() {
+                    let tight = dial_started + Duration::from_millis(P2P_TIGHT_RELAY_HEADSTART_MS);
+                    if tight < deadline {
+                        deadline = tight;
+                    }
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let wait = deadline.saturating_duration_since(now);
+                tokio::select! {
+                    biased;
+                    _ = direct_failed_rx.changed() => {
+                        if *direct_failed_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = wan_failed_rx.changed(), if !*wan_failed_rx.borrow() => {}
+                    res = tight_relay_rx.changed(), if !*tight_relay_rx.borrow() => {
+                        if res.is_err() {
+                            let _ = tokio::time::timeout(wait, direct_failed_rx.changed()).await;
+                        }
+                    }
+                    _ = tokio::time::sleep(wait) => break,
+                }
+            }
         }
         if *cancel_rx_relay.borrow() != start_cancel_gen
-            || unauth_for_relay.load(Ordering::Acquire)
+            || auth_rej_for_relay.load(Ordering::Acquire)
         {
             return None;
         }
+        let passport = Zeroizing::new((*cctx.passport).clone());
         let open_res = {
             let mut cancel_rx_open = cancel_rx_relay.clone();
             tokio::select! {
                 biased;
                 _ = wait_cancel_gen(&mut cancel_rx_open, start_cancel_gen) => return None,
                 res = open_relay_async(
-                    hub.base_url(),
-                    &token,
+                    &sig_url,
+                    &passport,
                     &target_id,
                     RELAY_OPEN_TIMEOUT,
                 ) => res,
@@ -2001,28 +2788,47 @@ async fn dial_single_target(
             Ok(resp) => resp,
             Err(err) => {
                 if err.is_unauthorized() {
-                    unauth_for_relay.store(true, Ordering::Release);
+                    auth_rej_for_relay.store(true, Ordering::Release);
+                } else {
+                    telemetry_for_relay
+                        .relay_unreachable
+                        .store(true, Ordering::Release);
                 }
                 return None;
             }
         };
         if *cancel_rx_relay.borrow() != start_cancel_gen
-            || unauth_for_relay.load(Ordering::Acquire)
+            || auth_rej_for_relay.load(Ordering::Acquire)
         {
             return None;
         }
+        // Strictly resolve WSS target from ClientKey-verified `RelayMap[resp.relay_id]` + `ws_path`!
+        let Ok((ws_base_url, validated_ws_path)) = cctx.relay_map.resolve_relay_ws_target(
+            resp.relay_id.trim(),
+            resp.session_id.trim(),
+            resp.ws_path.trim(),
+        ) else {
+            telemetry_for_relay
+                .relay_unreachable
+                .store(true, Ordering::Release);
+            return None;
+        };
         let mut ws = match RelayWsConn::connect_with_timeout(
-            hub.base_url(),
-            &resp.ws_path,
-            &token,
+            ws_base_url,
+            &validated_ws_path,
+            &passport,
             RELAY_CONNECT_TIMEOUT,
         )
         .await
         {
             Ok(ws) => ws,
             Err(err) => {
-                if matches!(err, RelayError::HttpStatus(401)) {
-                    unauth_for_relay.store(true, Ordering::Release);
+                if err.auth_reject_kind().is_some() {
+                    auth_rej_for_relay.store(true, Ordering::Release);
+                } else {
+                    telemetry_for_relay
+                        .relay_unreachable
+                        .store(true, Ordering::Release);
                 }
                 return None;
             }
@@ -2031,21 +2837,21 @@ async fn dial_single_target(
             .wait_ready(RELAY_WAIT_READY_TIMEOUT.min(RELAY_READY_TIMEOUT))
             .await
         {
-            match err {
-                RelayError::HttpStatus(401) => {
-                    unauth_for_relay.store(true, Ordering::Release);
-                }
-                RelayError::ReadyTimeout => {
-                    telemetry_for_relay
-                        .relay_pair_timeout
-                        .store(true, Ordering::Release);
-                }
-                _ => {}
+            if err.auth_reject_kind().is_some() {
+                auth_rej_for_relay.store(true, Ordering::Release);
+            } else if matches!(err, RelayError::ReadyTimeout) {
+                telemetry_for_relay
+                    .relay_pair_timeout
+                    .store(true, Ordering::Release);
+            } else {
+                telemetry_for_relay
+                    .relay_unreachable
+                    .store(true, Ordering::Release);
             }
             return None;
         }
         if *cancel_rx_relay.borrow() != start_cancel_gen
-            || unauth_for_relay.load(Ordering::Acquire)
+            || auth_rej_for_relay.load(Ordering::Acquire)
         {
             return None;
         }
@@ -2115,7 +2921,6 @@ async fn dial_single_target(
                 )
             }
             Err(_) => {
-                // Backward compatibility with peers predating `probe.ping.v1`.
                 let est_rtt = u32::try_from(conn.rtt().as_millis()).unwrap_or(10);
                 (
                     est_rtt,
@@ -2152,6 +2957,7 @@ async fn dial_single_target(
         info,
         relay: relay_guard,
         telemetry,
+        signal_base_url: target.signal_base_url,
     })
 }
 
@@ -2184,8 +2990,8 @@ where
     None
 }
 
-fn rank_hub_compute_candidates(peers: &[HubPeerEntry]) -> Vec<HubPeerEntry> {
-    let mut compute_peers: Vec<HubPeerEntry> = peers
+fn rank_cloud_compute_candidates(peers: &[MergedCloudPeer]) -> Vec<MergedCloudPeer> {
+    let mut compute_peers: Vec<MergedCloudPeer> = peers
         .iter()
         .filter(|e| e.online && e.can_serve_compute)
         .cloned()
@@ -2213,7 +3019,6 @@ fn select_probed_winner(mut results: Vec<ProbedCandidate>) -> Option<ProbedCandi
     if results.is_empty() {
         return None;
     }
-    // Prefer direct non-relay (and LAN over WAN) candidates whenever effective scores tie.
     results.sort_by_key(|r| (r.info.channel == "RELAY", !r.info.is_lan));
     let probes: Vec<ComputePeerProbe> = results.iter().map(|r| r.probe.clone()).collect();
     let winner_idx = select_best_compute_peer(&probes)
@@ -2237,92 +3042,137 @@ fn select_probed_winner(mut results: Vec<ProbedCandidate>) -> Option<ProbedCandi
     Some(winner)
 }
 
-struct ReconciledHubState {
-    active_hub_peers: Vec<HubPeerEntry>,
-    pinned_pubkeys: Vec<[u8; MLDSA87_PUBKEY_BYTES]>,
-    trusted_meta: Vec<([u8; SHA384_BYTES], [u8; 16], String)>,
-}
-
-/// Rebuilds `pinned_pubkeys` and `trusted_meta` strictly as `local_pinned ∪ active_hub_peers`,
-/// skipping revoked device IDs/pubkeys and rejecting collisions against local QR-paired devices.
-fn reconcile_hub_peers(
+/// Merges ephemeral cloud `/peers` snapshots strictly against our locally verified `PeerDirectory`
+/// and locally QR-paired peers (cloud nodes NEVER supply pubkeys or inject unknown devices!).
+fn merge_cloud_online_with_verified_peers(
     self_device_id: [u8; 16],
-    snapshot_peers: &[HubPeerEntry],
+    online_from_nodes: &[(String, String, i32, Vec<CloudOnlinePeer>)],
+    verified_dir_peers: &[TrustedPeer],
+    local_trusted_meta: &[([u8; SHA384_BYTES], [u8; 16], String)],
     revoked_peer_ids: &HashSet<[u8; 16]>,
     revoked_pubkey_sha384: &HashSet<[u8; SHA384_BYTES]>,
-    local_pinned_pubkeys: &[[u8; MLDSA87_PUBKEY_BYTES]],
-    local_trusted_meta: &[([u8; SHA384_BYTES], [u8; 16], String)],
-) -> ReconciledHubState {
-    let mut active_hub_peers = Vec::new();
-    let mut pinned_pubkeys = local_pinned_pubkeys.to_vec();
-    let mut trusted_meta = local_trusted_meta.to_vec();
-
-    for p in snapshot_peers {
-        if self_device_id != [0_u8; 16] && p.device_id == self_device_id {
-            continue;
-        }
-        if p.trusted_peer.validate().is_err() {
-            continue;
-        }
-        let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(p.trusted_peer.mldsa87_pubkey.as_slice())
-        else {
-            continue;
-        };
-        let fp = sha384_bytes(&pk);
-        if revoked_peer_ids.contains(&p.device_id) || revoked_pubkey_sha384.contains(&fp) {
-            continue;
-        }
-        let qr_conflict = local_trusted_meta
-            .iter()
-            .any(|(mfp, mid, _)| (*mid == p.device_id && *mfp != fp) || (*mfp == fp && *mid != p.device_id));
-        if qr_conflict {
-            continue;
-        }
-        active_hub_peers.push(p.clone());
-        if !pinned_pubkeys.iter().any(|k| k == &pk) {
-            pinned_pubkeys.push(pk);
-        }
-        if let Some((_, _, name_slot)) = trusted_meta
-            .iter_mut()
-            .find(|(mfp, mid, _)| *mfp == fp && *mid == p.device_id)
-        {
-            if !p.device_name.is_empty() {
-                *name_slot = p.device_name.clone();
+) -> Vec<MergedCloudPeer> {
+    // Pick the freshest online presence across all queried cloud nodes per `device_id`.
+    let mut best_by_id: HashMap<[u8; 16], (&CloudOnlinePeer, &str, &str, i32)> = HashMap::new();
+    for (node_id, sig_url, priority, peers) in online_from_nodes {
+        for p in peers {
+            if self_device_id != [0_u8; 16] && p.device_id == self_device_id {
+                continue;
             }
-        } else {
-            trusted_meta.push((fp, p.device_id, p.device_name.clone()));
+            if revoked_peer_ids.contains(&p.device_id) {
+                continue;
+            }
+            let replace = match best_by_id.get(&p.device_id) {
+                None => true,
+                Some((cur, _, _, cur_prio)) => {
+                    (p.updated_at.as_str(), p.signal_ready, *priority)
+                        > (cur.updated_at.as_str(), cur.signal_ready, *cur_prio)
+                }
+            };
+            if replace {
+                best_by_id.insert(p.device_id, (p, node_id.as_str(), sig_url.as_str(), *priority));
+            }
         }
     }
 
-    ReconciledHubState {
-        active_hub_peers,
-        pinned_pubkeys,
-        trusted_meta,
+    let mut out = Vec::new();
+    for (dev_id, (online, _node_id, sig_url, _)) in best_by_id {
+        if let Some(dir_peer) = verified_dir_peers.iter().find(|p| p.device_id == dev_id) {
+            if dir_peer.validate().is_err()
+                || revoked_peer_ids.contains(&dir_peer.device_id)
+                || dir_peer
+                    .pubkey_sha384
+                    .as_slice()
+                    .try_into()
+                    .ok()
+                    .is_some_and(|fp: [u8; SHA384_BYTES]| revoked_pubkey_sha384.contains(&fp))
+            {
+                continue;
+            }
+            out.push(MergedCloudPeer {
+                device_id: dev_id,
+                device_name: dir_peer.device_name.clone(),
+                can_serve_compute: dir_peer.can_serve_compute,
+                online: online.signal_ready,
+                lan_addrs: online.lan_addrs.clone(),
+                ipv6_addrs: online.ipv6_addrs.clone(),
+                stun_ipv4: online.stun_ipv4.clone(),
+                nat_type: online.nat_type,
+                infer_benchmark_ms: online.infer_benchmark_ms,
+                on_ac_power: online.on_ac_power,
+                signal_base_url: sig_url.to_owned(),
+            });
+        } else if let Some((_, _, local_name)) =
+            local_trusted_meta.iter().find(|(_, id, _)| *id == dev_id)
+        {
+            // Also allow locally QR-paired compute PCs that are online on the same Hub account.
+            out.push(MergedCloudPeer {
+                device_id: dev_id,
+                device_name: local_name.clone(),
+                can_serve_compute: true,
+                online: online.signal_ready,
+                lan_addrs: online.lan_addrs.clone(),
+                ipv6_addrs: online.ipv6_addrs.clone(),
+                stun_ipv4: online.stun_ipv4.clone(),
+                nat_type: online.nat_type,
+                infer_benchmark_ms: online.infer_benchmark_ms,
+                on_ac_power: online.on_ac_power,
+                signal_base_url: sig_url.to_owned(),
+            });
+        }
     }
+    out
 }
 
-/// Builds up to `MAX_CONCURRENT_PROBE_PEERS` (3) dial targets so stale `primary_lan` / `extra_lan`
-/// addresses can never starve online Hub compute nodes.
+/// Builds up to `MAX_CONCURRENT_PROBE_PEERS` (3) dial targets merging L0 LAN discoveries,
+/// ML-DSA-87-authenticated cached LAN addresses, mDNS/QR LAN addresses, and online cloud peers.
 fn build_dial_targets(
     primary_lan: Option<SocketAddr>,
     extra_lan: &[SocketAddr],
-    hub_peers: Option<&[HubPeerEntry]>,
-    hub_relay_available: bool,
+    cached_lan_addrs: &[CachedLanPeerAddrs],
+    l0_discovered_lan: &HashMap<[u8; 16], Vec<SocketAddr>>,
+    cloud_peers: Option<&[MergedCloudPeer]>,
+    cloud_relay_available: bool,
 ) -> Vec<DialTarget> {
     let primary_lan = primary_lan.filter(|a| !is_virtual_relay_addr(*a));
     let mut targets: Vec<DialTarget> = Vec::new();
     let mut seen_lan: HashSet<SocketAddr> = HashSet::new();
+    let mut seen_dev_ids: HashSet<[u8; 16]> = HashSet::new();
     let mut primary_added = primary_lan.is_none();
 
-    let ranked = hub_peers.map(rank_hub_compute_candidates).unwrap_or_default();
+    let ranked = cloud_peers
+        .map(rank_cloud_compute_candidates)
+        .unwrap_or_default();
     let mut hub_targets: Vec<DialTarget> = Vec::with_capacity(ranked.len());
     for entry in ranked {
-        let lan: Vec<SocketAddr> = entry
-            .lan_addrs
+        let mut lan: Vec<SocketAddr> = Vec::new();
+        // Priority inside LAN: fresh L0 UDP probe > authenticated LAN cache > cloud-reported LAN.
+        if let Some(probed) = l0_discovered_lan.get(&entry.device_id) {
+            for &a in probed {
+                if a.port() != 0 && !is_virtual_relay_addr(a) && !lan.contains(&a) {
+                    lan.push(a);
+                }
+            }
+        }
+        if let Some(cached) = cached_lan_addrs
             .iter()
-            .filter_map(|s| s.parse::<SocketAddr>().ok())
-            .filter(|a| a.port() != 0 && !is_virtual_relay_addr(*a))
-            .collect();
+            .find(|c| c.device_id == entry.device_id)
+        {
+            for raw in &cached.addrs {
+                if let Ok(a) = raw.parse::<SocketAddr>() {
+                    if a.port() != 0 && !is_virtual_relay_addr(a) && !lan.contains(&a) {
+                        lan.push(a);
+                    }
+                }
+            }
+        }
+        for raw in &entry.lan_addrs {
+            if let Ok(a) = raw.parse::<SocketAddr>() {
+                if a.port() != 0 && !is_virtual_relay_addr(a) && !lan.contains(&a) {
+                    lan.push(a);
+                }
+            }
+        }
         let v6: Vec<SocketAddr> = entry
             .ipv6_addrs
             .iter()
@@ -2335,14 +3185,20 @@ fn build_dial_targets(
             .and_then(|s| s.trim().parse::<SocketAddr>().ok())
             .filter(|a| a.is_ipv4() && a.port() != 0 && !is_virtual_relay_addr(*a))
             .map(|a| (entry.device_id, a));
-        let relay_target =
-            (hub_relay_available && entry.device_id != [0_u8; 16]).then_some(entry.device_id);
+        let relay_target = (cloud_relay_available
+            && entry.device_id != [0_u8; 16]
+            && !entry.signal_base_url.is_empty())
+        .then_some(entry.device_id);
         if lan.is_empty() && v6.is_empty() && stun.is_none() && relay_target.is_none() {
             continue;
         }
+        seen_dev_ids.insert(entry.device_id);
         hub_targets.push(DialTarget {
             device_id: Some(entry.device_id),
             relay_target,
+            signal_base_url: (!entry.signal_base_url.is_empty())
+                .then_some(entry.signal_base_url.clone()),
+            peer_nat_type: entry.nat_type,
             fallback_name: if entry.device_name.is_empty() {
                 "PC".to_owned()
             } else {
@@ -2356,7 +3212,7 @@ fn build_dial_targets(
         });
     }
 
-    // 1. If `primary_lan` matches an online Hub peer, merge and prioritize it first.
+    // 1. If `primary_lan` matches an online cloud peer, merge and prioritize it first.
     if let Some(p_addr) = primary_lan {
         if let Some(pos) = hub_targets
             .iter()
@@ -2371,7 +3227,7 @@ fn build_dial_targets(
         }
     }
 
-    // 2. Give online Hub peers guaranteed slots (reserving at most 1 slot for unmatched primary_lan).
+    // 2. Give online cloud peers guaranteed slots (reserving at most 1 slot for unmatched primary_lan).
     let reserved_for_primary = usize::from(!primary_added);
     for t in hub_targets {
         if targets.len() + reserved_for_primary >= MAX_CONCURRENT_PROBE_PEERS {
@@ -2383,12 +3239,73 @@ fn build_dial_targets(
         targets.push(t);
     }
 
-    // 3. Add unmatched `primary_lan` (supports offline QR-paired PCs; never uses relay).
+    // 3. Add L0-discovered or cached LAN-only targets for offline-cloud Hub compute peers.
+    for (&dev_id, addrs) in l0_discovered_lan {
+        if targets.len() + usize::from(!primary_added) >= MAX_CONCURRENT_PROBE_PEERS {
+            break;
+        }
+        if seen_dev_ids.contains(&dev_id) {
+            continue;
+        }
+        let fresh: Vec<SocketAddr> = addrs
+            .iter()
+            .copied()
+            .filter(|a| a.port() != 0 && !is_virtual_relay_addr(*a) && seen_lan.insert(*a))
+            .collect();
+        if !fresh.is_empty() {
+            seen_dev_ids.insert(dev_id);
+            targets.push(DialTarget {
+                device_id: Some(dev_id),
+                relay_target: None,
+                signal_base_url: None,
+                peer_nat_type: NatType::Unknown,
+                fallback_name: "PC".to_owned(),
+                lan_addrs: fresh,
+                ipv6_addrs: Vec::new(),
+                stun_v4: None,
+                fallback_infer_ms: 4,
+                fallback_on_ac: true,
+            });
+        }
+    }
+    for entry in cached_lan_addrs {
+        if targets.len() + usize::from(!primary_added) >= MAX_CONCURRENT_PROBE_PEERS {
+            break;
+        }
+        if seen_dev_ids.contains(&entry.device_id) {
+            continue;
+        }
+        let cached: Vec<SocketAddr> = entry
+            .addrs
+            .iter()
+            .filter_map(|s| s.parse::<SocketAddr>().ok())
+            .filter(|a| a.port() != 0 && !is_virtual_relay_addr(*a) && seen_lan.insert(*a))
+            .collect();
+        if !cached.is_empty() {
+            seen_dev_ids.insert(entry.device_id);
+            targets.push(DialTarget {
+                device_id: Some(entry.device_id),
+                relay_target: None,
+                signal_base_url: None,
+                peer_nat_type: NatType::Unknown,
+                fallback_name: "PC".to_owned(),
+                lan_addrs: cached,
+                ipv6_addrs: Vec::new(),
+                stun_v4: None,
+                fallback_infer_ms: 4,
+                fallback_on_ac: true,
+            });
+        }
+    }
+
+    // 4. Add unmatched `primary_lan` (supports offline QR-paired PCs; never uses relay).
     if let Some(p_addr) = primary_lan {
         if !primary_added && targets.len() < MAX_CONCURRENT_PROBE_PEERS && seen_lan.insert(p_addr) {
             targets.push(DialTarget {
                 device_id: None,
                 relay_target: None,
+                signal_base_url: None,
+                peer_nat_type: NatType::Unknown,
                 fallback_name: "PC".to_owned(),
                 lan_addrs: vec![p_addr],
                 ipv6_addrs: Vec::new(),
@@ -2399,7 +3316,7 @@ fn build_dial_targets(
         }
     }
 
-    // 4. Fill any remaining slots with deduplicated `extra_lan` candidates.
+    // 5. Fill any remaining slots with deduplicated `extra_lan` candidates.
     for &addr in extra_lan {
         if targets.len() >= MAX_CONCURRENT_PROBE_PEERS {
             break;
@@ -2411,6 +3328,8 @@ fn build_dial_targets(
             targets.push(DialTarget {
                 device_id: None,
                 relay_target: None,
+                signal_base_url: None,
+                peer_nat_type: NatType::Unknown,
                 fallback_name: "PC".to_owned(),
                 lan_addrs: vec![addr],
                 ipv6_addrs: Vec::new(),
@@ -2425,31 +3344,52 @@ fn build_dial_targets(
 
 struct MobileP2pState {
     runtime: Option<Arc<tokio::runtime::Runtime>>,
+    local_device_id: [u8; 16],
     local_device_id_hex: String,
     identity_seed: [u8; MLDSA87_SEED_BYTES],
     revoked_peer_ids: HashSet<[u8; 16]>,
     revoked_pubkey_sha384: HashSet<[u8; SHA384_BYTES]>,
     local_pinned_pubkeys: Vec<[u8; MLDSA87_PUBKEY_BYTES]>,
-    local_trusted_meta: Vec<([u8; SHA384_BYTES], [u8; 16], String)>,
+    local_trusted_meta: Vec<TrustedPeerMeta>,
+    peer_directory_peers: Vec<TrustedPeer>,
     trust_state: Arc<Mutex<ServerTrustState>>,
-    trusted_meta: Arc<Vec<([u8; SHA384_BYTES], [u8; 16], String)>>,
+    trusted_meta: TrustedPeerMetaList,
     client_v4: Arc<P2pClient>,
     client_v6: Option<Arc<P2pClient>>,
     peer_addr: Option<SocketAddr>,
     extra_lan_addrs: Vec<SocketAddr>,
+    cached_lan_addrs: Vec<CachedLanPeerAddrs>,
     hub_base_url: String,
     hub_client: Option<HubClient>,
+    client_keys: Arc<ClientKeySet>,
+    fallback_relay_map_url: String,
     device_token: Option<[u8; DEVICE_TOKEN_BYTES]>,
+    user_id: Option<[u8; 16]>,
+    user_epoch: u64,
+    dir_seq: u64,
+    peer_directory_sha384: Option<Vec<u8>>,
+    lan_discovery_key: Option<[u8; LAN_DISCOVERY_KEY_BYTES]>,
+    passport: Option<Zeroizing<String>>,
+    passport_expires_at_unix: i64,
+    passport_refreshed_at_unix: i64,
+    relay_map: Option<VerifiedRelayMap>,
+    relay_map_envelope: Option<SignedEnvelope>,
+    relay_map_seq: u64,
+    relay_map_sha384: Option<Vec<u8>>,
     conn: Option<P2pConnection>,
     active_relay: Option<ActiveRelayResources>,
     active_peer: Option<ActivePeerInfoFfi>,
+    active_relay_node_url: Option<String>,
+    last_nat_type: NatType,
+    self_stun_cache: Option<(Instant, DualStunResult)>,
     consecutive_timeouts: u32,
     consecutive_dial_failures: u32,
     last_election_at: Option<Instant>,
     cooldown_until: Option<Instant>,
-    cached_hub_peers: Option<(Instant, Vec<HubPeerEntry>)>,
+    cached_cloud_peers: Option<(Instant, Vec<MergedCloudPeer>)>,
     last_direct_fail_reason: String,
     hub_unauthorized_token_sha384: Arc<Mutex<Option<String>>>,
+    hub_credentials_update: Arc<Mutex<Option<Vec<u8>>>>,
     cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
     rank_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
     pending_lua: Arc<Mutex<Option<PendingLuaProposalFfi>>>,
@@ -2458,6 +3398,10 @@ struct MobileP2pState {
     listener_task: Option<tokio::task::JoinHandle<()>>,
     datagram_rx_task: Option<tokio::task::JoinHandle<()>>,
     datagram_waiters: DatagramWaiterMap,
+    #[cfg(test)]
+    enable_l0_lan_probe_in_test: bool,
+    #[cfg(test)]
+    test_l0_probe_dest: Option<SocketAddr>,
 }
 
 impl MobileP2pState {
@@ -2512,6 +3456,8 @@ impl MobileP2pState {
         self.close_active_conn(b"network-changed");
         self.close_all_relay_slots();
         self.consecutive_timeouts = 0;
+        self.self_stun_cache = None;
+        self.last_nat_type = NatType::Unknown;
         let Ok(identity) = MlDsa87Identity::from_seed(self.identity_seed) else {
             return;
         };
@@ -2550,6 +3496,115 @@ impl MobileP2pState {
         self.elect_and_connect(bypass_cooldown)
     }
 
+    fn rebuild_trust_state_from_peers(&mut self) {
+        let mut pinned_pubkeys = self.local_pinned_pubkeys.clone();
+        let mut trusted_meta = self.local_trusted_meta.clone();
+        for peer in &self.peer_directory_peers {
+            if peer.device_id == self.local_device_id || peer.validate().is_err() {
+                continue;
+            }
+            let Ok(pk) = <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(peer.mldsa87_pubkey.as_slice())
+            else {
+                continue;
+            };
+            let fp = sha384_bytes(&pk);
+            if self.revoked_peer_ids.contains(&peer.device_id)
+                || self.revoked_pubkey_sha384.contains(&fp)
+            {
+                continue;
+            }
+            let qr_conflict = self.local_trusted_meta.iter().any(|(mfp, mid, _)| {
+                (*mid == peer.device_id && *mfp != fp) || (*mfp == fp && *mid != peer.device_id)
+            });
+            if qr_conflict {
+                continue;
+            }
+            if !pinned_pubkeys.iter().any(|k| k == &pk) {
+                pinned_pubkeys.push(pk);
+            }
+            if let Some((_, _, name_slot)) = trusted_meta
+                .iter_mut()
+                .find(|(mfp, mid, _)| *mfp == fp && *mid == peer.device_id)
+            {
+                if !peer.device_name.is_empty() {
+                    *name_slot = peer.device_name.clone();
+                }
+            } else {
+                trusted_meta.push((fp, peer.device_id, peer.device_name.clone()));
+            }
+        }
+
+        let active_conn_revoked = if let Ok(mut guard) = self.trust_state.lock() {
+            guard.pinned_pubkeys = pinned_pubkeys;
+            self.conn.as_ref().is_some_and(|c| {
+                extract_peer_mldsa87_pubkey(c)
+                    .map(|pk| !guard.pinned_pubkeys.iter().any(|k| k == &pk))
+                    .unwrap_or(true)
+            })
+        } else {
+            false
+        };
+        let active_ids: HashSet<[u8; 16]> = trusted_meta.iter().map(|(_, id, _)| *id).collect();
+        self.cached_lan_addrs
+            .retain(|c| c.device_id != self.local_device_id && active_ids.contains(&c.device_id));
+        self.trusted_meta = Arc::new(trusted_meta);
+        if active_conn_revoked {
+            self.close_active_conn(b"peer-revoked");
+        }
+    }
+
+    fn emit_credentials_update(&self, update: &HubCredentialsUpdate) {
+        if let Ok(mut slot) = self.hub_credentials_update.lock() {
+            let mut combined = match slot.take() {
+                Some(mut old_bytes) => {
+                    let parsed = serde_json::from_slice::<HubCredentialsUpdate>(&old_bytes).ok();
+                    old_bytes.zeroize();
+                    parsed.unwrap_or_default()
+                }
+                None => HubCredentialsUpdate::default(),
+            };
+            combined.merge_from(update.clone());
+            if let Ok(bytes) = serde_json::to_vec(&combined) {
+                *slot = Some(bytes);
+            }
+        }
+    }
+
+    fn ensure_relay_map(&mut self) -> Option<VerifiedRelayMap> {
+        if let Some(ref rm) = self.relay_map {
+            return Some(rm.clone());
+        }
+        let allow_dev = is_dev_loopback_hub_url(&self.hub_base_url);
+        let dummy = DeviceCredentialsBlob {
+            version: 1,
+            device_id: self.local_device_id,
+            mldsa87_seed: [0_u8; MLDSA87_SEED_BYTES],
+            device_token: None,
+            hub_base_url: self.hub_base_url.clone(),
+            trusted_peers: Vec::new(),
+            mdns_secret: None,
+            revoked_peer_ids: Vec::new(),
+            revoked_pubkey_sha384: Vec::new(),
+            user_id: None,
+            user_epoch: 0,
+            dir_seq: 0,
+            lan_discovery_key: None,
+            peer_directory_sha384: None,
+            passport: None,
+            passport_expires_at_unix: 0,
+            passport_refreshed_at_unix: 0,
+            relay_map_envelope: self.relay_map_envelope.clone(),
+            relay_map_seq: self.relay_map_seq,
+            relay_map_sha384: self.relay_map_sha384.clone(),
+            cached_lan_addrs: Vec::new(),
+        };
+        if let Ok(rm) = load_active_relay_map(&dummy, &self.client_keys, allow_dev) {
+            self.relay_map = Some(rm.clone());
+            return Some(rm);
+        }
+        None
+    }
+
     fn handle_hub_unauthorized(&mut self, failed_token: &[u8; DEVICE_TOKEN_BYTES]) {
         let matches = self
             .device_token
@@ -2567,7 +3622,20 @@ impl MobileP2pState {
         }
         self.device_token = None;
         self.hub_client = None;
-        self.cached_hub_peers = None;
+        self.passport = None;
+        self.passport_expires_at_unix = 0;
+        self.passport_refreshed_at_unix = 0;
+        if let Some(ref mut key) = self.lan_discovery_key {
+            key.zeroize();
+        }
+        self.lan_discovery_key = None;
+        self.user_id = None;
+        self.user_epoch = 0;
+        self.dir_seq = 0;
+        self.peer_directory_sha384 = None;
+        self.peer_directory_peers.clear();
+        self.cached_cloud_peers = None;
+        self.active_relay_node_url = None;
 
         let local_pinned = self.local_pinned_pubkeys.clone();
         let local_meta = self.local_trusted_meta.clone();
@@ -2586,10 +3654,379 @@ impl MobileP2pState {
         } else {
             true
         };
+        let local_ids: HashSet<[u8; 16]> =
+            self.local_trusted_meta.iter().map(|(_, id, _)| *id).collect();
+        self.cached_lan_addrs
+            .retain(|c| c.device_id != self.local_device_id && local_ids.contains(&c.device_id));
         self.trusted_meta = Arc::new(local_meta);
         if active_conn_revoked || active_is_relay {
             self.close_active_conn(b"hub-revoked");
         }
+    }
+
+    fn apply_passport_refresh_response(
+        &mut self,
+        raw_token: &[u8; DEVICE_TOKEN_BYTES],
+        resp: ime_p2p_quic::PassportRefreshResult,
+    ) -> bool {
+        // Build a temporary credentials view to apply anti-rollback & self-revocation checks.
+        let mut temp = DeviceCredentialsBlob {
+            version: 1,
+            device_id: self.local_device_id,
+            mldsa87_seed: [0_u8; MLDSA87_SEED_BYTES],
+            device_token: self.device_token,
+            hub_base_url: self.hub_base_url.clone(),
+            trusted_peers: self.peer_directory_peers.clone(),
+            mdns_secret: None,
+            revoked_peer_ids: self.revoked_peer_ids.iter().copied().collect(),
+            revoked_pubkey_sha384: self
+                .revoked_pubkey_sha384
+                .iter()
+                .map(|h| h.to_vec())
+                .collect(),
+            user_id: self.user_id,
+            user_epoch: self.user_epoch,
+            dir_seq: self.dir_seq,
+            lan_discovery_key: self.lan_discovery_key,
+            peer_directory_sha384: self.peer_directory_sha384.clone(),
+            passport: self.passport.as_ref().map(|p| (**p).clone()),
+            passport_expires_at_unix: self.passport_expires_at_unix,
+            passport_refreshed_at_unix: self.passport_refreshed_at_unix,
+            relay_map_envelope: self.relay_map_envelope.clone(),
+            relay_map_seq: self.relay_map_seq,
+            relay_map_sha384: self.relay_map_sha384.clone(),
+            cached_lan_addrs: self.cached_lan_addrs.clone(),
+        };
+        let outcome = match apply_verified_peer_directory(&mut temp, &resp.peer_directory, false) {
+            Ok(o) => o,
+            Err(_) => return false,
+        };
+        if matches!(outcome, ApplyPeerDirOutcome::SelfRevoked { .. }) {
+            let failed = Zeroizing::new(*raw_token);
+            self.handle_hub_unauthorized(&failed);
+            return false;
+        }
+        let _ = apply_verified_relay_map(&mut temp, &resp.relay_map, resp.relay_map_envelope.clone());
+        let now = now_unix_secs();
+        self.user_id = temp.user_id;
+        self.user_epoch = temp.user_epoch;
+        self.dir_seq = temp.dir_seq;
+        self.peer_directory_sha384 = temp.peer_directory_sha384.clone();
+        self.lan_discovery_key = temp.lan_discovery_key;
+        self.peer_directory_peers = temp
+            .trusted_peers
+            .iter()
+            .filter(|p| p.hub_only)
+            .cloned()
+            .collect();
+        self.cached_lan_addrs = temp.cached_lan_addrs.clone();
+        self.passport = Some(Zeroizing::new(resp.passport.clone()));
+        self.passport_expires_at_unix = resp.passport_expires_at_unix;
+        self.passport_refreshed_at_unix = now;
+        if temp.relay_map_seq >= self.relay_map_seq || self.relay_map.is_none() {
+            self.relay_map = Some(resp.relay_map);
+            self.relay_map_envelope = temp.relay_map_envelope.clone();
+            self.relay_map_seq = temp.relay_map_seq;
+            self.relay_map_sha384 = temp.relay_map_sha384.clone();
+        }
+        self.rebuild_trust_state_from_peers();
+        let tok_sha = encode_hex(&sha384_bytes(raw_token));
+        self.emit_credentials_update(&HubCredentialsUpdate {
+            expected_token_sha384_hex: Some(tok_sha),
+            user_id: self.user_id,
+            user_epoch: Some(self.user_epoch),
+            dir_seq: Some(self.dir_seq),
+            peer_directory_sha384: self.peer_directory_sha384.clone(),
+            lan_discovery_key: self.lan_discovery_key,
+            passport: Some(resp.passport),
+            passport_expires_at_unix: Some(self.passport_expires_at_unix),
+            passport_refreshed_at_unix: Some(now),
+            relay_map_envelope: self.relay_map_envelope.clone(),
+            relay_map_seq: Some(self.relay_map_seq),
+            relay_map_sha384: self.relay_map_sha384.clone(),
+            hub_trusted_peers: Some(self.peer_directory_peers.clone()),
+            authenticated_lan_addr: None,
+            authenticated_lan_addrs: Vec::new(),
+        });
+        true
+    }
+
+    /// Calls `POST /api/v1/ime/passport/refresh` on `imehub.socie.link` (the ONLY place where
+    /// `device_token` leaves the device post-pairing) to refresh the 14-day `Passport`,
+    /// `PeerDirectory`, and `RelayMap` with strict ClientKey signature & anti-rollback checks.
+    fn refresh_passport_from_imehub(
+        &mut self,
+        cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
+        start_cancel_gen: u64,
+        timeout: Duration,
+    ) -> Result<bool, FfiError> {
+        let Some(raw_token) = self.device_token else {
+            return Ok(false);
+        };
+        if self.hub_client.is_none() {
+            self.hub_client =
+                HubClient::new_with_timeout(&self.hub_base_url, HUB_CLIENT_SHORT_TIMEOUT).ok();
+        }
+        let Some(hub) = self.hub_client.clone() else {
+            return Ok(false);
+        };
+        let token = Zeroizing::new(raw_token);
+        let expected_uid = self.user_id;
+        let client_keys = Arc::clone(&self.client_keys);
+        let allow_dev = is_dev_loopback_hub_url(&self.hub_base_url);
+        let rt = self.rt()?;
+        let fetched = rt.block_on(async {
+            tokio::select! {
+                _ = wait_cancel_gen(cancel_rx, start_cancel_gen) => None,
+                res = tokio::time::timeout(
+                    timeout,
+                    tokio::task::spawn_blocking(move || {
+                        hub.refresh_passport(&token, expected_uid, None, &client_keys, allow_dev)
+                    }),
+                ) => Some(res),
+            }
+        });
+        let Some(fetched) = fetched else {
+            return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+        };
+        match fetched {
+            Ok(Ok(Ok(resp))) => Ok(self.apply_passport_refresh_response(&raw_token, resp)),
+            Ok(Ok(Err(err))) if err.is_unauthorized() => {
+                let failed = Zeroizing::new(raw_token);
+                self.handle_hub_unauthorized(&failed);
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn try_fetch_fallback_relay_map(
+        &mut self,
+        cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
+        start_cancel_gen: u64,
+        timeout: Duration,
+    ) -> Result<bool, FfiError> {
+        let url = self.fallback_relay_map_url.clone();
+        let keys = Arc::clone(&self.client_keys);
+        let allow_dev = is_dev_loopback_hub_url(&self.hub_base_url) || is_dev_loopback_hub_url(&url);
+        let rt = self.rt()?;
+        let fetched = rt.block_on(async {
+            tokio::select! {
+                _ = wait_cancel_gen(cancel_rx, start_cancel_gen) => None,
+                res = tokio::time::timeout(
+                    timeout,
+                    tokio::task::spawn_blocking(move || {
+                        fetch_signed_relay_map_url(&url, &keys, allow_dev, timeout)
+                    }),
+                ) => Some(res),
+            }
+        });
+        let Some(fetched) = fetched else {
+            return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+        };
+        let Ok(Ok(Ok((verified_rm, env)))) = fetched else {
+            return Ok(false);
+        };
+        if verified_rm
+            .check_anti_rollback(self.relay_map_seq, self.relay_map_sha384.as_deref())
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if verified_rm.map_seq > self.relay_map_seq || self.relay_map.is_none() {
+            self.relay_map_seq = verified_rm.map_seq;
+            self.relay_map_sha384 = Some(verified_rm.content_sha384.to_vec());
+            self.relay_map_envelope = Some(env.clone());
+            self.relay_map = Some(verified_rm);
+            let mut upd = HubCredentialsUpdate::default();
+            upd.relay_map_envelope = Some(env);
+            upd.relay_map_seq = Some(self.relay_map_seq);
+            upd.relay_map_sha384 = self.relay_map_sha384.clone();
+            self.emit_credentials_update(&upd);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Concurrently queries up to 4 healthy nodes in `relay_map` for `/api/v1/ime/peers`
+    /// using ONLY `Passport` (never `device_token`). Returns `(any_ok, any_auth_rejected, nodes_online)`.
+    fn query_multinode_cloud_peers(
+        &self,
+        relay_map: &VerifiedRelayMap,
+        passport: &str,
+        cancel_rx: &mut tokio::sync::watch::Receiver<u64>,
+        start_cancel_gen: u64,
+        timeout: Duration,
+    ) -> Result<MultinodePeersResult, FfiError> {
+        let nodes: Vec<(String, String, i32)> = relay_map
+            .sorted_nodes()
+            .into_iter()
+            .take(MAX_CONCURRENT_RELAY_NODES)
+            .map(|n| (n.id.clone(), n.signal_base_url.clone(), n.priority))
+            .collect();
+        if nodes.is_empty() {
+            return Ok((false, false, Vec::new()));
+        }
+        let rt = self.rt()?;
+        let pass_arc = Arc::new(Zeroizing::new(passport.to_owned()));
+        let res = rt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for (node_id, sig_url, prio) in nodes {
+                let p = Arc::clone(&pass_arc);
+                set.spawn(async move {
+                    let sig_url_req = sig_url.clone();
+                    let call = tokio::task::spawn_blocking(move || {
+                        let cli = RelayNodeClient::new_with_timeout(&sig_url_req, timeout)?;
+                        cli.get_peers(&p)
+                    });
+                    match tokio::time::timeout(timeout, call).await {
+                        Ok(Ok(Ok(snap))) => (true, false, Some((node_id, sig_url, prio, snap.peers))),
+                        Ok(Ok(Err(err))) => (false, err.is_unauthorized(), None),
+                        _ => (false, false, None),
+                    }
+                });
+            }
+            let mut any_ok = false;
+            let mut any_auth_rej = false;
+            let mut results = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel_gen(cancel_rx, start_cancel_gen) => {
+                        set.abort_all();
+                        return None;
+                    }
+                    next = set.join_next() => {
+                        match next {
+                            Some(Ok((ok, rej, item))) => {
+                                any_ok |= ok;
+                                any_auth_rej |= rej;
+                                if let Some(entry) = item {
+                                    results.push(entry);
+                                }
+                            }
+                            Some(Err(_)) => {}
+                            None => break,
+                        }
+                    }
+                }
+            }
+            Some((any_ok, any_auth_rej, results))
+        });
+        res.ok_or_else(|| FfiError::Engine("P2P wakeup cancelled".to_owned()))
+    }
+
+    fn collect_l0_compute_ids(&self) -> Vec<[u8; 16]> {
+        let mut ids: Vec<[u8; 16]> = Vec::new();
+        for p in &self.peer_directory_peers {
+            if p.can_serve_compute
+                && p.device_id != self.local_device_id
+                && p.device_id != [0_u8; 16]
+                && !ids.contains(&p.device_id)
+            {
+                ids.push(p.device_id);
+            }
+        }
+        // Include locally QR+Hub dual-paired compute PCs (`!hub_only`) as well.
+        for (_, id, _) in &self.local_trusted_meta {
+            if *id != self.local_device_id && *id != [0_u8; 16] && !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+
+    fn install_probed_winner(&mut self, probed: ProbedCandidate) -> Result<P2pConnection, FfiError> {
+        self.close_active_conn(b"reelected");
+        // Record LAN `ip:port` ONLY after completing mutual ML-DSA-87 handshake (§4.1)!
+        if probed.info.is_lan && probed.probe.device_id != [0_u8; 16] {
+            let remote = probed.conn.remote_address();
+            let mut tmp_blob = DeviceCredentialsBlob {
+                version: 1,
+                device_id: self.local_device_id,
+                mldsa87_seed: [0_u8; MLDSA87_SEED_BYTES],
+                device_token: None,
+                hub_base_url: String::new(),
+                trusted_peers: Vec::new(),
+                mdns_secret: None,
+                revoked_peer_ids: Vec::new(),
+                revoked_pubkey_sha384: Vec::new(),
+                user_id: None,
+                user_epoch: 0,
+                dir_seq: 0,
+                lan_discovery_key: None,
+                peer_directory_sha384: None,
+                passport: None,
+                passport_expires_at_unix: 0,
+                passport_refreshed_at_unix: 0,
+                relay_map_envelope: None,
+                relay_map_seq: 0,
+                relay_map_sha384: None,
+                cached_lan_addrs: self.cached_lan_addrs.clone(),
+            };
+            let allow_test_local_cache = {
+                #[cfg(test)]
+                {
+                    self.enable_l0_lan_probe_in_test
+                }
+                #[cfg(not(test))]
+                {
+                    false
+                }
+            };
+            if tmp_blob.record_authenticated_lan_addr(
+                probed.probe.device_id,
+                remote,
+                allow_test_local_cache,
+            ) {
+                self.cached_lan_addrs = std::mem::take(&mut tmp_blob.cached_lan_addrs);
+                let mut upd = HubCredentialsUpdate::default();
+                upd.authenticated_lan_addr = Some((probed.probe.device_id, remote.to_string()));
+                self.emit_credentials_update(&upd);
+            }
+        }
+        if let Some(sig_url) = probed.signal_base_url {
+            self.active_relay_node_url = Some(sig_url);
+        }
+        let conn_waiters: DatagramWaiterMap = Arc::new(Mutex::new(HashMap::new()));
+        let rt = self.rt_arc()?;
+        self.listener_task = Some(spawn_incoming_bi_listener(
+            &rt,
+            probed.conn.clone(),
+            Arc::clone(&self.pending_lua),
+            Arc::clone(&self.clipboard_sync_enabled),
+            Arc::clone(&self.incoming_clipboard),
+        ));
+        self.datagram_rx_task = Some(spawn_datagram_rx_router(
+            &rt,
+            probed.conn.clone(),
+            Arc::clone(&conn_waiters),
+        ));
+        self.datagram_waiters = conn_waiters;
+        self.cooldown_until = None;
+        self.consecutive_dial_failures = 0;
+        self.consecutive_timeouts = 0;
+        self.last_direct_fail_reason = if probed.info.channel == "RELAY" {
+            let t = &probed.telemetry;
+            if t.skipped_symmetric_nat.load(Ordering::Acquire) {
+                "symmetric_nat"
+            } else if t.stun_probe_failed.load(Ordering::Acquire) {
+                "stun_blocked"
+            } else if t.attempted_punch.load(Ordering::Acquire) {
+                "symmetric_nat"
+            } else if t.attempted_lan.load(Ordering::Acquire) {
+                "lan_timeout"
+            } else {
+                "ipv6_unavailable"
+            }
+            .to_owned()
+        } else {
+            String::new()
+        };
+        self.active_relay = probed.relay;
+        self.active_peer = Some(probed.info);
+        self.conn = Some(probed.conn.clone());
+        Ok(probed.conn)
     }
 
     fn elect_and_connect(&mut self, bypass_cooldown: bool) -> Result<P2pConnection, FfiError> {
@@ -2599,14 +4036,26 @@ impl MobileP2pState {
     fn elect_and_connect_with_stun(
         &mut self,
         bypass_cooldown: bool,
-        stun_probe_override: Option<SocketAddr>,
+        stun_probe_override: Option<Vec<SocketAddr>>,
+    ) -> Result<P2pConnection, FfiError> {
+        self.elect_and_connect_inner(bypass_cooldown, stun_probe_override, true)
+    }
+
+    fn elect_and_connect_inner(
+        &mut self,
+        bypass_cooldown: bool,
+        stun_probe_override: Option<Vec<SocketAddr>>,
+        allow_auth_retry: bool,
     ) -> Result<P2pConnection, FfiError> {
         if !bypass_cooldown && self.cooldown_until.is_some_and(|until| Instant::now() < until) {
             return Err(FfiError::Engine("P2P reconnect cooldown active".to_owned()));
         }
+        let has_cached_lan = !self.cached_lan_addrs.is_empty();
+        let has_hub_or_passport = self.device_token.is_some() || self.passport.is_some();
         if self.peer_addr.is_none()
             && self.extra_lan_addrs.is_empty()
-            && self.device_token.is_none()
+            && !has_cached_lan
+            && !has_hub_or_passport
         {
             return Err(FfiError::Engine(
                 "no LAN peer address or Hub account configured".to_owned(),
@@ -2618,92 +4067,683 @@ impl MobileP2pState {
 
         let primary_lan = self.peer_addr;
         let extra_lan = self.extra_lan_addrs.clone();
-        let hub_base_url = self.hub_base_url.clone();
-        if self.hub_client.is_none() && self.device_token.is_some() {
-            self.hub_client = HubClient::new_with_timeout(&hub_base_url, HUB_CLIENT_SHORT_TIMEOUT).ok();
-        }
-        let hub_client_for_peers = self.hub_client.clone();
-        let device_token_for_peers = self.device_token;
-        let cached_peers = self
-            .cached_hub_peers
-            .as_ref()
-            .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(HUB_PEERS_CACHE_SECS))
-            .map(|(_, peers)| peers.clone());
-        let race_budget_ms = if device_token_for_peers.is_some() {
+        let race_budget_ms = if has_hub_or_passport {
             P2P_WAN_RACE_BUDGET_MS
         } else {
             P2P_LAN_RACE_BUDGET_MS
         };
         let overall_deadline = Instant::now() + Duration::from_millis(race_budget_ms);
 
-        // Step 1: Refresh Hub peers first so `trust_state.pinned_pubkeys`, `trusted_meta`, and any
-        // currently active connection reflect remote revocations BEFORE dialing targets.
-        let hub_peers: Option<Vec<HubPeerEntry>> = if let (Some(token), Some(hub)) =
-            (device_token_for_peers, hub_client_for_peers)
-        {
-            if let Some(cached) = cached_peers {
-                Some(cached)
+        let now = now_unix_secs();
+        let passport_missing = self
+            .passport
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty());
+        let passport_expiring = self.passport_expires_at_unix > 0
+            && self.passport_expires_at_unix.saturating_sub(now) < PASSPORT_MIN_REMAINING_SECS;
+        let passport_stale_24h = self.passport_refreshed_at_unix == 0
+            || now.saturating_sub(self.passport_refreshed_at_unix) >= PASSPORT_REFRESH_INTERVAL_SECS;
+        let need_passport_refresh =
+            self.device_token.is_some() && (passport_missing || passport_expiring || passport_stale_24h);
+
+        let should_run_l0 = {
+            #[cfg(test)]
+            {
+                self.enable_l0_lan_probe_in_test && self.lan_discovery_key.is_some()
+            }
+            #[cfg(not(test))]
+            {
+                self.lan_discovery_key.is_some()
+            }
+        };
+        let l0_compute_ids = if should_run_l0 {
+            self.collect_l0_compute_ids()
+        } else {
+            Vec::new()
+        };
+        let l0_probe_dests: Vec<SocketAddr> = {
+            #[cfg(test)]
+            {
+                if let Some(d) = self.test_l0_probe_dest {
+                    vec![d]
+                } else {
+                    default_lan_probe_destinations()
+                }
+            }
+            #[cfg(not(test))]
+            {
+                default_lan_probe_destinations()
+            }
+        };
+        let cached_peers = self
+            .cached_cloud_peers
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(HUB_PEERS_CACHE_SECS))
+            .map(|(_, peers)| peers.clone());
+
+        // Step 1 (L0 Zero-Server Fast Path, `ime-relay-design.md` §4.1):
+        // When `has_hub_or_passport` is true, `cached_cloud_peers` is cold, and we have L0/local
+        // LAN candidates, race L0 UDP discovery + direct LAN dial CONCURRENTLY against any due
+        // `imehub` refresh or cloud `/peers` fetch!
+        // - On the same LAN (even with total internet blackout!), L0 connects in ~10ms without
+        //   blocking on hanging cloud/imehub/fallback HTTP requests.
+        // - Cross-network (5G / remote Wi-Fi), cloud discovery runs at `t = 0ms` with zero
+        //   serial 120ms L0 penalty!
+        let mut l0_discovered_lan: HashMap<[u8; 16], Vec<SocketAddr>> = HashMap::new();
+        let mut l0_probed_with_key: Option<[u8; LAN_DISCOVERY_KEY_BYTES]> = None;
+        let has_any_l0_source = primary_lan.is_some()
+            || !extra_lan.is_empty()
+            || !self.cached_lan_addrs.is_empty()
+            || (should_run_l0 && !l0_compute_ids.is_empty());
+
+        let mut pre_fetched_cloud: Option<MultinodePeersResult> = None;
+        let mut passport_refresh_done = false;
+
+        if has_hub_or_passport && cached_peers.is_none() && has_any_l0_source {
+            let lan_key_opt = should_run_l0.then_some(self.lan_discovery_key).flatten();
+            let cached_lan_snapshot = self.cached_lan_addrs.clone();
+            let c4_l0 = Arc::clone(&self.client_v4);
+            let c6_l0 = self.client_v6.clone();
+            let tm_l0 = Arc::clone(&self.trusted_meta);
+            let l0_found_shared: Arc<Mutex<HashMap<[u8; 16], Vec<SocketAddr>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let l0_found_bg = Arc::clone(&l0_found_shared);
+            let l0_probe_completed = Arc::new(AtomicBool::new(false));
+            let l0_probe_completed_bg = Arc::clone(&l0_probe_completed);
+
+            // Prepare optional concurrent cloud task (either Passport refresh if due, or direct `/peers`).
+            let raw_tok_for_refresh = need_passport_refresh.then_some(self.device_token).flatten();
+            if raw_tok_for_refresh.is_some() && self.hub_client.is_none() {
+                self.hub_client =
+                    HubClient::new_with_timeout(&self.hub_base_url, HUB_CLIENT_SHORT_TIMEOUT).ok();
+            }
+            let hub_for_refresh = raw_tok_for_refresh
+                .and_then(|_| self.hub_client.clone());
+            let expected_uid_refresh = self.user_id;
+            let client_keys_refresh = Arc::clone(&self.client_keys);
+            let allow_dev_refresh = is_dev_loopback_hub_url(&self.hub_base_url);
+
+            let peers_req_params = if raw_tok_for_refresh.is_none() {
+                self.passport.clone().and_then(|p| {
+                    let rm = self.ensure_relay_map()?;
+                    let nodes: Vec<(String, String, i32)> = rm
+                        .sorted_nodes()
+                        .into_iter()
+                        .take(MAX_CONCURRENT_RELAY_NODES)
+                        .map(|n| (n.id.clone(), n.signal_base_url.clone(), n.priority))
+                        .collect();
+                    (!nodes.is_empty()).then_some((p, nodes))
+                })
             } else {
-                let remaining = overall_deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
-                let hub_for_peers = hub.clone();
-                let req_token = Zeroizing::new(token);
-                let rt = self.rt()?;
-                let fetched = rt.block_on(async {
-                    tokio::select! {
-                        _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => None,
-                        res = tokio::time::timeout(
-                            remaining,
-                            tokio::task::spawn_blocking(move || hub_for_peers.get_peers(&req_token)),
-                        ) => Some(res),
-                    }
-                });
-                let Some(fetched) = fetched else {
-                    return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
-                };
-                match fetched {
-                    Ok(Ok(Ok(snapshot))) => {
-                        let reconciled = reconcile_hub_peers(
-                            snapshot.self_device_id,
-                            &snapshot.peers,
-                            &self.revoked_peer_ids,
-                            &self.revoked_pubkey_sha384,
-                            &self.local_pinned_pubkeys,
-                            &self.local_trusted_meta,
+                None
+            };
+
+            enum ConcurrentOutcome {
+                Cancelled,
+                L0Winner {
+                    winner: Box<ProbedCandidate>,
+                    refresh_res: Box<Option<PassportRefreshOutcome>>,
+                },
+                CloudFirst {
+                    refresh_res: Box<Option<PassportRefreshOutcome>>,
+                    peers_res: Option<MultinodePeersResult>,
+                },
+            }
+
+            let cloud_timeout = overall_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
+            let rt = self.rt()?;
+            let concurrent_res = rt.block_on({
+                let mut cancel_rx_c = cancel_rx.clone();
+                let mut cancel_rx_top = cancel_rx.clone();
+                let extra_lan_l0 = extra_lan.clone();
+                let l0_ids = l0_compute_ids.clone();
+                let l0_dests = l0_probe_dests.clone();
+                async move {
+                    let l0_fut = async move {
+                        let mut initial_targets = build_dial_targets(
+                            primary_lan,
+                            &extra_lan_l0,
+                            &cached_lan_snapshot,
+                            &HashMap::new(),
+                            None,
+                            false,
                         );
-                        let active_conn_revoked = if let Ok(mut guard) = self.trust_state.lock() {
-                            guard.pinned_pubkeys = reconciled.pinned_pubkeys;
-                            self.conn.as_ref().is_some_and(|c| {
-                                extract_peer_mldsa87_pubkey(c)
-                                    .map(|pk| !guard.pinned_pubkeys.iter().any(|k| k == &pk))
-                                    .unwrap_or(true)
-                            })
-                        } else {
-                            false
-                        };
-                        if active_conn_revoked {
-                            self.close_active_conn(b"peer-revoked");
+                        let mut dialed_lan: HashSet<SocketAddr> = HashSet::new();
+                        for t in &initial_targets {
+                            for &a in &t.lan_addrs {
+                                dialed_lan.insert(a);
+                            }
                         }
-                        self.trusted_meta = Arc::new(reconciled.trusted_meta);
-                        let has_online_compute = reconciled
-                            .active_hub_peers
-                            .iter()
-                            .any(|e| e.online && e.can_serve_compute);
-                        self.cached_hub_peers = if has_online_compute {
-                            Some((Instant::now(), reconciled.active_hub_peers.clone()))
+                        let mut dial_set: tokio::task::JoinSet<Option<ProbedCandidate>> =
+                            tokio::task::JoinSet::new();
+                        let spawn_lan_dial =
+                            |set: &mut tokio::task::JoinSet<Option<ProbedCandidate>>,
+                             target: DialTarget,
+                             c4: &Arc<P2pClient>,
+                             c6: &Option<Arc<P2pClient>>,
+                             tm: &TrustedPeerMetaList,
+                             crx: &tokio::sync::watch::Receiver<u64>| {
+                                let c4_i = Arc::clone(c4);
+                                let c6_i = c6.clone();
+                                let tm_i = Arc::clone(tm);
+                                let cancel_i = crx.clone();
+                                set.spawn(async move {
+                                    dial_single_target(
+                                        target,
+                                        c4_i,
+                                        c6_i,
+                                        None,
+                                        tm_i,
+                                        Arc::new(AtomicBool::new(false)),
+                                        Arc::new(DialAttemptTelemetry::default()),
+                                        Arc::new(tokio::sync::OnceCell::new()),
+                                        None,
+                                        None,
+                                        cancel_i,
+                                        start_cancel_gen,
+                                    )
+                                    .await
+                                });
+                            };
+                        for t in initial_targets.drain(..) {
+                            spawn_lan_dial(&mut dial_set, t, &c4_l0, &c6_l0, &tm_l0, &cancel_rx_c);
+                        }
+
+                        let mut probe_handle = lan_key_opt.filter(|_| !l0_ids.is_empty()).map(|key| {
+                            tokio::spawn(async move {
+                                probe_lan_peers(
+                                    &key,
+                                    &l0_ids,
+                                    &l0_dests,
+                                    Duration::from_millis(L0_LAN_PROBE_TIMEOUT_MS),
+                                    cfg!(test),
+                                )
+                                .await
+                            })
+                        });
+
+                        let mut collected: Vec<ProbedCandidate> = Vec::new();
+                        let mut grace_deadline: Option<Instant> = None;
+                        let l0_cap = Instant::now() + Duration::from_millis(P2P_LAN_HEADSTART_MS + 150);
+
+                        loop {
+                            let has_probe = probe_handle.is_some();
+                            if !has_probe && dial_set.is_empty() {
+                                break;
+                            }
+                            let now = Instant::now();
+                            let cap = match grace_deadline {
+                                Some(g) => g.min(l0_cap),
+                                None => l0_cap,
+                            };
+                            if now >= cap {
+                                break;
+                            }
+                            let wait = cap.saturating_duration_since(now);
+                            tokio::select! {
+                                biased;
+                                _ = wait_cancel_gen(&mut cancel_rx_c, start_cancel_gen) => {
+                                    if let Some(h) = probe_handle.take() {
+                                        h.abort();
+                                    }
+                                    dial_set.abort_all();
+                                    close_probed_candidates(collected, b"wakeup-cancelled");
+                                    return None;
+                                }
+                                probe_res = async {
+                                    match probe_handle.as_mut() {
+                                        Some(h) => h.await,
+                                        None => std::future::pending().await,
+                                    }
+                                }, if has_probe => {
+                                    probe_handle = None;
+                                    if let Ok(Ok(found)) = probe_res {
+                                        l0_probe_completed_bg.store(true, Ordering::Release);
+                                        if let Ok(mut g) = l0_found_bg.lock() {
+                                            *g = found.clone();
+                                        }
+                                        for (dev_id, addrs) in found {
+                                            let fresh: Vec<SocketAddr> = addrs
+                                                .into_iter()
+                                                .filter(|a| {
+                                                    a.port() != 0
+                                                        && !is_virtual_relay_addr(*a)
+                                                        && dialed_lan.insert(*a)
+                                                })
+                                                .collect();
+                                            if !fresh.is_empty() {
+                                                let t = DialTarget {
+                                                    device_id: Some(dev_id),
+                                                    relay_target: None,
+                                                    signal_base_url: None,
+                                                    peer_nat_type: NatType::Unknown,
+                                                    fallback_name: "PC".to_owned(),
+                                                    lan_addrs: fresh,
+                                                    ipv6_addrs: Vec::new(),
+                                                    stun_v4: None,
+                                                    fallback_infer_ms: 4,
+                                                    fallback_on_ac: true,
+                                                };
+                                                spawn_lan_dial(&mut dial_set, t, &c4_l0, &c6_l0, &tm_l0, &cancel_rx_c);
+                                            }
+                                        }
+                                    }
+                                }
+                                joined = dial_set.join_next(), if !dial_set.is_empty() => {
+                                    if let Some(Ok(Some(cand))) = joined {
+                                        let is_fast = cand.info.is_lan
+                                            && cand.probe.on_ac_power
+                                            && cand.probe.has_neural
+                                            && cand.probe.effective_ms() <= FAST_LAN_SHORTCIRCUIT_MS;
+                                        collected.push(cand);
+                                        if is_fast || (!has_probe && dial_set.is_empty()) {
+                                            break;
+                                        }
+                                        if grace_deadline.is_none() {
+                                            grace_deadline = Some(
+                                                Instant::now()
+                                                    + Duration::from_millis(MULTI_PEER_GRACE_WINDOW_MS),
+                                            );
+                                        }
+                                    }
+                                }
+                                _ = tokio::time::sleep(wait) => break,
+                            }
+                        }
+                        if let Some(h) = probe_handle.take() {
+                            h.abort();
+                        }
+                        dial_set.abort_all();
+                        select_probed_winner(collected)
+                    };
+
+                    let mut refresh_handle = match (raw_tok_for_refresh, hub_for_refresh) {
+                        (Some(tok), Some(hub)) if !cloud_timeout.is_zero() => {
+                            let tok_z = Zeroizing::new(tok);
+                            Some(tokio::spawn(async move {
+                                tokio::time::timeout(
+                                    cloud_timeout,
+                                    tokio::task::spawn_blocking(move || {
+                                        hub.refresh_passport(
+                                            &tok_z,
+                                            expected_uid_refresh,
+                                            None,
+                                            &client_keys_refresh,
+                                            allow_dev_refresh,
+                                        )
+                                    }),
+                                )
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                            }))
+                        }
+                        _ => None,
+                    };
+
+                    let mut peers_handle = if let Some((pass, nodes)) = peers_req_params {
+                        if !cloud_timeout.is_zero() {
+                            let pass_arc = Arc::new(pass);
+                            Some(tokio::spawn(async move {
+                                let mut set = tokio::task::JoinSet::new();
+                                for (node_id, sig_url, prio) in nodes {
+                                    let p = Arc::clone(&pass_arc);
+                                    set.spawn(async move {
+                                        let sig_url_req = sig_url.clone();
+                                        let call = tokio::task::spawn_blocking(move || {
+                                            let cli = RelayNodeClient::new_with_timeout(
+                                                &sig_url_req,
+                                                cloud_timeout,
+                                            )?;
+                                            cli.get_peers(&p)
+                                        });
+                                        match tokio::time::timeout(cloud_timeout, call).await {
+                                            Ok(Ok(Ok(snap))) => (
+                                                true,
+                                                false,
+                                                Some((node_id, sig_url, prio, snap.peers)),
+                                            ),
+                                            Ok(Ok(Err(err))) => (false, err.is_unauthorized(), None),
+                                            _ => (false, false, None),
+                                        }
+                                    });
+                                }
+                                let mut any_ok = false;
+                                let mut any_auth_rej = false;
+                                let mut results = Vec::new();
+                                while let Some(next) = set.join_next().await {
+                                    if let Ok((ok, rej, item)) = next {
+                                        any_ok |= ok;
+                                        any_auth_rej |= rej;
+                                        if let Some(entry) = item {
+                                            results.push(entry);
+                                        }
+                                    }
+                                }
+                                (any_ok, any_auth_rej, results)
+                            }))
                         } else {
                             None
-                        };
-                        Some(reconciled.active_hub_peers)
-                    }
-                    Ok(Ok(Err(err))) if err.is_unauthorized() => {
-                        let failed = Zeroizing::new(token);
-                        self.handle_hub_unauthorized(&failed);
+                        }
+                    } else {
                         None
+                    };
+
+                    tokio::pin!(l0_fut);
+                    let mut l0_done = false;
+                    let mut refresh_res_saved = None;
+                    let mut peers_res_saved = None;
+
+                    loop {
+                        let has_cloud = refresh_handle.is_some() || peers_handle.is_some();
+                        if l0_done && !has_cloud {
+                            return ConcurrentOutcome::CloudFirst {
+                                refresh_res: Box::new(refresh_res_saved),
+                                peers_res: peers_res_saved,
+                            };
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = wait_cancel_gen(&mut cancel_rx_top, start_cancel_gen) => {
+                                if let Some(h) = refresh_handle.take() {
+                                    h.abort();
+                                }
+                                if let Some(h) = peers_handle.take() {
+                                    h.abort();
+                                }
+                                return ConcurrentOutcome::Cancelled;
+                            }
+                            l0_res = &mut l0_fut, if !l0_done => {
+                                l0_done = true;
+                                if let Some(winner) = l0_res {
+                                    // L0 LAN connected! If a 24h Passport refresh is already in flight,
+                                    // give a healthy `imehub` up to 120ms to finish so the fresh Passport
+                                    // persists alongside `authenticated_lan_addr`, while never blocking
+                                    // on a black-holed internet!
+                                    if let Some(h) = refresh_handle.take() {
+                                        let mut h = h;
+                                        if let Ok(Ok(res)) =
+                                            tokio::time::timeout(Duration::from_millis(120), &mut h)
+                                                .await
+                                        {
+                                            refresh_res_saved = res;
+                                        } else {
+                                            h.abort();
+                                        }
+                                    }
+                                    if let Some(h) = peers_handle.take() {
+                                        h.abort();
+                                    }
+                                    return ConcurrentOutcome::L0Winner {
+                                        winner: Box::new(winner),
+                                        refresh_res: Box::new(refresh_res_saved),
+                                    };
+                                }
+                            }
+                            r = async {
+                                match refresh_handle.as_mut() {
+                                    Some(h) => h.await,
+                                    None => std::future::pending().await,
+                                }
+                            }, if refresh_handle.is_some() => {
+                                refresh_handle = None;
+                                if let Ok(inner) = r {
+                                    refresh_res_saved = inner;
+                                }
+                                // Only short-circuit ahead of L0 if `imehub` actually responded
+                                // (succeeded or returned 401 unauthorized). On fast offline/DNS
+                                // errors, keep waiting for `l0_fut` so zero-server LAN still wins!
+                                let hub_responded = match &refresh_res_saved {
+                                    Some(Ok(_)) => true,
+                                    Some(Err(err)) => err.is_unauthorized(),
+                                    None => false,
+                                };
+                                if hub_responded {
+                                    if let Some(h) = peers_handle.take() {
+                                        h.abort();
+                                    }
+                                    return ConcurrentOutcome::CloudFirst {
+                                        refresh_res: Box::new(refresh_res_saved),
+                                        peers_res: peers_res_saved,
+                                    };
+                                }
+                            }
+                            p = async {
+                                match peers_handle.as_mut() {
+                                    Some(h) => h.await,
+                                    None => std::future::pending().await,
+                                }
+                            }, if peers_handle.is_some() => {
+                                peers_handle = None;
+                                if let Ok(res) = p {
+                                    peers_res_saved = Some(res);
+                                }
+                                // Short-circuit ahead of L0 only when cloud returned online peers
+                                // or an auth rejection; if cloud is offline or shows 0 peers,
+                                // let L0 LAN discovery finish!
+                                if peers_res_saved.as_ref().is_some_and(|(_, rej, results)| {
+                                    *rej || results.iter().any(|(_, _, _, ps)| !ps.is_empty())
+                                }) {
+                                    if let Some(h) = refresh_handle.take() {
+                                        h.abort();
+                                    }
+                                    return ConcurrentOutcome::CloudFirst {
+                                        refresh_res: Box::new(refresh_res_saved),
+                                        peers_res: peers_res_saved,
+                                    };
+                                }
+                            }
+                        }
                     }
-                    _ => None,
                 }
+            });
+
+            if let Ok(g) = l0_found_shared.lock() {
+                l0_discovered_lan = g.clone();
+            }
+            if l0_probe_completed.load(Ordering::Acquire) {
+                l0_probed_with_key = lan_key_opt;
+            }
+
+            match concurrent_res {
+                ConcurrentOutcome::Cancelled => {
+                    return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+                }
+                ConcurrentOutcome::L0Winner {
+                    winner,
+                    refresh_res,
+                } => {
+                    let mut winner = *winner;
+                    if let (Some(raw_tok), Some(res)) = (raw_tok_for_refresh, *refresh_res) {
+                        match res {
+                            Ok(resp) => {
+                                let _ = self.apply_passport_refresh_response(&raw_tok, resp);
+                            }
+                            Err(err) if err.is_unauthorized() => {
+                                let failed = Zeroizing::new(raw_tok);
+                                self.handle_hub_unauthorized(&failed);
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    let still_pinned = self.trust_state.lock().ok().is_some_and(|guard| {
+                        extract_peer_mldsa87_pubkey(&winner.conn)
+                            .is_ok_and(|pk| guard.pinned_pubkeys.iter().any(|k| k == &pk))
+                    });
+                    if still_pinned {
+                        self.last_election_at = Some(Instant::now());
+                        return self.install_probed_winner(winner);
+                    }
+                    winner.conn.close(0u32.into(), b"hub-revoked");
+                    if let Some(mut relay) = winner.relay.take() {
+                        relay.shutdown();
+                    }
+                    passport_refresh_done = true;
+                }
+                ConcurrentOutcome::CloudFirst {
+                    refresh_res,
+                    peers_res,
+                } => {
+                    if let Some(raw_tok) = raw_tok_for_refresh {
+                        passport_refresh_done = true;
+                        if let Some(res) = *refresh_res {
+                            match res {
+                                Ok(resp) => {
+                                    let _ = self.apply_passport_refresh_response(&raw_tok, resp);
+                                }
+                                Err(err) if err.is_unauthorized() => {
+                                    let failed = Zeroizing::new(raw_tok);
+                                    self.handle_hub_unauthorized(&failed);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    pre_fetched_cloud = peers_res;
+                }
+            }
+        } else {
+            // Standard sequential path (no concurrent L0 source, or `cached_cloud_peers` already warm).
+            if need_passport_refresh {
+                let rem = overall_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
+                if !rem.is_zero() {
+                    let _ = self.refresh_passport_from_imehub(&mut cancel_rx, start_cancel_gen, rem)?;
+                }
+                passport_refresh_done = true;
+            }
+            if *cancel_rx.borrow() != start_cancel_gen {
+                return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+            }
+            if should_run_l0 && !l0_compute_ids.is_empty() {
+                if let Some(lan_key) = self.lan_discovery_key {
+                    let rt = self.rt()?;
+                    let probed = rt.block_on(async {
+                        tokio::select! {
+                            _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => None,
+                            res = probe_lan_peers(
+                                &lan_key,
+                                &l0_compute_ids,
+                                &l0_probe_dests,
+                                Duration::from_millis(L0_LAN_PROBE_TIMEOUT_MS),
+                                cfg!(test),
+                            ) => Some(res),
+                        }
+                    });
+                    let Some(probed) = probed else {
+                        return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+                    };
+                    if let Ok(found) = probed {
+                        l0_discovered_lan = found;
+                        l0_probed_with_key = Some(lan_key);
+                    }
+                }
+            }
+        }
+        let _ = passport_refresh_done;
+
+        let cloud_peers: Option<Vec<MergedCloudPeer>> = if let Some(cached) = cached_peers {
+            Some(cached)
+        } else if let Some(passport_cur) = self.passport.clone() {
+            if let Some(relay_map) = self.ensure_relay_map() {
+                let (mut any_ok, any_auth_rej, mut online_nodes) =
+                    if let Some(prefetched) = pre_fetched_cloud {
+                        prefetched
+                    } else {
+                        let remaining = overall_deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
+                        if !remaining.is_zero() {
+                            self.query_multinode_cloud_peers(
+                                &relay_map,
+                                &passport_cur,
+                                &mut cancel_rx,
+                                start_cancel_gen,
+                                remaining,
+                            )?
+                        } else {
+                            (false, false, Vec::new())
+                        }
+                    };
+                if any_auth_rej && self.device_token.is_some() {
+                    let rem2 = overall_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
+                    if !rem2.is_zero()
+                        && self.refresh_passport_from_imehub(&mut cancel_rx, start_cancel_gen, rem2)?
+                    {
+                        if let (Some(fresh_pass), Some(fresh_rm)) =
+                            (self.passport.clone(), self.ensure_relay_map())
+                        {
+                            let rem3 = overall_deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
+                            if !rem3.is_zero() {
+                                let (ok2, _, nodes2) = self.query_multinode_cloud_peers(
+                                    &fresh_rm,
+                                    &fresh_pass,
+                                    &mut cancel_rx,
+                                    start_cancel_gen,
+                                    rem3,
+                                )?;
+                                any_ok = ok2;
+                                online_nodes = nodes2;
+                            }
+                        }
+                    }
+                } else if !any_ok && !any_auth_rej {
+                    // All known cloud nodes unreachable -> try Cloudflare Pages signed `relay-map.json` fallback!
+                    let rem_fb = overall_deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
+                    if !rem_fb.is_zero()
+                        && self.try_fetch_fallback_relay_map(&mut cancel_rx, start_cancel_gen, rem_fb)?
+                    {
+                        if let Some(fresh_rm) = self.ensure_relay_map() {
+                            let rem_retry = overall_deadline
+                                .saturating_duration_since(Instant::now())
+                                .min(Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS));
+                            if !rem_retry.is_zero() {
+                                let (ok2, _, nodes2) = self.query_multinode_cloud_peers(
+                                    &fresh_rm,
+                                    &passport_cur,
+                                    &mut cancel_rx,
+                                    start_cancel_gen,
+                                    rem_retry,
+                                )?;
+                                any_ok = ok2;
+                                online_nodes = nodes2;
+                            }
+                        }
+                    }
+                }
+                if any_ok {
+                    if let Some((_, first_sig_url, _, _)) = online_nodes.first() {
+                        self.active_relay_node_url = Some(first_sig_url.clone());
+                    }
+                    let merged = merge_cloud_online_with_verified_peers(
+                        self.local_device_id,
+                        &online_nodes,
+                        &self.peer_directory_peers,
+                        &self.local_trusted_meta,
+                        &self.revoked_peer_ids,
+                        &self.revoked_pubkey_sha384,
+                    );
+                    let has_online_compute = merged.iter().any(|e| e.online && e.can_serve_compute);
+                    self.cached_cloud_peers = if has_online_compute {
+                        Some((Instant::now(), merged.clone()))
+                    } else {
+                        None
+                    };
+                    Some(merged)
+                } else {
+                    None
+                }
+            } else {
+                None
             }
         } else {
             None
@@ -2713,20 +4753,85 @@ impl MobileP2pState {
             return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
         }
 
-        // Re-read after `get_peers` so a 401 never dials with a revoked token.
-        let hub_client = self.hub_client.clone();
-        let device_token = self.device_token;
-        let hub_unauthorized_flag = Arc::new(AtomicBool::new(false));
-        let had_online_compute = hub_peers
+        // Re-read after passport refresh & cloud `/peers` so a revocation never dials with stale credentials.
+        let allow_dev = is_dev_loopback_hub_url(&self.hub_base_url);
+        let cloud_ctx = self.passport.as_ref().and_then(|pass| {
+            let rm = self.relay_map.clone()?;
+            Some(Arc::new(DialCloudContext {
+                self_device_id: self.local_device_id,
+                passport: pass.clone(),
+                relay_map: rm,
+                lan_discovery_key: self.lan_discovery_key,
+                allow_dev,
+            }))
+        });
+        let cloud_auth_rejected_flag = Arc::new(AtomicBool::new(false));
+        let had_online_compute = cloud_peers
             .as_deref()
             .is_some_and(|peers| peers.iter().any(|p| p.online && p.can_serve_compute));
-        let has_local_lan = primary_lan.is_some() || !extra_lan.is_empty();
-        let hub_relay_available = hub_client.is_some() && device_token.is_some();
+        let l0_allowed_now = {
+            #[cfg(test)]
+            {
+                self.enable_l0_lan_probe_in_test && self.lan_discovery_key.is_some()
+            }
+            #[cfg(not(test))]
+            {
+                self.lan_discovery_key.is_some()
+            }
+        };
+        // Discard stale L0 LAN discoveries if `lan_discovery_key` rotated or Hub was revoked/unlinked,
+        // and prune any peer that is no longer an active trusted compute peer after refresh.
+        if l0_probed_with_key.is_some() && self.lan_discovery_key != l0_probed_with_key {
+            l0_discovered_lan.clear();
+        }
+        if !l0_discovered_lan.is_empty() {
+            let active_l0_ids: HashSet<[u8; 16]> =
+                self.collect_l0_compute_ids().into_iter().collect();
+            l0_discovered_lan.retain(|dev_id, _| active_l0_ids.contains(dev_id));
+        }
+        if let Some(cur_lan_key) = (!had_online_compute && l0_allowed_now)
+            .then_some(self.lan_discovery_key)
+            .flatten()
+            .filter(|k| l0_probed_with_key != Some(*k))
+        {
+            l0_discovered_lan.clear();
+            let fresh_ids = self.collect_l0_compute_ids();
+            let rem_l0 = overall_deadline.saturating_duration_since(Instant::now());
+            if !fresh_ids.is_empty() && !rem_l0.is_zero() {
+                let probe_dur = Duration::from_millis(L0_LAN_PROBE_TIMEOUT_MS).min(rem_l0);
+                let rt = self.rt()?;
+                let probed = rt.block_on(async {
+                    tokio::select! {
+                        _ = wait_cancel_gen(&mut cancel_rx, start_cancel_gen) => None,
+                        res = probe_lan_peers(
+                            &cur_lan_key,
+                            &fresh_ids,
+                            &l0_probe_dests,
+                            probe_dur,
+                            cfg!(test),
+                        ) => Some(res),
+                    }
+                });
+                let Some(probed) = probed else {
+                    return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
+                };
+                if let Ok(found) = probed {
+                    l0_discovered_lan = found;
+                }
+            }
+        }
+        let has_local_lan = primary_lan.is_some()
+            || !extra_lan.is_empty()
+            || !self.cached_lan_addrs.is_empty()
+            || !l0_discovered_lan.is_empty();
+        let cloud_relay_available = cloud_ctx.is_some();
         let targets = build_dial_targets(
             primary_lan,
             &extra_lan,
-            hub_peers.as_deref(),
-            hub_relay_available,
+            &self.cached_lan_addrs,
+            &l0_discovered_lan,
+            cloud_peers.as_deref(),
+            cloud_relay_available,
         );
         let target_telems: Vec<Arc<DialAttemptTelemetry>> = (0..targets.len())
             .map(|_| Arc::new(DialAttemptTelemetry::default()))
@@ -2734,11 +4839,21 @@ impl MobileP2pState {
         let trusted_meta = Arc::clone(&self.trusted_meta);
         let client_v4 = Arc::clone(&self.client_v4);
         let client_v6 = self.client_v6.clone();
+        let shared_stun: Arc<tokio::sync::OnceCell<DualStunResult>> =
+            Arc::new(tokio::sync::OnceCell::new());
+        let initial_self_nat = self
+            .self_stun_cache
+            .as_ref()
+            .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(STUN_NAT_CACHE_SECS))
+            .map(|(_, r)| *r);
+        let stun_override_for_retry = stun_probe_override.clone();
+        let stun_override_arc = stun_probe_override.map(Arc::new);
         let rt = self.rt()?;
 
         let (winner, was_cancelled) = rt.block_on({
-            let hub_unauthorized_flag = Arc::clone(&hub_unauthorized_flag);
+            let cloud_auth_rejected_flag = Arc::clone(&cloud_auth_rejected_flag);
             let target_telems = target_telems.clone();
+            let shared_stun_race = Arc::clone(&shared_stun);
             let mut cancel_rx_race = cancel_rx.clone();
             async move {
                 if *cancel_rx_race.borrow() != start_cancel_gen {
@@ -2748,27 +4863,31 @@ impl MobileP2pState {
                     return (None, false);
                 }
                 let total_targets = targets.len();
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<Option<ProbedCandidate>>(total_targets);
+                let (tx, mut rx) =
+                    tokio::sync::mpsc::channel::<Option<ProbedCandidate>>(total_targets);
                 let mut handles = Vec::with_capacity(total_targets);
-                for (target, telem_i) in targets.into_iter().zip(target_telems.into_iter()) {
+                for (target, telem_i) in targets.into_iter().zip(target_telems) {
                     let tx_i = tx.clone();
                     let c4 = Arc::clone(&client_v4);
                     let c6 = client_v6.clone();
-                    let hc = hub_client.clone();
+                    let cctx = cloud_ctx.clone();
                     let tm = Arc::clone(&trusted_meta);
-                    let unauth_i = Arc::clone(&hub_unauthorized_flag);
+                    let auth_rej_i = Arc::clone(&cloud_auth_rejected_flag);
+                    let stun_cell_i = Arc::clone(&shared_stun_race);
+                    let stun_ov_i = stun_override_arc.clone();
                     let cancel_i = cancel_rx_race.clone();
                     handles.push(tokio::spawn(async move {
                         let res = dial_single_target(
                             target,
                             c4,
                             c6,
-                            hc,
-                            device_token,
+                            cctx,
                             tm,
-                            unauth_i,
+                            auth_rej_i,
                             telem_i,
-                            stun_probe_override,
+                            stun_cell_i,
+                            stun_ov_i,
+                            initial_self_nat,
                             cancel_i,
                             start_cancel_gen,
                         )
@@ -2835,7 +4954,6 @@ impl MobileP2pState {
                 for h in handles {
                     let _ = tokio::time::timeout(Duration::from_millis(50), h).await;
                 }
-                // Drain any already-sent results so unselected connections/relays are closed immediately.
                 while let Ok(item) = rx.try_recv() {
                     if let Some(cand) = item {
                         collected.push(cand);
@@ -2849,29 +4967,39 @@ impl MobileP2pState {
             }
         });
 
+        if let Some(&fresh_stun) = shared_stun.get() {
+            self.last_nat_type = fresh_stun.nat_type;
+            self.self_stun_cache = Some((Instant::now(), fresh_stun));
+        }
+
         if was_cancelled {
             return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
         }
 
         self.last_election_at = Some(Instant::now());
 
-        let winner = if hub_unauthorized_flag.load(Ordering::Acquire) {
-            if let Some(raw_token) = device_token {
-                let failed = Zeroizing::new(raw_token);
-                self.handle_hub_unauthorized(&failed);
+        // Zero-trust rule: if any cloud node rejected our Passport (`401`/`4002`/`4003`/`1008`),
+        // verify authoritatively with `imehub /passport/refresh` (ONLY `imehub` 401 revokes Hub!).
+        let mut refreshed_after_cloud_401 = false;
+        let winner = if cloud_auth_rejected_flag.load(Ordering::Acquire) {
+            if self.device_token.is_some() {
+                refreshed_after_cloud_401 = self
+                    .refresh_passport_from_imehub(
+                        &mut cancel_rx,
+                        start_cancel_gen,
+                        Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS),
+                    )
+                    .unwrap_or(false);
             }
             match winner {
                 Some(mut probed) => {
                     let is_relay = probed.info.channel == "RELAY";
-                    let still_pinned = !is_relay
-                        && self
-                            .trust_state
-                            .lock()
-                            .ok()
-                            .is_some_and(|guard| {
-                                extract_peer_mldsa87_pubkey(&probed.conn)
-                                    .is_ok_and(|pk| guard.pinned_pubkeys.iter().any(|k| k == &pk))
-                            });
+                    let hub_revoked = self.device_token.is_none();
+                    let still_pinned = !(is_relay && hub_revoked)
+                        && self.trust_state.lock().ok().is_some_and(|guard| {
+                            extract_peer_mldsa87_pubkey(&probed.conn)
+                                .is_ok_and(|pk| guard.pinned_pubkeys.iter().any(|k| k == &pk))
+                        });
                     if still_pinned {
                         Some(probed)
                     } else {
@@ -2898,67 +5026,45 @@ impl MobileP2pState {
             return Err(FfiError::Engine("P2P wakeup cancelled".to_owned()));
         }
 
+        if winner.is_none()
+            && refreshed_after_cloud_401
+            && allow_auth_retry
+            && Instant::now() + Duration::from_millis(250) < overall_deadline
+        {
+            // Cloud node rejected stale/superseded Passport during `/punch` or `/relay/open`,
+            // and `imehub` just issued a fresh Passport: retry ONCE inline without cooldown!
+            self.cached_cloud_peers = None;
+            return self.elect_and_connect_inner(true, stun_override_for_retry, false);
+        }
+
         match winner {
-            Some(probed) => {
-                self.close_active_conn(b"reelected");
-                let conn_waiters: DatagramWaiterMap = Arc::new(Mutex::new(HashMap::new()));
-                let rt = self.rt_arc()?;
-                self.listener_task = Some(spawn_incoming_bi_listener(
-                    &rt,
-                    probed.conn.clone(),
-                    Arc::clone(&self.pending_lua),
-                    Arc::clone(&self.clipboard_sync_enabled),
-                    Arc::clone(&self.incoming_clipboard),
-                ));
-                self.datagram_rx_task = Some(spawn_datagram_rx_router(
-                    &rt,
-                    probed.conn.clone(),
-                    Arc::clone(&conn_waiters),
-                ));
-                self.datagram_waiters = conn_waiters;
-                self.cooldown_until = None;
-                self.consecutive_dial_failures = 0;
-                self.consecutive_timeouts = 0;
-                self.last_direct_fail_reason = if probed.info.channel == "RELAY" {
-                    let t = &probed.telemetry;
-                    if t.stun_probe_failed.load(Ordering::Acquire) {
-                        "stun_blocked"
-                    } else if t.attempted_punch.load(Ordering::Acquire) {
-                        "symmetric_nat"
-                    } else if t.attempted_lan.load(Ordering::Acquire) {
-                        "lan_timeout"
-                    } else {
-                        "ipv6_unavailable"
-                    }
-                    .to_owned()
-                } else {
-                    String::new()
-                };
-                self.active_relay = probed.relay;
-                self.active_peer = Some(probed.info);
-                self.conn = Some(probed.conn.clone());
-                Ok(probed.conn)
-            }
+            Some(probed) => self.install_probed_winner(probed),
             None => {
-                // Never retain a stale Hub peer snapshot after a failed dial so the next retry or
-                // user-triggered reconnect immediately queries fresh online endpoints from Hub.
-                self.cached_hub_peers = None;
+                self.cached_cloud_peers = None;
                 let any_relay_timeout = target_telems
                     .iter()
                     .any(|t| t.relay_pair_timeout.load(Ordering::Acquire));
+                let any_relay_unreachable = target_telems
+                    .iter()
+                    .any(|t| t.relay_unreachable.load(Ordering::Acquire));
                 let any_stun_failed = target_telems
                     .iter()
                     .any(|t| t.stun_probe_failed.load(Ordering::Acquire));
                 let any_punch = target_telems
                     .iter()
                     .any(|t| t.attempted_punch.load(Ordering::Acquire));
+                let any_sym_skip = target_telems
+                    .iter()
+                    .any(|t| t.skipped_symmetric_nat.load(Ordering::Acquire));
                 self.last_direct_fail_reason = if !had_online_compute && !has_local_lan {
                     "peer_offline"
                 } else if any_relay_timeout {
                     "relay_pair_timeout"
+                } else if any_relay_unreachable {
+                    "relay_unreachable"
                 } else if any_stun_failed {
                     "stun_blocked"
-                } else if any_punch {
+                } else if any_sym_skip || any_punch {
                     "symmetric_nat"
                 } else {
                     "dial_failed"
@@ -2984,6 +5090,9 @@ impl Drop for MobileP2pState {
         self.identity_seed.zeroize();
         if let Some(tok) = &mut self.device_token {
             tok.zeroize();
+        }
+        if let Some(key) = &mut self.lan_discovery_key {
+            key.zeroize();
         }
         if let Some(rt) = self.runtime.take() {
             if let Ok(owned) = Arc::try_unwrap(rt) {
@@ -3051,6 +5160,7 @@ pub struct MobileImeSession {
     pending_lua: Arc<Mutex<Option<PendingLuaProposalFfi>>>,
     accepted_lua_script: Arc<Mutex<Option<String>>>,
     hub_unauthorized_token_sha384: Arc<Mutex<Option<String>>>,
+    hub_credentials_update: Arc<Mutex<Option<Vec<u8>>>>,
     clipboard_sync_enabled: Arc<AtomicBool>,
     incoming_clipboard: Arc<Mutex<Vec<ClipboardSyncItemFfi>>>,
     lua: Mutex<LuaRuleEngine>,
@@ -3094,6 +5204,7 @@ impl MobileImeSession {
             pending_lua: Arc::new(Mutex::new(None)),
             accepted_lua_script: Arc::new(Mutex::new(None)),
             hub_unauthorized_token_sha384: Arc::new(Mutex::new(None)),
+            hub_credentials_update: Arc::new(Mutex::new(None)),
             clipboard_sync_enabled: Arc::new(AtomicBool::new(false)),
             incoming_clipboard: Arc::new(Mutex::new(Vec::new())),
             lua: Mutex::new(lua),
@@ -3244,6 +5355,7 @@ impl MobileImeSession {
         let mut trusted_meta = Vec::with_capacity(blob.trusted_peers.len());
         let mut local_pinned_pubkeys = Vec::new();
         let mut local_trusted_meta = Vec::new();
+        let mut peer_directory_peers = Vec::new();
         for peer in &blob.trusted_peers {
             peer.validate().map_err(|e| FfiError::Engine(e.to_string()))?;
             let pk: [u8; MLDSA87_PUBKEY_BYTES] = peer
@@ -3261,19 +5373,24 @@ impl MobileImeSession {
             }
             trusted_meta.push((fp, peer.device_id, peer.device_name.clone()));
             trusted_keys.push(pk);
-            if !peer.hub_only {
+            if peer.hub_only {
+                peer_directory_peers.push(peer.clone());
+            } else {
                 local_pinned_pubkeys.push(pk);
                 local_trusted_meta.push((fp, peer.device_id, peer.device_name.clone()));
             }
         }
-        if trusted_keys.is_empty() && blob.device_token.is_none() {
+        if trusted_keys.is_empty() && blob.device_token.is_none() && blob.passport.is_none() {
             return Err(FfiError::Engine(
                 "no trusted P2P peer keys or Hub token configured".to_owned(),
             ));
         }
         let trimmed_addr = peer_addr.trim();
         let target: Option<SocketAddr> = if trimmed_addr.is_empty() {
-            if blob.device_token.is_none() && blob.trusted_peers.is_empty() {
+            if blob.device_token.is_none()
+                && blob.passport.is_none()
+                && blob.trusted_peers.is_empty()
+            {
                 return Err(FfiError::Engine(
                     "peer_addr required without Hub token".to_owned(),
                 ));
@@ -3333,6 +5450,17 @@ impl MobileImeSession {
         let hub_client = blob
             .device_token
             .and_then(|_| HubClient::new_with_timeout(&hub_base_url, HUB_CLIENT_SHORT_TIMEOUT).ok());
+        let client_keys = Arc::new(ClientKeySet::embedded());
+        let allow_dev = is_dev_loopback_hub_url(&hub_base_url);
+        let verified_relay_map = load_active_relay_map(&blob, &client_keys, allow_dev).ok();
+
+        let active_peer_ids: HashSet<[u8; 16]> = trusted_meta.iter().map(|(_, id, _)| *id).collect();
+        let cached_lan_addrs: Vec<CachedLanPeerAddrs> = blob
+            .cached_lan_addrs
+            .iter()
+            .filter(|c| c.device_id != blob.device_id && active_peer_ids.contains(&c.device_id))
+            .cloned()
+            .collect();
 
         self.cancel_p2p_wakeup();
         let mut slot = self
@@ -3341,31 +5469,52 @@ impl MobileImeSession {
             .map_err(|_| FfiError::Engine("p2p mutex poisoned".to_owned()))?;
         *slot = Some(MobileP2pState {
             runtime: Some(Arc::new(runtime)),
+            local_device_id: blob.device_id,
             local_device_id_hex: encode_hex(&blob.device_id),
             identity_seed: blob.mldsa87_seed,
             revoked_peer_ids,
             revoked_pubkey_sha384,
             local_pinned_pubkeys,
             local_trusted_meta,
+            peer_directory_peers,
             trust_state,
             trusted_meta: Arc::new(trusted_meta),
             client_v4: Arc::new(client_v4),
             client_v6: client_v6.map(Arc::new),
             peer_addr: target,
             extra_lan_addrs: Vec::new(),
+            cached_lan_addrs,
             hub_base_url,
             hub_client,
+            client_keys,
+            fallback_relay_map_url: DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned(),
             device_token: blob.device_token,
+            user_id: blob.user_id,
+            user_epoch: blob.user_epoch,
+            dir_seq: blob.dir_seq,
+            peer_directory_sha384: blob.peer_directory_sha384.clone(),
+            lan_discovery_key: blob.lan_discovery_key,
+            passport: blob.passport.clone().map(Zeroizing::new),
+            passport_expires_at_unix: blob.passport_expires_at_unix,
+            passport_refreshed_at_unix: blob.passport_refreshed_at_unix,
+            relay_map: verified_relay_map,
+            relay_map_envelope: blob.relay_map_envelope.clone(),
+            relay_map_seq: blob.relay_map_seq,
+            relay_map_sha384: blob.relay_map_sha384.clone(),
             conn: None,
             active_relay: None,
             active_peer: None,
+            active_relay_node_url: None,
+            last_nat_type: NatType::Unknown,
+            self_stun_cache: None,
             consecutive_timeouts: 0,
             consecutive_dial_failures: 0,
             last_election_at: None,
             cooldown_until: None,
-            cached_hub_peers: None,
+            cached_cloud_peers: None,
             last_direct_fail_reason: String::new(),
             hub_unauthorized_token_sha384: Arc::clone(&self.hub_unauthorized_token_sha384),
+            hub_credentials_update: Arc::clone(&self.hub_credentials_update),
             cancel_tx: Arc::clone(&self.p2p_cancel_tx),
             rank_cancel_tx: Arc::clone(&self.rank_cancel_tx),
             pending_lua: Arc::clone(&self.pending_lua),
@@ -3374,6 +5523,10 @@ impl MobileImeSession {
             listener_task: None,
             datagram_rx_task: None,
             datagram_waiters: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            enable_l0_lan_probe_in_test: false,
+            #[cfg(test)]
+            test_l0_probe_dest: None,
         });
         self.has_p2p_peer.store(true, Ordering::Release);
         Ok(())
@@ -3435,7 +5588,7 @@ impl MobileImeSession {
         state.consecutive_timeouts = 0;
         state.consecutive_dial_failures = 0;
         state.cooldown_until = None;
-        state.cached_hub_peers = None;
+        state.cached_cloud_peers = None;
         state.elect_and_connect(true).is_ok()
     }
 
@@ -3493,7 +5646,7 @@ impl MobileImeSession {
         }
         state.cooldown_until = None;
         state.consecutive_dial_failures = 0;
-        state.cached_hub_peers = None;
+        state.cached_cloud_peers = None;
         state.ensure_connected(true).is_ok()
     }
 
@@ -3562,14 +5715,25 @@ impl MobileImeSession {
             let Some(p2p) = slot.as_mut() else {
                 return false;
             };
-            let Some(raw_token) = p2p.device_token else {
+            let Some(passport) = p2p.passport.clone() else {
                 return false;
             };
-            if p2p.hub_client.is_none() {
-                p2p.hub_client =
-                    HubClient::new_with_timeout(&p2p.hub_base_url, HUB_CLIENT_SHORT_TIMEOUT).ok();
-            }
-            let Some(hub) = p2p.hub_client.clone() else {
+            let node_url = p2p
+                .active_relay_node_url
+                .clone()
+                .or_else(|| {
+                    p2p.ensure_relay_map().and_then(|rm| {
+                        rm.sorted_nodes()
+                            .first()
+                            .map(|n| n.signal_base_url.clone())
+                    })
+                });
+            let Some(sig_url) = node_url else {
+                return false;
+            };
+            let Ok(node_client) =
+                RelayNodeClient::new_with_timeout(&sig_url, HUB_CLIENT_SHORT_TIMEOUT)
+            else {
                 return false;
             };
             let active = p2p
@@ -3593,31 +5757,39 @@ impl MobileImeSession {
             let trimmed_reason = direct_fail_reason.trim();
             let reason = if !trimmed_reason.is_empty() {
                 trimmed_reason.to_owned()
-            } else if clean_state == "connected" && channel != "RELAY" {
-                String::new()
-            } else if clean_state == "sleeping" {
+            } else if (clean_state == "connected" && channel != "RELAY")
+                || clean_state == "sleeping"
+            {
                 String::new()
             } else {
                 p2p.last_direct_fail_reason.clone()
             };
-            (hub, Zeroizing::new(raw_token), target_id, channel, rtt_ms, reason)
+            let nat_type = p2p.last_nat_type;
+            (node_client, passport, target_id, channel, rtt_ms, reason, nat_type)
         };
 
-        let (hub, token, target_id, channel, rtt_ms, reason) = snapshot;
-        match hub.report_link_state(
-            &token,
+        let (node_client, passport, target_id, channel, rtt_ms, reason, nat_type) = snapshot;
+        match node_client.report_link_state(
+            &passport,
             target_id.as_ref(),
             clean_state,
             &channel,
             rtt_ms,
             &reason,
+            nat_type,
         ) {
             Ok(()) => true,
             Err(err) => {
                 if err.is_unauthorized() {
                     if let Ok(mut slot) = self.p2p.lock() {
                         if let Some(p2p) = slot.as_mut() {
-                            p2p.handle_hub_unauthorized(&token);
+                            let mut cancel_rx = p2p.cancel_tx.subscribe();
+                            let start_gen = *cancel_rx.borrow();
+                            let _ = p2p.refresh_passport_from_imehub(
+                                &mut cancel_rx,
+                                start_gen,
+                                Duration::from_millis(HUB_GET_PEERS_TIMEOUT_MS),
+                            );
                         }
                     }
                 }
@@ -3631,7 +5803,7 @@ impl MobileImeSession {
             if let Some(state) = slot.as_mut() {
                 state.cooldown_until = None;
                 state.consecutive_dial_failures = 0;
-                state.cached_hub_peers = None;
+                state.cached_cloud_peers = None;
                 state.last_direct_fail_reason.clear();
                 state.rebind_sockets();
             }
@@ -3876,6 +6048,15 @@ impl MobileImeSession {
 
     pub fn take_hub_unauthorized_token_sha384(&self) -> Option<String> {
         self.hub_unauthorized_token_sha384
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
+    /// Pops any pending refreshed `Passport` / `PeerDirectory` / `RelayMap` / authenticated LAN
+    /// address cache delta so Kotlin can atomically persist it via `merge_hub_credentials_update`.
+    pub fn take_hub_credentials_update_json(&self) -> Option<Vec<u8>> {
+        self.hub_credentials_update
             .lock()
             .ok()
             .and_then(|mut g| g.take())
@@ -4470,11 +6651,9 @@ impl MobileImeSession {
                     clean_digits.push(char::from(b));
                     prev_sep = false;
                 }
-                b'\'' | b'1' => {
-                    if !prev_sep {
-                        clean_digits.push('\'');
-                        prev_sep = true;
-                    }
+                b'\'' | b'1' if !prev_sep => {
+                    clean_digits.push('\'');
+                    prev_sep = true;
                 }
                 _ => {}
             }
@@ -7664,21 +9843,12 @@ mod tests {
             mdns_secret: None,
             hub_only: false,
         };
-        let blob = DeviceCredentialsBlob {
-            version: 1,
-            device_id: [0x99; 16],
-            mldsa87_seed: *mobile_id.seed(),
-            hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
-            device_token: None,
-            mdns_secret: None,
-            revoked_peer_ids: Vec::new(),
-            revoked_pubkey_sha384: Vec::new(),
-            trusted_peers: vec![
-                make_trusted(&laptop_id, 0x11, "Battery-Laptop"),
-                make_trusted(&desktop_id, 0x22, "AC-Desktop"),
-                make_trusted(&slow_wan_id, 0x33, "Slow-WAN"),
-            ],
-        };
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x99; 16], &mobile_id);
+        blob.trusted_peers = vec![
+            make_trusted(&laptop_id, 0x11, "Battery-Laptop"),
+            make_trusted(&desktop_id, 0x22, "AC-Desktop"),
+            make_trusted(&slow_wan_id, 0x33, "Slow-WAN"),
+        ];
 
         let session = MobileImeSession::new(RunMode::PcGeek).expect("session");
         // Primary LAN addr is the battery laptop; add desktop & slow WAN as extra candidates.
@@ -7878,26 +10048,17 @@ mod tests {
         });
 
         let pc_addr = addr_rx.recv().unwrap();
-        let blob = DeviceCredentialsBlob {
-            version: 1,
-            device_id: [0x55; 16],
-            mldsa87_seed: *mobile_id.seed(),
-            hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
-            device_token: None,
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x55; 16], &mobile_id);
+        blob.trusted_peers = vec![TrustedPeer {
+            device_id: [0x66; 16],
+            device_name: "NextWord-PC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            pubkey_sha384: pc_id.fingerprint_sha384().to_vec(),
             mdns_secret: None,
-            revoked_peer_ids: Vec::new(),
-            revoked_pubkey_sha384: Vec::new(),
-            trusted_peers: vec![TrustedPeer {
-                device_id: [0x66; 16],
-                device_name: "NextWord-PC".to_owned(),
-                platform: PlatformKind::Windows,
-                can_serve_compute: true,
-                mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
-                pubkey_sha384: pc_id.fingerprint_sha384().to_vec(),
-                mdns_secret: None,
-                hub_only: false,
-            }],
-        };
+            hub_only: false,
+        }];
 
         let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
         session
@@ -8114,26 +10275,17 @@ mod tests {
         });
 
         let pc_addr = addr_rx.recv().unwrap();
-        let blob = DeviceCredentialsBlob {
-            version: 1,
-            device_id: [0x77; 16],
-            mldsa87_seed: *mobile_id.seed(),
-            hub_base_url: DEFAULT_HUB_BASE_URL.to_owned(),
-            device_token: None,
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x77; 16], &mobile_id);
+        blob.trusted_peers = vec![TrustedPeer {
+            device_id: [0x88; 16],
+            device_name: "Win11-Workstation".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
+            pubkey_sha384: pc_id.fingerprint_sha384().to_vec(),
             mdns_secret: None,
-            revoked_peer_ids: Vec::new(),
-            revoked_pubkey_sha384: Vec::new(),
-            trusted_peers: vec![TrustedPeer {
-                device_id: [0x88; 16],
-                device_name: "Win11-Workstation".to_owned(),
-                platform: PlatformKind::Windows,
-                can_serve_compute: true,
-                mldsa87_pubkey: pc_id.public_key_bytes().to_vec(),
-                pubkey_sha384: pc_id.fingerprint_sha384().to_vec(),
-                mdns_secret: None,
-                hub_only: false,
-            }],
-        };
+            hub_only: false,
+        }];
 
         let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
         // Default must be false!
@@ -8392,8 +10544,74 @@ mod tests {
         );
     }
 
+    fn test_make_passport(tag: &str, exp_unix: i64) -> String {
+        let payload = format!(
+            r#"{{"v":1,"kid":"rk-1","uid":"{}","did":"{}","srv":false,"ep":1,"gen":1,"iat":{},"exp":{}}}"#,
+            format_uuid(&[0x09; 16]),
+            format_uuid(&[0x01; 16]),
+            exp_unix.saturating_sub(86_400),
+            exp_unix
+        );
+        let mut sig = [0x3B_u8; 64];
+        for (i, b) in tag.as_bytes().iter().take(16).enumerate() {
+            sig[i] ^= *b;
+        }
+        format!(
+            "v1.rk-1.{}.{}",
+            ime_p2p_quic::encode_b64url(payload.as_bytes()),
+            ime_p2p_quic::encode_b64url(&sig)
+        )
+    }
+
+    fn test_make_signed_relay_map(
+        sk: &ime_p2p_quic::ClientSigningKey,
+        node_id: &str,
+        http_base_url: &str,
+        map_seq: i64,
+    ) -> (VerifiedRelayMap, SignedEnvelope) {
+        let ws_base = http_base_url.replacen("http://", "ws://", 1);
+        let wire = ime_p2p_quic::RelayMapWire {
+            v: 1,
+            map_seq,
+            generated_at: now_unix_secs(),
+            nodes: vec![ime_p2p_quic::RelayMapNode {
+                id: node_id.to_owned(),
+                region: "test-local".to_owned(),
+                signal_base_url: http_base_url.to_owned(),
+                relay_ws_base_url: ws_base,
+                stun_addrs: Vec::new(),
+                priority: 100,
+            }],
+        };
+        let env = ime_p2p_quic::sign_envelope(ime_p2p_quic::DOMAIN_RELAY_MAP, &wire, &[sk]).unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let verified = ime_p2p_quic::verify_relay_map(&env, &ks, true).unwrap();
+        (verified, env)
+    }
+
+    fn test_seed_cloud_state(
+        st: &mut MobileP2pState,
+        sk: &ime_p2p_quic::ClientSigningKey,
+        node_url: &str,
+        passport: &str,
+    ) {
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+        let (rm, env) = test_make_signed_relay_map(sk, "jp-test-1", node_url, 1);
+        st.client_keys = ks;
+        st.relay_map = Some(rm);
+        st.relay_map_envelope = Some(env);
+        st.relay_map_seq = 1;
+        st.passport = Some(Zeroizing::new(passport.to_owned()));
+        st.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        st.passport_refreshed_at_unix = now_unix_secs();
+        st.user_id = Some([0x09; 16]);
+        st.user_epoch = 1;
+        st.dir_seq = 1;
+    }
+
     #[test]
     fn mobile_revocation_hub_eviction_and_active_conn_cutoff() {
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-rev").unwrap();
         let mob_id = MlDsa87Identity::generate().unwrap();
         let qr_pc = MlDsa87Identity::generate().unwrap();
         let hub_pc = MlDsa87Identity::generate().unwrap();
@@ -8436,85 +10654,139 @@ mod tests {
         });
 
         // Removing rev_pc records both device_id AND pubkey_sha384.
-        let updated_json = remove_trusted_peer(blob.to_json_bytes().unwrap(), encode_hex(&rev_uuid)).unwrap();
+        let updated_json =
+            remove_trusted_peer(blob.to_json_bytes().unwrap(), encode_hex(&rev_uuid)).unwrap();
         let updated = DeviceCredentialsBlob::from_json_bytes(&updated_json).unwrap();
         assert!(updated.is_peer_revoked(&rev_uuid, &[0; SHA384_BYTES]));
         assert!(updated.is_peer_revoked(&[0; 16], &rev_pc.fingerprint_sha384()));
 
-        // Reconcile against Hub returning:
-        // - revoked pubkey under a fresh device_id -> skipped!
-        // - attacker key colliding with QR-PC device_id -> skipped!
-        // - hub_pc omitted -> evicted!
-        let make_entry = |id: [u8; 16], name: &str, kp: &MlDsa87Identity| HubPeerEntry {
-            device_id: id,
-            device_name: name.to_owned(),
-            platform: PlatformKind::Windows,
-            can_serve_compute: true,
-            online: true,
-            lan_addrs: Vec::new(),
-            ipv6_addrs: Vec::new(),
-            stun_ipv4: None,
-            infer_benchmark_ms: 4,
-            on_ac_power: true,
-            trusted_peer: TrustedPeer {
-                device_id: id,
-                device_name: name.to_owned(),
-                platform: PlatformKind::Windows,
-                can_serve_compute: true,
-                pubkey_sha384: kp.fingerprint_sha384().to_vec(),
-                mldsa87_pubkey: kp.public_key_bytes().to_vec(),
-                mdns_secret: None,
-                hub_only: true,
-            },
-        };
+        // Cloud `/peers` returning unknown or revoked device IDs must NEVER inject untrusted keys!
         let rev_ids: HashSet<[u8; 16]> = updated.revoked_peer_ids.iter().copied().collect();
         let rev_shas: HashSet<[u8; SHA384_BYTES]> = updated
             .revoked_pubkey_sha384
             .iter()
             .filter_map(|v| <[u8; SHA384_BYTES]>::try_from(v.as_slice()).ok())
             .collect();
-        let local_pinned = vec![qr_pc.public_key_array()];
         let local_meta = vec![(qr_pc.fingerprint_sha384(), qr_uuid, "QR-PC".to_owned())];
-
-        let rec = reconcile_hub_peers(
-            [0x99; 16],
-            &[
-                make_entry([0x44; 16], "Rev-Reborn", &rev_pc),
-                make_entry(qr_uuid, "Evil-QR-Overwrite", &evil_pc),
-            ],
+        let unknown_online = CloudOnlinePeer {
+            device_id: [0x44; 16],
+            lan_addrs: vec!["192.168.1.44:41890".to_owned()],
+            ipv6_addrs: Vec::new(),
+            stun_ipv4: None,
+            nat_type: NatType::Cone,
+            infer_benchmark_ms: 4,
+            on_ac_power: true,
+            relay_id: "jp-test-1".to_owned(),
+            signal_ready: true,
+            updated_at: "2026-12-28T00:00:00Z".to_owned(),
+        };
+        let revoked_online = CloudOnlinePeer {
+            device_id: rev_uuid,
+            ..unknown_online.clone()
+        };
+        let merged = merge_cloud_online_with_verified_peers(
+            [0x01; 16],
+            &[(
+                "jp-test-1".to_owned(),
+                "http://127.0.0.1:9999".to_owned(),
+                100,
+                vec![unknown_online, revoked_online],
+            )],
+            &[],
+            &local_meta,
             &rev_ids,
             &rev_shas,
-            &local_pinned,
-            &local_meta,
         );
-        assert!(rec.active_hub_peers.is_empty());
-        assert_eq!(rec.pinned_pubkeys, vec![qr_pc.public_key_array()]);
+        assert!(merged.is_empty());
 
-        // Stale primary_lan + extra_lan must NOT starve online Hub peers.
+        // Stale primary_lan + extra_lan must NOT starve online cloud peers.
         let stale_p = "10.0.0.1:41890".parse().unwrap();
         let stale_e = vec![
             "10.0.0.2:41890".parse().unwrap(),
             "10.0.0.3:41890".parse().unwrap(),
         ];
-        let mut online1 = make_entry([0x51; 16], "Hub1", &hub_pc);
-        online1.lan_addrs = vec!["192.168.1.10:41890".to_owned()];
-        let mut online2 = make_entry([0x52; 16], "Hub2", &evil_pc);
-        online2.lan_addrs = vec!["192.168.1.20:41890".to_owned()];
-        let targets = build_dial_targets(Some(stale_p), &stale_e, Some(&[online1, online2]), true);
+        let online1 = make_relay_test_entry(
+            [0x51; 16],
+            "Hub1",
+            true,
+            true,
+            vec!["192.168.1.10:41890".to_owned()],
+            Vec::new(),
+            None,
+            NatType::Cone,
+            "http://127.0.0.1:9999",
+        );
+        let online2 = make_relay_test_entry(
+            [0x52; 16],
+            "Hub2",
+            true,
+            true,
+            vec!["192.168.1.20:41890".to_owned()],
+            Vec::new(),
+            None,
+            NatType::Cone,
+            "http://127.0.0.1:9999",
+        );
+        let targets = build_dial_targets(
+            Some(stale_p),
+            &stale_e,
+            &[],
+            &HashMap::new(),
+            Some(&[online1, online2]),
+            true,
+        );
         assert_eq!(targets.len(), 3);
         assert!(targets.iter().any(|t| t.device_id == Some([0x51; 16])));
         assert!(targets.iter().any(|t| t.device_id == Some([0x52; 16])));
 
-        // Live `elect_and_connect` against a loopback Hub that omits `hub_pc` must close the
-        // currently active connection to `hub_pc` with `peer-revoked`.
+        // Live `refresh_passport_from_imehub` returning signed `PeerDirectory` that omits `hub_pc`
+        // must immediately evict `hub_pc` and close its active QUIC connection with `peer-revoked`!
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let hub_url = format!("http://{}", listener.local_addr().unwrap());
+        let (_rm, rm_env) = test_make_signed_relay_map(&sk, "jp-test-1", &hub_url, 1);
+        let next_passport = test_make_passport("fresh-p2", now_unix_secs() + 86_400 * 10);
+        let dir_wire = ime_p2p_quic::PeerDirectoryWire {
+            v: 1,
+            uid: format_uuid(&[0x09; 16]),
+            user_epoch: 1,
+            dir_seq: 2,
+            lan_discovery_key_b64: ime_p2p_quic::encode_b64url(&[0x44; 32]),
+            issued_at: now_unix_secs(),
+            devices: vec![ime_p2p_quic::PeerDirectoryDeviceWire {
+                device_id: format_uuid(&[0x01; 16]),
+                device_name: "Phone".to_owned(),
+                platform: "android".to_owned(),
+                can_serve_compute: false,
+                mldsa87_pubkey_b64: BASE64_STD.encode(mob_id.public_key_bytes()),
+                pubkey_sha384_hex: encode_hex(&mob_id.fingerprint_sha384()),
+                passport_gen: 1,
+            }],
+        };
+        let dir_env =
+            ime_p2p_quic::sign_envelope(ime_p2p_quic::DOMAIN_PEER_DIRECTORY, &dir_wire, &[&sk])
+                .unwrap();
+        let refresh_body = serde_json::json!({
+            "passport": next_passport,
+            "passport_expires_at": "2027-01-10T00:00:00Z",
+            "peer_directory": dir_env,
+            "relay_map": rm_env,
+        })
+        .to_string();
         let hub_srv = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let _ = read_mock_http_request(&mut stream);
-                let body = r#"{"self_device_id":"99999999-9999-9999-9999-999999999999","peers":[]}"#;
-                write_mock_http_response(&mut stream, "200 OK", body);
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let req = read_mock_http_request(&mut stream);
+                    if req.contains("/api/v1/ime/passport/refresh") {
+                        write_mock_http_response(&mut stream, "200 OK", &refresh_body);
+                    } else {
+                        write_mock_http_response(
+                            &mut stream,
+                            "200 OK",
+                            r#"{"self_device_id":"01010101-0101-0101-0101-010101010101","node_id":"jp-test-1","peers":[]}"#,
+                        );
+                    }
+                }
             }
         });
 
@@ -8535,27 +10807,38 @@ mod tests {
         let srv_addr = server.local_addr().unwrap();
 
         let mut cfg_blob = updated;
-        cfg_blob.hub_base_url = hub_url;
+        cfg_blob.hub_base_url = hub_url.clone();
         cfg_blob.device_token = Some([0x55; DEVICE_TOKEN_BYTES]);
         let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
         session
             .configure_p2p_peer(cfg_blob.to_json_bytes().unwrap(), srv_addr.to_string())
             .unwrap();
+        let p1 = test_make_passport("p1", now_unix_secs() + 86_400 * 10);
         let conn = {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            // Pretend we connected while Hub still listed hub_pc (populate cache to connect first).
-            let mut cached_entry = make_entry(hub_uuid, "Hub-PC", &hub_pc);
-            cached_entry.lan_addrs = vec![srv_addr.to_string()];
-            st.cached_hub_peers = Some((Instant::now(), vec![cached_entry]));
+            test_seed_cloud_state(st, &sk, &hub_url, &p1);
+            let cached_entry = make_relay_test_entry(
+                hub_uuid,
+                "Hub-PC",
+                true,
+                true,
+                vec![srv_addr.to_string()],
+                Vec::new(),
+                None,
+                NatType::Cone,
+                &hub_url,
+            );
+            st.cached_cloud_peers = Some((Instant::now(), vec![cached_entry]));
             st.elect_and_connect(true).unwrap()
         };
         assert!(conn.close_reason().is_none());
-        // Invalidate cache so next `elect_and_connect` fetches empty Hub peer list -> evicts hub_pc!
+        // Mark passport stale (>24h) so next `elect_and_connect` refreshes `PeerDirectory` -> evicts `hub_pc`!
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = None;
+            st.cached_cloud_peers = None;
+            st.passport_refreshed_at_unix = 1;
             let _ = st.elect_and_connect(true);
             assert!(st.conn.is_none());
             assert!(
@@ -8567,6 +10850,7 @@ mod tests {
             );
         }
         assert!(conn.close_reason().is_some());
+        let _ = evil_pc;
         server.close();
         drop(rt);
         let _ = hub_srv.join();
@@ -8671,6 +10955,8 @@ mod tests {
     fn hub_401_unauthorized_in_get_peers_and_request_punch_evicts_hub_only_preserves_qr_and_emits_token_sha384() {
         use std::net::{TcpListener, UdpSocket};
 
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-401").unwrap();
+        let p1 = test_make_passport("p1", now_unix_secs() + 86_400 * 10);
         let make_peer = |id: [u8; 16], name: &str, kp: &MlDsa87Identity, hub_only: bool| TrustedPeer {
             device_id: id,
             device_name: name.to_owned(),
@@ -8680,21 +10966,6 @@ mod tests {
             mldsa87_pubkey: kp.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only,
-        };
-        let make_entry = |id: [u8; 16], name: &str, kp: &MlDsa87Identity, lan: Vec<String>, stun: Option<String>| {
-            HubPeerEntry {
-                device_id: id,
-                device_name: name.to_owned(),
-                platform: PlatformKind::Windows,
-                can_serve_compute: true,
-                online: true,
-                lan_addrs: lan,
-                ipv6_addrs: Vec::new(),
-                stun_ipv4: stun,
-                infer_benchmark_ms: 4,
-                on_ac_power: true,
-                trusted_peer: make_peer(id, name, kp, true),
-            }
         };
 
         let spawn_401_hub = |expected_path: &'static str| {
@@ -8753,10 +11024,10 @@ mod tests {
         };
         let srv_addr = server.local_addr().unwrap();
 
-        // Case A: HTTP 401 from `get_peers`.
+        // Case A: HTTP 401 from cloud `get_peers` -> verifies against `imehub /passport/refresh` -> 401 revokes!
         let (hub_url_peers, hit_peers, done_peers, srv_peers) = spawn_401_hub("/api/v1/ime/peers");
         let mut blob_a = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob_a.hub_base_url = hub_url_peers;
+        blob_a.hub_base_url = hub_url_peers.clone();
         blob_a.device_token = Some(token);
         blob_a.trusted_peers.push(make_peer(qr_uuid, "QR-PC", &qr_pc, false));
         blob_a.trusted_peers.push(make_peer(hub_uuid, "Hub-PC", &hub_pc, true));
@@ -8769,9 +11040,20 @@ mod tests {
         let active_conn_a = {
             let mut slot = session_a.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url_peers, &p1);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
-                vec![make_entry(hub_uuid, "Hub-PC", &hub_pc, vec![srv_addr.to_string()], None)],
+                vec![make_relay_test_entry(
+                    hub_uuid,
+                    "Hub-PC",
+                    true,
+                    true,
+                    vec![srv_addr.to_string()],
+                    Vec::new(),
+                    None,
+                    NatType::Cone,
+                    &hub_url_peers,
+                )],
             ));
             st.elect_and_connect(true).unwrap()
         };
@@ -8779,11 +11061,12 @@ mod tests {
         {
             let mut slot = session_a.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = None;
+            st.cached_cloud_peers = None;
             assert!(st.elect_and_connect(true).is_err());
             assert!(st.device_token.is_none());
+            assert!(st.passport.is_none());
             assert!(st.hub_client.is_none());
-            assert!(st.cached_hub_peers.is_none());
+            assert!(st.cached_cloud_peers.is_none());
             assert!(st.conn.is_none());
             let pinned = st.trust_state.lock().unwrap().pinned_pubkeys.clone();
             assert_eq!(pinned, vec![qr_pc.public_key_array()]);
@@ -8820,7 +11103,7 @@ mod tests {
         assert_eq!(unlinked_blob.trusted_peers.len(), 1);
         assert_eq!(unlinked_blob.trusted_peers[0].device_id, qr_uuid);
 
-        // Case B: HTTP 401 from `request_punch`.
+        // Case B: HTTP 401 from cloud `request_punch` -> verifies against `imehub /passport/refresh` -> 401 revokes!
         let stun_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let stun_addr = stun_sock.local_addr().unwrap();
         let stun_done = Arc::new(AtomicBool::new(false));
@@ -8847,7 +11130,7 @@ mod tests {
         let dead_udp = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let (hub_url_punch, hit_punch, done_punch, srv_punch) = spawn_401_hub("/api/v1/ime/punch");
         let mut blob_b = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob_b.hub_base_url = hub_url_punch;
+        blob_b.hub_base_url = hub_url_punch.clone();
         blob_b.device_token = Some(token);
         blob_b.trusted_peers.push(make_peer(qr_uuid, "QR-PC", &qr_pc, false));
         blob_b.trusted_peers.push(make_peer(hub_uuid, "Hub-PC", &hub_pc, true));
@@ -8858,9 +11141,20 @@ mod tests {
         let active_conn_b = {
             let mut slot = session_b.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url_punch, &p1);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
-                vec![make_entry(hub_uuid, "Hub-PC", &hub_pc, vec![srv_addr.to_string()], None)],
+                vec![make_relay_test_entry(
+                    hub_uuid,
+                    "Hub-PC",
+                    true,
+                    true,
+                    vec![srv_addr.to_string()],
+                    Vec::new(),
+                    None,
+                    NatType::Cone,
+                    &hub_url_punch,
+                )],
             ));
             st.elect_and_connect(true).unwrap()
         };
@@ -8868,21 +11162,28 @@ mod tests {
         {
             let mut slot = session_b.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            // Switch cached entry to STUN-only so `dial_single_target` calls `request_punch`.
-            st.cached_hub_peers = Some((
+            st.cached_cloud_peers = Some((
                 Instant::now(),
-                vec![make_entry(
+                vec![make_relay_test_entry(
                     hub_uuid,
                     "Hub-PC",
-                    &hub_pc,
+                    true,
+                    true,
+                    Vec::new(),
                     Vec::new(),
                     Some(dead_udp.to_string()),
+                    NatType::Cone,
+                    &hub_url_punch,
                 )],
             ));
-            assert!(st.elect_and_connect_with_stun(true, Some(stun_addr)).is_err());
+            assert!(
+                st.elect_and_connect_with_stun(true, Some(vec![stun_addr]))
+                    .is_err()
+            );
             assert!(st.device_token.is_none());
+            assert!(st.passport.is_none());
             assert!(st.hub_client.is_none());
-            assert!(st.cached_hub_peers.is_none());
+            assert!(st.cached_cloud_peers.is_none());
             assert!(st.conn.is_none());
             let pinned = st.trust_state.lock().unwrap().pinned_pubkeys.clone();
             assert_eq!(pinned, vec![qr_pc.public_key_array()]);
@@ -9035,30 +11336,30 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_relay_test_entry(
         id: [u8; 16],
         name: &str,
-        kp: &MlDsa87Identity,
         online: bool,
         can_serve_compute: bool,
         lan: Vec<String>,
         v6: Vec<String>,
         stun: Option<String>,
-    ) -> HubPeerEntry {
-        let mut tp = make_relay_test_peer(id, name, kp, true);
-        tp.can_serve_compute = can_serve_compute;
-        HubPeerEntry {
+        nat_type: NatType,
+        signal_base_url: &str,
+    ) -> MergedCloudPeer {
+        MergedCloudPeer {
             device_id: id,
             device_name: name.to_owned(),
-            platform: PlatformKind::Windows,
             can_serve_compute,
             online,
             lan_addrs: lan,
             ipv6_addrs: v6,
             stun_ipv4: stun,
+            nat_type,
             infer_benchmark_ms: 4,
             on_ac_power: true,
-            trusted_peer: tp,
+            signal_base_url: signal_base_url.to_owned(),
         }
     }
 
@@ -9166,7 +11467,6 @@ mod tests {
         let spoofed = make_relay_test_entry(
             [0x11; 16],
             "Spoofed-PC",
-            &pc1,
             true,
             true,
             vec![
@@ -9179,43 +11479,51 @@ mod tests {
                 "[2001:db8::1]:41890".to_owned(),
             ],
             Some("198.19.0.5:41890".to_owned()),
+            NatType::Cone,
+            "http://127.0.0.1:9999",
         );
         let relay_only = make_relay_test_entry(
             [0x22; 16],
             "Relay-Only-PC",
-            &pc2,
             true,
             true,
             Vec::new(),
             Vec::new(),
             None,
+            NatType::Cone,
+            "http://127.0.0.1:9999",
         );
         let offline = make_relay_test_entry(
             [0x33; 16],
             "Offline-PC",
-            &pc3,
             false,
             true,
             Vec::new(),
             Vec::new(),
             None,
+            NatType::Cone,
+            "http://127.0.0.1:9999",
         );
         let non_compute = make_relay_test_entry(
             [0x44; 16],
             "Phone-Peer",
-            &pc4,
             true,
             false,
             vec!["192.168.1.99:41890".to_owned()],
             Vec::new(),
             None,
+            NatType::Cone,
+            "http://127.0.0.1:9999",
         );
+        let _ = (&pc2, &pc3, &pc4);
 
         let fake_primary: SocketAddr = "198.18.0.9:41890".parse().unwrap();
         let fake_extra: SocketAddr = "198.19.0.10:41890".parse().unwrap();
         let targets = build_dial_targets(
             Some(fake_primary),
             &[fake_extra],
+            &[],
+            &HashMap::new(),
             Some(&[spoofed, relay_only, offline, non_compute]),
             true,
         );
@@ -9233,37 +11541,45 @@ mod tests {
         assert!(t2.stun_v4.is_none());
         assert_eq!(t2.relay_target, Some([0x22; 16]));
 
-        // When `hub_relay_available == false`, relay-only compute peers are dropped and
-        // remaining Hub peers carry `relay_target == None`.
+        // When `cloud_relay_available == false`, relay-only compute peers are dropped and
+        // remaining peers carry `relay_target == None`.
         let no_relay_entry = make_relay_test_entry(
             [0x55; 16],
             "Relay-Only-Disabled",
-            &pc2,
             true,
             true,
             Vec::new(),
             Vec::new(),
             None,
+            NatType::Cone,
+            "http://127.0.0.1:9999",
         );
         let with_lan_entry = make_relay_test_entry(
             [0x66; 16],
             "Lan-Only-No-Relay",
-            &pc1,
             true,
             true,
             vec!["192.168.1.11:41890".to_owned()],
             Vec::new(),
             None,
+            NatType::Cone,
+            "http://127.0.0.1:9999",
         );
-        let no_relay_targets =
-            build_dial_targets(None, &[], Some(&[no_relay_entry, with_lan_entry]), false);
+        let no_relay_targets = build_dial_targets(
+            None,
+            &[],
+            &[],
+            &HashMap::new(),
+            Some(&[no_relay_entry, with_lan_entry]),
+            false,
+        );
         assert_eq!(no_relay_targets.len(), 1);
         assert_eq!(no_relay_targets[0].device_id, Some([0x66; 16]));
         assert_eq!(no_relay_targets[0].relay_target, None);
 
         // Offline QR-only primary_lan never gets a relay_target.
         let qr_only_addr: SocketAddr = "192.168.1.77:41890".parse().unwrap();
-        let qr_targets = build_dial_targets(Some(qr_only_addr), &[], None, false);
+        let qr_targets = build_dial_targets(Some(qr_only_addr), &[], &[], &HashMap::new(), None, false);
         assert_eq!(qr_targets.len(), 1);
         assert_eq!(qr_targets[0].relay_target, None);
 
@@ -9395,28 +11711,35 @@ mod tests {
             }
         });
 
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-race").unwrap();
+        let p1 = test_make_passport("race-p1", now_unix_secs() + 86_400 * 10);
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob.hub_base_url = hub_url;
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
         blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "LAN-PC", &pc_id, true));
         let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
         session.configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new()).unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            test_seed_cloud_state(slot.as_mut().unwrap(), &sk, &hub_url, &p1);
+        }
 
         // (a) Fast LAN connect must emit ZERO `/relay/open` requests.
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "LAN-PC",
-                    &pc_id,
                     true,
                     true,
                     vec![srv_addr.to_string()],
                     Vec::new(),
                     None,
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
             let _ = st.elect_and_connect(true).expect("fast LAN connect");
@@ -9424,6 +11747,7 @@ mod tests {
             assert_eq!(info.channel, "LAN");
             assert!(info.is_lan);
             st.close_active_conn(b"done");
+            st.cached_lan_addrs.clear();
         }
         assert_eq!(relay_hits.load(Ordering::Acquire), 0);
 
@@ -9432,17 +11756,18 @@ mod tests {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
             st.client_v6 = None;
-            st.cached_hub_peers = Some((
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "LAN-PC",
-                    &pc_id,
                     true,
                     true,
                     Vec::new(),
                     vec!["[::1]:41890".to_owned()],
                     None,
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
             let started = Instant::now();
@@ -9455,37 +11780,64 @@ mod tests {
             );
         }
 
-        // (c) Silent STUN probe timeout (1000ms) must NOT abort `punch_fut`; Hub receives empty
-        // `stun_ipv4` and direct connect to `pc_v4` still succeeds with channel == "STUN".
+        // (c) Partial STUN (1 responsive + 1 silent -> `NatType::Unknown`) MUST still attempt
+        // direct `/punch` and connect directly to `pc_v4` with channel == "STUN"!
         let silent_stun = UdpSocket::bind("127.0.0.1:0").unwrap();
         let silent_stun_addr = silent_stun.local_addr().unwrap();
+        let ok_stun = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ok_stun_addr = ok_stun.local_addr().unwrap();
+        let stun_stop = Arc::new(AtomicBool::new(false));
+        let stun_stop_bg = Arc::clone(&stun_stop);
+        let stun_srv = std::thread::spawn(move || {
+            ok_stun.set_nonblocking(true).unwrap();
+            let mut pkt = [0_u8; 128];
+            while !stun_stop_bg.load(Ordering::Acquire) {
+                match ok_stun.recv_from(&mut pkt) {
+                    Ok((n, from)) if n == ime_p2p_quic::STUN_REQ_BYTES => {
+                        let mut tx_id = [0_u8; 16];
+                        tx_id.copy_from_slice(&pkt[8..24]);
+                        let resp = ime_p2p_quic::encode_probe_response(from, tx_id);
+                        let _ = ok_stun.send_to(&resp, from);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    _ => {}
+                }
+            }
+        });
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            st.self_stun_cache = None;
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "LAN-PC",
-                    &pc_id,
                     true,
                     true,
                     Vec::new(),
                     Vec::new(),
                     Some(srv_addr.to_string()),
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
             let _ = st
-                .elect_and_connect_with_stun(true, Some(silent_stun_addr))
-                .expect("STUN timeout fallback must still connect direct pc_v4");
+                .elect_and_connect_with_stun(true, Some(vec![ok_stun_addr, silent_stun_addr]))
+                .expect("partial STUN (unknown NAT) must still connect direct pc_v4");
             let info = st.active_peer.clone().unwrap();
             assert_eq!(info.channel, "STUN");
             assert!(!info.is_lan);
+            assert_eq!(st.last_nat_type, NatType::Unknown);
             st.close_active_conn(b"done");
         }
         let body = punch_body.lock().unwrap().clone().expect("punch request sent");
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed.get("stun_ipv4").and_then(|v| v.as_str()), Some(""));
+        assert_eq!(parsed.get("nat_type").and_then(|v| v.as_str()), Some("unknown"));
+        stun_stop.store(true, Ordering::Release);
+        let _ = stun_srv.join();
 
         drop(silent_stun);
         hub_done.store(true, Ordering::Release);
@@ -9509,6 +11861,8 @@ mod tests {
         let session_id = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
         assert_eq!(session_id.len(), 43);
 
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-or401").unwrap();
+        let p1 = test_make_passport("or-p1", now_unix_secs() + 86_400 * 10);
         let spawn_status_hub = |open_status: &'static str, ws_status: Option<&'static str>| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -9525,7 +11879,7 @@ mod tests {
                             if req.contains("/api/v1/ime/relay/open") {
                                 if open_status == "200 OK" {
                                     let body = format!(
-                                        r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                        r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                     );
                                     write_mock_http_response(&mut stream, "200 OK", &body);
                                 } else {
@@ -9535,6 +11889,12 @@ mod tests {
                                         r#"{"error":{"code":"err","message":"msg"}}"#,
                                     );
                                 }
+                            } else if req.contains("/api/v1/ime/passport/refresh") {
+                                write_mock_http_response(
+                                    &mut stream,
+                                    "401 Unauthorized",
+                                    r#"{"error":{"code":"unauthorized","message":"revoked"}}"#,
+                                );
                             } else if let Some(ws_st) = ws_status {
                                 write_mock_http_response(&mut stream, ws_st, "unauthorized");
                             } else {
@@ -9560,7 +11920,7 @@ mod tests {
         ] {
             let (hub_url, done, srv) = spawn_status_hub(status, None);
             let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-            blob.hub_base_url = hub_url;
+            blob.hub_base_url = hub_url.clone();
             blob.device_token = Some(token);
             blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
             let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
@@ -9568,17 +11928,19 @@ mod tests {
             {
                 let mut slot = session.p2p.lock().unwrap();
                 let st = slot.as_mut().unwrap();
-                st.cached_hub_peers = Some((
+                test_seed_cloud_state(st, &sk, &hub_url, &p1);
+                st.cached_cloud_peers = Some((
                     Instant::now(),
                     vec![make_relay_test_entry(
                         pc_uuid,
                         "PC",
-                        &pc_id,
                         true,
                         true,
                         Vec::new(),
                         Vec::new(),
                         None,
+                        NatType::Cone,
+                        &hub_url,
                     )],
                 ));
                 assert!(st.elect_and_connect(true).is_err(), "{status} should fail dial");
@@ -9593,10 +11955,10 @@ mod tests {
             let _ = srv.join();
         }
 
-        // 401 on POST /relay/open MUST unlink and emit SHA-384 digest.
+        // 401 on POST /relay/open -> verifies with `imehub /passport/refresh` (401) -> MUST unlink and emit SHA-384 digest.
         let (hub_url, done, srv) = spawn_status_hub("401 Unauthorized", None);
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob.hub_base_url = hub_url;
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
         blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
         let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
@@ -9604,17 +11966,19 @@ mod tests {
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url, &p1);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "PC",
-                    &pc_id,
                     true,
                     true,
                     Vec::new(),
                     Vec::new(),
                     None,
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
             assert!(st.elect_and_connect(true).is_err());
@@ -9625,10 +11989,10 @@ mod tests {
         done.store(true, Ordering::Release);
         let _ = srv.join();
 
-        // 401 on WS upgrade MUST also unlink and emit SHA-384 digest.
+        // 401 on WS upgrade -> verifies with `imehub /passport/refresh` (401) -> MUST also unlink and emit SHA-384 digest.
         let (hub_url, done, srv) = spawn_status_hub("200 OK", Some("401 Unauthorized"));
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob.hub_base_url = hub_url;
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
         blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
         let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
@@ -9636,17 +12000,19 @@ mod tests {
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url, &p1);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "PC",
-                    &pc_id,
                     true,
                     true,
                     Vec::new(),
                     Vec::new(),
                     None,
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
             assert!(st.elect_and_connect(true).is_err());
@@ -9822,10 +12188,12 @@ mod tests {
 
     #[test]
     fn offline_hub_snapshot_and_failed_dial_do_not_pin_cached_hub_peers() {
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-off").unwrap();
         let mob_id = MlDsa87Identity::generate().unwrap();
         let pc_id = MlDsa87Identity::generate().unwrap();
         let pc_uuid = [0x91; 16];
         let token = [0x77; DEVICE_TOKEN_BYTES];
+        let passport = test_make_passport("off", now_unix_secs() + 86_400 * 10);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -9856,9 +12224,8 @@ mod tests {
         let done = Arc::new(AtomicBool::new(false));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let hub_addr = listener.local_addr().unwrap();
+        let hub_url = format!("http://{hub_addr}");
         listener.set_nonblocking(true).unwrap();
-        let pc_pk_b64 = BASE64_STD.encode(pc_id.public_key_array());
-        let pc_sha_hex = encode_hex(&sha384_bytes(&pc_id.public_key_array()));
         let pc_id_str = format_uuid(&pc_uuid);
         let self_id_str = format_uuid(&[0x01; 16]);
         let online_srv = Arc::clone(&pc_online_flag);
@@ -9878,13 +12245,15 @@ mod tests {
                         if req.contains("/api/v1/ime/peers") {
                             hits_srv.fetch_add(1, Ordering::AcqRel);
                             let is_online = online_srv.load(Ordering::Acquire);
-                            let lan_json = if is_online {
-                                format!(r#"["{srv_lan_str}"]"#)
+                            let peers_json = if is_online {
+                                format!(
+                                    r#"[{{"device_id":"{pc_id_str}","lan_addrs":["{srv_lan_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":4,"on_ac_power":true,"relay_id":"jp-test-1","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z"}}]"#
+                                )
                             } else {
                                 "[]".to_owned()
                             };
                             let body = format!(
-                                r#"{{"self_device_id":"{self_id_str}","peers":[{{"device_id":"{pc_id_str}","device_name":"Hub-PC","platform":"windows","can_serve_compute":true,"mldsa87_pubkey_b64":"{pc_pk_b64}","pubkey_sha384_hex":"{pc_sha_hex}","infer_benchmark_ms":4,"online":{is_online},"lan_addrs":{lan_json},"ipv6_addrs":[],"on_ac_power":true}}]}}"#
+                                r#"{{"self_device_id":"{self_id_str}","node_id":"jp-test-1","peers":{peers_json}}}"#
                             );
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -9902,21 +12271,27 @@ mod tests {
         });
 
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob.hub_base_url = format!("http://{hub_addr}");
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "Hub-PC", &pc_id, true));
         let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
         session
             .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
             .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            test_seed_cloud_state(slot.as_mut().unwrap(), &sk, &hub_url, &passport);
+        }
 
-        // First attempt sees PC offline -> must NOT pin cached_hub_peers for 60s.
+        // First attempt sees PC offline -> must NOT pin cached_cloud_peers for 60s.
         assert!(!session.wakeup_peer());
         assert_eq!(peers_hits.load(Ordering::Acquire), 1);
         {
             let slot = session.p2p.lock().unwrap();
             assert!(
-                slot.as_ref().unwrap().cached_hub_peers.is_none(),
-                "offline Hub peer list must not be cached for 60s"
+                slot.as_ref().unwrap().cached_cloud_peers.is_none(),
+                "offline cloud peer list must not be cached for 60s"
             );
         }
 
@@ -9939,10 +12314,12 @@ mod tests {
 
     #[test]
     fn cancel_p2p_wakeup_aborts_inflight_dial_lock_free_without_touching_conn_or_cooldown() {
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-cancel").unwrap();
         let mob_id = MlDsa87Identity::generate().unwrap();
         let pc_id = MlDsa87Identity::generate().unwrap();
         let pc_uuid = [0xDD; 16];
         let token = [0x88; DEVICE_TOKEN_BYTES];
+        let passport = test_make_passport("cancel", now_unix_secs() + 86_400 * 10);
         let session_id = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
 
         let hub_rt = tokio::runtime::Builder::new_multi_thread()
@@ -9964,7 +12341,7 @@ mod tests {
                             let (hdrs, _) = read_async_http_headers(&mut stream).await;
                             if hdrs.contains("/api/v1/ime/relay/open") {
                                 let body = format!(
-                                    r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                 );
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -9994,7 +12371,7 @@ mod tests {
         });
 
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob.hub_base_url = hub_url;
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
         blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
 
@@ -10004,17 +12381,19 @@ mod tests {
         let mux_handle = {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url, &passport);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "PC",
-                    &pc_id,
                     true,
                     true,
                     Vec::new(),
                     Vec::new(),
                     None,
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
             st.client_v4.stun_mux().clone()
@@ -10077,17 +12456,19 @@ mod tests {
         let existing_conn = {
             let mut slot = session_b.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url, &passport);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "PC",
-                    &pc_id,
                     true,
                     true,
                     vec![pc_addr.to_string()],
                     Vec::new(),
                     None,
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
             st.elect_and_connect(true).unwrap()
@@ -10102,7 +12483,7 @@ mod tests {
         {
             let mut slot = session_b.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = None;
+            st.cached_cloud_peers = None;
             assert!(st.elect_and_connect(true).is_err());
             assert!(st.conn.is_some());
             assert!(st.cooldown_until.is_none());
@@ -10129,10 +12510,12 @@ mod tests {
         use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
         use tokio::sync::mpsc;
 
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-e2e").unwrap();
         let mob_id = MlDsa87Identity::generate().unwrap();
         let pc_id = MlDsa87Identity::generate().unwrap();
         let pc_uuid = [0xEE; 16];
         let token = [0x91; DEVICE_TOKEN_BYTES];
+        let passport = test_make_passport("e2e", now_unix_secs() + 86_400 * 10);
         let session_id = "RelayTestSessionId_0123456789abcdefghijklmn";
         assert_eq!(session_id.len(), 43);
 
@@ -10142,7 +12525,7 @@ mod tests {
             .build()
             .unwrap();
 
-        // Spawn mock Hub serving POST /relay/open and GET /relay?session=<id> with coalesced `ready`.
+        // Spawn mock cloud relay serving POST /relay/open and GET /relay?session=<id> with coalesced `ready`.
         let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let hub_url = format!("http://{}", listener.local_addr().unwrap());
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -10169,11 +12552,11 @@ mod tests {
                             let (hdrs, _) = read_async_http_headers(&mut stream).await;
                             if hdrs.contains("/api/v1/ime/relay/open") {
                                 assert!(
-                                    hdrs.lines().any(|l| l.to_ascii_lowercase().starts_with("authorization: bearer ")),
-                                    "missing bearer token on /relay/open"
+                                    hdrs.lines().any(|l| l.to_ascii_lowercase().starts_with("authorization: bearer v1.rk-1.")),
+                                    "missing Passport bearer token on /relay/open"
                                 );
                                 let body = format!(
-                                    r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                 );
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -10261,6 +12644,7 @@ mod tests {
         let (pc_relay_cancel_tx, pc_relay_cancel_rx) = tokio::sync::watch::channel(false);
         let ws_path = format!("/api/v1/ime/relay?session={session_id}");
         let hub_url_pc = hub_url.clone();
+        let passport_pc = passport.clone();
         let packets_seen = Arc::new(AtomicU64::new(0));
         let packets_seen_pc = Arc::clone(&packets_seen);
         let saw_virtual_peer = Arc::new(AtomicBool::new(false));
@@ -10269,7 +12653,7 @@ mod tests {
             let ws = RelayWsConn::connect_with_timeout(
                 &hub_url_pc,
                 &ws_path,
-                &token,
+                &passport_pc,
                 Duration::from_secs(4),
             )
             .await
@@ -10366,7 +12750,7 @@ mod tests {
         assert_eq!(peer_joined_count.load(Ordering::Acquire), 1);
 
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob.hub_base_url = hub_url;
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
         blob.trusted_peers.push(make_relay_test_peer(pc_uuid, "Relay-PC", &pc_id, true));
 
@@ -10375,17 +12759,19 @@ mod tests {
         let mob_mux = {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url, &passport);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "Relay-PC",
-                    &pc_id,
                     true,
                     true,
                     Vec::new(),
                     Vec::new(),
                     None,
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
             st.client_v4.stun_mux().clone()
@@ -10459,10 +12845,12 @@ mod tests {
         use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
         use tokio::sync::mpsc;
 
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-qr401").unwrap();
         let mob_id = MlDsa87Identity::generate().unwrap();
         let pc_id = MlDsa87Identity::generate().unwrap();
         let pc_uuid = [0xF1; 16];
         let token = [0x5C; DEVICE_TOKEN_BYTES];
+        let passport = test_make_passport("qr401", now_unix_secs() + 86_400 * 10);
         let expected_sha = encode_hex(&sha384_bytes(&token));
         let session_id = "QrRelayRevokeTest_0123456789abcdefghijklmno";
         assert_eq!(session_id.len(), 43);
@@ -10499,7 +12887,7 @@ mod tests {
                             let (hdrs, _) = read_async_http_headers(&mut stream).await;
                             if hdrs.contains("/api/v1/ime/relay/open") {
                                 let body = format!(
-                                    r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                 );
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -10581,11 +12969,12 @@ mod tests {
         let (pc_relay_cancel_tx, pc_relay_cancel_rx) = tokio::sync::watch::channel(false);
         let ws_path = format!("/api/v1/ime/relay?session={session_id}");
         let hub_url_pc = hub_url.clone();
+        let passport_pc = passport.clone();
         let pc_task = rt.spawn(async move {
             let ws = RelayWsConn::connect_with_timeout(
                 &hub_url_pc,
                 &ws_path,
-                &token,
+                &passport_pc,
                 Duration::from_secs(4),
             )
             .await
@@ -10609,7 +12998,7 @@ mod tests {
         // Configure pc_id as a QR-paired (`hub_only: false`) peer so its pubkey remains in
         // `local_pinned_pubkeys` even after Hub 401 revokes the account token.
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob.hub_base_url = hub_url;
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
         blob.trusted_peers
             .push(make_relay_test_peer(pc_uuid, "QR-PC", &pc_id, false));
@@ -10621,17 +13010,19 @@ mod tests {
         let (mob_mux, active_conn) = {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url, &passport);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "QR-PC",
-                    &pc_id,
                     true,
                     true,
                     Vec::new(),
                     Vec::new(),
                     None,
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
             let conn = st.elect_and_connect(true).expect("QR peer connect over RELAY");
@@ -10682,10 +13073,12 @@ mod tests {
     fn cancel_p2p_wakeup_aborts_open_relay_async_and_drops_socket_immediately() {
         use tokio::io::AsyncReadExt as _;
 
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-copen").unwrap();
         let mob_id = MlDsa87Identity::generate().unwrap();
         let pc_id = MlDsa87Identity::generate().unwrap();
         let pc_uuid = [0xF2; 16];
         let token = [0x6D; DEVICE_TOKEN_BYTES];
+        let passport = test_make_passport("copen", now_unix_secs() + 86_400 * 10);
 
         let hub_rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -10714,7 +13107,7 @@ mod tests {
         });
 
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob.hub_base_url = hub_url;
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
         blob.trusted_peers
             .push(make_relay_test_peer(pc_uuid, "PC", &pc_id, true));
@@ -10725,17 +13118,19 @@ mod tests {
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url, &passport);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![make_relay_test_entry(
                     pc_uuid,
                     "PC",
-                    &pc_id,
                     true,
                     true,
                     Vec::new(),
                     Vec::new(),
                     None,
+                    NatType::Cone,
+                    &hub_url,
                 )],
             ));
         }
@@ -10801,6 +13196,7 @@ mod tests {
 
     #[test]
     fn direct_winner_beating_allocated_inflight_relay_reclaims_slot_and_biased_race_prefers_direct() {
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-reclaim").unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -10821,10 +13217,11 @@ mod tests {
         let relay_uuid = [0xF3; 16];
         let lan_uuid = [0xF4; 16];
         let token = [0x7E; DEVICE_TOKEN_BYTES];
+        let passport = test_make_passport("reclaim", now_unix_secs() + 86_400 * 10);
         let session_id = "RelayLossReclaimTest_0123456789abcdefghijkl";
         assert_eq!(session_id.len(), 43);
 
-        // Mock Hub serves /relay/open + WS `ready` then stalls QUIC so Target 1 holds an active slot.
+        // Mock cloud node serves /relay/open + WS `ready` then stalls QUIC so Target 1 holds an active slot.
         let listener = rt
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
@@ -10841,7 +13238,7 @@ mod tests {
                             let (hdrs, _) = read_async_http_headers(&mut stream).await;
                             if hdrs.contains("/api/v1/ime/relay/open") {
                                 let body = format!(
-                                    r#"{{"session_id":"{session_id}","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
+                                    r#"{{"session_id":"{session_id}","relay_id":"jp-test-1","ws_path":"/api/v1/ime/relay?session={session_id}","max_frame_bytes":2048,"pair_timeout_s":10,"idle_timeout_s":60,"max_lifetime_s":1800}}"#
                                 );
                                 let resp = format!(
                                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -10919,7 +13316,7 @@ mod tests {
         });
 
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
-        blob.hub_base_url = hub_url;
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
         blob.trusted_peers
             .push(make_relay_test_peer(relay_uuid, "Stalled-Relay", &pc_relay_id, true));
@@ -11014,28 +13411,31 @@ mod tests {
         {
             let mut slot = session.p2p.lock().unwrap();
             let st = slot.as_mut().unwrap();
-            st.cached_hub_peers = Some((
+            test_seed_cloud_state(st, &sk, &hub_url, &passport);
+            st.cached_cloud_peers = Some((
                 Instant::now(),
                 vec![
                     make_relay_test_entry(
                         relay_uuid,
                         "Stalled-Relay",
-                        &pc_relay_id,
                         true,
                         true,
                         Vec::new(),
                         Vec::new(),
                         None,
+                        NatType::Cone,
+                        &hub_url,
                     ),
                     make_relay_test_entry(
                         lan_uuid,
                         "Fast-LAN-PC",
-                        &pc_lan_id,
                         true,
                         true,
                         vec![gate_addr.to_string()],
                         Vec::new(),
                         None,
+                        NatType::Cone,
+                        &hub_url,
                     ),
                 ],
             ));
@@ -12090,13 +14490,17 @@ mod tests {
         use std::io::{Read as _, Write as _};
         use std::sync::atomic::AtomicUsize;
 
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-beacon").unwrap();
         let mob_id = MlDsa87Identity::generate().unwrap();
         let pc_id = MlDsa87Identity::generate().unwrap();
         let pc_uuid = [0x42_u8; 16];
         let token = [0xCD_u8; DEVICE_TOKEN_BYTES];
+        let passport = test_make_passport("beacon", now_unix_secs() + 86_400 * 10);
 
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = Arc::clone(&hits);
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_hits_bg = Arc::clone(&refresh_hits);
         let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
         let bodies_bg = Arc::clone(&bodies);
         let stop = Arc::new(AtomicBool::new(false));
@@ -12104,6 +14508,7 @@ mod tests {
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let hub_addr = listener.local_addr().unwrap();
+        let hub_url = format!("http://{hub_addr}");
         listener.set_nonblocking(true).unwrap();
 
         let force_401 = Arc::new(AtomicBool::new(false));
@@ -12153,10 +14558,16 @@ mod tests {
                             hits_bg.fetch_add(1, Ordering::AcqRel);
                             bodies_bg.lock().unwrap().push(req);
                             let resp = if force_401_bg.load(Ordering::Acquire) {
-                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"unauth\"}}"
+                                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 33\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"auth_revoked\"}}"
                             } else {
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
                             };
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                        } else if req.starts_with("POST /api/v1/ime/passport/refresh ") {
+                            refresh_hits_bg.fetch_add(1, Ordering::AcqRel);
+                            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":{\"code\":\"unauth\"}}";
                             let _ = stream.write_all(resp.as_bytes());
                             let _ = stream.flush();
                             let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -12176,7 +14587,7 @@ mod tests {
         });
 
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x09; 16], &mob_id);
-        blob.hub_base_url = format!("http://{hub_addr}");
+        blob.hub_base_url = hub_url.clone();
         blob.device_token = Some(token);
         blob.trusted_peers
             .push(make_relay_test_peer(pc_uuid, "Desk-PC", &pc_id, false));
@@ -12185,6 +14596,10 @@ mod tests {
         session
             .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
             .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            test_seed_cloud_state(slot.as_mut().unwrap(), &sk, &hub_url, &passport);
+        }
 
         // SAFE-001: Password input MUST send ZERO HTTP traffic and return empty reason.
         {
@@ -12222,7 +14637,7 @@ mod tests {
         ));
         assert_eq!(hits.load(Ordering::Acquire), 0);
 
-        // Normal SmartCollaborative offline report carries last_direct_fail_reason.
+        // Normal SmartCollaborative offline report carries last_direct_fail_reason + Passport + nat_type.
         assert!(session.report_link_state_beacon(
             InputFieldClass::Normal,
             "offline".to_owned(),
@@ -12238,7 +14653,7 @@ mod tests {
         ));
         assert_eq!(hits.load(Ordering::Acquire), 2);
 
-        // HTTP 401 on link-state beacon triggers hub unauthorized eviction cleanly.
+        // HTTP 401 on cloud link-state beacon verifies with imehub /passport/refresh; imehub 401 triggers eviction cleanly.
         force_401.store(true, Ordering::Release);
         assert!(!session.report_link_state_beacon(
             InputFieldClass::Normal,
@@ -12246,17 +14661,20 @@ mod tests {
             String::new(),
         ));
         assert_eq!(hits.load(Ordering::Acquire), 3);
+        assert_eq!(refresh_hits.load(Ordering::Acquire), 1);
         assert!(
             session.take_hub_unauthorized_token_sha384().is_some(),
-            "401 on link-state beacon must emit hub_unauthorized_token_sha384"
+            "imehub-verified 401 on link-state beacon must emit hub_unauthorized_token_sha384"
         );
 
         stop.store(true, Ordering::Release);
         hub_thread.join().unwrap();
 
         let captured = bodies.lock().unwrap();
+        assert!(captured[0].contains("Bearer v1.rk-1."));
         assert!(captured[0].contains("\"state\":\"offline\""));
         assert!(captured[0].contains("\"direct_fail_reason\":\"peer_offline\""));
+        assert!(captured[0].contains("\"nat_type\":"));
         assert!(captured[1].contains("\"state\":\"sleeping\""));
         assert!(captured[1].contains("\"direct_fail_reason\":\"\""));
     }
@@ -12973,6 +15391,3376 @@ mod tests {
         );
         let kept = s2t_meta["後來"];
         assert!(kept.is_whole && kept.is_full_coverage && kept.syllables == 2);
+    }
+
+    #[test]
+    fn track_a2_dual_nat_prflx_learns_symmetric_pc_port_and_drops_forged_cnhp() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-a2-prflx").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xA2; 16];
+        let token = [0xA2; DEVICE_TOKEN_BYTES];
+        let lan_key = [0x5A_u8; LAN_DISCOVERY_KEY_BYTES];
+        let wrong_key = [0x99_u8; LAN_DISCOVERY_KEY_BYTES];
+        let passport = test_make_passport("a2prflx", now_unix_secs() + 86_400 * 10);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Real PC QUIC server behind simulated Symmetric NAT.
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_real_addr = pc_server.local_addr().unwrap();
+
+        let pc_task = rt.spawn(async move {
+            if let Ok(Ok(Some(conn))) =
+                tokio::time::timeout(Duration::from_secs(5), pc_server.accept()).await
+            {
+                if let Ok(Ok((mut send, mut recv))) =
+                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                {
+                    if let Ok(env) =
+                        read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await
+                    {
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "Symmetric-NAT-PC".to_owned(),
+                                infer_benchmark_ms: 4,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                            };
+                            let reply = SyncEnvelope {
+                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                revision: 1,
+                                body: serde_json::to_string(&pong).unwrap(),
+                            };
+                            let _ = write_envelope_frame_with_limit(
+                                &mut send,
+                                &reply,
+                                ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                            )
+                            .await;
+                            let _ = send.finish();
+                        }
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+            }
+            pc_server.close();
+        });
+
+        // Two loopback STUN responders echoing Phone's identical UDP source port -> Phone = Cone NAT.
+        let stun_sock1 = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stun_sock2 = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stun_addr1 = stun_sock1.local_addr().unwrap();
+        let stun_addr2 = stun_sock2.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let spawn_stun = |sock: tokio::net::UdpSocket, mut stop: tokio::sync::watch::Receiver<bool>| {
+            rt.spawn(async move {
+                let mut buf = [0_u8; 64];
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        Ok((n, from)) = sock.recv_from(&mut buf) => {
+                            if n == ime_p2p_quic::STUN_REQ_BYTES {
+                                let mut tx_id = [0_u8; 16];
+                                tx_id.copy_from_slice(&buf[8..24]);
+                                let resp = ime_p2p_quic::encode_probe_response(from, tx_id);
+                                let _ = sock.send_to(&resp, from).await;
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let stun_task1 = spawn_stun(stun_sock1, stop_rx.clone());
+        let stun_task2 = spawn_stun(stun_sock2, stop_rx.clone());
+
+        // Blackhole UDP socket representing the PC's STALE Symmetric-NAT STUN mapping (unreachable!).
+        let stale_pc_stun_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stale_pc_stun_addr = stale_pc_stun_sock.local_addr().unwrap();
+
+        // Attacker socket that sends forged CNHP v1 + forged CNHP v2 and checks if Phone ever dials it.
+        let attacker_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let attacker_received = Arc::new(AtomicUsize::new(0));
+        let attacker_received_bg = Arc::clone(&attacker_received);
+
+        // Channel delivering Phone's public_ipv4 from mock /punch to the Symmetric NAT simulator.
+        let (punch_notify_tx, mut punch_notify_rx) = tokio::sync::mpsc::channel::<SocketAddr>(4);
+        let punch_hits = Arc::new(AtomicUsize::new(0));
+        let punch_hits_bg = Arc::clone(&punch_hits);
+        let relay_open_hits = Arc::new(AtomicUsize::new(0));
+        let relay_open_hits_bg = Arc::clone(&relay_open_hits);
+
+        // Mock cloud node: serves POST /punch and counts any unexpected /relay/open.
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = listener.accept() => {
+                            let punch_tx = punch_notify_tx.clone();
+                            let p_hits = Arc::clone(&punch_hits_bg);
+                            let r_hits = Arc::clone(&relay_open_hits_bg);
+                            tokio::spawn(async move {
+                                let (hdrs, body) = read_async_http_headers(&mut stream).await;
+                                if hdrs.contains("/api/v1/ime/punch") {
+                                    p_hits.fetch_add(1, Ordering::AcqRel);
+                                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                                        assert_eq!(v["nat_type"].as_str(), Some("cone"));
+                                        if let Some(sa) = v["stun_ipv4"]
+                                            .as_str()
+                                            .and_then(|s| s.parse::<SocketAddr>().ok())
+                                        {
+                                            let _ = punch_tx.send(sa).await;
+                                        }
+                                    }
+                                    let resp_body = r#"{"delivered":true,"target_nat_type":"symmetric"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                        resp_body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                } else if hdrs.contains("/api/v1/ime/relay/open") {
+                                    r_hits.fetch_add(1, Ordering::AcqRel);
+                                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        // Symmetric NAT simulator + attacker task triggered when /punch arrives.
+        let sym_proxy_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                let mob_v4_opt = tokio::select! {
+                    _ = stop_rx.changed() => None,
+                    v = punch_notify_rx.recv() => v,
+                };
+                let Some(mob_v4) = mob_v4_opt else {
+                    return;
+                };
+                // 1) Attacker sends forged CNHP v1 and forged CNHP v2 (wrong key & swapped IDs).
+                let forged_v1 = ime_p2p_quic::encode_punch_packet();
+                let now_s = now_unix_secs() as u64;
+                let forged_v2_wrong_key =
+                    ime_p2p_quic::encode_punch_packet_v2(&wrong_key, &pc_uuid, &mob_uuid, now_s);
+                let forged_v2_wrong_sender =
+                    ime_p2p_quic::encode_punch_packet_v2(&lan_key, &[0xFF; 16], &mob_uuid, now_s);
+                let _ = attacker_sock.send_to(&forged_v1, mob_v4).await;
+                let _ = attacker_sock.send_to(&forged_v2_wrong_key, mob_v4).await;
+                let _ = attacker_sock.send_to(&forged_v2_wrong_sender, mob_v4).await;
+
+                // Spawn background sniffer on attacker_sock to prove Phone NEVER dials forged sender.
+                let mut stop_att = stop_rx.clone();
+                let att_task = tokio::spawn(async move {
+                    let mut abuf = [0_u8; 2048];
+                    loop {
+                        tokio::select! {
+                            _ = stop_att.changed() => break,
+                            Ok((n, _)) = attacker_sock.recv_from(&mut abuf) => {
+                                if n > 0 {
+                                    attacker_received_bg.fetch_add(1, Ordering::AcqRel);
+                                }
+                            }
+                        }
+                    }
+                });
+
+                tokio::time::sleep(Duration::from_millis(15)).await;
+
+                // 2) PC's Symmetric NAT allocates a BRAND NEW ephemeral port (`sym_out != stale_pc_stun_addr`)
+                //    to reach Phone's Cone NAT, sends authenticated CNHP v2, and forwards QUIC bidirectionally!
+                let sym_out = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sym_in = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                assert_ne!(sym_out.local_addr().unwrap(), stale_pc_stun_addr);
+                let valid_v2 =
+                    ime_p2p_quic::encode_punch_packet_v2(&lan_key, &pc_uuid, &mob_uuid, now_s);
+                let _ = sym_out.send_to(&valid_v2, mob_v4).await;
+
+                let mut buf_m = [0_u8; 2048];
+                let mut buf_p = [0_u8; 2048];
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((n, _)) = sym_out.recv_from(&mut buf_m) => {
+                            let _ = sym_in.send_to(&buf_m[..n], pc_real_addr).await;
+                        }
+                        Ok((n, _)) = sym_in.recv_from(&mut buf_p) => {
+                            let _ = sym_out.send_to(&buf_p[..n], mob_v4).await;
+                        }
+                    }
+                }
+                att_task.abort();
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = node_url.clone();
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(lan_key);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "Symmetric-NAT-PC", &pc_id, true));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &node_url, &passport);
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Symmetric-NAT-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(stale_pc_stun_addr.to_string()),
+                    NatType::Symmetric,
+                    &node_url,
+                )],
+            ));
+            let _conn = st
+                .elect_and_connect_with_stun(true, Some(vec![stun_addr1, stun_addr2]))
+                .expect("prflx direct STUN must succeed against Symmetric NAT PC");
+            let info = st.active_peer.clone().expect("active peer");
+            assert_eq!(info.channel, "STUN");
+            assert!(!info.is_lan);
+            assert_eq!(info.device_name, "Symmetric-NAT-PC");
+            assert_eq!(st.last_nat_type, NatType::Cone);
+            assert!(st.active_relay.is_none());
+        }
+
+        assert_eq!(punch_hits.load(Ordering::Acquire), 1);
+        assert_eq!(
+            relay_open_hits.load(Ordering::Acquire),
+            0,
+            "direct prflx STUN winner must beat 400ms relay window with zero /relay/open calls"
+        );
+        assert_eq!(
+            attacker_received.load(Ordering::Acquire),
+            0,
+            "forged CNHP v1/v2 attacker must NEVER be dialed as a prflx candidate"
+        );
+
+        session.sleep_p2p();
+        drop(session);
+        drop(stale_pc_stun_sock);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), sym_proxy_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), stun_task1).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), stun_task2).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn track_a1_ipv6_stateful_firewall_bidirectional_punch_works_without_stun_v4() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt as _;
+
+        // Skip gracefully only if host kernel disables IPv6 loopback entirely.
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            return;
+        }
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-a1-v6").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xA1; 16];
+        let token = [0xA1; DEVICE_TOKEN_BYTES];
+        let lan_key = [0x6B_u8; LAN_DISCOVERY_KEY_BYTES];
+        let passport = test_make_passport("a1v6", now_unix_secs() + 86_400 * 10);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_v6_real = pc_server.local_addr().unwrap();
+        let pc_task = rt.spawn(async move {
+            if let Ok(Ok(Some(conn))) =
+                tokio::time::timeout(Duration::from_secs(5), pc_server.accept()).await
+            {
+                if let Ok(Ok((mut send, mut recv))) =
+                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                {
+                    if let Ok(env) =
+                        read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await
+                    {
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "IPv6-Firewalled-PC".to_owned(),
+                                infer_benchmark_ms: 3,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                            };
+                            let reply = SyncEnvelope {
+                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                revision: 1,
+                                body: serde_json::to_string(&pong).unwrap(),
+                            };
+                            let _ = write_envelope_frame_with_limit(
+                                &mut send,
+                                &reply,
+                                ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                            )
+                            .await;
+                            let _ = send.finish();
+                        }
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+            }
+            pc_server.close();
+        });
+
+        // Stateful IPv6 firewall proxy: drops ALL unsolicited inbound packets until PC sends an
+        // outbound CNHP v2 pinhole packet triggered by `/punch` carrying Phone's `ipv6_addrs`!
+        let fw_ext = rt.block_on(tokio::net::UdpSocket::bind("[::1]:0")).unwrap();
+        let fw_int = rt.block_on(tokio::net::UdpSocket::bind("[::1]:0")).unwrap();
+        let fw_public_v6 = fw_ext.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (v6_punch_tx, mut v6_punch_rx) = tokio::sync::mpsc::channel::<SocketAddr>(4);
+        let fw_pinhole_opened = Arc::new(AtomicBool::new(false));
+        let fw_pinhole_opened_bg = Arc::clone(&fw_pinhole_opened);
+
+        let fw_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                let mut allowed_peer: Option<SocketAddr> = None;
+                let mut buf_e = [0_u8; 2048];
+                let mut buf_i = [0_u8; 2048];
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Some(mob_v6) = v6_punch_rx.recv() => {
+                            // PC received `/punch` with Phone's `my_v6`: send outbound CNHP v2
+                            // which opens the stateful firewall pinhole for `mob_v6`!
+                            allowed_peer = Some(mob_v6);
+                            fw_pinhole_opened_bg.store(true, Ordering::Release);
+                            let pkt = ime_p2p_quic::encode_punch_packet_v2(
+                                &lan_key,
+                                &pc_uuid,
+                                &mob_uuid,
+                                now_unix_secs() as u64,
+                            );
+                            let _ = fw_ext.send_to(&pkt, mob_v6).await;
+                        }
+                        Ok((n, from)) = fw_ext.recv_from(&mut buf_e) => {
+                            if allowed_peer == Some(from) {
+                                let _ = fw_int.send_to(&buf_e[..n], pc_v6_real).await;
+                            }
+                            // Unsolicited inbound from non-allowed peer is silently dropped!
+                        }
+                        Ok((n, _)) = fw_int.recv_from(&mut buf_i) => {
+                            if let Some(peer) = allowed_peer {
+                                let _ = fw_ext.send_to(&buf_i[..n], peer).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let punch_hits = Arc::new(AtomicUsize::new(0));
+        let punch_hits_bg = Arc::clone(&punch_hits);
+        let relay_open_hits = Arc::new(AtomicUsize::new(0));
+        let relay_open_hits_bg = Arc::clone(&relay_open_hits);
+        let saw_v6_without_v4 = Arc::new(AtomicBool::new(false));
+        let saw_v6_without_v4_bg = Arc::clone(&saw_v6_without_v4);
+
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = listener.accept() => {
+                            let tx = v6_punch_tx.clone();
+                            let p_hits = Arc::clone(&punch_hits_bg);
+                            let r_hits = Arc::clone(&relay_open_hits_bg);
+                            let saw_flag = Arc::clone(&saw_v6_without_v4_bg);
+                            tokio::spawn(async move {
+                                let (hdrs, body) = read_async_http_headers(&mut stream).await;
+                                if hdrs.contains("/api/v1/ime/punch") {
+                                    p_hits.fetch_add(1, Ordering::AcqRel);
+                                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                                        let has_v4 = v["stun_ipv4"]
+                                            .as_str()
+                                            .is_some_and(|s| !s.is_empty());
+                                        if let Some(v6_arr) = v["ipv6_addrs"].as_array() {
+                                            for item in v6_arr {
+                                                if let Some(sa) = item
+                                                    .as_str()
+                                                    .and_then(|s| s.parse::<SocketAddr>().ok())
+                                                {
+                                                    if sa.is_ipv6() && !has_v4 {
+                                                        saw_flag.store(true, Ordering::Release);
+                                                        let _ = tx.send(sa).await;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let resp_body = r#"{"delivered":true,"target_nat_type":"unknown"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                        resp_body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                } else if hdrs.contains("/api/v1/ime/relay/open") {
+                                    r_hits.fetch_add(1, Ordering::AcqRel);
+                                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = node_url.clone();
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(lan_key);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "IPv6-Firewalled-PC", &pc_id, true));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            assert!(
+                st.client_v6.is_some(),
+                "IPv6 QUIC client must be available when [::1] binds"
+            );
+            test_seed_cloud_state(st, &sk, &node_url, &passport);
+            // Explicitly `stun_ipv4 = None` to prove Track A-1 IPv6 `/punch` is 100% decoupled from `stun_v4`!
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "IPv6-Firewalled-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    vec![fw_public_v6.to_string()],
+                    None,
+                    NatType::Unknown,
+                    &node_url,
+                )],
+            ));
+            let _conn = st
+                .elect_and_connect(true)
+                .expect("bidirectional IPv6 punch must open stateful firewall and connect");
+            let info = st.active_peer.clone().expect("active peer");
+            assert_eq!(info.channel, "IPv6");
+            assert!(!info.is_lan);
+            assert_eq!(info.device_name, "IPv6-Firewalled-PC");
+            assert!(st.active_relay.is_none());
+        }
+
+        assert_eq!(punch_hits.load(Ordering::Acquire), 1);
+        assert!(
+            saw_v6_without_v4.load(Ordering::Acquire),
+            "Track A-1 /punch must carry my_v6 without requiring stun_v4"
+        );
+        assert!(fw_pinhole_opened.load(Ordering::Acquire));
+        assert_eq!(relay_open_hits.load(Ordering::Acquire), 0);
+
+        session.sleep_p2p();
+        drop(session);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), fw_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn track_a2_double_symmetric_and_blocked_nat_skip_ipv4_punch_and_cut_to_relay_under_50ms() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-a2-skip").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let pc_uuid = [0xA3; 16];
+        let token = [0xA3; DEVICE_TOKEN_BYTES];
+        let passport = test_make_passport("a2skip", now_unix_secs() + 86_400 * 10);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Two STUN responders returning DIFFERENT mapped ports -> Phone classified as Symmetric!
+        let stun_sock1 = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stun_sock2 = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stun_addr1 = stun_sock1.local_addr().unwrap();
+        let stun_addr2 = stun_sock2.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let spawn_fake_sym_stun =
+            |sock: tokio::net::UdpSocket, mapped_port: u16, mut stop: tokio::sync::watch::Receiver<bool>| {
+                rt.spawn(async move {
+                    let mut buf = [0_u8; 64];
+                    loop {
+                        tokio::select! {
+                            _ = stop.changed() => break,
+                            Ok((n, from)) = sock.recv_from(&mut buf) => {
+                                if n == ime_p2p_quic::STUN_REQ_BYTES {
+                                    let mut tx_id = [0_u8; 16];
+                                    tx_id.copy_from_slice(&buf[8..24]);
+                                    let mapped = SocketAddr::new(
+                                        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)),
+                                        mapped_port,
+                                    );
+                                    let resp = ime_p2p_quic::encode_probe_response(mapped, tx_id);
+                                    let _ = sock.send_to(&resp, from).await;
+                                }
+                            }
+                        }
+                    }
+                })
+            };
+        let s1_task = spawn_fake_sym_stun(stun_sock1, 41001, stop_rx.clone());
+        let s2_task = spawn_fake_sym_stun(stun_sock2, 41002, stop_rx.clone());
+
+        let punch_hits = Arc::new(AtomicUsize::new(0));
+        let relay_open_hits = Arc::new(AtomicUsize::new(0));
+        let relay_open_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let punch_hits_bg = Arc::clone(&punch_hits);
+        let relay_open_hits_bg = Arc::clone(&relay_open_hits);
+        let relay_open_at_bg = Arc::clone(&relay_open_at);
+
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = listener.accept() => {
+                            let p_hits = Arc::clone(&punch_hits_bg);
+                            let r_hits = Arc::clone(&relay_open_hits_bg);
+                            let r_at = Arc::clone(&relay_open_at_bg);
+                            tokio::spawn(async move {
+                                let (hdrs, _) = read_async_http_headers(&mut stream).await;
+                                if hdrs.contains("/api/v1/ime/punch") {
+                                    p_hits.fetch_add(1, Ordering::AcqRel);
+                                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                } else if hdrs.contains("/api/v1/ime/relay/open") {
+                                    r_hits.fetch_add(1, Ordering::AcqRel);
+                                    *r_at.lock().unwrap() = Some(Instant::now());
+                                    // Return 503 immediately so dial finishes cleanly right after measuring timing.
+                                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        let dead_v4 = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &mob_id);
+        blob.hub_base_url = node_url.clone();
+        blob.device_token = Some(token);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "Sym-PC", &pc_id, true));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        // Case 1: Live dual-IP STUN classifies Phone as Symmetric + PC Symmetric -> 0 /punch, immediate /relay/open.
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &node_url, &passport);
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Sym-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(dead_v4.to_string()),
+                    NatType::Symmetric,
+                    &node_url,
+                )],
+            ));
+            let t0 = Instant::now();
+            let _ = st.elect_and_connect_with_stun(true, Some(vec![stun_addr1, stun_addr2]));
+            let hit_ts = relay_open_at
+                .lock()
+                .unwrap()
+                .take()
+                .expect("/relay/open must be called");
+            assert_eq!(st.last_nat_type, NatType::Symmetric);
+            assert_eq!(
+                punch_hits.load(Ordering::Acquire),
+                0,
+                "double-symmetric MUST skip Tier-3 IPv4 /punch"
+            );
+            assert_eq!(relay_open_hits.load(Ordering::Acquire), 1);
+            assert!(
+                hit_ts.saturating_duration_since(t0) < Duration::from_millis(250),
+                "double-symmetric should cut over to /relay/open immediately after STUN, took {:?}",
+                hit_ts.saturating_duration_since(t0)
+            );
+        }
+
+        // Case 2: Cached Phone Symmetric + PC Symmetric (no LAN/IPv6) -> `<50ms` cutover to /relay/open!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Sym-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(dead_v4.to_string()),
+                    NatType::Symmetric,
+                    &node_url,
+                )],
+            ));
+            let t0 = Instant::now();
+            let _ = st.elect_and_connect(true);
+            let hit_ts = relay_open_at
+                .lock()
+                .unwrap()
+                .take()
+                .expect("/relay/open must be called on cached double-symmetric");
+            let cutover = hit_ts.saturating_duration_since(t0);
+            assert_eq!(punch_hits.load(Ordering::Acquire), 0);
+            assert_eq!(relay_open_hits.load(Ordering::Acquire), 2);
+            assert!(
+                cutover < Duration::from_millis(50),
+                "cached double-symmetric cutover to /relay/open must be <50ms, took {cutover:?}"
+            );
+        }
+
+        // Case 3: PC `NatType::Blocked` -> 0 /punch and `<50ms` cutover to /relay/open even if Phone is Cone!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.self_stun_cache = Some((
+                Instant::now(),
+                DualStunResult {
+                    public_ipv4: Some("198.51.100.10:41001".parse().unwrap()),
+                    nat_type: NatType::Cone,
+                },
+            ));
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Blocked-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(dead_v4.to_string()),
+                    NatType::Blocked,
+                    &node_url,
+                )],
+            ));
+            let t0 = Instant::now();
+            let _ = st.elect_and_connect(true);
+            let hit_ts = relay_open_at
+                .lock()
+                .unwrap()
+                .take()
+                .expect("/relay/open must be called on Blocked peer");
+            let cutover = hit_ts.saturating_duration_since(t0);
+            assert_eq!(punch_hits.load(Ordering::Acquire), 0);
+            assert_eq!(relay_open_hits.load(Ordering::Acquire), 3);
+            assert!(
+                cutover < Duration::from_millis(50),
+                "Blocked-peer cutover to /relay/open must be <50ms, took {cutover:?}"
+            );
+        }
+
+        drop(session);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), s1_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), s2_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn l0_lan_authenticated_cache_merge_and_offline_fallback_relay_map_with_anti_rollback() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-l0-fb").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xB1; 16];
+        let token = [0xB1; DEVICE_TOKEN_BYTES];
+        let lan_key = [0x7C_u8; LAN_DISCOVERY_KEY_BYTES];
+        let passport = test_make_passport("l0fb", now_unix_secs() + 86_400 * 10);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        // Part A: L0 LAN UDP responder + real ML-DSA-87 PC server, with ZERO cloud servers online!
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_quic_addr = pc_server.local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        let pc_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok(Some(conn)) = pc_server.accept() => {
+                            tokio::spawn(async move {
+                                if let Ok(Ok((mut send, mut recv))) =
+                                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                                {
+                                    if let Ok(env) = read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await {
+                                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                                            let ping: ime_p2p_quic::ProbePingV1 = serde_json::from_str(&env.body).unwrap();
+                                            let pong = ime_p2p_quic::ProbePongV1 {
+                                                client_ts_us: ping.client_ts_us,
+                                                device_name: "L0-LAN-PC".to_owned(),
+                                                infer_benchmark_ms: 2,
+                                                on_ac_power: true,
+                                                has_neural: true,
+                                                clipboard_sync_enabled: false,
+                                            };
+                                            let reply = SyncEnvelope {
+                                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                                revision: 1,
+                                                body: serde_json::to_string(&pong).unwrap(),
+                                            };
+                                            let _ = write_envelope_frame_with_limit(&mut send, &reply, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await;
+                                            let _ = send.finish();
+                                        }
+                                    }
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                            });
+                        }
+                    }
+                }
+                pc_server.close();
+            }
+        });
+
+        let l0_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let l0_addr = l0_sock.local_addr().unwrap();
+        let l0_state = Arc::new(Mutex::new(ime_p2p_quic::LanResponderState {
+            lan_discovery_key: Some(lan_key),
+            self_device_id: pc_uuid,
+            quic_port: pc_quic_addr.port(),
+        }));
+        let l0_task = rt.spawn(ime_p2p_quic::run_lan_discovery_responder(
+            l0_sock,
+            l0_state,
+            stop_rx.clone(),
+        ));
+
+        // Dead TCP address simulating unreachable cloud node during L0 offline test.
+        let dead_tcp = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let dead_url = format!("http://{dead_tcp}");
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = dead_url.clone();
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(lan_key);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "L0-LAN-PC", &pc_id, true));
+        let creds_bytes = blob.to_json_bytes().unwrap();
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(creds_bytes.clone(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &dead_url, &passport);
+            st.fallback_relay_map_url = format!("{dead_url}/relay-map.json");
+            st.enable_l0_lan_probe_in_test = true;
+            st.test_l0_probe_dest = Some(l0_addr);
+        }
+
+        assert!(
+            session.wakeup_peer(),
+            "L0 LAN discovery must connect without any cloud server"
+        );
+        let active = session.active_peer_info().expect("active peer");
+        assert_eq!(active.channel, "LAN");
+        assert!(active.is_lan);
+        assert_eq!(active.device_name, "L0-LAN-PC");
+
+        // Verify authenticated LAN address was emitted via HubCredentialsUpdate and merges cleanly.
+        let upd_json = session
+            .take_hub_credentials_update_json()
+            .expect("authenticated LAN connect must emit HubCredentialsUpdate");
+        let merged_bytes = merge_hub_credentials_update(creds_bytes.clone(), upd_json)
+            .unwrap()
+            .expect("merge must report changed=true");
+        let merged_blob = DeviceCredentialsBlob::from_json_bytes(&merged_bytes).unwrap();
+        assert!(
+            merged_blob
+                .cached_lan_addrs
+                .iter()
+                .any(|c| c.device_id == pc_uuid && c.addrs.contains(&pc_quic_addr.to_string())),
+            "merged blob must contain ML-DSA-87-authenticated LAN addr"
+        );
+
+        // Verify merge_hub_credentials_update rejects public IP, RFC2544, and privileged port <1024.
+        for bad_addr in ["1.2.3.4:41890", "198.18.0.5:41890", "192.168.1.5:80"] {
+            let mut bad_upd = HubCredentialsUpdate::default();
+            bad_upd.authenticated_lan_addr = Some((pc_uuid, bad_addr.to_owned()));
+            let bad_json = serde_json::to_vec(&bad_upd).unwrap();
+            assert!(
+                merge_hub_credentials_update(creds_bytes.clone(), bad_json)
+                    .unwrap()
+                    .is_none(),
+                "must reject invalid cached LAN addr {bad_addr}"
+            );
+        }
+        // Real RFC1918 LAN addr is accepted.
+        {
+            let mut good_upd = HubCredentialsUpdate::default();
+            good_upd.authenticated_lan_addr = Some((pc_uuid, "192.168.31.88:41890".to_owned()));
+            let good_json = serde_json::to_vec(&good_upd).unwrap();
+            let out = merge_hub_credentials_update(creds_bytes, good_json)
+                .unwrap()
+                .expect("RFC1918 LAN addr must merge");
+            let parsed = DeviceCredentialsBlob::from_json_bytes(&out).unwrap();
+            assert!(parsed
+                .cached_lan_addrs
+                .iter()
+                .any(|c| c.addrs.contains(&"192.168.31.88:41890".to_owned())));
+        }
+
+        // Part B: Offline fallback `relay-map.json` — rejects tampered sig & rolled-back map_seq,
+        // accepts valid higher map_seq=6 pointing to live cloud node!
+        let live_cloud = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let live_cloud_url = format!("http://{}", live_cloud.local_addr().unwrap());
+        let pc_id_str = format_uuid(&pc_uuid);
+        let mob_id_str = format_uuid(&mob_uuid);
+        let pc_quic_str = pc_quic_addr.to_string();
+        let live_cloud_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = live_cloud.accept() => {
+                            let _ = read_async_http_headers(&mut stream).await;
+                            let body = format!(
+                                r#"{{"self_device_id":"{mob_id_str}","node_id":"jp-live-2","peers":[{{"device_id":"{pc_id_str}","lan_addrs":["{pc_quic_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":2,"on_ac_power":true,"relay_id":"jp-live-2","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z"}}]}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let (_, env_seq5) = test_make_signed_relay_map(&sk, "jp-dead-1", &dead_url, 5);
+        let (_, mut tampered_env) = test_make_signed_relay_map(&sk, "jp-evil", &live_cloud_url, 99);
+        tampered_env.sigs[0].sig_b64 =
+            ime_p2p_quic::encode_b64url(&[0x42_u8; 64]); // corrupted signature!
+        let (_, rollback_env) = test_make_signed_relay_map(&sk, "jp-old", &live_cloud_url, 3);
+        let (_, valid_seq6_env) = test_make_signed_relay_map(&sk, "jp-live-2", &live_cloud_url, 6);
+
+        let served_body: Arc<Mutex<String>> =
+            Arc::new(Mutex::new(serde_json::to_string(&tampered_env).unwrap()));
+        let fb_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let fb_url = format!("http://{}/relay-map.json", fb_listener.local_addr().unwrap());
+        let fb_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            let served_body = Arc::clone(&served_body);
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = fb_listener.accept() => {
+                            let _ = read_async_http_headers(&mut stream).await;
+                            let body = served_body.lock().unwrap().clone();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        session.sleep_p2p();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+            let rm5 = ime_p2p_quic::verify_relay_map(&env_seq5, &ks, true).unwrap();
+            st.relay_map_seq = rm5.map_seq;
+            st.relay_map_sha384 = Some(rm5.raw_sha384.to_vec());
+            st.relay_map = Some(rm5);
+            st.relay_map_envelope = Some(env_seq5);
+            st.fallback_relay_map_url = fb_url;
+            st.cached_cloud_peers = None;
+            st.cached_lan_addrs.clear();
+            st.enable_l0_lan_probe_in_test = false;
+
+            // 1) Tampered signature MUST be rejected.
+            assert!(st.elect_and_connect(true).is_err());
+            assert_eq!(st.relay_map_seq, 5);
+
+            // 2) Valid signature with rolled-back map_seq=3 (< 5) MUST be rejected.
+            *served_body.lock().unwrap() = serde_json::to_string(&rollback_env).unwrap();
+            assert!(st.elect_and_connect(true).is_err());
+            assert_eq!(st.relay_map_seq, 5);
+
+            // 3) Valid signature with map_seq=6 updates RelayMap, discovers PC via live node, and connects!
+            *served_body.lock().unwrap() = serde_json::to_string(&valid_seq6_env).unwrap();
+            let _conn = st
+                .elect_and_connect(true)
+                .expect("valid fallback relay-map.json must fail over to live cloud node");
+            assert_eq!(st.relay_map_seq, 6);
+            assert_eq!(st.active_peer.as_ref().unwrap().device_name, "L0-LAN-PC");
+        }
+        assert!(
+            session.take_hub_credentials_update_json().is_some(),
+            "accepted fallback RelayMap must emit HubCredentialsUpdate for persistence"
+        );
+
+        session.sleep_p2p();
+        drop(session);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), l0_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), live_cloud_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), fb_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn same_wakeup_passport_refresh_and_lan_connect_merges_without_lost_update() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-merge-upd").unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let uid = [0x09; 16];
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xC1; 16];
+        let token = [0xC1; DEVICE_TOKEN_BYTES];
+        let lan_key = [0x6B_u8; LAN_DISCOVERY_KEY_BYTES];
+        let p1 = test_make_passport("merge-p1", now_unix_secs() + 86_400 * 10);
+        let p2 = test_make_passport("merge-p2", now_unix_secs() + 86_400 * 13);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_quic_addr = pc_server.local_addr().unwrap();
+        let pc_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok(Some(conn)) = pc_server.accept() => {
+                            tokio::spawn(async move {
+                                if let Ok(Ok((mut send, mut recv))) =
+                                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                                {
+                                    if let Ok(env) = read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await {
+                                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                                            let ping: ime_p2p_quic::ProbePingV1 = serde_json::from_str(&env.body).unwrap();
+                                            let pong = ime_p2p_quic::ProbePongV1 {
+                                                client_ts_us: ping.client_ts_us,
+                                                device_name: "Merge-LAN-PC".to_owned(),
+                                                infer_benchmark_ms: 2,
+                                                on_ac_power: true,
+                                                has_neural: true,
+                                                clipboard_sync_enabled: false,
+                                            };
+                                            let reply = SyncEnvelope {
+                                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                                revision: 1,
+                                                body: serde_json::to_string(&pong).unwrap(),
+                                            };
+                                            let _ = write_envelope_frame_with_limit(&mut send, &reply, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await;
+                                            let _ = send.finish();
+                                        }
+                                    }
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                            });
+                        }
+                    }
+                }
+                pc_server.close();
+            }
+        });
+
+        let l0_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let l0_addr = l0_sock.local_addr().unwrap();
+        let l0_state = Arc::new(Mutex::new(ime_p2p_quic::LanResponderState {
+            lan_discovery_key: Some(lan_key),
+            self_device_id: pc_uuid,
+            quic_port: pc_quic_addr.port(),
+        }));
+        let l0_task = rt.spawn(ime_p2p_quic::run_lan_discovery_responder(
+            l0_sock,
+            l0_state,
+            stop_rx.clone(),
+        ));
+
+        let hub_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let hub_url = format!("http://{}", hub_listener.local_addr().unwrap());
+
+        let base_ts = now_unix_secs().saturating_sub(86_400 * 2);
+        let make_dir = |issued_at: i64| {
+            let wire = ime_p2p_quic::PeerDirectoryWire {
+                v: 1,
+                uid: format_uuid(&uid),
+                user_epoch: 1,
+                dir_seq: 5,
+                lan_discovery_key_b64: ime_p2p_quic::encode_b64url(&lan_key),
+                issued_at,
+                devices: vec![
+                    ime_p2p_quic::PeerDirectoryDeviceWire {
+                        device_id: format_uuid(&mob_uuid),
+                        device_name: "Phone".to_owned(),
+                        platform: "android".to_owned(),
+                        can_serve_compute: false,
+                        mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD.encode(mob_id.public_key_bytes()),
+                        pubkey_sha384_hex: mob_id.fingerprint_sha384().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                        passport_gen: 1,
+                    },
+                    ime_p2p_quic::PeerDirectoryDeviceWire {
+                        device_id: format_uuid(&pc_uuid),
+                        device_name: "Merge-LAN-PC".to_owned(),
+                        platform: "windows".to_owned(),
+                        can_serve_compute: true,
+                        mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD.encode(pc_id.public_key_bytes()),
+                        pubkey_sha384_hex: pc_id.fingerprint_sha384().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                        passport_gen: 1,
+                    },
+                ],
+            };
+            let env = ime_p2p_quic::sign_envelope(ime_p2p_quic::DOMAIN_PEER_DIRECTORY, &wire, &[&sk]).unwrap();
+            let v = ime_p2p_quic::verify_peer_directory(&env, &ks, Some(uid)).unwrap();
+            (v, env)
+        };
+        let make_rm = |generated_at: i64| {
+            let wire = ime_p2p_quic::RelayMapWire {
+                v: 1,
+                map_seq: 2,
+                generated_at,
+                nodes: vec![ime_p2p_quic::RelayMapNode {
+                    id: "jp-merge-1".to_owned(),
+                    region: "test-local".to_owned(),
+                    signal_base_url: hub_url.clone(),
+                    relay_ws_base_url: hub_url.replacen("http://", "ws://", 1),
+                    stun_addrs: Vec::new(),
+                    priority: 100,
+                }],
+            };
+            let env = ime_p2p_quic::sign_envelope(ime_p2p_quic::DOMAIN_RELAY_MAP, &wire, &[&sk]).unwrap();
+            let v = ime_p2p_quic::verify_relay_map(&env, &ks, true).unwrap();
+            (v, env)
+        };
+
+        let (v_dir_t0, _) = make_dir(base_ts);
+        let (v_rm_t0, rm_env_t0) = make_rm(base_ts);
+        // Same dir_seq=5 and map_seq=2, but NEWER issued_at & generated_at (exact Go server behavior)!
+        let (_, dir_env_t1) = make_dir(base_ts + 86_400);
+        let (_, rm_env_t1) = make_rm(base_ts + 86_400);
+
+        let p2_srv = p2.clone();
+        let mob_id_str = format_uuid(&mob_uuid);
+        let pc_id_str = format_uuid(&pc_uuid);
+        let pc_quic_str = pc_quic_addr.to_string();
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = hub_listener.accept() => {
+                            let (req, _) = read_async_http_headers(&mut stream).await;
+                            let first_line = req.lines().next().unwrap_or("");
+                            let body = if first_line.contains("/api/v1/ime/passport/refresh") {
+                                serde_json::json!({
+                                    "passport": p2_srv,
+                                    "passport_expires_at": "2027-01-12T00:00:00Z",
+                                    "peer_directory": dir_env_t1,
+                                    "relay_map": rm_env_t1,
+                                })
+                                .to_string()
+                            } else if first_line.contains("/api/v1/ime/peers") {
+                                format!(
+                                    r#"{{"self_device_id":"{mob_id_str}","node_id":"jp-merge-1","peers":[{{"device_id":"{pc_id_str}","lan_addrs":["{pc_quic_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":2,"on_ac_power":true,"relay_id":"jp-merge-1","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z"}}]}}"#
+                                )
+                            } else {
+                                "{}".to_owned()
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = hub_url.clone();
+        blob.user_id = Some(uid);
+        blob.user_epoch = 1;
+        blob.dir_seq = 5;
+        blob.peer_directory_sha384 = Some(v_dir_t0.content_sha384.to_vec());
+        blob.lan_discovery_key = Some(lan_key);
+        blob.device_token = Some(token);
+        blob.passport = Some(p1);
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 10;
+        blob.passport_refreshed_at_unix = 0; // force 24h refresh on this wakeup!
+        blob.relay_map_envelope = Some(rm_env_t0);
+        blob.relay_map_seq = 2;
+        blob.relay_map_sha384 = Some(v_rm_t0.content_sha384.to_vec());
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "Merge-LAN-PC", &pc_id, true));
+        let creds_bytes = blob.to_json_bytes().unwrap();
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(creds_bytes.clone(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.client_keys = Arc::new(ks);
+            st.relay_map = Some(v_rm_t0);
+            st.peer_directory_peers = v_dir_t0
+                .devices
+                .iter()
+                .map(|d| d.trusted_peer.clone())
+                .collect();
+            st.enable_l0_lan_probe_in_test = true;
+            st.test_l0_probe_dest = Some(l0_addr);
+        }
+
+        assert!(session.wakeup_peer(), "wakeup must succeed over LAN while refreshing Passport");
+        assert_eq!(session.active_peer_info().unwrap().channel, "LAN");
+
+        let upd_json = session
+            .take_hub_credentials_update_json()
+            .expect("must emit merged HubCredentialsUpdate");
+        let merged_bytes = merge_hub_credentials_update(creds_bytes, upd_json)
+            .unwrap()
+            .expect("merge must report changed=true");
+        let merged = DeviceCredentialsBlob::from_json_bytes(&merged_bytes).unwrap();
+        assert_eq!(
+            merged.passport.as_deref(),
+            Some(p2.as_str()),
+            "LAN connect must NOT overwrite/lose refreshed Passport in the same wakeup"
+        );
+        assert!(merged.passport_refreshed_at_unix > 0);
+        assert!(
+            merged
+                .cached_lan_addrs
+                .iter()
+                .any(|c| c.device_id == pc_uuid && c.addrs.contains(&pc_quic_addr.to_string())),
+            "merged update must ALSO preserve authenticated LAN address"
+        );
+
+        session.sleep_p2p();
+        drop(session);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), l0_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn double_symmetric_with_unreachable_lan_addrs_cuts_over_after_lan_headstart_and_prflx_is_bounded()
+    {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-lan-sym").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xC2; 16];
+        let token = [0xC2; DEVICE_TOKEN_BYTES];
+        let lan_key = [0x7D_u8; LAN_DISCOVERY_KEY_BYTES];
+        let passport = test_make_passport("lansym", now_unix_secs() + 86_400 * 10);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        // Silent UDP sockets that never reply to QUIC Initial (simulates unreachable office LAN IP
+        // and unreachable PC public IPv4 on cross-network 5G!).
+        let silent_lan_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let silent_lan_addr = silent_lan_sock.local_addr().unwrap();
+        let silent_wan_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let silent_wan_addr = silent_wan_sock.local_addr().unwrap();
+
+        let punch_hits = Arc::new(AtomicUsize::new(0));
+        let relay_open_hits = Arc::new(AtomicUsize::new(0));
+        let relay_open_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+
+        let hub_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let node_url = format!("http://{}", hub_listener.local_addr().unwrap());
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            let punch_hits = Arc::clone(&punch_hits);
+            let relay_open_hits = Arc::clone(&relay_open_hits);
+            let relay_open_at = Arc::clone(&relay_open_at);
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = hub_listener.accept() => {
+                            let (req, _) = read_async_http_headers(&mut stream).await;
+                            let first_line = req.lines().next().unwrap_or("");
+                            let (status, body) = if first_line.contains("/api/v1/ime/punch") {
+                                punch_hits.fetch_add(1, Ordering::AcqRel);
+                                (
+                                    "200 OK",
+                                    r#"{"delivered":true,"target_nat_type":"symmetric"}"#.to_owned(),
+                                )
+                            } else if first_line.contains("/api/v1/ime/relay/open") {
+                                relay_open_hits.fetch_add(1, Ordering::AcqRel);
+                                *relay_open_at.lock().unwrap() = Some(Instant::now());
+                                (
+                                    "503 Service Unavailable",
+                                    r#"{"error":{"code":"unavailable","message":"mock"}}"#.to_owned(),
+                                )
+                            } else {
+                                ("404 Not Found", "{}".to_owned())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = node_url.clone();
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(lan_key);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "Office-Sym-PC", &pc_id, true));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        // Part A: Double-symmetric WITH PC advertising an unreachable LAN addr -> MUST skip /punch
+        // and call /relay/open right after the 150ms LAN headstart (< 450ms), NOT stall 1200ms!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &node_url, &passport);
+            st.self_stun_cache = Some((
+                Instant::now(),
+                DualStunResult {
+                    public_ipv4: Some("198.51.100.20:42001".parse().unwrap()),
+                    nat_type: NatType::Symmetric,
+                },
+            ));
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Office-Sym-PC",
+                    true,
+                    true,
+                    vec![silent_lan_addr.to_string()],
+                    Vec::new(),
+                    Some(silent_wan_addr.to_string()),
+                    NatType::Symmetric,
+                    &node_url,
+                )],
+            ));
+            let t0 = Instant::now();
+            let _ = st.elect_and_connect(true);
+            let hit_ts = relay_open_at
+                .lock()
+                .unwrap()
+                .take()
+                .expect("/relay/open must be called after 150ms LAN headstart");
+            let cutover = hit_ts.saturating_duration_since(t0);
+            assert_eq!(punch_hits.load(Ordering::Acquire), 0);
+            assert_eq!(relay_open_hits.load(Ordering::Acquire), 1);
+            assert!(
+                cutover < Duration::from_millis(450),
+                "double-symmetric with unreachable PC lan_addrs must cut over right after 150ms LAN headstart (not 1200ms), took {cutover:?}"
+            );
+        }
+
+        // Part B: One-sided Cone phone + Symmetric PC with black-holed pc_v4 and no prflx arrival
+        // must terminate cleanly within the bounded `PUNCH_PRFLX_LISTEN_WINDOW_MS` (well under 7s)!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.self_stun_cache = Some((
+                Instant::now(),
+                DualStunResult {
+                    public_ipv4: Some("198.51.100.20:42001".parse().unwrap()),
+                    nat_type: NatType::Cone,
+                },
+            ));
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Office-Sym-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(silent_wan_addr.to_string()),
+                    NatType::Symmetric,
+                    &node_url,
+                )],
+            ));
+            let t0 = Instant::now();
+            let res = st.elect_and_connect(true);
+            let elapsed = t0.elapsed();
+            assert!(res.is_err());
+            assert_eq!(punch_hits.load(Ordering::Acquire), 1);
+            assert!(
+                elapsed < Duration::from_millis(3_600),
+                "punch_fut with no prflx arrival must terminate cleanly after bounded prflx window (not hang 7s), took {elapsed:?}"
+            );
+        }
+
+        drop(session);
+        drop(silent_lan_sock);
+        drop(silent_wan_sock);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn v6_fut_blackholed_first_addr_does_not_starve_second_or_hang_and_retry_succeeds() {
+        use tokio::io::AsyncWriteExt as _;
+
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            return;
+        }
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-v6-timeout").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xD1; 16];
+        let token = [0xD1; DEVICE_TOKEN_BYTES];
+        let lan_key = [0x4C_u8; LAN_DISCOVERY_KEY_BYTES];
+        let passport = test_make_passport("v6timeout", now_unix_secs() + 86_400 * 10);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_v6_real = pc_server.local_addr().unwrap();
+        let pc_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok(Some(conn)) = pc_server.accept() => {
+                            tokio::spawn(async move {
+                                if let Ok(Ok((mut send, mut recv))) =
+                                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                                {
+                                    if let Ok(env) = read_envelope_frame(
+                                        &mut recv,
+                                        ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                                    )
+                                    .await
+                                    {
+                                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                                            let ping: ime_p2p_quic::ProbePingV1 =
+                                                serde_json::from_str(&env.body).unwrap();
+                                            let pong = ime_p2p_quic::ProbePongV1 {
+                                                client_ts_us: ping.client_ts_us,
+                                                device_name: "IPv6-Second-Addr-PC".to_owned(),
+                                                infer_benchmark_ms: 2,
+                                                on_ac_power: true,
+                                                has_neural: true,
+                                                clipboard_sync_enabled: false,
+                                            };
+                                            let reply = SyncEnvelope {
+                                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                                revision: 1,
+                                                body: serde_json::to_string(&pong).unwrap(),
+                                            };
+                                            let _ = write_envelope_frame_with_limit(
+                                                &mut send,
+                                                &reply,
+                                                ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                                            )
+                                            .await;
+                                            let _ = send.finish();
+                                        }
+                                    }
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                            });
+                        }
+                    }
+                }
+                pc_server.close();
+            }
+        });
+
+        // Silently black-holed IPv6 UDP socket (drops all packets without replying).
+        let blackhole_v6 = rt.block_on(tokio::net::UdpSocket::bind("[::1]:0")).unwrap();
+        let blackhole_v6_addr = blackhole_v6.local_addr().unwrap();
+
+        // Delayed stateful IPv6 firewall proxy: drops ALL packets during attempt 0 (> 900ms),
+        // then admits traffic so `attempt == 1` retry succeeds!
+        let delayed_fw_ext = rt.block_on(tokio::net::UdpSocket::bind("[::1]:0")).unwrap();
+        let delayed_fw_int = rt.block_on(tokio::net::UdpSocket::bind("[::1]:0")).unwrap();
+        let delayed_fw_addr = delayed_fw_ext.local_addr().unwrap();
+        let (delayed_punch_tx, mut delayed_punch_rx) = tokio::sync::mpsc::channel::<SocketAddr>(4);
+        let delayed_fw_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                let mut open_at: Option<(Instant, SocketAddr)> = None;
+                let mut buf_e = [0_u8; 2048];
+                let mut buf_i = [0_u8; 2048];
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Some(mob_v6) = delayed_punch_rx.recv() => {
+                            // Keep firewall shut for 980ms (> IPV6_PUNCH_CONNECT_TIMEOUT_MS=900ms)
+                            // so `attempt == 0` must time out cleanly and `attempt == 1` connects!
+                            open_at = Some((Instant::now() + Duration::from_millis(980), mob_v6));
+                        }
+                        Ok((n, from)) = delayed_fw_ext.recv_from(&mut buf_e) => {
+                            if let Some((ready_at, peer)) = open_at {
+                                if peer == from && Instant::now() >= ready_at {
+                                    let _ = delayed_fw_int.send_to(&buf_e[..n], pc_v6_real).await;
+                                }
+                            }
+                        }
+                        Ok((n, _)) = delayed_fw_int.recv_from(&mut buf_i) => {
+                            if let Some((ready_at, peer)) = open_at {
+                                if Instant::now() >= ready_at {
+                                    let _ = delayed_fw_ext.send_to(&buf_i[..n], peer).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = listener.accept() => {
+                            let tx = delayed_punch_tx.clone();
+                            tokio::spawn(async move {
+                                let (hdrs, body) = read_async_http_headers(&mut stream).await;
+                                if hdrs.contains("/api/v1/ime/punch") {
+                                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                                        if let Some(arr) = v["ipv6_addrs"].as_array() {
+                                            if let Some(sa) = arr
+                                                .first()
+                                                .and_then(|x| x.as_str())
+                                                .and_then(|s| s.parse::<SocketAddr>().ok())
+                                            {
+                                                let _ = tx.send(sa).await;
+                                            }
+                                        }
+                                    }
+                                    let resp_body = r#"{"delivered":true,"target_nat_type":"cone"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                        resp_body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                }
+                                let _ = stream.flush().await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = node_url.clone();
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(lan_key);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "IPv6-Second-Addr-PC", &pc_id, true));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        // Part A1 (can_v6_punch): black-holed first IPv6 address must NOT starve reachable second!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &node_url, &passport);
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "IPv6-Second-Addr-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    vec![blackhole_v6_addr.to_string(), pc_v6_real.to_string()],
+                    None,
+                    NatType::Cone,
+                    &node_url,
+                )],
+            ));
+            let t0 = Instant::now();
+            let _conn = st
+                .elect_and_connect(true)
+                .expect("reachable second IPv6 addr must connect despite black-holed first addr");
+            let elapsed = t0.elapsed();
+            assert_eq!(st.active_peer.as_ref().unwrap().channel, "IPv6");
+            assert!(
+                elapsed < Duration::from_millis(850),
+                "concurrent IPv6 connect must not stall on black-holed first addr, took {elapsed:?}"
+            );
+        }
+        session.sleep_p2p();
+
+        // Part A2 (non-punch `else` branch via direct `dial_single_target` with `cloud_ctx = None`):
+        // black-holed first IPv6 address must NOT starve reachable second, and all-black-holed
+        // terminates within IPV6_DIRECT_CONNECT_TIMEOUT_MS instead of hanging 30s!
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            let c4 = Arc::clone(&st.client_v4);
+            let c6 = st.client_v6.clone();
+            let tm = Arc::clone(&st.trusted_meta);
+            let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(0_u64);
+
+            let target_two = DialTarget {
+                device_id: Some(pc_uuid),
+                relay_target: None,
+                signal_base_url: None,
+                peer_nat_type: NatType::Unknown,
+                fallback_name: "IPv6-Else".to_owned(),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: vec![blackhole_v6_addr, pc_v6_real],
+                stun_v4: None,
+                fallback_infer_ms: 4,
+                fallback_on_ac: true,
+            };
+            let t0 = Instant::now();
+            let cand = rt.block_on(dial_single_target(
+                target_two,
+                Arc::clone(&c4),
+                c6.clone(),
+                None,
+                Arc::clone(&tm),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(DialAttemptTelemetry::default()),
+                Arc::new(tokio::sync::OnceCell::new()),
+                None,
+                None,
+                cancel_rx.clone(),
+                0,
+            ));
+            let elapsed = t0.elapsed();
+            let cand = cand.expect("non-punch IPv6 must connect to second reachable addr");
+            assert_eq!(cand.info.channel, "IPv6");
+            assert!(
+                elapsed < Duration::from_millis(850),
+                "non-punch IPv6 must not stall on black-holed first addr, took {elapsed:?}"
+            );
+            cand.conn.close(0u32.into(), b"test-done");
+
+            let target_dead = DialTarget {
+                device_id: Some(pc_uuid),
+                relay_target: None,
+                signal_base_url: None,
+                peer_nat_type: NatType::Unknown,
+                fallback_name: "IPv6-Dead".to_owned(),
+                lan_addrs: Vec::new(),
+                ipv6_addrs: vec![blackhole_v6_addr],
+                stun_v4: None,
+                fallback_infer_ms: 4,
+                fallback_on_ac: true,
+            };
+            let t_dead = Instant::now();
+            let dead_res = rt.block_on(dial_single_target(
+                target_dead,
+                c4,
+                c6,
+                None,
+                tm,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(DialAttemptTelemetry::default()),
+                Arc::new(tokio::sync::OnceCell::new()),
+                None,
+                None,
+                cancel_rx,
+                0,
+            ));
+            let dead_elapsed = t_dead.elapsed();
+            assert!(dead_res.is_none());
+            assert!(
+                dead_elapsed < Duration::from_millis(2_000),
+                "all-black-holed non-punch IPv6 must time out promptly, took {dead_elapsed:?}"
+            );
+        }
+
+        // Part B (`can_v6_punch` attempt == 1 retry): firewall stays shut for 980ms (> 900ms
+        // attempt 0 timeout), then opens so `attempt == 1` connects cleanly!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "IPv6-Second-Addr-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    vec![delayed_fw_addr.to_string()],
+                    None,
+                    NatType::Cone,
+                    &node_url,
+                )],
+            ));
+            let t0 = Instant::now();
+            let _conn = st
+                .elect_and_connect(true)
+                .expect("attempt == 1 IPv6 retry must succeed after attempt == 0 times out");
+            let elapsed = t0.elapsed();
+            assert_eq!(st.active_peer.as_ref().unwrap().channel, "IPv6");
+            assert!(
+                elapsed >= Duration::from_millis(900) && elapsed < Duration::from_millis(2_500),
+                "expected attempt == 1 retry timing in [900ms, 2500ms], took {elapsed:?}"
+            );
+        }
+
+        session.sleep_p2p();
+        drop(session);
+        drop(blackhole_v6);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), delayed_fw_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn passport_refresh_cloud_first_runs_l0_probe_with_fresh_key_when_cloud_peers_empty_or_failed() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-l0-after-refresh").unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let uid = [0x17; 16];
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xE1; 16];
+        let token = [0xE1; DEVICE_TOKEN_BYTES];
+        let old_lan_key = [0x11_u8; LAN_DISCOVERY_KEY_BYTES];
+        let new_lan_key = [0x22_u8; LAN_DISCOVERY_KEY_BYTES];
+        let p_old = test_make_passport("old-pass", now_unix_secs() + 86_400 * 5);
+        let p_fresh = test_make_passport("fresh-pass", now_unix_secs() + 86_400 * 14);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        // Real LAN PC QUIC server + L0 UDP responder using ONLY `new_lan_key` (rejects `old_lan_key`).
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_quic_addr = pc_server.local_addr().unwrap();
+        let pc_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok(Some(conn)) = pc_server.accept() => {
+                            tokio::spawn(async move {
+                                if let Ok(Ok((mut send, mut recv))) =
+                                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                                {
+                                    if let Ok(env) = read_envelope_frame(
+                                        &mut recv,
+                                        ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                                    )
+                                    .await
+                                    {
+                                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                                            let ping: ime_p2p_quic::ProbePingV1 =
+                                                serde_json::from_str(&env.body).unwrap();
+                                            let pong = ime_p2p_quic::ProbePongV1 {
+                                                client_ts_us: ping.client_ts_us,
+                                                device_name: "Rotated-Key-LAN-PC".to_owned(),
+                                                infer_benchmark_ms: 2,
+                                                on_ac_power: true,
+                                                has_neural: true,
+                                                clipboard_sync_enabled: false,
+                                            };
+                                            let reply = SyncEnvelope {
+                                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                                revision: 1,
+                                                body: serde_json::to_string(&pong).unwrap(),
+                                            };
+                                            let _ = write_envelope_frame_with_limit(
+                                                &mut send,
+                                                &reply,
+                                                ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                                            )
+                                            .await;
+                                            let _ = send.finish();
+                                        }
+                                    }
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                            });
+                        }
+                    }
+                }
+                pc_server.close();
+            }
+        });
+
+        let l0_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let l0_addr = l0_sock.local_addr().unwrap();
+        let l0_state = Arc::new(Mutex::new(ime_p2p_quic::LanResponderState {
+            lan_discovery_key: Some(new_lan_key),
+            self_device_id: pc_uuid,
+            quic_port: pc_quic_addr.port(),
+        }));
+        let l0_task = rt.spawn(ime_p2p_quic::run_lan_discovery_responder(
+            l0_sock,
+            l0_state,
+            stop_rx.clone(),
+        ));
+
+        // Unreachable cached LAN socket so `has_any_l0_source == true` and concurrent race runs.
+        let stale_cached_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stale_cached_addr = stale_cached_sock.local_addr().unwrap();
+
+        let hub_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let hub_url = format!("http://{}", hub_listener.local_addr().unwrap());
+
+        let cloud_mode = Arc::new(AtomicUsize::new(0)); // 0 => 200 empty peers; 1 => 503 failure
+        let cloud_mode_srv = Arc::clone(&cloud_mode);
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_hits_srv = Arc::clone(&refresh_hits);
+
+        let dir_wire = ime_p2p_quic::PeerDirectoryWire {
+            v: 1,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 6,
+            lan_discovery_key_b64: ime_p2p_quic::encode_b64url(&new_lan_key),
+            issued_at: now_unix_secs(),
+            devices: vec![
+                ime_p2p_quic::PeerDirectoryDeviceWire {
+                    device_id: format_uuid(&mob_uuid),
+                    device_name: "Phone".to_owned(),
+                    platform: "android".to_owned(),
+                    can_serve_compute: false,
+                    mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD
+                        .encode(mob_id.public_key_bytes()),
+                    pubkey_sha384_hex: mob_id
+                        .fingerprint_sha384()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                    passport_gen: 1,
+                },
+                ime_p2p_quic::PeerDirectoryDeviceWire {
+                    device_id: format_uuid(&pc_uuid),
+                    device_name: "Rotated-Key-LAN-PC".to_owned(),
+                    platform: "windows".to_owned(),
+                    can_serve_compute: true,
+                    mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD
+                        .encode(pc_id.public_key_bytes()),
+                    pubkey_sha384_hex: pc_id
+                        .fingerprint_sha384()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>(),
+                    passport_gen: 1,
+                },
+            ],
+        };
+        let dir_env =
+            ime_p2p_quic::sign_envelope(ime_p2p_quic::DOMAIN_PEER_DIRECTORY, &dir_wire, &[&sk])
+                .unwrap();
+        let (rm_verified, rm_env) = test_make_signed_relay_map(&sk, "jp-fresh-1", &hub_url, 3);
+        let refresh_body = serde_json::json!({
+            "passport": p_fresh,
+            "passport_expires_at": "2099-01-01T00:00:00Z",
+            "peer_directory": dir_env,
+            "relay_map": rm_env,
+        })
+        .to_string();
+
+        let fallback_hits = Arc::new(AtomicUsize::new(0));
+        let fallback_hits_srv = Arc::clone(&fallback_hits);
+        let mob_uuid_str = format_uuid(&mob_uuid);
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            let refresh_body = refresh_body.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = hub_listener.accept() => {
+                            let (hdrs, _) = read_async_http_headers(&mut stream).await;
+                            let first_line = hdrs.lines().next().unwrap_or("");
+                            let (status, body) = if first_line.contains("/api/v1/ime/passport/refresh") {
+                                refresh_hits_srv.fetch_add(1, Ordering::AcqRel);
+                                ("200 OK", refresh_body.clone())
+                            } else if first_line.contains("/api/v1/ime/peers") {
+                                if cloud_mode_srv.load(Ordering::Acquire) == 0 {
+                                    (
+                                        "200 OK",
+                                        format!(
+                                            r#"{{"self_device_id":"{mob_uuid_str}","node_id":"jp-fresh-1","peers":[]}}"#
+                                        ),
+                                    )
+                                } else {
+                                    ("503 Service Unavailable", r#"{"error":{"code":"unavailable","message":"down"}}"#.to_owned())
+                                }
+                            } else if first_line.contains("/relay-map.json") {
+                                fallback_hits_srv.fetch_add(1, Ordering::AcqRel);
+                                ("503 Service Unavailable", "{}".to_owned())
+                            } else {
+                                ("404 Not Found", "{}".to_owned())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = hub_url.clone();
+        blob.user_id = Some(uid);
+        blob.user_epoch = 1;
+        blob.dir_seq = 5;
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(old_lan_key);
+        blob.passport = Some(p_old);
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 5;
+        blob.passport_refreshed_at_unix = 0; // force `need_passport_refresh = true`!
+        blob.relay_map_seq = rm_verified.map_seq;
+        blob.relay_map_sha384 = Some(rm_verified.raw_sha384.to_vec());
+        blob.relay_map_envelope = Some(rm_env);
+        blob.trusted_peers.push(make_relay_test_peer(
+            pc_uuid,
+            "Rotated-Key-LAN-PC",
+            &pc_id,
+            true,
+        ));
+        blob.record_authenticated_lan_addr(pc_uuid, stale_cached_addr, true);
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+
+        // Case 1: fast `refresh_handle` returns `CloudFirst` with rotated `new_lan_key`, then
+        // cloud `/peers` returns valid 200 OK with 0 online compute peers -> MUST NOT hit fallback
+        // relay-map and MUST run L0 probe with `new_lan_key`!
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.client_keys = Arc::new(ks.clone());
+            st.relay_map = Some(rm_verified.clone());
+            st.fallback_relay_map_url = format!("{hub_url}/relay-map.json");
+            st.enable_l0_lan_probe_in_test = true;
+            st.test_l0_probe_dest = Some(l0_addr);
+            st.cached_cloud_peers = None;
+
+            let _conn = st
+                .elect_and_connect(true)
+                .expect("post-refresh L0 fallback must discover LAN PC when cloud returns 0 peers");
+            assert_eq!(st.lan_discovery_key, Some(new_lan_key));
+            let info = st.active_peer.as_ref().unwrap();
+            assert_eq!(info.channel, "LAN");
+            assert_eq!(info.device_name, "Rotated-Key-LAN-PC");
+        }
+        assert_eq!(refresh_hits.load(Ordering::Acquire), 1);
+        assert_eq!(
+            fallback_hits.load(Ordering::Acquire),
+            0,
+            "Case 1 must parse valid 200 OK empty /peers without falling back to /relay-map.json"
+        );
+
+        // Case 2: fast `refresh_handle` returns `CloudFirst`, then cloud `/peers` FAILS with 503
+        // -> MUST still run L0 probe with `new_lan_key` and connect via LAN!
+        session.sleep_p2p();
+        // Wait past `RESPONDER_PER_IP_COOLDOWN` (100ms) on loopback before re-probing L0 responder.
+        std::thread::sleep(Duration::from_millis(120));
+        cloud_mode.store(1, Ordering::Release);
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.dir_seq = 5;
+            st.lan_discovery_key = Some(old_lan_key);
+            st.passport_refreshed_at_unix = 0; // force `need_passport_refresh = true` again
+            st.cached_cloud_peers = None;
+            st.cached_lan_addrs = vec![ime_p2p_quic::CachedLanPeerAddrs {
+                device_id: pc_uuid,
+                addrs: vec![stale_cached_addr.to_string()],
+            }];
+
+            let _conn = st
+                .elect_and_connect(true)
+                .expect("post-refresh L0 fallback must discover LAN PC when cloud /peers fails 503");
+            assert_eq!(st.lan_discovery_key, Some(new_lan_key));
+            let info = st.active_peer.as_ref().unwrap();
+            assert_eq!(info.channel, "LAN");
+            assert_eq!(info.device_name, "Rotated-Key-LAN-PC");
+        }
+        assert_eq!(refresh_hits.load(Ordering::Acquire), 2);
+        assert_eq!(
+            fallback_hits.load(Ordering::Acquire),
+            1,
+            "Case 2 (503 /peers) should attempt fallback /relay-map.json before L0 recovery"
+        );
+
+        session.sleep_p2p();
+        drop(session);
+        drop(stale_cached_sock);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), l0_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn merge_hub_credentials_update_ignores_lan_cache_for_unpaired_or_revoked_peers() {
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_active_id = MlDsa87Identity::generate().unwrap();
+        let pc_revoked_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x01; 16];
+        let pc_active_uuid = [0xB1; 16];
+        let pc_revoked_uuid = [0xB2; 16];
+        let pc_unpaired_uuid = [0xB3; 16];
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.trusted_peers.push(make_relay_test_peer(
+            pc_active_uuid,
+            "Active-PC",
+            &pc_active_id,
+            true,
+        ));
+        blob.trusted_peers.push(make_relay_test_peer(
+            pc_revoked_uuid,
+            "Revoked-PC",
+            &pc_revoked_id,
+            true,
+        ));
+        blob.record_revoked_peer(pc_revoked_uuid, &pc_revoked_id.fingerprint_sha384());
+        let creds_bytes = blob.to_json_bytes().unwrap();
+
+        // 1) Unpaired/unlinked peer (not in `trusted_peers`) MUST NOT create orphan `cached_lan_addrs`.
+        let mut upd_unpaired = HubCredentialsUpdate::default();
+        upd_unpaired.authenticated_lan_addr =
+            Some((pc_unpaired_uuid, "192.168.10.20:41890".to_owned()));
+        assert!(
+            merge_hub_credentials_update(
+                creds_bytes.clone(),
+                serde_json::to_vec(&upd_unpaired).unwrap(),
+            )
+            .unwrap()
+            .is_none(),
+            "stale LAN update for unpaired/unlinked peer must be ignored"
+        );
+
+        // 2) Revoked peer (even if still present in `trusted_peers`) MUST NOT be cached.
+        let mut upd_revoked = HubCredentialsUpdate::default();
+        upd_revoked.authenticated_lan_addr =
+            Some((pc_revoked_uuid, "192.168.10.21:41890".to_owned()));
+        assert!(
+            merge_hub_credentials_update(
+                creds_bytes.clone(),
+                serde_json::to_vec(&upd_revoked).unwrap(),
+            )
+            .unwrap()
+            .is_none(),
+            "stale LAN update for revoked peer must be ignored"
+        );
+
+        // 3) Self device_id MUST NOT be cached.
+        let mut upd_self = HubCredentialsUpdate::default();
+        upd_self.authenticated_lan_addr = Some((mob_uuid, "192.168.10.22:41890".to_owned()));
+        assert!(
+            merge_hub_credentials_update(
+                creds_bytes.clone(),
+                serde_json::to_vec(&upd_self).unwrap(),
+            )
+            .unwrap()
+            .is_none(),
+            "LAN update for self device_id must be ignored"
+        );
+
+        // 4) Mixed batch (`authenticated_lan_addrs`) records ONLY the active non-revoked trusted peer!
+        let mut upd_mixed = HubCredentialsUpdate::default();
+        upd_mixed.authenticated_lan_addrs = vec![
+            (pc_unpaired_uuid, "192.168.10.20:41890".to_owned()),
+            (pc_revoked_uuid, "192.168.10.21:41890".to_owned()),
+            (pc_active_uuid, "192.168.10.23:41890".to_owned()),
+        ];
+        let merged_bytes = merge_hub_credentials_update(
+            creds_bytes,
+            serde_json::to_vec(&upd_mixed).unwrap(),
+        )
+        .unwrap()
+        .expect("active trusted peer LAN addr must merge");
+        let merged = DeviceCredentialsBlob::from_json_bytes(&merged_bytes).unwrap();
+        assert_eq!(merged.cached_lan_addrs.len(), 1);
+        assert_eq!(merged.cached_lan_addrs[0].device_id, pc_active_uuid);
+        assert_eq!(
+            merged.cached_lan_addrs[0].addrs,
+            vec!["192.168.10.23:41890".to_owned()]
+        );
+
+        // 5) `remove_trusted_peer` purges `cached_lan_addrs` on disk, and `configure_p2p_peer`
+        //    strips any pre-existing orphan/revoked `cached_lan_addrs` on load.
+        let removed_bytes =
+            remove_trusted_peer(merged_bytes, encode_hex(&pc_active_uuid)).unwrap();
+        let after_remove = DeviceCredentialsBlob::from_json_bytes(&removed_bytes).unwrap();
+        assert!(
+            after_remove.cached_lan_addrs.is_empty(),
+            "remove_trusted_peer must purge cached_lan_addrs for removed peer"
+        );
+
+        let mut dirty_blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        dirty_blob.trusted_peers.push(make_relay_test_peer(
+            pc_active_uuid,
+            "Active-PC",
+            &pc_active_id,
+            true,
+        ));
+        dirty_blob.cached_lan_addrs.push(ime_p2p_quic::CachedLanPeerAddrs {
+            device_id: pc_unpaired_uuid,
+            addrs: vec!["192.168.10.99:41890".to_owned()],
+        });
+        dirty_blob.cached_lan_addrs.push(ime_p2p_quic::CachedLanPeerAddrs {
+            device_id: pc_active_uuid,
+            addrs: vec!["192.168.10.23:41890".to_owned()],
+        });
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(dirty_blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let slot = session.p2p.lock().unwrap();
+            let st = slot.as_ref().unwrap();
+            assert_eq!(st.cached_lan_addrs.len(), 1);
+            assert_eq!(st.cached_lan_addrs[0].device_id, pc_active_uuid);
+        }
+
+        // 6) `merge_hub_credentials_update` must NOT roll back a newer Passport expiry.
+        let mut pass_blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        pass_blob.device_token = Some([0x33; DEVICE_TOKEN_BYTES]);
+        pass_blob.passport = Some("v1.rk.newer.sig".to_owned());
+        pass_blob.passport_expires_at_unix = 2_000_000_000;
+        let mut stale_pass_upd = HubCredentialsUpdate::default();
+        stale_pass_upd.passport = Some("v1.rk.older.sig".to_owned());
+        stale_pass_upd.passport_expires_at_unix = Some(1_900_000_000);
+        assert!(
+            merge_hub_credentials_update(
+                pass_blob.to_json_bytes().unwrap(),
+                serde_json::to_vec(&stale_pass_upd).unwrap(),
+            )
+            .unwrap()
+            .is_none(),
+            "stale Passport with earlier expiry must not overwrite newer Passport"
+        );
+    }
+
+    #[test]
+    fn l0_winner_revoked_peer_and_key_rotation_purges_cached_and_discovered_lan() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-l0-revoke").unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_a_id = MlDsa87Identity::generate().unwrap();
+        let pc_b_id = MlDsa87Identity::generate().unwrap();
+        let uid = [0x29; 16];
+        let mob_uuid = [0x01; 16];
+        let pc_a_uuid = [0xA1; 16];
+        let pc_b_uuid = [0xB2; 16];
+        let token = [0x29; DEVICE_TOKEN_BYTES];
+        let old_lan_key = [0x31_u8; LAN_DISCOVERY_KEY_BYTES];
+        let new_lan_key = [0x42_u8; LAN_DISCOVERY_KEY_BYTES];
+        let p_old = test_make_passport("old-rev", now_unix_secs() + 86_400 * 5);
+        let p_new = test_make_passport("new-rev", now_unix_secs() + 86_400 * 14);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        let pc_a_accepts = Arc::new(AtomicUsize::new(0));
+        let pc_a_accepts_bg = Arc::clone(&pc_a_accepts);
+        let pc_a_probed_notify = Arc::new(tokio::sync::Notify::new());
+        let pc_a_probed_bg = Arc::clone(&pc_a_probed_notify);
+        let pc_a_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_a_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_a_addr = pc_a_server.local_addr().unwrap();
+        let pc_a_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok(Some(conn)) = pc_a_server.accept() => {
+                            pc_a_accepts_bg.fetch_add(1, Ordering::AcqRel);
+                            let probed_notify = Arc::clone(&pc_a_probed_bg);
+                            tokio::spawn(async move {
+                                if let Ok(Ok((mut send, mut recv))) =
+                                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                                {
+                                    if let Ok(env) = read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await {
+                                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                                            let ping: ime_p2p_quic::ProbePingV1 = serde_json::from_str(&env.body).unwrap();
+                                            let pong = ime_p2p_quic::ProbePongV1 {
+                                                client_ts_us: ping.client_ts_us,
+                                                device_name: "Revoked-PC-A".to_owned(),
+                                                infer_benchmark_ms: 2,
+                                                on_ac_power: true,
+                                                has_neural: true,
+                                                clipboard_sync_enabled: false,
+                                            };
+                                            let reply = SyncEnvelope {
+                                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                                revision: 1,
+                                                body: serde_json::to_string(&pong).unwrap(),
+                                            };
+                                            let _ = write_envelope_frame_with_limit(&mut send, &reply, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await;
+                                            let _ = send.finish();
+                                            probed_notify.notify_waiters();
+                                        }
+                                    }
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                            });
+                        }
+                    }
+                }
+                pc_a_server.close();
+            }
+        });
+
+        let pc_b_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_b_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_b_addr = pc_b_server.local_addr().unwrap();
+        let pc_b_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok(Some(conn)) = pc_b_server.accept() => {
+                            tokio::spawn(async move {
+                                if let Ok(Ok((mut send, mut recv))) =
+                                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                                {
+                                    if let Ok(env) = read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await {
+                                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                                            let ping: ime_p2p_quic::ProbePingV1 = serde_json::from_str(&env.body).unwrap();
+                                            let pong = ime_p2p_quic::ProbePongV1 {
+                                                client_ts_us: ping.client_ts_us,
+                                                device_name: "Fresh-PC-B".to_owned(),
+                                                infer_benchmark_ms: 2,
+                                                on_ac_power: true,
+                                                has_neural: true,
+                                                clipboard_sync_enabled: false,
+                                            };
+                                            let reply = SyncEnvelope {
+                                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                                revision: 1,
+                                                body: serde_json::to_string(&pong).unwrap(),
+                                            };
+                                            let _ = write_envelope_frame_with_limit(&mut send, &reply, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await;
+                                            let _ = send.finish();
+                                        }
+                                    }
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                            });
+                        }
+                    }
+                }
+                pc_b_server.close();
+            }
+        });
+
+        // Shared L0 UDP socket answering `old_lan_key -> PC_A` and `new_lan_key -> PC_B`.
+        let l0_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let l0_addr = l0_sock.local_addr().unwrap();
+        let l0_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                let mut buf = [0_u8; 64];
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((n, from)) = l0_sock.recv_from(&mut buf) => {
+                            if let Some((tag, nonce)) = ime_p2p_quic::decode_lan_probe(&buf[..n]) {
+                                let now_s = now_unix_secs() as u64;
+                                if ime_p2p_quic::verify_lan_discovery_tag8(&old_lan_key, &pc_a_uuid, &tag, now_s) {
+                                    let reply = ime_p2p_quic::encode_lan_response(&old_lan_key, &pc_a_uuid, &nonce, pc_a_addr.port());
+                                    let _ = l0_sock.send_to(&reply, from).await;
+                                } else if ime_p2p_quic::verify_lan_discovery_tag8(&new_lan_key, &pc_b_uuid, &tag, now_s) {
+                                    let reply = ime_p2p_quic::encode_lan_response(&new_lan_key, &pc_b_uuid, &nonce, pc_b_addr.port());
+                                    let _ = l0_sock.send_to(&reply, from).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let hub_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let hub_url = format!("http://{}", hub_listener.local_addr().unwrap());
+        let (rm_verified, rm_env) = test_make_signed_relay_map(&sk, "jp-rev-1", &hub_url, 2);
+
+        let make_dev = |id: [u8; 16], name: &str, plat: &str, srv: bool, ident: &MlDsa87Identity| {
+            ime_p2p_quic::PeerDirectoryDeviceWire {
+                device_id: format_uuid(&id),
+                device_name: name.to_owned(),
+                platform: plat.to_owned(),
+                can_serve_compute: srv,
+                mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD
+                    .encode(ident.public_key_bytes()),
+                pubkey_sha384_hex: ident
+                    .fingerprint_sha384()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                passport_gen: 1,
+            }
+        };
+
+        // Directory 1: revokes PC_A, keeps PC_B, rotates `lan_discovery_key -> new_lan_key`.
+        let dir_revoke_a = ime_p2p_quic::sign_envelope(
+            ime_p2p_quic::DOMAIN_PEER_DIRECTORY,
+            &ime_p2p_quic::PeerDirectoryWire {
+                v: 1,
+                uid: format_uuid(&uid),
+                user_epoch: 1,
+                dir_seq: 9,
+                lan_discovery_key_b64: ime_p2p_quic::encode_b64url(&new_lan_key),
+                issued_at: now_unix_secs(),
+                devices: vec![
+                    make_dev(mob_uuid, "Phone", "android", false, &mob_id),
+                    make_dev(pc_b_uuid, "Fresh-PC-B", "windows", true, &pc_b_id),
+                ],
+            },
+            &[&sk],
+        )
+        .unwrap();
+        let refresh_revoke_a = serde_json::json!({
+            "passport": p_new,
+            "passport_expires_at": "2099-01-01T00:00:00Z",
+            "peer_directory": dir_revoke_a,
+            "relay_map": rm_env,
+        })
+        .to_string();
+
+        // Mode 0: release refresh right after PC_A replies to PROBE_PING (deterministically
+        // hitting `ConcurrentOutcome::L0Winner` while finishing well inside L0Winner's 120ms wait),
+        // revoking PC_A and rotating `lan_discovery_key`; `/peers` returns empty 200 OK.
+        // Mode 1: release refresh 401 unauthorized (self revoked) right after PC_A replies.
+        let hub_mode = Arc::new(AtomicUsize::new(0));
+        let hub_mode_srv = Arc::clone(&hub_mode);
+        let mob_uuid_str = format_uuid(&mob_uuid);
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            let probed_wait = Arc::clone(&pc_a_probed_notify);
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = hub_listener.accept() => {
+                            let mode = hub_mode_srv.load(Ordering::Acquire);
+                            let body_a = refresh_revoke_a.clone();
+                            let mob_str = mob_uuid_str.clone();
+                            let probed_wait = Arc::clone(&probed_wait);
+                            tokio::spawn(async move {
+                                let (hdrs, _) = read_async_http_headers(&mut stream).await;
+                                let first_line = hdrs.lines().next().unwrap_or("");
+                                let (status, body) = if first_line.contains("/api/v1/ime/passport/refresh") {
+                                    // Wait until L0 has connected & probed PC_A, then reply within
+                                    // L0Winner's 120ms grace window so `L0Winner` is deterministically exercised!
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(800),
+                                        probed_wait.notified(),
+                                    )
+                                    .await;
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                    if mode == 0 {
+                                        ("200 OK", body_a)
+                                    } else {
+                                        ("401 Unauthorized", r#"{"error":{"code":"unauthorized","message":"revoked"}}"#.to_owned())
+                                    }
+                                } else if first_line.contains("/api/v1/ime/peers") {
+                                    (
+                                        "200 OK",
+                                        format!(
+                                            r#"{{"self_device_id":"{mob_str}","node_id":"jp-rev-1","peers":[]}}"#
+                                        ),
+                                    )
+                                } else {
+                                    ("404 Not Found", "{}".to_owned())
+                                };
+                                let resp = format!(
+                                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.flush().await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        // Subcase 1: L0 discovers & wins on PC_A with `old_lan_key`, refresh revokes PC_A and rotates
+        // to `new_lan_key` -> MUST evict PC_A from `cached_lan_addrs` + `l0_discovered_lan`, re-probe
+        // with `new_lan_key`, and connect to PC_B without ever redialing PC_A!
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = hub_url.clone();
+        blob.user_id = Some(uid);
+        blob.user_epoch = 1;
+        blob.dir_seq = 8;
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(old_lan_key);
+        blob.passport = Some(p_old.clone());
+        blob.passport_expires_at_unix = now_unix_secs() + 86_400 * 5;
+        blob.passport_refreshed_at_unix = 0;
+        blob.relay_map_seq = rm_verified.map_seq;
+        blob.relay_map_sha384 = Some(rm_verified.raw_sha384.to_vec());
+        blob.relay_map_envelope = Some(rm_env.clone());
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_a_uuid, "Revoked-PC-A", &pc_a_id, true));
+        blob.record_authenticated_lan_addr(pc_a_uuid, pc_a_addr, true);
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.client_keys = Arc::new(ks.clone());
+            st.relay_map = Some(rm_verified.clone());
+            st.enable_l0_lan_probe_in_test = true;
+            st.test_l0_probe_dest = Some(l0_addr);
+
+            let _conn = st
+                .elect_and_connect(true)
+                .expect("after L0Winner revocation + key rotation, must re-probe and connect to PC_B");
+            assert_eq!(st.active_peer.as_ref().unwrap().device_name, "Fresh-PC-B");
+            assert!(
+                !st.cached_lan_addrs.iter().any(|c| c.device_id == pc_a_uuid),
+                "revoked PC_A must be purged from live cached_lan_addrs"
+            );
+        }
+        assert_eq!(
+            pc_a_accepts.load(Ordering::Acquire),
+            1,
+            "PC_A must not be re-dialed after L0Winner eviction"
+        );
+
+        // Subcase 2: Self revoked via `imehub` 401 after `L0Winner` connected to PC_A ->
+        // MUST purge PC_A from `cached_lan_addrs` AND `l0_discovered_lan`, NOT re-dial PC_A, and
+        // report `peer_offline`!
+        session.sleep_p2p();
+        hub_mode.store(1, Ordering::Release);
+        pc_a_accepts.store(0, Ordering::Release);
+        let session2 = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session2
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let mut slot = session2.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.client_keys = Arc::new(ks);
+            st.relay_map = Some(rm_verified);
+            st.enable_l0_lan_probe_in_test = true;
+            st.test_l0_probe_dest = Some(l0_addr);
+
+            let res = st.elect_and_connect(true);
+            assert!(res.is_err(), "self-revoked Hub account with no local QR peers must fail");
+            assert!(st.device_token.is_none());
+            assert!(st.lan_discovery_key.is_none());
+            assert!(
+                st.cached_lan_addrs.is_empty(),
+                "handle_hub_unauthorized must purge hub_only cached_lan_addrs"
+            );
+            assert_eq!(st.last_direct_fail_reason, "peer_offline");
+        }
+        assert_eq!(
+            pc_a_accepts.load(Ordering::Acquire),
+            1,
+            "self-revoked wakeup must not re-dial PC_A from stale l0_discovered_lan or cached_lan_addrs"
+        );
+
+        drop(session);
+        drop(session2);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), l0_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_a_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_b_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn cold_stun_double_symmetric_with_blackholed_v6_tightens_relay_to_400ms() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-cold-sym-v6").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xD4; 16];
+        let token = [0xD4; DEVICE_TOKEN_BYTES];
+        let lan_key = [0x6D_u8; LAN_DISCOVERY_KEY_BYTES];
+        let passport = test_make_passport("coldsymv6", now_unix_secs() + 86_400 * 10);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        // Two STUN reflectors returning DIFFERENT ports -> Mobile classified as `NatType::Symmetric`!
+        let stun_sock1 = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stun_sock2 = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stun_addr1 = stun_sock1.local_addr().unwrap();
+        let stun_addr2 = stun_sock2.local_addr().unwrap();
+        let spawn_sym_stun = |sock: tokio::net::UdpSocket,
+                              reported_port: u16,
+                              mut stop: tokio::sync::watch::Receiver<bool>| {
+            rt.spawn(async move {
+                let mut buf = [0_u8; 64];
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        Ok((n, from)) = sock.recv_from(&mut buf) => {
+                            if n == ime_p2p_quic::STUN_REQ_BYTES {
+                                let mut tx_id = [0_u8; 16];
+                                tx_id.copy_from_slice(&buf[8..24]);
+                                let fake_obs = SocketAddr::new(from.ip(), reported_port);
+                                let resp = ime_p2p_quic::encode_probe_response(fake_obs, tx_id);
+                                let _ = sock.send_to(&resp, from).await;
+                            }
+                        }
+                    }
+                }
+            })
+        };
+        let stun_task1 = spawn_sym_stun(stun_sock1, 51001, stop_rx.clone());
+        let stun_task2 = spawn_sym_stun(stun_sock2, 52002, stop_rx.clone());
+
+        // Blackholed loopback IPv6 socket (routable, silently drops all UDP packets).
+        let blackhole_v6 = rt.block_on(tokio::net::UdpSocket::bind("[::1]:0")).unwrap();
+        let blackhole_v6_addr = blackhole_v6.local_addr().unwrap();
+
+        let relay_open_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let relay_open_at_bg = Arc::clone(&relay_open_at);
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = listener.accept() => {
+                            let open_slot = Arc::clone(&relay_open_at_bg);
+                            tokio::spawn(async move {
+                                let (hdrs, _) = read_async_http_headers(&mut stream).await;
+                                let resp = if hdrs.contains("/api/v1/ime/relay/open") {
+                                    *open_slot.lock().unwrap() = Some(Instant::now());
+                                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                } else {
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 43\r\nConnection: close\r\n\r\n{\"delivered\":true,\"target_nat_type\":\"cone\"}"
+                                };
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.flush().await;
+                                let _ = stream.shutdown().await;
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = node_url.clone();
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(lan_key);
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "Sym-With-Dead-V6", &pc_id, true));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        let dial_started = Instant::now();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &node_url, &passport);
+            st.self_stun_cache = None; // cold STUN cache!
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Sym-With-Dead-V6",
+                    true,
+                    true,
+                    Vec::new(),
+                    vec![blackhole_v6_addr.to_string()],
+                    Some("203.0.113.9:51234".to_owned()),
+                    NatType::Symmetric,
+                    &node_url,
+                )],
+            ));
+            let _ = st.elect_and_connect_with_stun(true, Some(vec![stun_addr1, stun_addr2]));
+        }
+        let open_ts = relay_open_at
+            .lock()
+            .unwrap()
+            .expect("relay/open must be invoked after tight 400ms IPv6 headstart");
+        let wait_ms = open_ts.saturating_duration_since(dial_started).as_millis();
+        assert!(
+            (350..900).contains(&wait_ms),
+            "cold-STUN double-symmetric + blackholed IPv6 must tighten relay headstart to ~400ms (not 1200ms), observed {wait_ms}ms"
+        );
+
+        drop(session);
+        drop(blackhole_v6);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), stun_task1).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), stun_task2).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn track_a2_pre_punch_opens_address_restricted_cone_pinhole_before_http_punch() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-a2-prepunch").unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xF2; 16];
+        let token = [0xF2; DEVICE_TOKEN_BYTES];
+        let lan_key = [0x7E_u8; LAN_DISCOVERY_KEY_BYTES];
+        let passport = test_make_passport("a2prepunch", now_unix_secs() + 86_400 * 10);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_real_addr = pc_server.local_addr().unwrap();
+        let pc_task = rt.spawn(async move {
+            if let Ok(Ok(Some(conn))) =
+                tokio::time::timeout(Duration::from_secs(5), pc_server.accept()).await
+            {
+                if let Ok(Ok((mut send, mut recv))) =
+                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                {
+                    if let Ok(env) = read_envelope_frame(
+                        &mut recv,
+                        ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                    )
+                    .await
+                    {
+                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                            let ping: ime_p2p_quic::ProbePingV1 =
+                                serde_json::from_str(&env.body).unwrap();
+                            let pong = ime_p2p_quic::ProbePongV1 {
+                                client_ts_us: ping.client_ts_us,
+                                device_name: "AddrRestricted-PrePunch-PC".to_owned(),
+                                infer_benchmark_ms: 3,
+                                on_ac_power: true,
+                                has_neural: true,
+                                clipboard_sync_enabled: false,
+                            };
+                            let reply = SyncEnvelope {
+                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                revision: 1,
+                                body: serde_json::to_string(&pong).unwrap(),
+                            };
+                            let _ = write_envelope_frame_with_limit(
+                                &mut send,
+                                &reply,
+                                ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES,
+                            )
+                            .await;
+                            let _ = send.finish();
+                        }
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            }
+            pc_server.close();
+        });
+
+        let stun_sock1 = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stun_sock2 = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let stun_addr1 = stun_sock1.local_addr().unwrap();
+        let stun_addr2 = stun_sock2.local_addr().unwrap();
+        let spawn_stun =
+            |sock: tokio::net::UdpSocket, mut stop: tokio::sync::watch::Receiver<bool>| {
+                rt.spawn(async move {
+                    let mut buf = [0_u8; 64];
+                    loop {
+                        tokio::select! {
+                            _ = stop.changed() => break,
+                            Ok((n, from)) = sock.recv_from(&mut buf) => {
+                                if n == ime_p2p_quic::STUN_REQ_BYTES {
+                                    let mut tx_id = [0_u8; 16];
+                                    tx_id.copy_from_slice(&buf[8..24]);
+                                    let resp = ime_p2p_quic::encode_probe_response(from, tx_id);
+                                    let _ = sock.send_to(&resp, from).await;
+                                }
+                            }
+                        }
+                    }
+                })
+            };
+        let stun_task1 = spawn_stun(stun_sock1, stop_rx.clone());
+        let stun_task2 = spawn_stun(stun_sock2, stop_rx.clone());
+
+        // Mobile's Address-Restricted Cone NAT pinhole detector watching `pc_v4`:
+        // sets `mobile_pinhole_opened = true` ONLY when Mobile sends an authenticated `CNHP` v2
+        // packet to `pc_v4`.
+        let pc_stun_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let pc_stun_addr = pc_stun_sock.local_addr().unwrap();
+        let mobile_pinhole_opened = Arc::new(AtomicBool::new(false));
+        let mobile_pinhole_bg = Arc::clone(&mobile_pinhole_opened);
+        let pinhole_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                let mut buf = [0_u8; 128];
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((n, _from)) = pc_stun_sock.recv_from(&mut buf) => {
+                            let now_s = now_unix_secs() as u64;
+                            if ime_p2p_quic::verify_punch_packet_v2(
+                                &buf[..n],
+                                &lan_key,
+                                &mob_uuid,
+                                &pc_uuid,
+                                now_s,
+                            ) {
+                                mobile_pinhole_bg.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (punch_tx, mut punch_rx) = tokio::sync::mpsc::channel::<SocketAddr>(4);
+        let relay_open_hits = Arc::new(AtomicUsize::new(0));
+        let relay_open_hits_bg = Arc::clone(&relay_open_hits);
+        let dropped_before_pinhole = Arc::new(AtomicBool::new(false));
+        let dropped_before_pinhole_bg = Arc::clone(&dropped_before_pinhole);
+
+        // Mock relay node: immediately triggers PC upon receiving `/punch`, then intentionally
+        // delays the HTTP 200 response by 120ms so any post-HTTP burst would be too late!
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let node_url = format!("http://{}", listener.local_addr().unwrap());
+        let hub_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = listener.accept() => {
+                            let ptx = punch_tx.clone();
+                            let r_hits = Arc::clone(&relay_open_hits_bg);
+                            tokio::spawn(async move {
+                                let (hdrs, body) = read_async_http_headers(&mut stream).await;
+                                if hdrs.contains("/api/v1/ime/punch") {
+                                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                                        if let Some(sa) = v["stun_ipv4"]
+                                            .as_str()
+                                            .and_then(|s| s.parse::<SocketAddr>().ok())
+                                        {
+                                            let _ = ptx.send(sa).await;
+                                        }
+                                    }
+                                    // Delay HTTP 200 response so Mobile CANNOT rely on post-/punch burst!
+                                    tokio::time::sleep(Duration::from_millis(120)).await;
+                                    let resp_body = r#"{"delivered":true,"target_nat_type":"symmetric"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                                        resp_body.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                } else if hdrs.contains("/api/v1/ime/relay/open") {
+                                    r_hits.fetch_add(1, Ordering::AcqRel);
+                                    let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        // Strict Address-Restricted Cone NAT gate + Symmetric NAT PC: sends a SINGLE returning
+        // `CNHP` v2 packet immediately upon `/punch` arrival; DROPS it if `mobile_pinhole_opened`
+        // is not already true!
+        let sym_gate_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            let pinhole = Arc::clone(&mobile_pinhole_opened);
+            async move {
+                let mob_v4_opt = tokio::select! {
+                    _ = stop_rx.changed() => None,
+                    v = punch_rx.recv() => v,
+                };
+                let Some(mob_v4) = mob_v4_opt else {
+                    return;
+                };
+                // Give loopback kernel ~10ms for the pre-punch UDP datagram already sent before
+                // TCP `/punch` to be read by `pinhole_task` (still 110ms before HTTP 200!).
+                for _ in 0..10 {
+                    if pinhole.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                if !pinhole.load(Ordering::Acquire) {
+                    dropped_before_pinhole_bg.store(true, Ordering::Release);
+                    return;
+                }
+                let sym_out = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let sym_in = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                assert_ne!(sym_out.local_addr().unwrap(), pc_stun_addr);
+                let pkt = ime_p2p_quic::encode_punch_packet_v2(
+                    &lan_key,
+                    &pc_uuid,
+                    &mob_uuid,
+                    now_unix_secs() as u64,
+                );
+                let _ = sym_out.send_to(&pkt, mob_v4).await;
+
+                let mut buf_m = [0_u8; 2048];
+                let mut buf_p = [0_u8; 2048];
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((n, _)) = sym_out.recv_from(&mut buf_m) => {
+                            let _ = sym_in.send_to(&buf_m[..n], pc_real_addr).await;
+                        }
+                        Ok((n, _)) = sym_in.recv_from(&mut buf_p) => {
+                            let _ = sym_out.send_to(&buf_p[..n], mob_v4).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = node_url.clone();
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(lan_key);
+        blob.trusted_peers.push(make_relay_test_peer(
+            pc_uuid,
+            "AddrRestricted-PrePunch-PC",
+            &pc_id,
+            true,
+        ));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &node_url, &passport);
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "AddrRestricted-PrePunch-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(pc_stun_addr.to_string()),
+                    NatType::Symmetric,
+                    &node_url,
+                )],
+            ));
+            let _conn = st
+                .elect_and_connect_with_stun(true, Some(vec![stun_addr1, stun_addr2]))
+                .expect("pre-punch must open Address-Restricted Cone NAT pinhole before HTTP /punch returns");
+            let info = st.active_peer.as_ref().unwrap();
+            assert_eq!(info.channel, "STUN");
+            assert_eq!(info.device_name, "AddrRestricted-PrePunch-PC");
+            assert!(st.active_relay.is_none());
+        }
+        assert!(
+            mobile_pinhole_opened.load(Ordering::Acquire),
+            "mobile must send authenticated CNHP v2 to pc_v4 before HTTP /punch"
+        );
+        assert!(
+            !dropped_before_pinhole.load(Ordering::Acquire),
+            "PC's first returning CNHP v2 must not be dropped by Address-Restricted Cone NAT"
+        );
+        assert_eq!(relay_open_hits.load(Ordering::Acquire), 0);
+
+        session.sleep_p2p();
+        drop(session);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), sym_gate_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pinhole_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), stun_task1).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), stun_task2).await;
+        });
+        drop(rt);
+    }
+
+    #[test]
+    fn offline_l0_lan_beats_blackholed_cloud_and_inline_cloud_401_retries_without_failing() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncWriteExt as _;
+
+        let sk = ime_p2p_quic::ClientSigningKey::generate("ck-off-401").unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let uid = [0x09; 16];
+        let mob_uuid = [0x01; 16];
+        let pc_uuid = [0xC3; 16];
+        let token = [0xC3; DEVICE_TOKEN_BYTES];
+        let lan_key = [0x8E_u8; LAN_DISCOVERY_KEY_BYTES];
+        let p1 = test_make_passport("old-p1", now_unix_secs() + 86_400 * 10);
+        let p2 = test_make_passport("fresh-p2", now_unix_secs() + 86_400 * 13);
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        let pc_server = {
+            let _g = rt.enter();
+            ime_p2p_quic::P2pServer::bind(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &pc_id,
+                TrustPolicy::PinnedPubkeys(vec![mob_id.public_key_array()]),
+            )
+            .unwrap()
+        };
+        let pc_quic_addr = pc_server.local_addr().unwrap();
+        let pc_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok(Some(conn)) = pc_server.accept() => {
+                            tokio::spawn(async move {
+                                if let Ok(Ok((mut send, mut recv))) =
+                                    tokio::time::timeout(Duration::from_secs(2), conn.accept_bi()).await
+                                {
+                                    if let Ok(env) = read_envelope_frame(&mut recv, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await {
+                                        if env.kind == ime_p2p_quic::PROBE_PING_KIND {
+                                            let ping: ime_p2p_quic::ProbePingV1 = serde_json::from_str(&env.body).unwrap();
+                                            let pong = ime_p2p_quic::ProbePongV1 {
+                                                client_ts_us: ping.client_ts_us,
+                                                device_name: "Offline-401-PC".to_owned(),
+                                                infer_benchmark_ms: 2,
+                                                on_ac_power: true,
+                                                has_neural: true,
+                                                clipboard_sync_enabled: false,
+                                            };
+                                            let reply = SyncEnvelope {
+                                                kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
+                                                revision: 1,
+                                                body: serde_json::to_string(&pong).unwrap(),
+                                            };
+                                            let _ = write_envelope_frame_with_limit(&mut send, &reply, ime_p2p_quic::MAX_PROBE_ENVELOPE_BYTES).await;
+                                            let _ = send.finish();
+                                        }
+                                    }
+                                }
+                                let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+                            });
+                        }
+                    }
+                }
+                pc_server.close();
+            }
+        });
+
+        // Part A: Black-holed TCP server that accepts connections and NEVER responds!
+        let bh_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let bh_url = format!("http://{}", bh_listener.local_addr().unwrap());
+        let bh_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            async move {
+                let mut held = Vec::new();
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((stream, _)) = bh_listener.accept() => {
+                            held.push(stream);
+                        }
+                    }
+                }
+                drop(held);
+            }
+        });
+
+        let l0_sock = rt.block_on(tokio::net::UdpSocket::bind("127.0.0.1:0")).unwrap();
+        let l0_addr = l0_sock.local_addr().unwrap();
+        let l0_state = Arc::new(Mutex::new(ime_p2p_quic::LanResponderState {
+            lan_discovery_key: Some(lan_key),
+            self_device_id: pc_uuid,
+            quic_port: pc_quic_addr.port(),
+        }));
+        let l0_task = rt.spawn(ime_p2p_quic::run_lan_discovery_responder(
+            l0_sock,
+            l0_state,
+            stop_rx.clone(),
+        ));
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(mob_uuid, &mob_id);
+        blob.hub_base_url = bh_url.clone();
+        blob.user_id = Some(uid);
+        blob.device_token = Some(token);
+        blob.lan_discovery_key = Some(lan_key);
+        // Simulate a QR+Hub dual-paired PC (`hub_only = false`) to verify L0 includes it too!
+        blob.trusted_peers
+            .push(make_relay_test_peer(pc_uuid, "Offline-401-PC", &pc_id, false));
+
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).unwrap();
+        session
+            .configure_p2p_peer(blob.to_json_bytes().unwrap(), String::new())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            test_seed_cloud_state(st, &sk, &bh_url, &p1);
+            st.passport_refreshed_at_unix = 0; // force concurrent 24h refresh against black hole!
+            st.fallback_relay_map_url = format!("{bh_url}/relay-map.json");
+            st.enable_l0_lan_probe_in_test = true;
+            st.test_l0_probe_dest = Some(l0_addr);
+        }
+
+        let t0 = Instant::now();
+        assert!(
+            session.wakeup_peer(),
+            "L0 LAN must connect even when imehub + cloud /peers + fallback relay-map are TCP black-holed"
+        );
+        let elapsed_l0 = t0.elapsed();
+        assert_eq!(session.active_peer_info().unwrap().channel, "LAN");
+        assert!(
+            elapsed_l0 < Duration::from_millis(600),
+            "concurrent L0 LAN must NOT stall on 1500ms-4500ms black-holed cloud timeouts, took {elapsed_l0:?}"
+        );
+
+        // Part B: Cloud 401 during `dial_single_target` (`/relay/open` rejects stale `p1` with 401)
+        // triggers `imehub /passport/refresh` (`p1 -> p2`) and retries inline so `wakeup_peer()` succeeds!
+        let auth_listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let auth_url = format!("http://{}", auth_listener.local_addr().unwrap());
+        let (_, rm_env_auth) = test_make_signed_relay_map(&sk, "jp-auth-1", &auth_url, 2);
+        let dir_wire_auth = ime_p2p_quic::PeerDirectoryWire {
+            v: 1,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 2,
+            lan_discovery_key_b64: ime_p2p_quic::encode_b64url(&lan_key),
+            issued_at: now_unix_secs(),
+            devices: vec![
+                ime_p2p_quic::PeerDirectoryDeviceWire {
+                    device_id: format_uuid(&mob_uuid),
+                    device_name: "Phone".to_owned(),
+                    platform: "android".to_owned(),
+                    can_serve_compute: false,
+                    mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD.encode(mob_id.public_key_bytes()),
+                    pubkey_sha384_hex: mob_id.fingerprint_sha384().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    passport_gen: 2,
+                },
+                ime_p2p_quic::PeerDirectoryDeviceWire {
+                    device_id: format_uuid(&pc_uuid),
+                    device_name: "Offline-401-PC".to_owned(),
+                    platform: "windows".to_owned(),
+                    can_serve_compute: true,
+                    mldsa87_pubkey_b64: base64::engine::general_purpose::STANDARD.encode(pc_id.public_key_bytes()),
+                    pubkey_sha384_hex: pc_id.fingerprint_sha384().iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    passport_gen: 2,
+                },
+            ],
+        };
+        let dir_env_auth =
+            ime_p2p_quic::sign_envelope(ime_p2p_quic::DOMAIN_PEER_DIRECTORY, &dir_wire_auth, &[&sk])
+                .unwrap();
+
+        let relay_401_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let peers_p2_hits = Arc::new(AtomicUsize::new(0));
+        let auth_task = rt.spawn({
+            let mut stop_rx = stop_rx.clone();
+            let p2_srv = p2.clone();
+            let mob_id_str = format_uuid(&mob_uuid);
+            let pc_id_str = format_uuid(&pc_uuid);
+            let pc_quic_str = pc_quic_addr.to_string();
+            let relay_401_hits = Arc::clone(&relay_401_hits);
+            let refresh_hits = Arc::clone(&refresh_hits);
+            let peers_p2_hits = Arc::clone(&peers_p2_hits);
+            async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_rx.changed() => break,
+                        Ok((mut stream, _)) = auth_listener.accept() => {
+                            let (req, _) = read_async_http_headers(&mut stream).await;
+                            let first_line = req.lines().next().unwrap_or("");
+                            let has_p2 = req.contains(&format!("Bearer {p2_srv}"));
+                            let (status, body) = if first_line.contains("/api/v1/ime/relay/open") && !has_p2 {
+                                relay_401_hits.fetch_add(1, Ordering::AcqRel);
+                                (
+                                    "401 Unauthorized",
+                                    r#"{"error":{"code":"passport_expired","message":"expired"}}"#.to_owned(),
+                                )
+                            } else if first_line.contains("/api/v1/ime/passport/refresh") {
+                                refresh_hits.fetch_add(1, Ordering::AcqRel);
+                                (
+                                    "200 OK",
+                                    serde_json::json!({
+                                        "passport": p2_srv,
+                                        "passport_expires_at": "2027-01-12T00:00:00Z",
+                                        "peer_directory": dir_env_auth,
+                                        "relay_map": rm_env_auth,
+                                    })
+                                    .to_string(),
+                                )
+                            } else if first_line.contains("/api/v1/ime/peers") && has_p2 {
+                                peers_p2_hits.fetch_add(1, Ordering::AcqRel);
+                                (
+                                    "200 OK",
+                                    format!(
+                                        r#"{{"self_device_id":"{mob_id_str}","node_id":"jp-auth-1","peers":[{{"device_id":"{pc_id_str}","lan_addrs":["{pc_quic_str}"],"ipv6_addrs":[],"nat_type":"cone","infer_benchmark_ms":2,"on_ac_power":true,"relay_id":"jp-auth-1","signal_ready":true,"updated_at":"2026-12-28T00:00:00Z"}}]}}"#
+                                    ),
+                                )
+                            } else {
+                                ("404 Not Found", "{}".to_owned())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        session.sleep_p2p();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            let st = slot.as_mut().unwrap();
+            st.hub_base_url = auth_url.clone();
+            st.hub_client = None;
+            st.client_keys = Arc::new(ks);
+            test_seed_cloud_state(st, &sk, &auth_url, &p1);
+            st.enable_l0_lan_probe_in_test = false;
+            st.cached_lan_addrs.clear();
+            // Warm cached cloud peer with relay-only target (Blocked peer skips STUN/punch and hits
+            // `/relay/open` immediately with stale `p1` -> 401 -> inline refresh -> retry with `p2`!).
+            st.cached_cloud_peers = Some((
+                Instant::now(),
+                vec![make_relay_test_entry(
+                    pc_uuid,
+                    "Offline-401-PC",
+                    true,
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    NatType::Blocked,
+                    &auth_url,
+                )],
+            ));
+        }
+
+        assert!(
+            session.wakeup_peer(),
+            "401 passport_expired during dial_single_target must refresh inline and succeed on the same wakeup"
+        );
+        assert_eq!(relay_401_hits.load(Ordering::Acquire), 1);
+        assert_eq!(refresh_hits.load(Ordering::Acquire), 1);
+        assert_eq!(peers_p2_hits.load(Ordering::Acquire), 1);
+
+        session.sleep_p2p();
+        drop(session);
+        let _ = stop_tx.send(true);
+        rt.block_on(async {
+            let _ = tokio::time::timeout(Duration::from_secs(2), l0_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), pc_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), bh_task).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), auth_task).await;
+        });
+        drop(rt);
     }
 
     #[test]

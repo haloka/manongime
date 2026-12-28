@@ -1753,6 +1753,17 @@ impl HubDialog {
             .to_owned();
         let dev_id = v["device_id_hex"].as_str().unwrap_or("");
         let stun = v["stun_ipv4"].as_str().unwrap_or("未探测（仅局域网或离线）");
+        let nat_suffix = match v["nat_type"].as_str().unwrap_or("") {
+            "cone" => " · Cone",
+            "symmetric" => " · Symmetric",
+            "blocked" => " · 受限",
+            _ => "",
+        };
+        let node_suffix = v["relay_node_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|id| format!(" · 节点 {id}"))
+            .unwrap_or_default();
         let online_peers = v["online_peers"].as_u64().unwrap_or(0);
         let pending_lua = v.get("pending_lua").filter(|x| !x.is_null()).map(|p| {
             (
@@ -1804,7 +1815,7 @@ impl HubDialog {
 
         let status_text = if linked {
             format!(
-                "账号已绑定（{hub_url}）\r\n本机 ID：{dev_id}\r\nSTUN 映射：{stun}\r\n在线协同设备：{online_peers} 台{}",
+                "账号已绑定（{hub_url}{node_suffix}）\r\n本机 ID：{dev_id}\r\nSTUN 映射：{stun}{nat_suffix}\r\n在线协同设备：{online_peers} 台{}",
                 if pending_lua.is_some() {
                     "\r\n[待审核] 收到来自手机的 Lua 规则更新，请点击「审核 Lua 规则」确认。"
                 } else {

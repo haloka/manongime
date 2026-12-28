@@ -78,6 +78,7 @@ import uniffi.ime_ffi.convertScriptToSimplified
 import uniffi.ime_ffi.evaluateDevicePerformance
 import uniffi.ime_ffi.isHubAccountLinked
 import uniffi.ime_ffi.listTrustedPeers
+import uniffi.ime_ffi.mergeHubCredentialsUpdate
 import uniffi.ime_ffi.unlinkHubAccountIfTokenSha384Matches
 
 class CnimeInputMethodService :
@@ -2427,6 +2428,7 @@ class CnimeInputMethodService :
     private fun describeFailReasonShort(slug: String): String = when (slug) {
         "peer_offline" -> "暂未发现电脑在线 · 点按可重试"
         "relay_pair_timeout" -> "中继配对超时 · 请检查电脑协同"
+        "relay_unreachable" -> "云端中继节点暂不可达 · 点按可重试"
         "stun_blocked" -> "UDP 打洞受限 · 等待下次重试"
         "symmetric_nat" -> "跨网穿透受限 · 等待下次重试"
         "lan_timeout" -> "局域网未响应 · 等待下次重试"
@@ -2508,6 +2510,8 @@ class CnimeInputMethodService :
                 refreshLink()
                 renderTopBar()
             }
+        } else {
+            persistHubCredentialsUpdateIfNeeded(credentialsStore, s)
         }
         return unlinked
     }
@@ -4183,6 +4187,38 @@ class CnimeInputMethodService :
             ImePrefs.activePeerSnapshot = runCatching { session.activePeerInfo() }.getOrNull()
             ImePrefs.bumpP2pReloadSeq(appContext)
             return true
+        }
+
+        /**
+         * Drains any refreshed Passport / signed `PeerDirectory` / signed `RelayMap` /
+         * ML-DSA-87-authenticated LAN address cache delta emitted by [session] and merges it
+         * atomically inside [KeystoreCredentialsStore.updateLocked] (zeroizing temporary buffers).
+         */
+        fun persistHubCredentialsUpdateIfNeeded(
+            store: KeystoreCredentialsStore,
+            session: MobileImeSession,
+        ): Boolean {
+            val updateJson = runCatching { session.takeHubCredentialsUpdateJson() }.getOrNull()
+                ?: return false
+            return try {
+                runCatching {
+                    store.updateLocked { current, save ->
+                        if (current == null) return@updateLocked false
+                        val merged = mergeHubCredentialsUpdate(current, updateJson)
+                            ?: return@updateLocked false
+                        try {
+                            save(merged)
+                            true
+                        } finally {
+                            merged.fill(0)
+                        }
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "persist refreshed hub credentials update failed", err)
+                }.getOrDefault(false)
+            } finally {
+                updateJson.fill(0)
+            }
         }
 
         /**

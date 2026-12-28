@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::hmac::{HMAC_SHA384, Key, sign};
 use aws_lc_rs::rand as aws_rand;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime as QuinnRuntime, TokioRuntime, UdpPoller};
@@ -16,7 +18,9 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use zeroize::Zeroize;
 
+use crate::passport::{LAN_DISCOVERY_KEY_BYTES, NatType};
 use crate::relay_ws::{MAX_RELAY_DATAGRAM_BYTES, RelayError, RelayWsConn};
 use crate::stun_probe::{
     STUN_RESP_BYTES, STUN_RESP_MAGIC, StunError, decode_probe_response, encode_probe_request,
@@ -24,7 +28,17 @@ use crate::stun_probe::{
 
 pub const PUNCH_MAGIC: &[u8; 4] = b"CNHP";
 pub const PUNCH_VERSION: u8 = 1;
+pub const PUNCH_V2_VERSION: u8 = 2;
 pub const PUNCH_PACKET_BYTES: usize = 16;
+pub const PUNCH_V2_PACKET_BYTES: usize = 32;
+pub const CNHP_V2_ROTATION_SECS: u64 = 600;
+pub const MAX_PRFLX_CANDIDATES: usize = 4;
+pub const DUAL_STUN_TOTAL_TIMEOUT_MS: u64 = 800;
+const DUAL_STUN_RETRANSMIT_OFFSETS_MS: [u64; 3] = [0, 200, 450];
+const CNHP_V2_DOMAIN: &[u8] = b"mnime-cnhp-v2\0";
+const MAX_PRFLX_VERIFY_PER_WINDOW: usize = 64;
+const PRFLX_RATE_WINDOW: Duration = Duration::from_secs(1);
+const MAX_PRFLX_LISTENERS: usize = 16;
 pub const VIRTUAL_RELAY_PORT: u16 = 41890;
 pub const MAX_RELAY_SLOTS_PER_SOCKET: usize = 16;
 pub const MAX_RELAY_SLOT_TX_FRAMES: usize = 64;
@@ -302,6 +316,56 @@ pub fn spawn_relay_bridge(
     })
 }
 
+static NEXT_PRFLX_LISTENER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Result of dual-IP pure-IPv4 STUN-lite probing on a single bound QUIC UDP socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DualStunResult {
+    pub public_ipv4: Option<SocketAddr>,
+    pub nat_type: NatType,
+}
+
+struct PrflxListener {
+    id: u64,
+    lan_discovery_key: [u8; LAN_DISCOVERY_KEY_BYTES],
+    expected_sender_id: [u8; 16],
+    local_device_id: [u8; 16],
+    allow_test_local: bool,
+    tx: mpsc::Sender<SocketAddr>,
+    emitted: HashSet<SocketAddr>,
+    rate_window_start: Instant,
+    rate_verifications: usize,
+}
+
+impl std::fmt::Debug for PrflxListener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PrflxListener")
+            .field("id", &self.id)
+            .field("emitted_len", &self.emitted.len())
+            .finish()
+    }
+}
+
+impl Drop for PrflxListener {
+    fn drop(&mut self) {
+        self.lan_discovery_key.zeroize();
+    }
+}
+
+/// RAII registration guard for an authenticated `CNHP` v2 `prflx` source-port observer.
+pub struct PrflxWatchGuard {
+    id: u64,
+    state: Arc<Mutex<MuxState>>,
+}
+
+impl Drop for PrflxWatchGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.prflx_listeners.retain(|l| l.id != self.id);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct PendingProbe {
     probe_server: SocketAddr,
@@ -312,6 +376,7 @@ struct PendingProbe {
 struct MuxState {
     pending: HashMap<[u8; 16], PendingProbe>,
     recent_servers: HashMap<SocketAddr, Instant>,
+    prflx_listeners: Vec<PrflxListener>,
 }
 
 impl MuxState {
@@ -319,12 +384,14 @@ impl MuxState {
         Self {
             pending: HashMap::new(),
             recent_servers: HashMap::new(),
+            prflx_listeners: Vec::new(),
         }
     }
 
     fn prune(&mut self, now: Instant) {
         self.recent_servers.retain(|_, exp| *exp > now);
         self.pending.retain(|_, entry| !entry.tx.is_closed());
+        self.prflx_listeners.retain(|l| !l.tx.is_closed());
     }
 
     fn is_probe_server_known(&mut self, norm_remote: SocketAddr, now: Instant) -> bool {
@@ -361,7 +428,6 @@ pub struct P2pStunMuxHandle {
 }
 
 impl P2pStunMuxHandle {
-    #[must_use]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.send_sock.local_addr()
     }
@@ -511,10 +577,227 @@ impl P2pStunMuxHandle {
         }
     }
 
-    /// Sends 5 progressive `CNHP` UDP hole-punch rounds (`[0, 50, 125, 250, 425] ms`)
+    /// Registers a bounded, rate-limited `CNHP` v2 `prflx` observer on this QUIC UDP socket.
+    /// Observed peer source addresses are emitted ONLY after constant-time HMAC-SHA-384
+    /// verification using `lan_discovery_key` and address safety filtering (capped at 4).
+    pub fn register_prflx_listener(
+        &self,
+        lan_discovery_key: [u8; LAN_DISCOVERY_KEY_BYTES],
+        expected_sender_id: [u8; 16],
+        local_device_id: [u8; 16],
+        allow_test_local: bool,
+    ) -> (PrflxWatchGuard, mpsc::Receiver<SocketAddr>) {
+        let (tx, rx) = mpsc::channel(MAX_PRFLX_CANDIDATES);
+        let id = NEXT_PRFLX_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.prune(Instant::now());
+            if guard.prflx_listeners.len() >= MAX_PRFLX_LISTENERS {
+                guard.prflx_listeners.remove(0);
+            }
+            guard.prflx_listeners.push(PrflxListener {
+                id,
+                lan_discovery_key,
+                expected_sender_id,
+                local_device_id,
+                allow_test_local,
+                tx,
+                emitted: HashSet::new(),
+                rate_window_start: Instant::now(),
+                rate_verifications: 0,
+            });
+        }
+        (
+            PrflxWatchGuard {
+                id,
+                state: Arc::clone(&self.state),
+            },
+            rx,
+        )
+    }
+
+    /// Dual-IP pure-IPv4 STUN-lite NAT classifier on this exact UDP socket (`docs/ime-relay-design.md` §4.2(1)):
+    /// - Concurrently sends `CNST` to up to 2 distinct IPv4 STUN servers at `t = 0ms`,
+    /// - Retransmits to unanswered servers at `t = 200ms` and `t = 450ms`,
+    /// - Stops early as soon as both respond, or at `total_timeout` (default `800ms`).
+    pub async fn probe_dual_ipv4_nat(
+        &self,
+        servers: &[SocketAddr],
+        total_timeout: Duration,
+    ) -> DualStunResult {
+        let mut unique_v4: Vec<SocketAddr> = Vec::with_capacity(2);
+        for &srv in servers {
+            let norm = normalize_sockaddr(srv);
+            if !norm.is_ipv4() || norm.port() == 0 || is_virtual_relay_addr(norm) {
+                continue;
+            }
+            if !unique_v4.iter().any(|s| s.ip() == norm.ip() && s.port() == norm.port()) {
+                unique_v4.push(norm);
+                if unique_v4.len() >= 2 {
+                    break;
+                }
+            }
+        }
+        if unique_v4.is_empty() {
+            return DualStunResult {
+                public_ipv4: None,
+                nat_type: NatType::Blocked,
+            };
+        }
+
+        let mut slots: Vec<DualProbeSlot> = Vec::with_capacity(unique_v4.len());
+        for srv in unique_v4 {
+            let Some(mapped_target) =
+                map_target_for_socket(&self.send_sock, self.is_dual_stack, srv)
+            else {
+                continue;
+            };
+            let mut tx_id = [0_u8; 16];
+            if aws_rand::fill(&mut tx_id).is_err() {
+                continue;
+            }
+            let (tx, rx) = oneshot::channel();
+            {
+                let Ok(mut guard) = self.state.lock() else {
+                    continue;
+                };
+                let now = Instant::now();
+                guard.prune(now);
+                guard.recent_servers.insert(srv, now + RECENT_PROBE_GRACE);
+                guard.pending.insert(
+                    tx_id,
+                    PendingProbe {
+                        probe_server: srv,
+                        tx,
+                    },
+                );
+            }
+            slots.push(DualProbeSlot {
+                mapped_target,
+                req: encode_probe_request(tx_id),
+                rx: Some(rx),
+                observed: None,
+                _guard: PendingProbeGuard {
+                    state: Arc::clone(&self.state),
+                    tx_id,
+                },
+            });
+        }
+        if slots.is_empty() {
+            return DualStunResult {
+                public_ipv4: None,
+                nat_type: NatType::Blocked,
+            };
+        }
+
+        let started = Instant::now();
+        let deadline = started + total_timeout;
+        for (round_idx, &offset_ms) in DUAL_STUN_RETRANSMIT_OFFSETS_MS.iter().enumerate() {
+            let send_at = started + Duration::from_millis(offset_ms);
+            if send_at >= deadline {
+                break;
+            }
+            if round_idx > 0 {
+                let now = Instant::now();
+                if send_at > now {
+                    // Wait until retransmit tick while collecting any early responses.
+                    let wait_until = send_at.min(deadline);
+                    poll_probe_slots_until(&mut slots, wait_until).await;
+                }
+            }
+            if slots.iter().all(|s| s.observed.is_some()) {
+                break;
+            }
+            for slot in &slots {
+                if slot.observed.is_none() {
+                    let _ = self.send_sock.send_to(&slot.req, slot.mapped_target).await;
+                }
+            }
+            let next_wait = DUAL_STUN_RETRANSMIT_OFFSETS_MS
+                .get(round_idx + 1)
+                .map_or(deadline, |&next_ms| {
+                    (started + Duration::from_millis(next_ms)).min(deadline)
+                });
+            poll_probe_slots_until(&mut slots, next_wait).await;
+            if slots.iter().all(|s| s.observed.is_some()) {
+                break;
+            }
+        }
+
+        let obs0 = slots.first().and_then(|s| s.observed);
+        let obs1 = slots.get(1).and_then(|s| s.observed);
+        match (obs0, obs1) {
+            (Some(a), Some(b)) => {
+                let nat_type = if a == b {
+                    NatType::Cone
+                } else {
+                    NatType::Symmetric
+                };
+                DualStunResult {
+                    public_ipv4: Some(a),
+                    nat_type,
+                }
+            }
+            (Some(a), None) => DualStunResult {
+                public_ipv4: Some(a),
+                nat_type: NatType::Unknown,
+            },
+            (None, Some(b)) => DualStunResult {
+                public_ipv4: Some(b),
+                nat_type: NatType::Unknown,
+            },
+            (None, None) => DualStunResult {
+                public_ipv4: None,
+                nat_type: NatType::Blocked,
+            },
+        }
+    }
+
+    /// Sends a single `CNHP` v1 UDP pinhole packet to each compatible non-virtual target immediately.
+    pub async fn send_punch_once(&self, targets: &[SocketAddr]) {
+        let pkt = encode_punch_packet();
+        for target in targets
+            .iter()
+            .copied()
+            .filter(|t| !is_virtual_relay_addr(*t))
+            .take(8)
+        {
+            let Some(mapped) = map_target_for_socket(&self.send_sock, self.is_dual_stack, target)
+            else {
+                continue;
+            };
+            let _ = self.send_sock.send_to(&pkt, mapped).await;
+        }
+    }
+
+    /// Sends a single authenticated `CNHP` v2 UDP pinhole packet to each compatible non-virtual target immediately.
+    pub async fn send_punch_once_v2(
+        &self,
+        targets: &[SocketAddr],
+        lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
+        sender_id: &[u8; 16],
+        target_id: &[u8; 16],
+    ) {
+        let unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for target in targets
+            .iter()
+            .copied()
+            .filter(|t| !is_virtual_relay_addr(*t))
+            .take(8)
+        {
+            let Some(mapped) = map_target_for_socket(&self.send_sock, self.is_dual_stack, target)
+            else {
+                continue;
+            };
+            let pkt = encode_punch_packet_v2(lan_discovery_key, sender_id, target_id, unix_secs);
+            let _ = self.send_sock.send_to(&pkt, mapped).await;
+        }
+    }
+
+    /// Sends 5 progressive `CNHP` v1 UDP hole-punch rounds (`[0, 50, 125, 250, 425] ms`)
     /// per compatible non-virtual target from the shared QUIC port.
     pub async fn send_punch_burst(&self, targets: &[SocketAddr]) {
-        let pkt = encode_punch_packet();
         let mut prev_ms = 0_u64;
         for &delay_ms in &PUNCH_BURST_DELAYS_MS {
             let wait_ms = delay_ms.saturating_sub(prev_ms);
@@ -522,19 +805,28 @@ impl P2pStunMuxHandle {
                 tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
             prev_ms = delay_ms;
-            for target in targets
-                .iter()
-                .copied()
-                .filter(|t| !is_virtual_relay_addr(*t))
-                .take(8)
-            {
-                let Some(mapped) =
-                    map_target_for_socket(&self.send_sock, self.is_dual_stack, target)
-                else {
-                    continue;
-                };
-                let _ = self.send_sock.send_to(&pkt, mapped).await;
+            self.send_punch_once(targets).await;
+        }
+    }
+
+    /// Sends 5 progressive authenticated `CNHP` v2 UDP hole-punch rounds (`[0, 50, 125, 250, 425] ms`)
+    /// signed with `lan_discovery_key` (bound to `sender_id` -> `target_id` and 10m bucket).
+    pub async fn send_punch_burst_v2(
+        &self,
+        targets: &[SocketAddr],
+        lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
+        sender_id: &[u8; 16],
+        target_id: &[u8; 16],
+    ) {
+        let mut prev_ms = 0_u64;
+        for &delay_ms in &PUNCH_BURST_DELAYS_MS {
+            let wait_ms = delay_ms.saturating_sub(prev_ms);
+            if wait_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
+            prev_ms = delay_ms;
+            self.send_punch_once_v2(targets, lan_discovery_key, sender_id, target_id)
+                .await;
         }
     }
 }
@@ -800,14 +1092,61 @@ impl P2pStunMuxSocket {
             .is_some_and(|pending| pending.probe_server == norm_remote);
         if matches_pending {
             // Validate integrity BEFORE removing pending entry so one corrupted packet cannot cancel a live probe.
-            if let Ok(observed) = decode_probe_response(packet, &tx_id) {
-                if let Some(pending) = guard.pending.remove(&tx_id) {
-                    let _ = pending.tx.send(Ok(observed));
-                }
+            if let Ok(observed) = decode_probe_response(packet, &tx_id)
+                && let Some(pending) = guard.pending.remove(&tx_id)
+            {
+                let _ = pending.tx.send(Ok(observed));
             }
         }
         // Absorb any CNSR coming from a known STUN probe server so quinn never logs corrupt short-header drops.
         true
+    }
+
+    fn try_handle_punch_v2(&self, seg: &[u8], remote: SocketAddr) {
+        if seg.len() != PUNCH_V2_PACKET_BYTES
+            || &seg[..4] != PUNCH_MAGIC
+            || seg[4] != PUNCH_V2_VERSION
+        {
+            return;
+        }
+        let norm_remote = normalize_sockaddr(remote);
+        let now = Instant::now();
+        let unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        guard.prflx_listeners.retain(|l| !l.tx.is_closed());
+        for listener in &mut guard.prflx_listeners {
+            if listener.emitted.len() >= MAX_PRFLX_CANDIDATES {
+                continue;
+            }
+            if !is_valid_prflx_addr(norm_remote, listener.allow_test_local) {
+                continue;
+            }
+            if listener.emitted.contains(&norm_remote) {
+                continue;
+            }
+            if now.saturating_duration_since(listener.rate_window_start) >= PRFLX_RATE_WINDOW {
+                listener.rate_window_start = now;
+                listener.rate_verifications = 0;
+            }
+            if listener.rate_verifications >= MAX_PRFLX_VERIFY_PER_WINDOW {
+                continue;
+            }
+            listener.rate_verifications += 1;
+            if verify_punch_packet_v2(
+                seg,
+                &listener.lan_discovery_key,
+                &listener.expected_sender_id,
+                &listener.local_device_id,
+                unix_secs,
+            ) && listener.tx.try_send(norm_remote).is_ok()
+            {
+                listener.emitted.insert(norm_remote);
+            }
+        }
     }
 
     fn is_intercepted_segment(&self, seg: &[u8], remote: SocketAddr) -> bool {
@@ -817,7 +1156,17 @@ impl P2pStunMuxSocket {
         {
             return true;
         }
-        seg.len() == PUNCH_PACKET_BYTES && &seg[..4] == PUNCH_MAGIC
+        if seg.len() == PUNCH_PACKET_BYTES && &seg[..4] == PUNCH_MAGIC {
+            return true;
+        }
+        if seg.len() == PUNCH_V2_PACKET_BYTES
+            && &seg[..4] == PUNCH_MAGIC
+            && seg[4] == PUNCH_V2_VERSION
+        {
+            self.try_handle_punch_v2(seg, remote);
+            return true;
+        }
+        false
     }
 }
 
@@ -897,6 +1246,283 @@ pub fn encode_punch_packet() -> [u8; PUNCH_PACKET_BYTES] {
     buf[4] = PUNCH_VERSION;
     let _ = aws_rand::fill(&mut buf[8..16]);
     buf
+}
+
+#[must_use]
+fn compute_cnhp_v2_mac16(
+    lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
+    sender_id: &[u8; 16],
+    target_id: &[u8; 16],
+    nonce: &[u8; 8],
+    bucket: u64,
+) -> [u8; 16] {
+    let key = Key::new(HMAC_SHA384, lan_discovery_key);
+    let mut msg = [0_u8; 14 + 16 + 16 + 8 + 8];
+    msg[0..14].copy_from_slice(CNHP_V2_DOMAIN);
+    msg[14..30].copy_from_slice(sender_id);
+    msg[30..46].copy_from_slice(target_id);
+    msg[46..54].copy_from_slice(nonce);
+    msg[54..62].copy_from_slice(&bucket.to_be_bytes());
+    let mac = sign(&key, &msg);
+    let mut out = [0_u8; 16];
+    out.copy_from_slice(&mac.as_ref()[..16]);
+    out
+}
+
+/// Encodes a 32-byte authenticated `CNHP` v2 hole-punch packet carrying a 128-bit HMAC-SHA-384 tag
+/// derived from `lan_discovery_key` and bound to `(sender_id, target_id, nonce, 10m bucket)`.
+#[must_use]
+pub fn encode_punch_packet_v2(
+    lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
+    sender_id: &[u8; 16],
+    target_id: &[u8; 16],
+    unix_secs: u64,
+) -> [u8; PUNCH_V2_PACKET_BYTES] {
+    let mut nonce = [0_u8; 8];
+    let _ = aws_rand::fill(&mut nonce);
+    let bucket = unix_secs / CNHP_V2_ROTATION_SECS;
+    let mac = compute_cnhp_v2_mac16(lan_discovery_key, sender_id, target_id, &nonce, bucket);
+    let mut buf = [0_u8; PUNCH_V2_PACKET_BYTES];
+    buf[0..4].copy_from_slice(PUNCH_MAGIC);
+    buf[4] = PUNCH_V2_VERSION;
+    buf[8..16].copy_from_slice(&nonce);
+    buf[16..32].copy_from_slice(&mac);
+    buf
+}
+
+/// Verifies a 32-byte authenticated `CNHP` v2 packet across `[bucket-1, bucket, bucket+1]` in
+/// constant time.
+#[must_use]
+pub fn verify_punch_packet_v2(
+    packet: &[u8],
+    lan_discovery_key: &[u8; LAN_DISCOVERY_KEY_BYTES],
+    expected_sender_id: &[u8; 16],
+    expected_target_id: &[u8; 16],
+    unix_secs: u64,
+) -> bool {
+    if packet.len() != PUNCH_V2_PACKET_BYTES
+        || &packet[0..4] != PUNCH_MAGIC
+        || packet[4] != PUNCH_V2_VERSION
+    {
+        return false;
+    }
+    let Ok(nonce): Result<[u8; 8], _> = packet[8..16].try_into() else {
+        return false;
+    };
+    let received_mac = &packet[16..32];
+    let now_bucket = unix_secs / CNHP_V2_ROTATION_SECS;
+    let buckets = [
+        now_bucket.saturating_sub(1),
+        now_bucket,
+        now_bucket.saturating_add(1),
+    ];
+    let mut matched = false;
+    for b in buckets {
+        let expected = compute_cnhp_v2_mac16(
+            lan_discovery_key,
+            expected_sender_id,
+            expected_target_id,
+            &nonce,
+            b,
+        );
+        if verify_slices_are_equal(&expected, received_mac).is_ok() {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Validates observed `prflx` source addresses: rejects privileged ports (`< 1024`),
+/// RFC 2544 `198.18.0.0/15`, loopback, unspecified, multicast, broadcast, and link-local ranges.
+#[must_use]
+pub fn is_valid_prflx_addr(addr: SocketAddr, allow_test_local: bool) -> bool {
+    let norm = normalize_sockaddr(addr);
+    if norm.port() < 1024 {
+        return false;
+    }
+    let ip = norm.ip();
+    if is_virtual_relay_ip(ip) || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct0 = v4.octets()[0];
+            if oct0 == 0
+                || oct0 >= 240
+                || v4.is_broadcast()
+                || v4.is_link_local()
+                || (!allow_test_local && v4.is_loopback())
+            {
+                return false;
+            }
+            true
+        }
+        IpAddr::V6(v6) => {
+            let is_ll = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            if is_ll || (!allow_test_local && v6.is_loopback()) {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+/// Resolves STUN server hostnames concurrently strictly to pure IPv4 (`A` records only) with a
+/// bounded timeout, returning up to 2 distinct non-virtual IPv4 `SocketAddr`s (`docs/ime-relay-design.md` §4.2(1)).
+pub async fn resolve_stun_addrs_v4_only(hosts: &[String]) -> Vec<SocketAddr> {
+    let mut literal_hits: Vec<(usize, SocketAddr)> = Vec::new();
+    let mut seen_literals: HashSet<SocketAddr> = HashSet::new();
+    let mut seen_dns_hosts: HashSet<String> = HashSet::new();
+    let mut dns_tasks: tokio::task::JoinSet<(usize, Vec<SocketAddr>)> = tokio::task::JoinSet::new();
+    let mut spawned_dns = 0_usize;
+
+    for (idx, raw) in hosts.iter().take(16).enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+            let norm = normalize_sockaddr(sa);
+            if norm.is_ipv4()
+                && norm.port() != 0
+                && !is_virtual_relay_addr(norm)
+                && seen_literals.insert(norm)
+            {
+                literal_hits.push((idx, norm));
+                if literal_hits.len() >= 2 && spawned_dns == 0 {
+                    break;
+                }
+            }
+            continue;
+        }
+        if spawned_dns >= 4 {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !seen_dns_hosts.insert(lower) {
+            continue;
+        }
+        spawned_dns += 1;
+        let owned = trimmed.to_owned();
+        dns_tasks.spawn(async move {
+            let v4s = match tokio::net::lookup_host(owned.as_str()).await {
+                Ok(resolved) => resolved
+                    .map(normalize_sockaddr)
+                    .filter(|norm| norm.is_ipv4() && norm.port() != 0 && !is_virtual_relay_addr(*norm))
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            (idx, v4s)
+        });
+    }
+
+    let mut resolved_by_idx: Vec<(usize, Vec<SocketAddr>)> = literal_hits
+        .into_iter()
+        .map(|(idx, addr)| (idx, vec![addr]))
+        .collect();
+    if !dns_tasks.is_empty() {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(DUAL_STUN_TOTAL_TIMEOUT_MS);
+        let timeout_fut = tokio::time::sleep_until(deadline);
+        tokio::pin!(timeout_fut);
+        loop {
+            tokio::select! {
+                biased;
+                joined = dns_tasks.join_next() => {
+                    match joined {
+                        Some(Ok(entry)) => resolved_by_idx.push(entry),
+                        Some(Err(_)) => {}
+                        None => break,
+                    }
+                }
+                () = &mut timeout_fut => {
+                    dns_tasks.abort_all();
+                    break;
+                }
+            }
+        }
+    }
+
+    resolved_by_idx.sort_by_key(|(idx, _)| *idx);
+    let mut out = Vec::with_capacity(2);
+    for (_, addrs) in resolved_by_idx {
+        for norm in addrs {
+            if !out.contains(&norm) {
+                out.push(norm);
+                break;
+            }
+        }
+        if out.len() >= 2 {
+            break;
+        }
+    }
+    out
+}
+
+struct DualProbeSlot {
+    mapped_target: SocketAddr,
+    req: [u8; 32],
+    rx: Option<oneshot::Receiver<Result<SocketAddr, StunError>>>,
+    observed: Option<SocketAddr>,
+    _guard: PendingProbeGuard,
+}
+
+async fn poll_probe_slots_until(slots: &mut [DualProbeSlot], until: Instant) {
+    loop {
+        if slots.iter().all(|s| s.observed.is_some()) {
+            return;
+        }
+        let Some(remaining) = until.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        if slots.len() == 1 {
+            if let Some(rx) = slots[0].rx.as_mut() {
+                match tokio::time::timeout(remaining, rx).await {
+                    Ok(Ok(Ok(obs))) => {
+                        slots[0].observed = Some(obs);
+                        slots[0].rx = None;
+                    }
+                    Ok(_) => {
+                        slots[0].rx = None;
+                    }
+                    Err(_) => return,
+                }
+            }
+            return;
+        }
+        let (left, right) = slots.split_at_mut(1);
+        let r0_active = left[0].rx.is_some();
+        let r1_active = right[0].rx.is_some();
+        if !r0_active && !r1_active {
+            return;
+        }
+        let sleep_fut = tokio::time::sleep(remaining);
+        tokio::pin!(sleep_fut);
+        tokio::select! {
+            () = &mut sleep_fut => return,
+            res = async {
+                match left[0].rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if r0_active => {
+                if let Ok(Ok(obs)) = res {
+                    left[0].observed = Some(obs);
+                }
+                left[0].rx = None;
+            }
+            res = async {
+                match right[0].rx.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if r1_active => {
+                if let Ok(Ok(obs)) = res {
+                    right[0].observed = Some(obs);
+                }
+                right[0].rx = None;
+            }
+        }
+    }
 }
 
 fn normalize_sockaddr(addr: SocketAddr) -> SocketAddr {
@@ -1193,6 +1819,26 @@ mod tests {
         assert!(
             elapsed >= Duration::from_millis(380),
             "5-round burst finished too fast: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_stun_addrs_v4_only_filters_v6_virtual_dedups_and_preserves_order() {
+        let hosts = vec![
+            "[::1]:3478".to_owned(),
+            "198.18.0.1:3478".to_owned(),
+            "203.0.113.10:3478".to_owned(),
+            "203.0.113.10:3478".to_owned(),
+            "198.51.100.20:3478".to_owned(),
+            "192.0.2.30:3478".to_owned(),
+        ];
+        let resolved = resolve_stun_addrs_v4_only(&hosts).await;
+        assert_eq!(
+            resolved,
+            vec![
+                "203.0.113.10:3478".parse::<SocketAddr>().unwrap(),
+                "198.51.100.20:3478".parse::<SocketAddr>().unwrap(),
+            ]
         );
     }
 }

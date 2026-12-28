@@ -1,5 +1,5 @@
 //! Platform-agnostic P2P host runtime: post-quantum QUIC server (`ML-DSA-87 + ML-KEM-1024`),
-//! Hub link/heartbeat, E2E clipboard sync state, pairing QR renderer, and trait-injected OS probes.
+//! Hub Passport/signal-WS/L0-LAN runtime, E2E clipboard sync state, pairing QR renderer, and trait-injected OS probes.
 #![forbid(unsafe_code)]
 
 pub mod bridge;

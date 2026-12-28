@@ -2843,7 +2843,9 @@ class SettingsActivity : Activity() {
                         tmp.sleepP2p()
                         changed
                     } finally {
-                        CnimeInputMethodService.persistHubUnauthorizedIfNeeded(applicationContext, credentialsStore, tmp)
+                        if (!CnimeInputMethodService.persistHubUnauthorizedIfNeeded(applicationContext, credentialsStore, tmp)) {
+                            CnimeInputMethodService.persistHubCredentialsUpdateIfNeeded(credentialsStore, tmp)
+                        }
                         runCatching { tmp.close() }
                     }
                 } finally {

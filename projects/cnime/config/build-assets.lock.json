@@ -1,24 +1,24 @@
 {
   "schema": "manongime-build-assets-lock-v1",
-  "bundle_id": "data-2026.12.24",
+  "bundle_id": "data-2026.12.28",
   "license": "GPL-3.0-only",
-  "created_utc": "2026-12-24T00:33:12.8072573Z",
-  "archive_name": "manongime-data-data-2026.12.24.7z",
-  "archive_bytes": 52673675,
-  "archive_sha256": "89DAF086A9099D46A603A08794C73A88B937FE74336F76D86C77F52D881AE57C",
+  "created_utc": "2026-12-28T03:59:50.8745720Z",
+  "archive_name": "manongime-data-2026.12.28.7z",
+  "archive_bytes": 76521467,
+  "archive_sha256": "FE963C1F30DCC83031471A8DBA8E51B292BD55F8D408216D9B0BD9FAF5527DDA",
   "urls": [
-    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.24/manongime-data-data-2026.12.24.7z"
+    "https://github.com/haloka/manongime-data/releases/download/data-2026.12.28/manongime-data-2026.12.28.7z"
   ],
   "files": [
     {
       "path": "abbreviation.lexicon",
-      "bytes": 25260834,
-      "sha256": "9D72B0CD588ED3468161EE53D19B3F19BA0907508E7CAE8D3370B79CAEB32D68"
+      "bytes": 19295278,
+      "sha256": "25FF5733B37F7C7D280EC14F8C2F7561FAF535AB21D51D08CD490A003C3E55A0"
     },
     {
       "path": "lexicon-source-manifest.json",
-      "bytes": 466,
-      "sha256": "C01820A9131B4CB85AF6E8E30E6BB2B821F3C91D4C007DF339DFDAA7D114DEC6"
+      "bytes": 473,
+      "sha256": "676DCC874F4739925F6FA2D2B4A8960F2BDD02DC2A1A1CBEF1F519BA3CDAE2F5"
     },
     {
       "path": "licenses/opencc/LICENSE.txt",
@@ -62,23 +62,23 @@
     },
     {
       "path": "model-runtime/lattice-lm.bin",
-      "bytes": 42224010,
-      "sha256": "46090F64AC2DCF78899A06D7A076388939425E8B220E23A8D48B2621775F2C96"
+      "bytes": 48871285,
+      "sha256": "EBCAE0A9D359DFCDD1BFAC3681F4C835EDAB94544A8A22D6EBFED20B2CC097A5"
     },
     {
       "path": "model-runtime/primary-neural-vocab.json",
       "bytes": 57354,
-      "sha256": "A6037CA68311311D74F4B1BF82EDB3F707AA16A9BE467E74224B8AF168F0524A"
+      "sha256": "9A9952C8297608E4F93F7DFDF0FDE0E80AB42EB3080F1DA593E789FA1F9A2D60"
     },
     {
       "path": "model-runtime/primary-neural.onnx",
-      "bytes": 7579585,
-      "sha256": "ACCE9321DEBED25E17A388215CC599E7FCE6CDA36DCFA3AA7C7A98AE0E077065"
+      "bytes": 34188855,
+      "sha256": "8C6BCFB454409ED266AF7482977ED6D5C11AB35ACD6C6A65FDDDC01A6739A00C"
     },
     {
       "path": "system.lexicon",
-      "bytes": 32689658,
-      "sha256": "A63D305CD752A15F37792939DC38A3562A5DBCFB8D831EFD7FC7698F69838F6C"
+      "bytes": 32704329,
+      "sha256": "C3E8D06743CBE6DCCBD78B3632C28EE830A15B39080DAF7E2B800E749CA03A63"
     }
   ]
 }

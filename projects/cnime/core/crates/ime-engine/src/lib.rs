@@ -62,6 +62,20 @@ pub struct EngineWeights {
     pub subword_sentence_cap: f32,
 }
 
+impl EngineWeights {
+    /// Fusion weights calibrated for large-tier (`>= 16 MiB`, e.g. `29.5M 8L×512d` INT8)
+    /// primary neural models whose lower perplexity (`~4.6 bpt`) warrants stronger Stage-2
+    /// weighting while `neural_score_scale` keeps Stage-3 recall windows & fragmentation guards
+    /// invariant.
+    #[must_use]
+    pub fn for_large_neural() -> Self {
+        Self {
+            neural_weight: 2.25,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for EngineWeights {
     fn default() -> Self {
         Self {
@@ -130,6 +144,9 @@ pub(crate) struct RankedCandidate {
     pub(crate) stage1_score: f32,
     pub(crate) struct_bonus: f32,
     pub(crate) neural_score: f32,
+    pub(crate) neural_closure: Option<f32>,
+    pub(crate) neural_eos: Option<f32>,
+    pub(crate) neural_closure_bonus: f32,
     pub(crate) user_score: f32,
     pub(crate) subword_user_score: f32,
     pub(crate) final_score: f32,
@@ -294,6 +311,7 @@ pub fn rank_and_format_with_soft_carry(
     stage2_score_contextual(
         &req,
         &mut ranked,
+        &whole_trusted,
         &combined_ctx,
         &soft_clause,
         soft_weight,
@@ -302,11 +320,12 @@ pub fn rank_and_format_with_soft_carry(
         &structured_slots,
         &stage1_hints,
     );
-    let top_idx = select_top_candidate_with_soft_carry_and_hints(
+    let top_idx = select_top_candidate_with_soft_carry_clause_and_hints(
         &req,
         &ranked,
         &whole_trusted,
         &combined_ctx,
+        &soft_clause,
         han_ctx,
         soft_weight,
         syllables,
@@ -497,7 +516,7 @@ pub(crate) fn representation_score(
     lexicon.path_lexical_score(&candidate.terms, &candidate.term_pinyin, min_syllables)
 }
 
-fn representation_score_cached(
+pub(crate) fn representation_score_cached(
     lexicon: &Lexicon,
     candidate: &Candidate,
     min_syllables: usize,
@@ -527,6 +546,403 @@ fn representation_score_cached(
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeuralClosureMode {
+    None,
+    Eos,
+    Sep,
+    EosOrSep,
+}
+
+/// Maps `document_right_context` to the training-time right-boundary closure target:
+/// - Immediate Han or ASCII alphanumeric continuation (even after leading horizontal space,
+///   e.g. `"问题解决"`, `"API改一下"`, `" API改一下"`, `"100个"`), or mid-sentence opening
+///   quotes/guillemets/backticks introducing an object/title/code span (`"《规范》改一下"`,
+///   `"“接口”改一下"`, ``"`API`改一下"``, `"\"API\"改一下"`): `None`
+/// - Empty / horizontal whitespace only: `EosOrSep` (`logaddexp(<eos>, <sep>)`)
+/// - Sentence-final punctuation (`。！？!?；;…\n\r`): `Eos`
+/// - Other clause / closing punctuation (`，、,:：）)】》」』”’` etc.): `Sep`
+pub(crate) fn neural_closure_mode(document_right_context: &str) -> NeuralClosureMode {
+    let mut chars = document_right_context.chars();
+    let Some(first) = chars.next() else {
+        return NeuralClosureMode::EosOrSep;
+    };
+    if han(first) || first.is_ascii_alphanumeric() {
+        return NeuralClosureMode::None;
+    }
+    let trimmed = document_right_context.trim_start_matches([' ', '\t', '\u{3000}']);
+    let mut trimmed_chars = trimmed.chars();
+    let Some(sig) = trimmed_chars.next() else {
+        return NeuralClosureMode::EosOrSep;
+    };
+    if han(sig) || sig.is_ascii_alphanumeric() {
+        return NeuralClosureMode::None;
+    }
+    // Opening quotes and guillemets introduce a quoted title/object span mid-sentence
+    // (`把《规范》改一下`, `把“接口”改一下`).
+    if matches!(sig, '《' | '“' | '‘' | '「' | '『') {
+        return NeuralClosureMode::None;
+    }
+    // Symmetric quotes and inline-code backticks (`"`, `'`, `` ` ``) act as opening delimiters
+    // when immediately followed by Han or ASCII alphanumeric (`把"API"改一下`, ``把`API`改一下``),
+    // and as closing delimiters otherwise (`改吧"，`, ``改吧`。``, ``改吧` ``).
+    if matches!(sig, '"' | '\'' | '`')
+        && trimmed_chars
+            .next()
+            .is_some_and(|next| han(next) || next.is_ascii_alphanumeric())
+    {
+        return NeuralClosureMode::None;
+    }
+    if matches!(
+        sig,
+        '。' | '！' | '？' | '!' | '?' | '；' | ';' | '…' | '\n' | '\r'
+    ) {
+        NeuralClosureMode::Eos
+    } else {
+        NeuralClosureMode::Sep
+    }
+}
+
+/// Extracts up to 4 Han characters from mid-sentence `document_right_context` (`NeuralClosureMode::None`),
+/// returning `(han_head, is_direct_han)`:
+/// - Direct Han or Han immediately inside opening quotes / book-title marks
+///   (`"问题解决"` -> `("问题解决", true)`, `"《规范》改一下"` -> `("规范", true)`,
+///    `"“接口”改一下"` -> `("接口", true)`): directly adjacent to the cursor (`is_direct_han = true`).
+/// - Han following a leading short inline ASCII / code / quoted ASCII span
+///   (`"API改一下"`, ``"`API`改一下"``, `"\"API\"改一下"` -> `("改一下", false)`): an inline non-Han
+///   object sits between the cursor and the Han predicate (`is_direct_han = false`).
+/// Returns `None` whenever `neural_closure_mode(document_right_context) != NeuralClosureMode::None`.
+pub(crate) fn extract_right_context_han_head(document_right_context: &str) -> Option<(String, bool)> {
+    if neural_closure_mode(document_right_context) != NeuralClosureMode::None {
+        return None;
+    }
+    let trimmed = document_right_context.trim_start_matches([' ', '\t', '\u{3000}']);
+    let mut rest = trimmed;
+    let first = rest.chars().next()?;
+    if han(first) {
+        let head: String = rest.chars().take_while(|&c| han(c)).take(4).collect();
+        return (!head.is_empty()).then_some((head, true));
+    }
+    let mut closing_quote: Option<char> = None;
+    if matches!(first, '《' | '“' | '‘' | '「' | '『' | '`' | '"' | '\'') {
+        closing_quote = Some(match first {
+            '《' => '》',
+            '“' => '”',
+            '‘' => '’',
+            '「' => '」',
+            '『' => '』',
+            other => other,
+        });
+        rest = rest[first.len_utf8()..].trim_start_matches([' ', '\t', '\u{3000}']);
+        if let Some(after_q) = rest.chars().next()
+            && han(after_q)
+        {
+            let head: String = rest.chars().take_while(|&c| han(c)).take(4).collect();
+            return (!head.is_empty()).then_some((head, true));
+        }
+    }
+    // Look past up to 2 short inline ASCII / code tokens (`API`, `v2`, `API v2`, `` `API` ``,
+    // `"API"`), bounded to 24 bytes total so long English prose does not pull a distant Han head.
+    let mut consumed_ascii = 0_usize;
+    let mut tokens_skipped = 0_usize;
+    while tokens_skipped < 2 && consumed_ascii < 24 {
+        let tok_len = rest
+            .bytes()
+            .take(24 - consumed_ascii)
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+            .count();
+        if tok_len == 0 {
+            break;
+        }
+        rest = &rest[tok_len..];
+        consumed_ascii += tok_len;
+        tokens_skipped += 1;
+        if let Some(cq) = closing_quote
+            && let Some(stripped) = rest.strip_prefix(cq)
+        {
+            rest = stripped;
+            break;
+        }
+        let after_sp = rest.trim_start_matches([' ', '\t', '\u{3000}']);
+        if after_sp.chars().next().is_some_and(han) {
+            rest = after_sp;
+            break;
+        }
+        if after_sp.len() < rest.len() {
+            rest = after_sp;
+        } else {
+            break;
+        }
+    }
+    if consumed_ascii == 0 {
+        return None;
+    }
+    rest = rest.trim_start_matches([' ', '\t', '\u{3000}']);
+    let head: String = rest.chars().take_while(|&c| han(c)).take(4).collect();
+    (!head.is_empty()).then_some((head, false))
+}
+
+/// Computes the clause-final modal particle portion of `ime-lexicon`'s `grammatical_frame_bonus`
+/// (`吗/呢/吧/啊/呀`, strictly excluding medial aspectual `了/过/着`), which is suppressed when
+/// mid-sentence right context (`NeuralClosureMode::None`) proves the clause is not closing.
+fn mid_sentence_modal_frame_suppression(terms: &[String], term_pinyin: &[String]) -> f32 {
+    if terms.len() < 2 || terms.len() != term_pinyin.len() {
+        return 0.0;
+    }
+    let is_modal_particle = terms
+        .last()
+        .is_some_and(|t| matches!(t.as_str(), "吗" | "呢" | "吧" | "啊" | "呀"));
+    if !is_modal_particle {
+        return 0.0;
+    }
+    let is_negation = terms
+        .first()
+        .is_some_and(|t| matches!(t.as_str(), "不" | "没" | "未" | "别" | "莫" | "勿"));
+    let has_negated_lexical_predicate = terms.len() >= 3
+        && term_pinyin[1..term_pinyin.len() - 1]
+            .iter()
+            .any(|r| r.split_ascii_whitespace().count() >= 2);
+    let has_productive_head = term_pinyin[..term_pinyin.len() - 1]
+        .iter()
+        .any(|r| r.split_ascii_whitespace().count() >= 2);
+    if is_negation && has_negated_lexical_predicate {
+        5.0
+    } else if has_productive_head {
+        2.0
+    } else {
+        0.0
+    }
+}
+
+/// Returns `true` when `a` and `b` have the same character length `n > k` and share their first
+/// `n - k` characters verbatim (while differing in the last `k` characters).
+fn shares_n_minus_k_char_prefix(a: &str, b: &str, k: usize) -> bool {
+    if k == 0 || a == b {
+        return false;
+    }
+    let n = a.chars().count();
+    if n <= k || b.chars().count() != n {
+        return false;
+    }
+    a.chars().take(n - k).eq(b.chars().take(n - k))
+}
+
+/// Returns `true` when `a` and `b` both have at least `k > 0` characters and share their last `k`
+/// characters verbatim.
+fn shares_last_k_chars(a: &str, b: &str, k: usize) -> bool {
+    if k == 0 {
+        return false;
+    }
+    let mut ai = a.chars().rev();
+    let mut bi = b.chars().rev();
+    for _ in 0..k {
+        match (ai.next(), bi.next()) {
+            (Some(ca), Some(cb)) if ca == cb => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` for 2-char auxiliary/adverb + disposal-preposition `把` glue entries
+/// (`该把/要把/能把/...`) that cannot close a clause without an object + verb predicate, while
+/// leaving noun/classifier `把` compounds (`火把/拖把/扫把/一把/两把`) untouched.
+fn is_dangling_aux_ba_tail(term: &str, reading: &str) -> bool {
+    term.chars().count() == 2
+        && term.ends_with('把')
+        && reading.ends_with(" ba")
+        && term.chars().next().is_some_and(|c0| {
+            matches!(
+                c0,
+                '该' | '要'
+                    | '应'
+                    | '能'
+                    | '会'
+                    | '想'
+                    | '别'
+                    | '不'
+                    | '没'
+                    | '就'
+                    | '再'
+                    | '都'
+                    | '才'
+                    | '又'
+                    | '还'
+                    | '只'
+                    | '先'
+                    | '快'
+                    | '硬'
+                    | '光'
+                    | '也'
+                    | '总'
+                    | '常'
+                    | '已'
+            )
+        })
+}
+
+/// Computes the neural right-boundary closure scale for single-char sentence tails.
+/// Only reduces from `1.55` to `1.00` when the LM's `<eos>` closure bonus is ALSO active
+/// (`has_char_eos && matches!(closure_mode, Eos | EosOrSep)`), keeping full `1.55` scale in
+/// comma/colon `Sep` mode where `lm_eos_closure_bonus` is inactive.
+fn decoded_single_tail_closure_scale(
+    syllables: usize,
+    has_char_eos: bool,
+    closure_mode: NeuralClosureMode,
+) -> f32 {
+    if syllables < 4 {
+        DECODED_CLOSURE_SCALE_SINGLE_TAIL_SHORT
+    } else if has_char_eos
+        && matches!(
+            closure_mode,
+            NeuralClosureMode::Eos | NeuralClosureMode::EosOrSep
+        )
+    {
+        DECODED_CLOSURE_SCALE_SINGLE_TAIL_WITH_LM_EOS
+    } else {
+        DECODED_CLOSURE_SCALE_SINGLE_TAIL_NO_LM_EOS
+    }
+}
+
+/// Shared effective neural weight calculation used by both Stage-2 contextual scoring and Stage-2.5
+/// top-candidate arbitration so closure-delta unscaling never drifts from Stage-2.
+#[inline]
+fn neural_score_scale(neural_weight: f32) -> f32 {
+    // Stage 1 combines lexical (~1.0) + n-gram LM (0.70) = ~1.70 log-prob units; baseline Stage 2
+    // adds `1.15 * neural_score` (~2.85 total). When a stronger large-tier neural model uses a
+    // higher `neural_weight`, normalize Stage-3 pruning gaps and fragmentation margins back to
+    // the baseline 1.15 scale so Top-3/Hit recall windows and fragmentation guards stay invariant.
+    const BASELINE_STAGE1_UNITS: f32 = 1.70;
+    const BASELINE_NEURAL_WEIGHT: f32 = 1.15;
+    if neural_weight <= BASELINE_NEURAL_WEIGHT {
+        1.0
+    } else {
+        (BASELINE_STAGE1_UNITS + neural_weight)
+            / (BASELINE_STAGE1_UNITS + BASELINE_NEURAL_WEIGHT)
+    }
+}
+
+fn effective_neural_weight_for_soft_carry(
+    base_neural_weight: f32,
+    soft_clause: &str,
+    soft_weight: f32,
+) -> f32 {
+    if soft_weight > 0.0 && !soft_clause.is_empty() {
+        base_neural_weight * (0.45 + 0.55 * soft_weight.clamp(0.0, 1.0))
+    } else {
+        base_neural_weight
+    }
+}
+
+const DECODED_CLOSURE_SCALE_MULTI_TAIL_SHORT: f32 = 0.40;
+const DECODED_CLOSURE_SCALE_MULTI_TAIL_LONG: f32 = 0.50;
+const DECODED_CLOSURE_SCALE_SINGLE_TAIL_SHORT: f32 = 0.55;
+const DECODED_CLOSURE_SCALE_SINGLE_TAIL_NO_LM_EOS: f32 = 1.55;
+const DECODED_CLOSURE_SCALE_SINGLE_TAIL_WITH_LM_EOS: f32 = 1.00;
+const SINGLE_SYL_CLOSURE_SCALE: f32 = 1.00;
+const TAIL_SINGLE_LEX_DAMP: f32 = 0.70;
+const LM_EOS_HEALTHY_CEILING: f32 = -1.60;
+const LM_EOS_WEIGHT_EOS: f32 = 0.40;
+const LM_EOS_WEIGHT_EOS_OR_SEP: f32 = 0.30;
+#[cfg(feature = "ort")]
+const CLOSURE_SINGLE_HEALTHY_CEILING_LSE: f32 = -1.40;
+#[cfg(feature = "ort")]
+const CLOSURE_SINGLE_HEALTHY_CEILING_SEP: f32 = -1.75;
+#[cfg(feature = "ort")]
+const CLOSURE_MULTI_HEALTHY_CEILING_LSE: f32 = -1.85;
+#[cfg(feature = "ort")]
+const CLOSURE_MULTI_HEALTHY_CEILING_SEP: f32 = -2.10;
+#[cfg(feature = "ort")]
+const CLOSURE_SINGLE_EOS_FLOOR: f32 = -5.50;
+#[cfg(feature = "ort")]
+const CLOSURE_SINGLE_EOS_EXTRA_WEIGHT: f32 = 0.45;
+#[cfg(feature = "ort")]
+const CLOSURE_MULTI_EOS_FLOOR: f32 = -5.50;
+#[cfg(feature = "ort")]
+const CLOSURE_MULTI_EOS_EXTRA_WEIGHT: f32 = 1.80;
+#[cfg(feature = "ort")]
+const CLOSURE_EXPLICIT_EOS_FLOOR: f32 = -5.00;
+#[cfg(feature = "ort")]
+const CLOSURE_EXPLICIT_SINGLE_EOS_EXTRA_WEIGHT: f32 = 0.85;
+#[cfg(feature = "ort")]
+const CLOSURE_EXPLICIT_MULTI_EOS_EXTRA_WEIGHT: f32 = 1.80;
+#[cfg(feature = "ort")]
+const CLOSURE_MAX_PENALTY: f32 = -5.00;
+
+/// Computes `(raw_closure_ln, bounded_closure_penalty)` for right-boundary closure.
+/// Healthy ceilings are calibrated separately for single-char vs multi-char tails and for each
+/// boundary mode (`EosOrSep` / `Eos` / `Sep`), so healthy multi-char nouns (`代码/单测/资源/词组`)
+/// pay zero spurious penalty while syntactically unclosable tails (`此/把/该把/...`, `eos <= -5.0`)
+/// receive bounded discrimination (`>= CLOSURE_MAX_PENALTY`) across empty, period (`。`), and
+/// comma (`，`) boundaries without extreme `-8..-10` fragment outliers overriding strong prefix leads.
+#[cfg(feature = "ort")]
+fn closure_raw_and_penalty(
+    mode: NeuralClosureMode,
+    cs: ime_model_ort::NeuralClosureScore,
+    apply_eos_extra: bool,
+    is_single_tail: bool,
+) -> (f32, f32) {
+    let eos_extra = |eos: f32, explicit_eos: bool| -> f32 {
+        if !apply_eos_extra {
+            0.0
+        } else if explicit_eos {
+            let w = if is_single_tail {
+                CLOSURE_EXPLICIT_SINGLE_EOS_EXTRA_WEIGHT
+            } else {
+                CLOSURE_EXPLICIT_MULTI_EOS_EXTRA_WEIGHT
+            };
+            w * (eos - CLOSURE_EXPLICIT_EOS_FLOOR).min(0.0)
+        } else if is_single_tail {
+            CLOSURE_SINGLE_EOS_EXTRA_WEIGHT * (eos - CLOSURE_SINGLE_EOS_FLOOR).min(0.0)
+        } else {
+            CLOSURE_MULTI_EOS_EXTRA_WEIGHT * (eos - CLOSURE_MULTI_EOS_FLOOR).min(0.0)
+        }
+    };
+    match mode {
+        NeuralClosureMode::None => (0.0, 0.0),
+        NeuralClosureMode::Eos => {
+            // Right before sentence-final punctuation (`。！？`), keep `eos_or_sep` as the
+            // boundary-termination anchor (avoiding sparse-`<eos>` bias against valid nouns like
+            // `词` where `<sep>` holds 3-4x more mass) while sharpening the `<eos>` floor penalty.
+            let raw = cs.eos_or_sep();
+            let ceiling = if is_single_tail {
+                CLOSURE_SINGLE_HEALTHY_CEILING_LSE
+            } else {
+                CLOSURE_MULTI_HEALTHY_CEILING_LSE
+            };
+            let pen = ((raw - ceiling).min(0.0) + eos_extra(cs.eos, true)).max(CLOSURE_MAX_PENALTY);
+            (raw, pen)
+        }
+        NeuralClosureMode::Sep => {
+            let raw = cs.sep;
+            let ceiling = if is_single_tail {
+                CLOSURE_SINGLE_HEALTHY_CEILING_SEP
+            } else {
+                CLOSURE_MULTI_HEALTHY_CEILING_SEP
+            };
+            // Before a clause break (`，`), a candidate that fails BOTH `<sep>` and `<eos>`
+            // (e.g. `组成此，` or `该把，`) is still syntactically unclosable.
+            let extra = if raw <= -2.80 {
+                eos_extra(cs.eos, false)
+            } else {
+                0.0
+            };
+            let pen = ((raw - ceiling).min(0.0) + extra).max(CLOSURE_MAX_PENALTY);
+            (raw, pen)
+        }
+        NeuralClosureMode::EosOrSep => {
+            let raw = cs.eos_or_sep();
+            let ceiling = if is_single_tail {
+                CLOSURE_SINGLE_HEALTHY_CEILING_LSE
+            } else {
+                CLOSURE_MULTI_HEALTHY_CEILING_LSE
+            };
+            let pen = ((raw - ceiling).min(0.0) + eos_extra(cs.eos, false)).max(CLOSURE_MAX_PENALTY);
+            (raw, pen)
+        }
+    }
+}
+
 #[cfg(feature = "ort")]
 pub(crate) fn run_neural_tree(
     neural_opt: Option<&Mutex<NeuralLanguageModel>>,
@@ -546,6 +962,37 @@ pub(crate) fn run_neural_tree(
         edge_budget,
         syllables,
         &Stage1Hints::default(),
+        NeuralClosureMode::None,
+        1.0,
+        1.0,
+    )
+}
+
+#[cfg(feature = "ort")]
+#[allow(clippy::too_many_arguments)]
+fn run_neural_tree_with_closure(
+    neural_opt: Option<&Mutex<NeuralLanguageModel>>,
+    context: &str,
+    candidates: &mut [RankedCandidate],
+    stage1_order: &[usize],
+    top_k: usize,
+    edge_budget: usize,
+    syllables: usize,
+    closure_mode: NeuralClosureMode,
+    closure_scale: f32,
+) -> bool {
+    run_neural_tree_with_hints(
+        neural_opt,
+        context,
+        candidates,
+        stage1_order,
+        top_k,
+        edge_budget,
+        syllables,
+        &Stage1Hints::default(),
+        closure_mode,
+        closure_scale,
+        closure_scale,
     )
 }
 
@@ -578,23 +1025,24 @@ fn allows_long_root_trie_fork(
 }
 
 #[cfg(feature = "ort")]
-#[allow(clippy::too_many_arguments)]
-fn run_neural_tree_with_hints(
-    neural_opt: Option<&Mutex<NeuralLanguageModel>>,
+struct NeuralTreeSelectionPlan {
+    eval_order: Vec<usize>,
+    base_set: HashSet<usize>,
+    base_chosen_len: usize,
+}
+
+#[cfg(feature = "ort")]
+fn plan_neural_tree_candidates(
     context: &str,
-    candidates: &mut [RankedCandidate],
+    candidates: &[RankedCandidate],
     stage1_order: &[usize],
     top_k: usize,
-    edge_budget: usize,
     _syllables: usize,
     hints: &Stage1Hints,
-) -> bool {
+) -> Option<NeuralTreeSelectionPlan> {
     if candidates.len() < 2 {
-        return false;
+        return None;
     }
-    let Some(neural_mutex) = neural_opt else {
-        return false;
-    };
     let effective_top_k = top_k.min(MAX_NEURAL_CANDIDATES);
     let mut chosen = Vec::with_capacity(effective_top_k + 1);
     if let Some(r0) = candidates.iter().position(|c| c.primary_rank == Some(0)) {
@@ -656,6 +1104,13 @@ fn run_neural_tree_with_hints(
             chosen.push(s1_best);
         }
     }
+    let r0_single_tail_term = chosen.first().and_then(|&idx| {
+        let r0 = &candidates[idx];
+        (r0.primary_rank == Some(0)
+            && r0.candidate.terms.len() >= 2
+            && r0.candidate.terms.last().is_some_and(|t| t.chars().count() == 1))
+        .then_some(r0.candidate.term.as_str())
+    });
     for &i in stage1_order {
         if chosen.len() >= effective_top_k {
             break;
@@ -663,6 +1118,16 @@ fn run_neural_tree_with_hints(
         if !chosen.contains(&i) {
             let n = candidates[i].candidate.term.chars().count();
             if n > 0 && n <= MAX_NEURAL_CANDIDATE_CHARACTERS {
+                // Keep `n-1`-prefix tail siblings out of the general `effective_top_k` seats so
+                // final-slot substitutions NEVER crowd out genuinely different-prefix competitors
+                // (`少写了一个字` vs `烧写了一个*`); up to 4 low-cost 1-node tail siblings receive
+                // dedicated extra seats right after `chosen[0]` below.
+                if let Some(r0_term) = r0_single_tail_term
+                    && candidates[i].candidate.pinyin == r0_py
+                    && shares_n_minus_k_char_prefix(&candidates[i].candidate.term, r0_term, 1)
+                {
+                    continue;
+                }
                 chosen.push(i);
             }
         }
@@ -687,11 +1152,69 @@ fn run_neural_tree_with_hints(
     let s1_top = stage1_order
         .first()
         .map_or(0.0, |&idx| candidates[idx].stage1_score);
+    // Reserve up to 4 low-cost 1-node neural tree seats for tail-char siblings sharing rank0's
+    // exact `n - 1` character prefix when rank0 ends in a single-character term (especially vital
+    // on `syllables >= 7` long sentences where `词/字/句/事` would otherwise be crowded out).
+    // Reserving `tail_sibs` and capping `chosen` to `max_chosen` BEFORE the priority / diversity /
+    // lexical-clean swaps guarantees those tail-slot swaps are NEVER truncated away when `top_k`
+    // plus `alt_readings` fills `chosen` close to `MAX_NEURAL_CANDIDATES`.
+    const MAX_RESERVED_TAIL_SIBS: usize = 4;
+    let mut tail_sibs = Vec::<usize>::with_capacity(MAX_RESERVED_TAIL_SIBS);
+    if let Some(r0_term) = r0_single_tail_term {
+        let max_tail_sibs = MAX_RESERVED_TAIL_SIBS.min(MAX_NEURAL_CANDIDATES.saturating_sub(1));
+        for &i in stage1_order {
+            if tail_sibs.len() >= max_tail_sibs {
+                break;
+            }
+            if chosen.contains(&i) || tail_sibs.contains(&i) {
+                continue;
+            }
+            let cand = &candidates[i];
+            let n = cand.candidate.term.chars().count();
+            if n > 0
+                && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
+                && cand.candidate.pinyin == r0_py
+                && !cand.unknown_chars
+                && !cand.chimera_penalized
+                && (s1_top - cand.stage1_score) <= 14.0
+                && shares_n_minus_k_char_prefix(&cand.candidate.term, r0_term, 1)
+            {
+                tail_sibs.push(i);
+            }
+        }
+        // Fallback when ALL competitors in `stage1_order` were skipped `n - 1`-prefix siblings
+        // (`chosen.len() == 1`) and none met the strict clean/14-nat filter above: still evaluate
+        // up to `max_tail_sibs` non-unknown siblings so neural & closure scoring are not skipped.
+        if chosen.len() + tail_sibs.len() < 2 {
+            for &i in stage1_order {
+                if tail_sibs.len() >= max_tail_sibs {
+                    break;
+                }
+                if chosen.contains(&i) || tail_sibs.contains(&i) {
+                    continue;
+                }
+                let cand = &candidates[i];
+                let n = cand.candidate.term.chars().count();
+                if n > 0
+                    && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
+                    && cand.candidate.pinyin == r0_py
+                    && !cand.unknown_chars
+                    && shares_n_minus_k_char_prefix(&cand.candidate.term, r0_term, 1)
+                {
+                    tail_sibs.push(i);
+                }
+            }
+        }
+    }
+    let max_chosen = MAX_NEURAL_CANDIDATES.saturating_sub(tail_sibs.len()).max(1);
+    if chosen.len() > max_chosen {
+        chosen.truncate(max_chosen);
+    }
     let long_input = _syllables >= 7;
     let with_diversity_cap = if long_input {
-        effective_top_k.min(MAX_NEURAL_CANDIDATES)
+        effective_top_k.min(max_chosen)
     } else {
-        (effective_top_k + 2).min(MAX_NEURAL_CANDIDATES)
+        (effective_top_k + 2).min(max_chosen)
     };
     let mut long_input_swapped = false;
     let rank0_chimera_penalized = chosen.first().is_some_and(|&idx| {
@@ -704,6 +1227,7 @@ fn run_neural_tree_with_hints(
             let cand = &candidates[i];
             let n = cand.candidate.term.chars().count();
             !chosen.contains(&i)
+                && !tail_sibs.contains(&i)
                 && n > 0
                 && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
                 && cand.candidate.pinyin == r0_py
@@ -729,6 +1253,7 @@ fn run_neural_tree_with_hints(
                 let cand = &candidates[i];
                 let n = cand.candidate.term.chars().count();
                 !chosen.contains(&i)
+                    && !tail_sibs.contains(&i)
                     && n > 0
                     && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
                     && cand.candidate.pinyin == r0_py
@@ -741,6 +1266,7 @@ fn run_neural_tree_with_hints(
                 let cand = &candidates[i];
                 let n = cand.candidate.term.chars().count();
                 !chosen.contains(&i)
+                    && !tail_sibs.contains(&i)
                     && n > 0
                     && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
                     && cand.candidate.pinyin == r0_py
@@ -783,7 +1309,7 @@ fn run_neural_tree_with_hints(
         } else if diversity_added >= max_diversity || chosen.len() >= with_diversity_cap {
             break;
         }
-        if chosen.contains(&i) {
+        if chosen.contains(&i) || tail_sibs.contains(&i) {
             continue;
         }
         let cand = &candidates[i];
@@ -865,6 +1391,7 @@ fn run_neural_tree_with_hints(
                 let c = &candidates[i];
                 let n = c.candidate.term.chars().count();
                 !chosen.contains(&i)
+                    && !tail_sibs.contains(&i)
                     && c.candidate.pinyin == r0_py
                     && n > 0
                     && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
@@ -910,6 +1437,7 @@ fn run_neural_tree_with_hints(
                 let c = &candidates[i];
                 let n = c.candidate.term.chars().count();
                 !chosen.contains(&i)
+                    && !tail_sibs.contains(&i)
                     && c.candidate.pinyin == r0_py
                     && n > 0
                     && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
@@ -944,6 +1472,7 @@ fn run_neural_tree_with_hints(
                 let c = &candidates[i];
                 let n = c.candidate.term.chars().count();
                 !chosen.contains(&i)
+                    && !tail_sibs.contains(&i)
                     && c.candidate.pinyin == r0_py
                     && n > 0
                     && n <= MAX_NEURAL_CANDIDATE_CHARACTERS
@@ -969,14 +1498,84 @@ fn run_neural_tree_with_hints(
             chosen[replace_slot] = best_na;
         }
     }
-    if chosen.len() < 2 {
-        return false;
+    if chosen.is_empty() {
+        return None;
     }
+    let base_chosen_len = base_chosen_len.min(chosen.len());
     let base_set: HashSet<usize> = chosen[..base_chosen_len].iter().copied().collect();
 
+    let mut eval_order = Vec::<usize>::with_capacity(chosen.len() + tail_sibs.len());
+    eval_order.push(chosen[0]);
+    eval_order.extend_from_slice(&tail_sibs);
+    eval_order.extend_from_slice(&chosen[1..]);
+    if eval_order.len() < 2 {
+        return None;
+    }
+    Some(NeuralTreeSelectionPlan {
+        eval_order,
+        base_set,
+        base_chosen_len,
+    })
+}
+
+/// Computes the neural fallback floor for unscored candidates.
+/// Uses the minimum over accepted `base_set` scores only when at least 2 base candidates exist and
+/// were accepted; otherwise falls back to the minimum across all `accepted` scores so unscored
+/// candidates never inherit `scores[chosen[0]]` above scored `tail_sibs`.
+#[cfg(feature = "ort")]
+fn compute_neural_floor(
+    accepted: &[usize],
+    scores: &[f32],
+    base_set: &HashSet<usize>,
+    base_chosen_len: usize,
+) -> f32 {
+    let mut base_accepted = 0_usize;
+    let mut base_floor = f32::INFINITY;
+    for (&idx, &s) in accepted.iter().zip(scores) {
+        if base_set.contains(&idx) {
+            base_accepted += 1;
+            base_floor = base_floor.min(s);
+        }
+    }
+    if base_chosen_len >= 2 && base_accepted >= 2 && base_floor.is_finite() {
+        base_floor
+    } else {
+        scores.iter().copied().fold(f32::INFINITY, f32::min)
+    }
+}
+
+#[cfg(feature = "ort")]
+#[allow(clippy::too_many_arguments)]
+fn run_neural_tree_with_hints(
+    neural_opt: Option<&Mutex<NeuralLanguageModel>>,
+    context: &str,
+    candidates: &mut [RankedCandidate],
+    stage1_order: &[usize],
+    top_k: usize,
+    edge_budget: usize,
+    _syllables: usize,
+    hints: &Stage1Hints,
+    closure_mode: NeuralClosureMode,
+    multi_tail_closure_scale: f32,
+    single_tail_closure_scale: f32,
+) -> bool {
+    let Some(neural_mutex) = neural_opt else {
+        return false;
+    };
+    let Some(plan) = plan_neural_tree_candidates(
+        context,
+        candidates,
+        stage1_order,
+        top_k,
+        _syllables,
+        hints,
+    ) else {
+        return false;
+    };
+
     let mut nodes = HashSet::<&str>::new();
-    let mut accepted = Vec::<usize>::with_capacity(chosen.len());
-    for (pos, &idx) in chosen.iter().enumerate() {
+    let mut accepted = Vec::<usize>::with_capacity(plan.eval_order.len());
+    for (pos, &idx) in plan.eval_order.iter().enumerate() {
         let text = candidates[idx].candidate.term.as_str();
         let added: Vec<&str> = text
             .char_indices()
@@ -1002,31 +1601,71 @@ fn run_neural_tree_with_hints(
     let Ok(mut guard) = neural_mutex.lock() else {
         return false;
     };
-    let Ok(scores) = guard.score(context, &strs, 48) else {
-        return false;
-    };
-    if scores.len() != accepted.len() || scores.iter().any(|s| !s.is_finite()) {
-        return false;
-    }
-    let base_floor = accepted
-        .iter()
-        .zip(&scores)
-        .filter(|&(&idx, _)| base_set.contains(&idx))
-        .map(|(_, &s)| s)
-        .fold(f32::INFINITY, f32::min);
-    let floor = if base_floor.is_finite() {
-        base_floor
+    let mut scores = Vec::<f32>::with_capacity(accepted.len());
+    let mut closures = Vec::<Option<(f32, f32, f32)>>::with_capacity(accepted.len());
+    if closure_mode == NeuralClosureMode::None
+        || (multi_tail_closure_scale <= 0.0 && single_tail_closure_scale <= 0.0)
+    {
+        let Ok(raw_scores) = guard.score(context, &strs, 48) else {
+            return false;
+        };
+        if raw_scores.len() != accepted.len() || raw_scores.iter().any(|s| !s.is_finite()) {
+            return false;
+        }
+        scores.extend(raw_scores);
+        closures.resize(accepted.len(), None);
     } else {
-        scores.iter().copied().fold(f32::INFINITY, f32::min)
-    };
+        let Ok(raw_closed) = guard.score_with_closure(context, &strs, 48) else {
+            return false;
+        };
+        if raw_closed.len() != accepted.len() {
+            return false;
+        }
+        let ctx_han_len = context.chars().filter(|&c| han(c)).count();
+        let apply_eos_extra = _syllables >= 4 || (_syllables == 2 && ctx_han_len + _syllables >= 4);
+        for (&idx, cs) in accepted.iter().zip(raw_closed) {
+            let is_single_tail = candidates[idx].candidate.terms.len() >= 2
+                && candidates[idx]
+                    .candidate
+                    .terms
+                    .last()
+                    .is_some_and(|t| t.chars().count() == 1);
+            let (raw_closure, pen) =
+                closure_raw_and_penalty(closure_mode, cs, apply_eos_extra, is_single_tail);
+            if !cs.prefix.is_finite()
+                || !raw_closure.is_finite()
+                || !cs.eos.is_finite()
+                || !pen.is_finite()
+            {
+                return false;
+            }
+            let scale = if is_single_tail {
+                single_tail_closure_scale
+            } else {
+                multi_tail_closure_scale
+            };
+            let bonus = scale * pen;
+            scores.push(cs.prefix + bonus);
+            closures.push(Some((raw_closure, cs.eos, bonus)));
+        }
+    }
+    let floor = compute_neural_floor(&accepted, &scores, &plan.base_set, plan.base_chosen_len);
     if !floor.is_finite() {
         return false;
     }
     for rc in candidates.iter_mut() {
         rc.neural_score = floor;
+        rc.neural_closure = None;
+        rc.neural_eos = None;
+        rc.neural_closure_bonus = 0.0;
     }
-    for (&idx, val) in accepted.iter().zip(scores) {
+    for ((&idx, val), cl) in accepted.iter().zip(scores).zip(closures) {
         candidates[idx].neural_score = val;
+        if let Some((raw_closure, raw_eos, bonus)) = cl {
+            candidates[idx].neural_closure = Some(raw_closure);
+            candidates[idx].neural_eos = Some(raw_eos);
+            candidates[idx].neural_closure_bonus = bonus;
+        }
     }
     true
 }
@@ -1046,6 +1685,22 @@ pub(crate) fn run_neural_tree(
 
 #[cfg(not(feature = "ort"))]
 #[allow(clippy::too_many_arguments)]
+fn run_neural_tree_with_closure(
+    _neural_opt: Option<&Mutex<NeuralLanguageModel>>,
+    _context: &str,
+    _candidates: &mut [RankedCandidate],
+    _stage1_order: &[usize],
+    _top_k: usize,
+    _edge_budget: usize,
+    _syllables: usize,
+    _closure_mode: NeuralClosureMode,
+    _closure_scale: f32,
+) -> bool {
+    false
+}
+
+#[cfg(not(feature = "ort"))]
+#[allow(clippy::too_many_arguments)]
 fn run_neural_tree_with_hints(
     _neural_opt: Option<&Mutex<NeuralLanguageModel>>,
     _context: &str,
@@ -1055,6 +1710,9 @@ fn run_neural_tree_with_hints(
     _edge_budget: usize,
     _syllables: usize,
     _hints: &Stage1Hints,
+    _closure_mode: NeuralClosureMode,
+    _multi_tail_closure_scale: f32,
+    _single_tail_closure_scale: f32,
 ) -> bool {
     false
 }
@@ -1137,6 +1795,9 @@ fn rank_single_syllable(
             stage1_score: stage1,
             struct_bonus,
             neural_score: 0.0,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
             user_score: user_boost,
             subword_user_score: 0.0,
             final_score: stage1,
@@ -1155,7 +1816,7 @@ fn rank_single_syllable(
             .then_with(|| a.cmp(&b))
     });
     if han_ctx && req.weights.neural_weight > 0.0 {
-        run_neural_tree(
+        run_neural_tree_with_closure(
             req.neural,
             combined_ctx,
             &mut scored,
@@ -1163,6 +1824,8 @@ fn rank_single_syllable(
             req.weights.neural_top_k,
             req.weights.neural_edge_budget,
             1,
+            neural_closure_mode(req.document_right_context),
+            SINGLE_SYL_CLOSURE_SCALE,
         );
     }
 
@@ -3631,6 +4294,22 @@ fn insert_pool_cand(
             && !cand_merges_bound
             && (lex_score - pool[existing_idx].3).abs() <= 2.5
             && merges_bound_singletons_into_trusted_2c(&pool[existing_idx].0, &cand, lexicon)?;
+        let same_py_full_cov = !pool[existing_idx].4
+            && !cand_is_whole
+            && existing_syls >= 4
+            && cand.pinyin == pool[existing_idx].0.pinyin;
+        let cand_full_cov_upgrade = same_py_full_cov
+            && cand.source_role.is_trusted()
+            && cand.lexical_coverage.covered_syllables == existing_syls
+            && pool[existing_idx].0.lexical_coverage.covered_syllables == 0
+            && cand.terms.len() < pool[existing_idx].0.terms.len()
+            && pool[existing_idx].3 - lex_score <= 3.0;
+        let existing_full_cov_protect = same_py_full_cov
+            && pool[existing_idx].0.source_role.is_trusted()
+            && pool[existing_idx].0.lexical_coverage.covered_syllables == existing_syls
+            && cand.lexical_coverage.covered_syllables == 0
+            && pool[existing_idx].0.terms.len() < cand.terms.len()
+            && lex_score - pool[existing_idx].3 <= 3.0;
         let same_py_multi = !pool[existing_idx].4
             && !cand_is_whole
             && existing_syls >= 7
@@ -3647,15 +4326,19 @@ fn insert_pool_cand(
             && lex_score - pool[existing_idx].3 <= 4.5;
         let allow_replace_repr = if protect_existing_whole {
             false
-        } else if cand_reclaims_whole || cand_merges_bound || cand_higher_cov {
+        } else if cand_reclaims_whole
+            || cand_merges_bound
+            || cand_full_cov_upgrade
+            || cand_higher_cov
+        {
             true
-        } else if existing_merges_bound || existing_higher_cov {
+        } else if existing_merges_bound || existing_full_cov_protect || existing_higher_cov {
             false
         } else {
             lex_score > pool[existing_idx].3
         };
         if allow_replace_repr {
-            let merged_lex = if cand_merges_bound {
+            let merged_lex = if cand_merges_bound || cand_full_cov_upgrade {
                 lex_score
             } else if cand_higher_cov {
                 lex_score.max(pool[existing_idx].3)
@@ -5220,6 +5903,51 @@ fn stage1_collect_and_score(
                 }
             }
         }
+    } else if exact_res
+        && !held_by_dictionary
+        && !req.locks_homepage
+        && effective_ctx
+        && syllables == 2
+        && primary_syls.len() == 2
+    {
+        // Contextual 2-syllable `Exact` queries bypass lattice DP in the base decoder, so
+        // run a lightweight guided pass to recall composed 1+1 phrases (e.g. `的|值`, `时|也`)
+        // alongside dictionary entries while keeping empty-context dictionary holds untouched.
+        let options = LanguageGuidedOptions {
+            beam_width: 8,
+            edge_limit: 8,
+            language_weight: req.weights.guided_language_weight,
+            top_k: 4,
+        };
+        let guided_res = if let Some((pre_han, char_alpha, _, _)) = decayed_pre_clause {
+            let scorer = ClauseAwareContinuationScorer::new(
+                req.hybrid_lm,
+                Some(pre_han),
+                char_alpha,
+            );
+            req.lexicon
+                .decode_language_guided(&primary_syls, "", &scorer, options)
+        } else {
+            req.lexicon
+                .decode_language_guided(&primary_syls, combined_ctx, req.hybrid_lm, options)
+        };
+        if let Ok(guided) = guided_res {
+            for res in guided {
+                let py = res.pinyin.clone();
+                let cand = decode_result_to_candidate(res, py);
+                insert_pool_cand(
+                    req.lexicon,
+                    req.raw_pinyin,
+                    min_syls,
+                    &mut pool,
+                    &mut best_idx_by_term,
+                    &mut weight_cache,
+                    cand,
+                    CandidateSource::Guided,
+                    None,
+                )?;
+            }
+        }
     }
 
     // Recall 2-char syntactic compositions (e.g. `分之`) when structured boundary slots expect them.
@@ -5421,6 +6149,252 @@ fn stage1_collect_and_score(
                 }
             }
         }
+
+        // Dedicated final single-char slot substitution on `rank0` so single-char sentence tails
+        // (`这都不能组成此` -> `这都不能组成词`) are always recalled even on `syllables >= 7`
+        // (`dense_pool`) or when earlier multi-syllable slots exhausted `sub_cap`.
+        let rank0_base = &bases[0];
+        if rank0_base.terms.len() >= 2
+            && rank0_base.terms.len() == rank0_base.term_pinyin.len()
+        {
+            let tail_slot = rank0_base.terms.len() - 1;
+            let tail_reading = &rank0_base.term_pinyin[tail_slot];
+            if !tail_reading.contains(' ') {
+                let tail_key = (tail_reading.clone(), 10_usize);
+                if !sub_key_cache.contains_key(&tail_key) {
+                    let fetched = req
+                        .lexicon
+                        .query_dictionary_key(tail_reading, 10)
+                        .unwrap_or_default();
+                    sub_key_cache.insert(tail_key.clone(), fetched);
+                }
+                let tail_alts: Vec<Candidate> = sub_key_cache
+                    .get(&tail_key)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut tail_inserted = 0_usize;
+                for alt in tail_alts {
+                    if tail_inserted >= 6 {
+                        break;
+                    }
+                    if alt.term == rank0_base.terms[tail_slot]
+                        || alt.term.chars().count() != 1
+                        || !alt.term.chars().all(han)
+                        || !alt.source_role.is_trusted()
+                    {
+                        continue;
+                    }
+                    let mut preview = String::with_capacity(rank0_base.term.len());
+                    for (idx, t) in rank0_base.terms.iter().enumerate() {
+                        if idx == tail_slot {
+                            preview.push_str(&alt.term);
+                        } else {
+                            preview.push_str(t);
+                        }
+                    }
+                    if let Some(&existing_idx) = best_idx_by_term.get(&preview)
+                        && pool[existing_idx].0.term_pinyin == rank0_base.term_pinyin
+                    {
+                        continue;
+                    }
+                    let mut new_terms = rank0_base.terms.clone();
+                    new_terms[tail_slot] = alt.term;
+                    if let Ok(Some(rebuilt)) = req.lexicon.compose_selectable_path_with_min_syls(
+                        &new_terms,
+                        &rank0_base.term_pinyin,
+                        min_syls,
+                        STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                    ) {
+                        insert_pool_cand(
+                            req.lexicon,
+                            req.raw_pinyin,
+                            min_syls,
+                            &mut pool,
+                            &mut best_idx_by_term,
+                            &mut weight_cache,
+                            rebuilt,
+                            CandidateSource::Substitution,
+                            None,
+                        )?;
+                        tail_inserted += 1;
+                    }
+                }
+            }
+        }
+
+        // Mid-sentence (`NeuralClosureMode::None`) 1+1 non-modal tail recall: when the cursor sits
+        // directly before a continuation (`问题解决`, `API改一下`, `《规范》改一下`, ...), Stage-0's
+        // context-blind `+2.0` clause-final modal frame bonus can saturate the beam with `*吧/*吗`
+        // endings and crowd out `1+1` non-modal tails (e.g. `该 + 把`). Recall bounded non-modal
+        // final-char and `1+1` tail alternatives cleanly and prioritize the top 2 for Stage-2 neural.
+        if !exact_res
+            && !held_by_dictionary
+            && neural_closure_mode(req.document_right_context) == NeuralClosureMode::None
+        {
+            let modal_bases: Vec<Candidate> = pool
+                .iter()
+                .take(8)
+                .filter(|(c, _, _, _, _)| {
+                    c.terms.len() >= 2
+                        && c.terms.len() == c.term_pinyin.len()
+                        && c.term_pinyin.last().is_some_and(|r| !r.contains(' '))
+                        && c.terms.last().is_some_and(|t| {
+                            t.chars().count() == 1
+                                && t.chars().next().is_some_and(is_clause_final_modal_clitic)
+                        })
+                })
+                .take(4)
+                .map(|(c, _, _, _, _)| c.clone())
+                .collect();
+            let mut mid_priority = Vec::<(f32, String)>::new();
+            for mb in &modal_bases {
+                let tail_slot = mb.terms.len() - 1;
+                let tail_reading = &mb.term_pinyin[tail_slot];
+                let tail_key = (tail_reading.clone(), 8_usize);
+                if !sub_key_cache.contains_key(&tail_key) {
+                    let fetched = req
+                        .lexicon
+                        .query_dictionary_key(tail_reading, 8)
+                        .unwrap_or_default();
+                    sub_key_cache.insert(tail_key.clone(), fetched);
+                }
+                let tail_alts: Vec<Candidate> =
+                    sub_key_cache.get(&tail_key).cloned().unwrap_or_default();
+                let mut inserted_for_base = 0_usize;
+                for alt in tail_alts {
+                    if inserted_for_base >= 4 {
+                        break;
+                    }
+                    if alt.term == mb.terms[tail_slot]
+                        || alt.term.chars().count() != 1
+                        || !alt.term.chars().all(han)
+                        || !alt.source_role.is_trusted()
+                        || alt
+                            .term
+                            .chars()
+                            .next()
+                            .is_some_and(is_clause_final_modal_clitic)
+                    {
+                        continue;
+                    }
+                    let mut new_terms = mb.terms.clone();
+                    new_terms[tail_slot] = alt.term;
+                    if let Ok(Some(rebuilt)) = req.lexicon.compose_selectable_path_with_min_syls(
+                        &new_terms,
+                        &mb.term_pinyin,
+                        min_syls,
+                        STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                    ) {
+                        let score_hint = rebuilt.weight;
+                        let term_name = rebuilt.term.clone();
+                        insert_pool_cand(
+                            req.lexicon,
+                            req.raw_pinyin,
+                            min_syls,
+                            &mut pool,
+                            &mut best_idx_by_term,
+                            &mut weight_cache,
+                            rebuilt,
+                            CandidateSource::Substitution,
+                            None,
+                        )?;
+                        mid_priority.push((score_hint, term_name));
+                        inserted_for_base += 1;
+                    }
+                }
+            }
+            if rank0_base.terms.len() >= 3
+                && rank0_base.terms.len() == rank0_base.term_pinyin.len()
+            {
+                let pen_slot = rank0_base.terms.len() - 2;
+                let tail_slot = rank0_base.terms.len() - 1;
+                if !rank0_base.term_pinyin[pen_slot].contains(' ')
+                    && !rank0_base.term_pinyin[tail_slot].contains(' ')
+                    && rank0_base.terms[tail_slot]
+                        .chars()
+                        .next()
+                        .is_some_and(is_clause_final_modal_clitic)
+                {
+                    let pen_key = (rank0_base.term_pinyin[pen_slot].clone(), 4_usize);
+                    if !sub_key_cache.contains_key(&pen_key) {
+                        let fetched = req
+                            .lexicon
+                            .query_dictionary_key(&rank0_base.term_pinyin[pen_slot], 4)
+                            .unwrap_or_default();
+                        sub_key_cache.insert(pen_key.clone(), fetched);
+                    }
+                    let tail_key = (rank0_base.term_pinyin[tail_slot].clone(), 6_usize);
+                    if !sub_key_cache.contains_key(&tail_key) {
+                        let fetched = req
+                            .lexicon
+                            .query_dictionary_key(&rank0_base.term_pinyin[tail_slot], 6)
+                            .unwrap_or_default();
+                        sub_key_cache.insert(tail_key.clone(), fetched);
+                    }
+                    let pen_alts: Vec<Candidate> =
+                        sub_key_cache.get(&pen_key).cloned().unwrap_or_default();
+                    let tail_alts: Vec<Candidate> =
+                        sub_key_cache.get(&tail_key).cloned().unwrap_or_default();
+                    let mut pair_inserted = 0_usize;
+                    'pair_1p1: for pa in pen_alts.iter().take(3) {
+                        if pa.term.chars().count() != 1
+                            || !pa.term.chars().all(han)
+                            || !pa.source_role.is_trusted()
+                        {
+                            continue;
+                        }
+                        for ta in tail_alts.iter() {
+                            if pair_inserted >= 6 {
+                                break 'pair_1p1;
+                            }
+                            if ta.term.chars().count() != 1
+                                || !ta.term.chars().all(han)
+                                || !ta.source_role.is_trusted()
+                                || ta
+                                    .term
+                                    .chars()
+                                    .next()
+                                    .is_some_and(is_clause_final_modal_clitic)
+                            {
+                                continue;
+                            }
+                            let mut new_terms = rank0_base.terms.clone();
+                            new_terms[pen_slot] = pa.term.clone();
+                            new_terms[tail_slot] = ta.term.clone();
+                            if let Ok(Some(rebuilt)) =
+                                req.lexicon.compose_selectable_path_with_min_syls(
+                                    &new_terms,
+                                    &rank0_base.term_pinyin,
+                                    min_syls,
+                                    STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                                )
+                            {
+                                let score_hint = rebuilt.weight;
+                                let term_name = rebuilt.term.clone();
+                                insert_pool_cand(
+                                    req.lexicon,
+                                    req.raw_pinyin,
+                                    min_syls,
+                                    &mut pool,
+                                    &mut best_idx_by_term,
+                                    &mut weight_cache,
+                                    rebuilt,
+                                    CandidateSource::Substitution,
+                                    None,
+                                )?;
+                                mid_priority.push((score_hint, term_name));
+                                pair_inserted += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            mid_priority.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            mid_priority.dedup_by(|a, b| a.1 == b.1);
+            for (_, term_name) in mid_priority.into_iter().take(2) {
+                stage1_hints.priority_neural_terms.insert(term_name);
+            }
+        }
     }
 
     let has_na_syl = primary_syls.iter().any(|s| s == "na");
@@ -5443,10 +6417,8 @@ fn stage1_collect_and_score(
                     if twin_inserted < 4 {
                         let twin_term = if let Some(rest) = term.strip_prefix('那') {
                             Some(format!("哪{rest}"))
-                        } else if let Some(rest) = term.strip_prefix('哪') {
-                            Some(format!("那{rest}"))
                         } else {
-                            None
+                            term.strip_prefix('哪').map(|rest| format!("那{rest}"))
                         };
                         if let Some(twin_term) = twin_term {
                             let mut preview = String::with_capacity(base.term.len());
@@ -5791,9 +6763,32 @@ fn stage1_collect_and_score(
 
     let mut overlap_pivots = HashSet::<(usize, char)>::new();
     let mut two_syl_word_starts = HashSet::<usize>::new();
+    let mut tail_multi_words = HashMap::<String, usize>::new();
     for (cand, _, _, _, _) in &pool {
         if cand.terms.len() != cand.term_pinyin.len() {
             continue;
+        }
+        if cand.terms.len() >= 2
+            && let (Some(last_term), Some(last_reading)) =
+                (cand.terms.last(), cand.term_pinyin.last())
+        {
+            let last_syls = last_reading.split_ascii_whitespace().count();
+            if last_syls >= 2
+                && last_term.chars().count() == last_syls
+                && !is_demonstrative_pronoun_glue_word(last_term)
+                && !is_dangling_aux_ba_tail(last_term, last_reading)
+                && !is_dangling_prep_pronoun_word(last_term, last_reading)
+                && req
+                    .lexicon
+                    .trusted_term_weight(last_term, last_reading)?
+                    .is_some()
+            {
+                let cov = cand.lexical_coverage.covered_syllables;
+                tail_multi_words
+                    .entry(last_term.clone())
+                    .and_modify(|cur| *cur = (*cur).max(cov))
+                    .or_insert(cov);
+            }
         }
         let mut offset = 0_usize;
         for (term, reading) in cand.terms.iter().zip(&cand.term_pinyin) {
@@ -5822,6 +6817,7 @@ fn stage1_collect_and_score(
             offset += syls;
         }
     }
+    let stage1_closure_mode = neural_closure_mode(req.document_right_context);
 
     let clause = association_clause(combined_ctx);
     let (c1, c2) = req.hybrid_lm.char_context_state(combined_ctx);
@@ -6208,8 +7204,11 @@ fn stage1_collect_and_score(
                 prev_tail_char = u.chars().next_back().filter(|&c| han(c));
                 syl_offset += u_syls;
             }
-            // A1.1 & A1.2: Dangling sentence-final `把` (`过去帮把手把`) and 2-char dangling prep+pronoun tail (`心里没啥把我`)
-            if syllables >= 4 {
+            // A1.1 & A1.2: Dangling sentence-final `把` (`过去帮把手把`), `<aux/adv>+把` glue (`该把`),
+            // and 2-char dangling prep+pronoun tail (`心里没啥把我`) — ONLY at a real right boundary
+            // (`stage1_closure_mode != None`), never when editing mid-sentence before Han/alphanumeric
+            // continuations (`按这个方案该把|问题解决`, `按这个方案该把|API改一下`, `过去帮把手把|东西搬过来`).
+            if syllables >= 4 && stage1_closure_mode != NeuralClosureMode::None {
                 let last_idx = cand.terms.len() - 1;
                 let last_term = &cand.terms[last_idx];
                 let last_reading = &cand.term_pinyin[last_idx];
@@ -6241,6 +7240,12 @@ fn stage1_collect_and_score(
                     if !is_classifier_ba {
                         chimera_penalty += 2.0;
                     }
+                } else if is_dangling_aux_ba_tail(last_term, last_reading) {
+                    // Syntactically identical to A1.1 dangling sentence-final `把`: a 2-char
+                    // auxiliary/adverb + disposal-preposition `把` glue entry (`该把/要把/能把/...`)
+                    // cannot close a clause without an object + verb predicate, while noun/classifier
+                    // `把` compounds (`火把/拖把/扫把/一把/两把`) remain untouched.
+                    chimera_penalty += 2.8;
                 } else if is_dangling_prep_pronoun_word(last_term, last_reading)
                     && let Some(w2) = non_dangling_two_syl_top_weight_cached(
                         req.lexicon,
@@ -6828,6 +7833,87 @@ fn stage1_collect_and_score(
         } else {
             0.0
         };
+        // Converge triple-counted intra-word character frequency inflation (`lex + lm + neural`)
+        // on `Decoded` non-modal single-char sentence tails (`此/是/子/时/也` vs `词/事/字/句/页`):
+        // compensate part of `ln(top1) - ln(w_tail)` for clean common `Trusted` single-char tails
+        // (`w_tail >= 50_000`) at a right boundary, never subsidizing chimera-penalized paths
+        // (`能拉|斯`), `1+1` splits that break a competing 2-syllable word, or lower-coverage splits
+        // that break a clean multi-char tail word covering the exact same tail surface
+        // (`烧|写了一个|字` vs `少写了|一个字`).
+        let tail_single_lex_compensation = if !exact_res
+            && !held_by_dictionary
+            && stage1_closure_mode != NeuralClosureMode::None
+            && chimera_penalty == 0.0
+            && !pron_marks_chimera
+            && syllables >= 4
+            && cand.terms.len() >= 2
+            && cand.terms.len() == cand.term_pinyin.len()
+        {
+            let last_idx = cand.terms.len() - 1;
+            let last_term = &cand.terms[last_idx];
+            let last_reading = &cand.term_pinyin[last_idx];
+            let prev_is_one = !cand.term_pinyin[last_idx - 1].contains(' ');
+            let prev_is_function = cand.terms[last_idx - 1]
+                .chars()
+                .next()
+                .is_some_and(|c| matches!(c, '个' | '一' | '这' | '那' | '的' | '了'));
+            let breaks_tail_two_syl = prev_is_one
+                && !prev_is_function
+                && syllables >= 2
+                && two_syl_word_starts.contains(&(syllables - 2));
+            let breaks_higher_cov_multi_tail = tail_multi_words.iter().any(|(tail_w, &max_cov)| {
+                max_cov > cand.lexical_coverage.covered_syllables
+                    && cand.term.ends_with(tail_w.as_str())
+            });
+            if !breaks_tail_two_syl
+                && !breaks_higher_cov_multi_tail
+                && !last_reading.contains(' ')
+                && last_term.chars().count() == 1
+                && let Some(last_ch) = last_term.chars().next()
+                && !is_clause_final_modal_clitic(last_ch)
+                && !is_medial_structural_particle(last_ch)
+                && let Some((w_tail, top1_w)) =
+                    req.lexicon.single_char_entry_weight(last_ch, last_reading)?
+                && w_tail >= 50_000.0
+                && top1_w > w_tail
+            {
+                let gap = (top1_w.ln() - w_tail.ln()).max(0.0);
+                (TAIL_SINGLE_LEX_DAMP * gap).min(2.2)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        // Bounded LM `<eos>` right-boundary penalty when `lattice-lm.bin` encodes explicit `<eos>`
+        // transitions (zero-cost no-op on legacy `CNIMELM1` binaries where `has_char_eos() == false`).
+        let lm_eos_closure_bonus = if !exact_res
+            && !held_by_dictionary
+            && !unknown_chars
+            && syllables >= 4
+            && matches!(
+                stage1_closure_mode,
+                NeuralClosureMode::Eos | NeuralClosureMode::EosOrSep
+            )
+            && let Some(eos_lp) = req.hybrid_lm.char_eos_log_prob(&cand.term)
+        {
+            let w = if stage1_closure_mode == NeuralClosureMode::Eos {
+                LM_EOS_WEIGHT_EOS
+            } else {
+                LM_EOS_WEIGHT_EOS_OR_SEP
+            };
+            w * (eos_lp - LM_EOS_HEALTHY_CEILING).clamp(-3.5, 0.0)
+        } else {
+            0.0
+        };
+        let mid_sentence_modal_suppression = if !exact_res
+            && !held_by_dictionary
+            && stage1_closure_mode == NeuralClosureMode::None
+        {
+            mid_sentence_modal_frame_suppression(&cand.terms, &cand.term_pinyin)
+        } else {
+            0.0
+        };
         let stage1 = lex_score
             + req.weights.lm_weight * char_lp
             + req.weights.collocation_weight * word_pmi
@@ -6839,6 +7925,9 @@ fn stage1_collect_and_score(
             + bridge_bonus
             + spoken_total_bonus
             + cross_commit_disposal_bonus
+            + tail_single_lex_compensation
+            + lm_eos_closure_bonus
+            - mid_sentence_modal_suppression
             - non_initial_na_pullback
             - ba_lexical_cancel
             - chimera_penalty
@@ -6881,6 +7970,9 @@ fn stage1_collect_and_score(
             stage1_score: stage1,
             struct_bonus,
             neural_score: 0.0,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
             user_score: 0.0,
             subword_user_score: 0.0,
             final_score: stage1,
@@ -6924,6 +8016,7 @@ fn has_engaged_non_han_struct(
 fn stage2_score_contextual(
     req: &EngineRequest<'_>,
     candidates: &mut [RankedCandidate],
+    whole_trusted: &HashMap<String, bool>,
     combined_ctx: &str,
     soft_clause: &str,
     soft_weight: f32,
@@ -6942,15 +8035,36 @@ fn stage2_score_contextual(
 
     let soft_active = soft_weight > 0.0 && !soft_clause.is_empty();
     let neural_ctx = if soft_active { soft_clause } else { combined_ctx };
-    let effective_neural_weight = if soft_active {
-        req.weights.neural_weight * (0.45 + 0.55 * soft_weight.clamp(0.0, 1.0))
-    } else {
-        req.weights.neural_weight
-    };
+    let effective_neural_weight = effective_neural_weight_for_soft_carry(
+        req.weights.neural_weight,
+        soft_clause,
+        soft_weight,
+    );
 
     let non_han_struct = has_engaged_non_han_struct(structured_slots, candidates);
     let skip_unk_boundary_neural =
         !han_ctx && !soft_active && non_han_struct && syllables <= 2;
+    let exact_disposal_closure = req.baseline.kind == CandidateResolutionKind::Exact
+        && han_ctx
+        && syllables == 2
+        && has_cross_commit_disposal_np(combined_ctx);
+    let closure_mode = if req.baseline.kind == CandidateResolutionKind::Exact && !exact_disposal_closure {
+        NeuralClosureMode::None
+    } else {
+        neural_closure_mode(req.document_right_context)
+    };
+    let multi_tail_closure_scale = if exact_disposal_closure {
+        0.90
+    } else if syllables >= 4 {
+        DECODED_CLOSURE_SCALE_MULTI_TAIL_LONG
+    } else {
+        DECODED_CLOSURE_SCALE_MULTI_TAIL_SHORT
+    };
+    let single_tail_closure_scale = decoded_single_tail_closure_scale(
+        syllables,
+        req.hybrid_lm.has_char_eos(),
+        closure_mode,
+    );
     if effective_neural_weight > 0.0 && !skip_unk_boundary_neural {
         run_neural_tree_with_hints(
             req.neural,
@@ -6961,6 +8075,9 @@ fn stage2_score_contextual(
             req.weights.neural_edge_budget,
             syllables,
             stage1_hints,
+            closure_mode,
+            multi_tail_closure_scale,
+            single_tail_closure_scale,
         );
     }
 
@@ -7006,7 +8123,15 @@ fn stage2_score_contextual(
             .copied()
             .unwrap_or(0.0);
         let base_score = if held_by_dictionary {
-            rc.lexical_score + 1.25 * rc.char_lp + 0.25 * rc.neural_score - pron_pen
+            let is_trusted_whole_cand = is_trusted_whole(whole_trusted, &rc.candidate.term)
+                || ((rc.has_whole_entry || whole_entry(&rc.candidate))
+                    && rc.candidate.source_role.is_trusted());
+            let whole_bonus = if syllables == 2 && is_trusted_whole_cand {
+                2.0
+            } else {
+                0.0
+            };
+            rc.lexical_score + whole_bonus + 1.25 * rc.char_lp + 0.25 * rc.neural_score - pron_pen
         } else {
             rc.stage1_score + effective_neural_weight * rc.neural_score
         };
@@ -7236,7 +8361,34 @@ fn select_top_candidate_with_soft_carry_and_hints(
     req: &EngineRequest<'_>,
     candidates: &[RankedCandidate],
     whole_trusted: &HashMap<String, bool>,
+    combined_ctx: &str,
+    han_ctx: bool,
+    soft_weight: f32,
+    syllables: usize,
+    structured_slots: &StructuredContextSlots,
+    stage1_hints: &Stage1Hints,
+) -> usize {
+    select_top_candidate_with_soft_carry_clause_and_hints(
+        req,
+        candidates,
+        whole_trusted,
+        combined_ctx,
+        "",
+        han_ctx,
+        soft_weight,
+        syllables,
+        structured_slots,
+        stage1_hints,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_top_candidate_with_soft_carry_clause_and_hints(
+    req: &EngineRequest<'_>,
+    candidates: &[RankedCandidate],
+    whole_trusted: &HashMap<String, bool>,
     _combined_ctx: &str,
+    soft_clause: &str,
     han_ctx: bool,
     soft_weight: f32,
     syllables: usize,
@@ -7346,12 +8498,61 @@ fn select_top_candidate_with_soft_carry_and_hints(
         .filter(|other| other.source == CandidateSource::Primary && !other.unknown_chars)
         .map(|other| other.final_score)
         .fold(f32::NEG_INFINITY, f32::max);
-
+    let eff_nw = effective_neural_weight_for_soft_carry(
+        req.weights.neural_weight,
+        soft_clause,
+        soft_weight,
+    );
+    let rank0_ends_multi = rank0
+        .candidate
+        .terms
+        .last()
+        .is_some_and(|t| t.chars().count() >= 2);
+    let is_same_final_tail = |cand: &RankedCandidate| -> bool {
+        !exact_res
+            && ((rank0_ends_multi && cand.candidate.terms.last() == rank0.candidate.terms.last())
+                || (syllables >= 4
+                    && shares_last_k_chars(&cand.candidate.term, &rank0.candidate.term, 2))
+                || (cand.candidate.term.chars().next_back()
+                    == rank0.candidate.term.chars().next_back()
+                    && rank0
+                        .candidate
+                        .term
+                        .chars()
+                        .next_back()
+                        .is_some_and(|ch| {
+                            is_medial_structural_particle(ch) || is_clause_final_modal_clitic(ch)
+                        })))
+    };
+    // Only treat `cand.neural_closure_bonus - rank0.neural_closure_bonus` as the closure delta
+    // inside `lead` when BOTH candidates were actually scored with right-boundary closure. An
+    // unscored candidate (`neural_closure == None`) inherited `floor` rather than `bonus = 0.0`,
+    // so subtracting `-eff_nw * rank0.neural_closure_bonus` would falsely double-penalize it.
+    let closure_signed_delta_for = |cand: &RankedCandidate| -> f32 {
+        if cand.neural_closure.is_some() && rank0.neural_closure.is_some() {
+            eff_nw * (cand.neural_closure_bonus - rank0.neural_closure_bonus)
+        } else {
+            0.0
+        }
+    };
+    // Preserve raw `final_score` ordering among challengers ranked above `rank0` (so two
+    // competing non-`rank0` challengers keep their closure-informed order, e.g. `发了一通脾气`
+    // over `发了一桶脾气`), while still visiting any `same_final_tail` candidate whose raw
+    // `final_score` was pulled behind `rank0_idx` solely by negative closure noise on an
+    // identical tail (`我又申请了个` vs `我有申请了个`).
+    let mut seen_rank0 = false;
     for idx in order {
         if idx == rank0_idx {
-            break;
+            seen_rank0 = true;
+            continue;
         }
         let cand = &candidates[idx];
+        if seen_rank0
+            && (!is_same_final_tail(cand)
+                || (cand.final_score - rank0.final_score - closure_signed_delta_for(cand)) <= 0.0)
+        {
+            continue;
+        }
         if cand.unknown_chars || is_pron_chimera(idx) {
             continue;
         }
@@ -7388,6 +8589,11 @@ fn select_top_candidate_with_soft_carry_and_hints(
         let neural_delta = cand.neural_score - rank0.neural_score;
         let char_lp_delta = cand.char_lp - rank0.char_lp;
         let subword_user_delta = cand.subword_user_score - rank0.subword_user_score;
+        let select_closure_mode = if exact_res {
+            NeuralClosureMode::None
+        } else {
+            neural_closure_mode(req.document_right_context)
+        };
         let rank0_modal_tail = rank0
             .candidate
             .term
@@ -7400,7 +8606,43 @@ fn select_top_candidate_with_soft_carry_and_hints(
             .chars()
             .next_back()
             .is_some_and(is_clause_final_modal_clitic);
-        let protect_rank0_modal = rank0_modal_tail && !cand_modal_tail;
+        let protect_rank0_modal =
+            select_closure_mode != NeuralClosureMode::None && rank0_modal_tail && !cand_modal_tail;
+        let closure_delta = cand
+            .neural_closure
+            .zip(rank0.neural_closure)
+            .map(|(c, r)| c - r);
+        let rank0_bad_tail_closure = rank0.neural_closure.is_some_and(|c| c <= -3.0)
+            && rank0.neural_eos.is_some_and(|e| e <= -5.5)
+            && closure_delta.is_some_and(|d| d >= 2.1);
+        let modal_vs_healthy_multi_tail = !exact_res
+            && cand_modal_tail
+            && !rank0_modal_tail
+            && rank0_ends_multi
+            && !rank0_bad_tail_closure;
+        let tail_closure_same_prefix_1 = !exact_res
+            && !cand.chimera_penalized
+            && !protect_rank0_modal
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && cand.covered_syllables >= rank0.covered_syllables
+            && shares_n_minus_k_char_prefix(&cand.candidate.term, &rank0.candidate.term, 1)
+            && closure_delta.is_some_and(|d| d >= 2.0)
+            && neural_delta > 0.0;
+        let tail_closure_modal_rescue = !exact_res
+            && !rank0_trusted
+            && syllables >= 4
+            && !cand.chimera_penalized
+            && cand_modal_tail
+            && !rank0_modal_tail
+            && rank0.candidate.terms.last().is_some_and(|t| t.chars().count() == 2)
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && rank0
+                .covered_syllables
+                .saturating_sub(cand.covered_syllables)
+                <= 2
+            && shares_n_minus_k_char_prefix(&cand.candidate.term, &rank0.candidate.term, 2)
+            && rank0_bad_tail_closure
+            && neural_delta > 0.0;
         let rank0_unshared_longs = stage1_hints
             .low_weight_long_terms
             .get(&rank0.candidate.term);
@@ -7526,6 +8768,24 @@ fn select_top_candidate_with_soft_carry_and_hints(
         {
             required += 1.0;
         }
+        if tail_closure_same_prefix_1 {
+            let catastrophic_tail = rank0.neural_closure.is_some_and(|c| c <= -4.5)
+                && closure_delta.is_some_and(|d| d >= 3.0);
+            required = required.min(if catastrophic_tail { 0.05 } else { 0.35 });
+        } else if tail_closure_modal_rescue {
+            required = required.min(0.35);
+        } else if !exact_res
+            && select_closure_mode == NeuralClosureMode::None
+            && rank0_modal_tail
+            && !cand_modal_tail
+            && !cand.chimera_penalized
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && cand.covered_syllables >= rank0.covered_syllables
+        {
+            // Mid-sentence right context revoked Stage-0's context-blind modal frame bonus on
+            // `rank0`, so a clean non-modal continuation needs only a light margin to take #1.
+            required = required.min(0.25);
+        }
         let construction_exempt_frag = cand_construction >= 2.8
             && rank0
                 .covered_syllables
@@ -7536,8 +8796,10 @@ fn select_top_candidate_with_soft_carry_and_hints(
             && cand.covered_syllables < rank0.covered_syllables
             && !construction_exempt_frag
             && !rank0_low_weight_very_low
+            && !tail_closure_modal_rescue
         {
-            required += req.weights.fragmentation_margin;
+            required += req.weights.fragmentation_margin
+                * neural_score_scale(req.weights.neural_weight);
         }
         let lex_deficit = rank0.lexical_score - cand.lexical_score;
         if exact_res && syllables >= 3 && rank0_trusted && lex_deficit >= 3.0 {
@@ -7551,7 +8813,25 @@ fn select_top_candidate_with_soft_carry_and_hints(
             };
             required = required.max(strong_req);
         }
-        if lead < required {
+        // Prevent right-boundary closure noise (and `single_tail` vs `multi_tail` scale asymmetry)
+        // from flipping OR blocking earlier-word promotion symmetrically when `cand` and `rank0`
+        // share the exact same multi-char final term (`任务|效果` vs `人无|效果`, `建好|仓库` vs
+        // `减号|仓库`), the exact same last 2 characters across different segmentations
+        // (`少写了|一个字` vs `烧|写了一个|字`), or the exact same final structural/modal particle
+        // (`挑大梁|了` vs `挑|打量了`).
+        let same_final_tail = is_same_final_tail(cand);
+        let closure_signed_delta = closure_signed_delta_for(cand);
+        let effective_lead = if same_final_tail {
+            lead - closure_signed_delta
+        } else {
+            lead
+        };
+        if effective_lead < required {
+            continue;
+        }
+        // Prevent sentence-final modal clitics (`吧/吗/呢/啊/...`) from hijacking a `rank0` that
+        // ends in a healthy `Trusted` multi-char word purely through modal closure inflation.
+        if modal_vs_healthy_multi_tail && lead - closure_signed_delta.max(0.0) < required {
             continue;
         }
 
@@ -7591,12 +8871,13 @@ fn select_top_candidate_with_soft_carry_and_hints(
         } else if cand.source != CandidateSource::Primary {
             // Non-exact recalled candidate must dominate every better-covered Primary candidate
             let dominates_primary = candidates.iter().all(|other| {
-                let other_protect_modal = other
-                    .candidate
-                    .term
-                    .chars()
-                    .next_back()
-                    .is_some_and(is_clause_final_modal_clitic)
+                let other_protect_modal = select_closure_mode != NeuralClosureMode::None
+                    && other
+                        .candidate
+                        .term
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_clause_final_modal_clitic)
                     && !cand_modal_tail;
                 let other_neural_delta = cand.neural_score - other.neural_score;
                 let other_has_very_low_glue = stage1_hints
@@ -7618,6 +8899,39 @@ fn select_top_candidate_with_soft_carry_and_hints(
                     && cand.covered_syllables + 1 >= other.covered_syllables
                     && other_has_very_low_glue
                     && other_neural_delta >= 1.2;
+                let other_closure_delta = cand
+                    .neural_closure
+                    .zip(other.neural_closure)
+                    .map(|(c, o)| c - o);
+                let other_tail_closure_modal_rescue = !exact_res
+                    && syllables >= 4
+                    && !cand.chimera_penalized
+                    && cand_modal_tail
+                    && !other
+                        .candidate
+                        .term
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_clause_final_modal_clitic)
+                    && other
+                        .candidate
+                        .terms
+                        .last()
+                        .is_some_and(|t| t.chars().count() == 2)
+                    && cand.candidate.pinyin == other.candidate.pinyin
+                    && other
+                        .covered_syllables
+                        .saturating_sub(cand.covered_syllables)
+                        <= 2
+                    && shares_n_minus_k_char_prefix(
+                        &cand.candidate.term,
+                        &other.candidate.term,
+                        2,
+                    )
+                    && other.neural_closure.is_some_and(|c| c <= -3.0)
+                    && other.neural_eos.is_some_and(|e| e <= -5.5)
+                    && other_closure_delta.is_some_and(|d| d >= 2.1)
+                    && other_neural_delta > 0.0;
                 let other_exempt = cand_construction >= 2.8
                     && other
                         .covered_syllables
@@ -7626,10 +8940,13 @@ fn select_top_candidate_with_soft_carry_and_hints(
                     && rank0_has_function_glue_word(&other.candidate);
                 let margin = if other_low_weight_very_low {
                     0.04
+                } else if other_tail_closure_modal_rescue {
+                    0.35
                 } else if other_exempt {
                     req.weights.promotion_margin
                 } else {
                     req.weights.fragmentation_margin
+                        * neural_score_scale(req.weights.neural_weight)
                 };
                 other.source != CandidateSource::Primary
                     || other.covered_syllables <= cand.covered_syllables
@@ -7656,6 +8973,75 @@ fn select_top_candidate_with_soft_carry_and_hints(
         return idx;
     }
 
+    // Do not let right-boundary closure noise shield a `chimera_penalized` `rank0` (e.g.
+    // unattested foreign-transliteration tail `能拉|斯`) against a clean same-reading non-chimera
+    // candidate (`能拉|丝`) that has non-catastrophic `<eos>` (> -5.5) and decisively beats `rank0`
+    // on both pure neural prefix and closure-free total score.
+    if !exact_res
+        && rank0.chimera_penalized
+        && rank0.neural_closure.is_some()
+        && rank0.neural_closure_bonus > -1.0
+    {
+        let rank0_prefix_score = rank0.neural_score - rank0.neural_closure_bonus;
+        let rank0_no_closure_final = rank0.final_score - eff_nw * rank0.neural_closure_bonus;
+        let rank0_modal_tail = rank0
+            .candidate
+            .term
+            .chars()
+            .next_back()
+            .is_some_and(is_clause_final_modal_clitic);
+        if let Some((best_idx, _)) = candidates
+            .iter()
+            .enumerate()
+            .filter(|&(idx, cand)| {
+                if idx == rank0_idx
+                    || cand.unknown_chars
+                    || cand.chimera_penalized
+                    || cand.neural_closure.is_none()
+                    || is_pron_chimera(idx)
+                    || cand.candidate.pinyin != rank0.candidate.pinyin
+                    || cand.covered_syllables < rank0.covered_syllables
+                    || (cand.source != CandidateSource::Primary
+                        && ends_stranded_with_lm(&cand.candidate.terms, req.hybrid_lm))
+                {
+                    return false;
+                }
+                let cand_modal_tail = cand
+                    .candidate
+                    .term
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_clause_final_modal_clitic);
+                if rank0_modal_tail && !cand_modal_tail {
+                    return false;
+                }
+                let cand_eos_ok = cand.neural_eos.is_some_and(|e| e > -5.5);
+                let cand_prefix_score = cand.neural_score - cand.neural_closure_bonus;
+                let cand_no_closure_final = cand.final_score - eff_nw * cand.neural_closure_bonus;
+                cand_eos_ok
+                    && (cand_prefix_score - rank0_prefix_score) >= 1.5
+                    && (cand_no_closure_final - rank0_no_closure_final) >= 1.0
+                    && !entry_holds(
+                        effective_ctx,
+                        soft_weight,
+                        rank0,
+                        cand,
+                        whole_trusted,
+                        exact_res,
+                        syllables,
+                        &req.weights,
+                    )
+            })
+            .max_by(|(_, a), (_, b)| {
+                let a_nc = a.final_score - eff_nw * a.neural_closure_bonus;
+                let b_nc = b.final_score - eff_nw * b.neural_closure_bonus;
+                a_nc.total_cmp(&b_nc)
+            })
+        {
+            return best_idx;
+        }
+    }
+
     rank0_idx
 }
 
@@ -7670,14 +9056,24 @@ fn apply_document_right_context(
     current_top: usize,
     stage1_hints: &Stage1Hints,
 ) -> usize {
-    let right_head: String = req
-        .document_right_context
+    let Some((right_head, is_direct_han)) =
+        extract_right_context_han_head(req.document_right_context)
+    else {
+        return current_top;
+    };
+    let current_top_modal = candidates[current_top]
+        .candidate
+        .term
         .chars()
-        .take_while(|&c| han(c))
-        .take(4)
-        .collect();
-    if right_head.is_empty()
-        || req.locks_first
+        .next_back()
+        .is_some_and(is_clause_final_modal_clitic);
+    // When a leading inline ASCII/code token separates the cursor from the following Han predicate
+    // (`API改一下`, `` `API`改一下 ``), concatenating `term + right_head` skips the ASCII object;
+    // never let that displace a clean non-modal `current_top`.
+    if !is_direct_han && !current_top_modal {
+        return current_top;
+    }
+    if req.locks_first
         || req.locks_homepage
         || req.explicit_literal_in_context
         || candidates[current_top].is_personal
@@ -7702,11 +9098,22 @@ fn apply_document_right_context(
                 continue;
             }
         }
+        let cand_modal = cand
+            .candidate
+            .term
+            .chars()
+            .next_back()
+            .is_some_and(is_clause_final_modal_clitic);
         let eligible_source = cand.source == CandidateSource::Primary
             || cand.has_whole_entry
             || is_trusted_whole(whole_trusted, &cand.candidate.term)
             || (cand.covered_syllables == syllables
-                && !ends_stranded_with_lm(&cand.candidate.terms, req.hybrid_lm));
+                && !ends_stranded_with_lm(&cand.candidate.terms, req.hybrid_lm))
+            || (!exact_res
+                && current_top_modal
+                && !cand_modal
+                && !cand.chimera_penalized
+                && cand.covered_syllables >= candidates[current_top].covered_syllables);
         if idx == current_top
             || (eligible_source
                 && !ends_stranded_with_lm(&cand.candidate.terms, req.hybrid_lm)
@@ -7831,6 +9238,15 @@ fn apply_document_right_context(
         let neural_delta = top_neural_r
             .zip(neural_right_lp.get(&idx).copied())
             .map(|(base_nr, cand_nr)| cand_nr - base_nr);
+        let cand_modal = cand
+            .candidate
+            .term
+            .chars()
+            .next_back()
+            .is_some_and(is_clause_final_modal_clitic);
+        if !is_direct_han && cand_modal {
+            continue;
+        }
         let req_margin = if both_trusted_whole
             && (neural_delta.is_some_and(|d| d >= 0.5)
                 || ((cand_r_lp - base_r_lp) >= 2.2
@@ -7840,7 +9256,11 @@ fn apply_document_right_context(
         } else if neural_delta.is_some_and(|d| d >= 0.5)
             && (cand.source == CandidateSource::Primary
                 || cand.has_whole_entry
-                || is_trusted_whole(whole_trusted, &cand.candidate.term))
+                || is_trusted_whole(whole_trusted, &cand.candidate.term)
+                || (current_top_modal
+                    && !cand_modal
+                    && !cand.chimera_penalized
+                    && cand.covered_syllables >= candidates[current_top].covered_syllables))
         {
             2.2
         } else {
@@ -7988,6 +9408,30 @@ fn stage3_format_window(
             matches!(ch, '了' | '吗' | '呢' | '吧' | '呀' | '哦' | '嘛' | '儿')
         })
     };
+    let tail_two_singles_are_trusted_word = |terms: &[String], term_pinyin: &[String]| -> bool {
+        if terms.len() < 2 || terms.len() != term_pinyin.len() {
+            return false;
+        }
+        let n = terms.len();
+        if terms[n - 1].chars().count() != 1 || terms[n - 2].chars().count() != 1 {
+            return false;
+        }
+        let joined_term = format!("{}{}", terms[n - 2], terms[n - 1]);
+        let joined_py = format!("{} {}", term_pinyin[n - 2], term_pinyin[n - 1]);
+        req.lexicon
+            .trusted_term_weight(&joined_term, &joined_py)
+            .ok()
+            .flatten()
+            .is_some_and(|w| w >= 20_000.0)
+    };
+    let has_ctx = if req.converted_prefix.is_empty() {
+        context_has_han_tail(req.context) || context_has_intra_sentence_han_clause(req.context)
+    } else if context_has_han_tail(req.converted_prefix) {
+        true
+    } else {
+        let combined = format!("{}{}", req.context, req.converted_prefix);
+        context_has_intra_sentence_han_clause(&combined)
+    };
     let top_ends_multi = top
         .candidate
         .terms
@@ -7996,6 +9440,16 @@ fn stage3_format_window(
     let top_has_uncovered_double_single_tail =
         ends_with_two_singles(&top.candidate.terms) && top.covered_syllables + 2 <= syllables;
 
+    let top_is_word = (top.has_whole_entry || whole_entry(&top.candidate))
+        && is_trusted_whole(whole_trusted, &top.candidate.term);
+    // `held_by_dictionary` (`exact_res && !has_ctx && syllables < 3`) scores candidates with a
+    // fixed `0.25 * neural_score` rather than `req.weights.neural_weight`, so its Stage-3 gap
+    // scale must stay `1.0` to prevent widening Page-1 recall_only windows.
+    let stage3_score_scale = if exact_res && !has_ctx && syllables < 3 {
+        1.0
+    } else {
+        neural_score_scale(req.weights.neural_weight)
+    };
     let mut rank0_kept = false;
     if rank0_idx != top_idx {
         let rank0 = &candidates[rank0_idx];
@@ -8012,13 +9466,29 @@ fn stage3_format_window(
             && rank0.candidate.terms.len() >= 3
             && ends_with_two_singles(&rank0.candidate.terms)
             && !is_grammatical_clitic_or_er_tail(&rank0.candidate.terms)
+            && !tail_two_singles_are_trusted_word(
+                &rank0.candidate.terms,
+                &rank0.candidate.term_pinyin,
+            )
             && ((top_has_uncovered_double_single_tail
                 && (rank0.candidate.pinyin == top.candidate.pinyin || shares_double_single_prefix))
                 || (top_ends_multi && rank0.covered_syllables + 2 <= top.covered_syllables));
+        let rank0_gap = (top_score - rank0.final_score) / stage3_score_scale;
+        let clean_full_cov_rank0 = !exact_res
+            && !top_is_word
+            && !rank0.unknown_chars
+            && !rank0.chimera_penalized
+            && !rank0_redundant_double_single
+            && ((rank0.covered_syllables == syllables
+                && rank0_gap <= if syllables >= 6 { 13.5 } else { 10.5 })
+                || (syllables >= 6
+                    && rank0.covered_syllables + 1 == syllables
+                    && rank0_gap <= 10.5));
         let keep_displaced = !rank0.chimera_penalized
             && !rank0_redundant_double_single
-            && ((top_score - rank0.final_score) <= req.weights.fallback_window
-                || is_trusted_whole(whole_trusted, &rank0.candidate.term));
+            && (rank0_gap <= req.weights.fallback_window
+                || is_trusted_whole(whole_trusted, &rank0.candidate.term)
+                || clean_full_cov_rank0);
         if keep_displaced
             && out.len() < req.limit
             && push_complete(rank0, &mut out, &mut seen_terms, &mut seen_ids)
@@ -8034,8 +9504,6 @@ fn stage3_format_window(
         }
     }
 
-    let top_is_word = (top.has_whole_entry || whole_entry(&top.candidate))
-        && is_trusted_whole(whole_trusted, &top.candidate.term);
     let mut trusted_whole_kept = usize::from(top_is_word)
         + usize::from(
             rank0_kept
@@ -8054,32 +9522,74 @@ fn stage3_format_window(
             && !candidates[rank0_idx].candidate.source_role.is_trusted(),
     );
     let comp_window = if top_is_word {
-        1.5_f32
+        if syllables >= 3 {
+            if has_ctx {
+                (1.5 * syllables as f32).clamp(6.0, 8.5)
+            } else {
+                3.2_f32
+            }
+        } else if has_ctx {
+            5.5_f32
+        } else {
+            1.5_f32
+        }
     } else {
         (1.15 * syllables as f32).clamp(4.8, 8.8)
     };
-    let primary_complete_count = candidates
+    let whole_trusted_count = candidates
         .iter()
-        .filter(|rc| rc.source == CandidateSource::Primary)
+        .filter(|rc| is_trusted_whole(whole_trusted, &rc.candidate.term))
         .count();
     let single_whole_exact_alt_idx = if top_is_word
         && exact_res
         && syllables == 3
-        && primary_complete_count == 1
+        && whole_trusted_count <= 2
         && req.weights.max_composed_alternatives > 0
     {
         (0..candidates.len())
             .filter(|&idx| {
                 let rc = &candidates[idx];
-                idx != top_idx
-                    && !rc.unknown_chars
-                    && !rc.chimera_penalized
-                    && !rc.has_whole_entry
-                    && !whole_entry(&rc.candidate)
-                    && rc.covered_syllables == 3
-                    && rc.candidate.terms.len() == 2
-                    && !ends_stranded_with_lm(&rc.candidate.terms, req.hybrid_lm)
-                    && (rc.is_personal || (window_ref_score - rc.final_score) <= 4.2)
+                if idx == top_idx
+                    || rc.unknown_chars
+                    || rc.chimera_penalized
+                    || rc.has_whole_entry
+                    || whole_entry(&rc.candidate)
+                    || rc.covered_syllables != 2
+                    || rc.candidate.terms.len() != 2
+                    || rc.candidate.term_pinyin.len() != 2
+                    || ends_stranded_with_lm(&rc.candidate.terms, req.hybrid_lm)
+                    || (!rc.is_personal && (window_ref_score - rc.final_score) > 14.5)
+                {
+                    return false;
+                }
+                let t0 = &rc.candidate.terms[0];
+                let t1 = &rc.candidate.terms[1];
+                let r0 = &rc.candidate.term_pinyin[0];
+                let r1 = &rc.candidate.term_pinyin[1];
+                let (w2_pair, w1_pair, shares_anchor) =
+                    if t0.chars().count() == 2 && t1.chars().count() == 1 {
+                        ((t0, r0), (t1, r1), top.candidate.term.ends_with(t1.as_str()))
+                    } else if t0.chars().count() == 1 && t1.chars().count() == 2 {
+                        ((t1, r1), (t0, r0), top.candidate.term.starts_with(t0.as_str()))
+                    } else {
+                        return false;
+                    };
+                if !shares_anchor {
+                    return false;
+                }
+                let w2_ok = req
+                    .lexicon
+                    .trusted_term_weight(w2_pair.0, w2_pair.1)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|w| w >= 20_000.0);
+                let w1_ok = req
+                    .lexicon
+                    .trusted_term_weight(w1_pair.0, w1_pair.1)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|w| w >= 100_000.0);
+                w2_ok && w1_ok
             })
             .max_by(|&a, &b| {
                 candidates[a]
@@ -8121,6 +9631,10 @@ fn stage3_format_window(
                     && !(rc.candidate.terms.len() >= 3
                         && ends_with_two_singles(&rc.candidate.terms)
                         && !is_grammatical_clitic_or_er_tail(&rc.candidate.terms)
+                        && !tail_two_singles_are_trusted_word(
+                            &rc.candidate.terms,
+                            &rc.candidate.term_pinyin,
+                        )
                         && ((top_ends_multi && rc.covered_syllables + 2 <= top.covered_syllables)
                             || (top_has_uncovered_double_single_tail
                                 && top.candidate.terms.len() >= 3
@@ -8133,9 +9647,18 @@ fn stage3_format_window(
         })
         .flatten();
 
+    const DEFERRED_COMPLETE_MAX: usize = 8;
+    let best_clean_stage1_score = candidates
+        .iter()
+        .filter(|rc| !rc.unknown_chars && !rc.chimera_penalized)
+        .map(|rc| rc.stage1_score)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut deferred_completes = Vec::<usize>::new();
+    let mut deferred_tail_prefix_counts = HashMap::<Vec<String>, usize>::new();
     let mut used_full_word_sibling = false;
     for idx in order {
-        if out.len() >= max_complete_total {
+        let tier1_full = out.len() >= max_complete_total;
+        if tier1_full && deferred_completes.len() >= DEFERRED_COMPLETE_MAX {
             break;
         }
         if idx == top_idx || (idx == rank0_idx && rank0_kept) {
@@ -8150,7 +9673,8 @@ fn stage3_format_window(
         {
             continue;
         }
-        let gap = window_ref_score - rc.final_score;
+        let raw_gap = window_ref_score - rc.final_score;
+        let gap = raw_gap / stage3_score_scale;
         let is_whole = rc.has_whole_entry
             || whole_entry(&rc.candidate)
             || is_trusted_whole(whole_trusted, &rc.candidate.term);
@@ -8176,8 +9700,11 @@ fn stage3_format_window(
             && rc.candidate.terms.len() >= 3
             && ends_with_two_singles(&rc.candidate.terms)
         {
+            let tail_trusted =
+                tail_two_singles_are_trusted_word(&rc.candidate.terms, &rc.candidate.term_pinyin);
             if top_ends_multi
                 && !is_grammatical_clitic_or_er_tail(&rc.candidate.terms)
+                && !tail_trusted
                 && rc.covered_syllables + 2 <= top.covered_syllables
                 && (gap > 1.5
                     || rc.candidate.pinyin == top.candidate.pinyin
@@ -8189,6 +9716,7 @@ fn stage3_format_window(
             }
             if top_has_uncovered_double_single_tail
                 && !is_grammatical_clitic_or_er_tail(&rc.candidate.terms)
+                && !tail_trusted
                 && (rc.candidate.pinyin == top.candidate.pinyin
                     || (top.candidate.terms.len() >= 3
                         && rc.candidate.terms[..rc.candidate.terms.len() - 2]
@@ -8197,7 +9725,7 @@ fn stage3_format_window(
                 continue;
             }
         }
-        if !is_whole
+        let single_tail_prefix = (!is_whole
             && !rc.is_personal
             && !is_reserved_alt
             && rc.candidate.terms.len() >= 2
@@ -8205,13 +9733,49 @@ fn stage3_format_window(
                 .candidate
                 .terms
                 .last()
-                .is_some_and(|t| t.chars().count() == 1)
-            && single_tail_prefix_counts
-                .get(&rc.candidate.terms[..rc.candidate.terms.len() - 1])
-                .copied()
-                .unwrap_or(0)
-                >= 2
-        {
+                .is_some_and(|t| t.chars().count() == 1))
+        .then(|| &rc.candidate.terms[..rc.candidate.terms.len() - 1]);
+        let tier1_single_tail_saturated = single_tail_prefix.is_some_and(|prefix| {
+            single_tail_prefix_counts.get(prefix).copied().unwrap_or(0) >= 2
+        });
+        let mut try_defer = |rc: &RankedCandidate, idx: usize| {
+            if deferred_completes.len() >= DEFERRED_COMPLETE_MAX || is_recall_only_whole_cand {
+                return;
+            }
+            if !is_whole {
+                if exact_res && syllables == 2 && !has_ctx {
+                    return;
+                }
+                let stage1_clean_recall = rc.covered_syllables * 4 >= syllables * 3
+                    && best_clean_stage1_score.is_finite()
+                    && (best_clean_stage1_score - rc.stage1_score) <= 9.0
+                    && gap <= 20.0;
+                if !rc.is_personal && gap > 12.5 && !stage1_clean_recall {
+                    return;
+                }
+                if !rc.is_personal
+                    && rc.candidate.terms.len() >= 2
+                    && rc
+                        .candidate
+                        .terms
+                        .last()
+                        .is_some_and(|t| t.chars().count() == 1)
+                {
+                    let prefix = &rc.candidate.terms[..rc.candidate.terms.len() - 1];
+                    let total_for_prefix = single_tail_prefix_counts.get(prefix).copied().unwrap_or(0)
+                        + deferred_tail_prefix_counts.get(prefix).copied().unwrap_or(0);
+                    if total_for_prefix >= 4 {
+                        return;
+                    }
+                }
+            } else if !rc.is_personal && gap > req.weights.word_window.max(20.0) {
+                return;
+            }
+            deferred_completes.push(idx);
+            record_single_tail_prefix(&mut deferred_tail_prefix_counts, &rc.candidate.terms);
+        };
+        if tier1_full || tier1_single_tail_saturated {
+            try_defer(rc, idx);
             continue;
         }
         if is_whole {
@@ -8223,7 +9787,9 @@ fn stage3_format_window(
             let high_trust_primary_whole = is_trusted_whole_cand
                 && (rc.candidate.weight >= 20_000.0
                     || rc.primary_rank.is_some_and(|r| r < 4));
-            if !rc.is_personal && !high_trust_primary_whole && gap > allowed_word_window {
+            let whole_gap = if is_trusted_whole_cand { gap } else { raw_gap };
+            if !rc.is_personal && !high_trust_primary_whole && whole_gap > allowed_word_window {
+                try_defer(rc, idx);
                 continue;
             }
             if is_recall_only_whole_cand
@@ -8243,18 +9809,20 @@ fn stage3_format_window(
                 req.weights.max_composed_alternatives
             };
             if composed_alts >= cap {
+                try_defer(rc, idx);
                 continue;
             }
             let allowed_gap = if is_reserved_alt {
                 alt_seg_window
             } else if single_whole_exact_alt_idx == Some(idx) {
-                4.2
+                14.5
             } else if is_full_word_tail_sibling {
                 comp_window + 3.5
             } else {
                 comp_window
             };
             if !rc.is_personal && gap > allowed_gap {
+                try_defer(rc, idx);
                 continue;
             }
         }
@@ -8406,6 +9974,9 @@ fn stage3_format_window(
     let top_first_syl = top.candidate.pinyin.split_ascii_whitespace().next();
     let top_leading_char = top.candidate.term.chars().next();
     let single_query_limit = req.limit.clamp(16, ime_lexicon::MAX_TOP_K);
+    let mut deferred_singles = Vec::<(Candidate, usize)>::new();
+    const DEFERRED_COMPLETE_MIN_OFFSET: usize = 10;
+    const DEFERRED_COMPLETE_PAGE1_FLOOR: usize = 5;
     if out.len() < req.limit
         && let Ok(singles) = req.lexicon.query_leading_single_characters_preferring(
             req.raw_pinyin,
@@ -8435,6 +10006,10 @@ fn stage3_format_window(
             }
         }
         for s in singles {
+            if !deferred_completes.is_empty() && out.len() >= DEFERRED_COMPLETE_MIN_OFFSET {
+                deferred_singles.push((s.candidate, s.consumed_input_bytes));
+                continue;
+            }
             if out.len() >= req.limit {
                 break;
             }
@@ -8443,6 +10018,27 @@ fn stage3_format_window(
             {
                 out.push((s.candidate, s.consumed_input_bytes));
             }
+        }
+    }
+
+    // Tier-2 clean full-sentence recall: never intrudes on Page 1 (ranks 1..=5) or Page 2
+    // leading singles (ranks 6..=10 when singles fill Page 2), surfacing overflow clean
+    // complete sentences at Page 3 ahead of rare tail single characters.
+    if !deferred_completes.is_empty() && out.len() >= DEFERRED_COMPLETE_PAGE1_FLOOR {
+        for idx in deferred_completes {
+            if out.len() >= req.limit {
+                break;
+            }
+            push_complete(&candidates[idx], &mut out, &mut seen_terms, &mut seen_ids);
+        }
+    }
+
+    for (cand, consumed) in deferred_singles {
+        if out.len() >= req.limit {
+            break;
+        }
+        if seen_terms.insert(cand.term.clone()) && seen_ids.insert(cand.stable_id) {
+            out.push((cand, consumed));
         }
     }
 
@@ -11417,6 +13013,9 @@ mod tests {
                 stage1_score: -10.0,
                 struct_bonus: 0.0,
                 neural_score: -30.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -49.116,
@@ -11436,6 +13035,9 @@ mod tests {
                 stage1_score: -10.0,
                 struct_bonus: 0.0,
                 neural_score: -27.5, // neural_delta = +2.5
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -48.041, // lead = +1.075 (< 1.6)
@@ -11503,6 +13105,9 @@ mod tests {
                 stage1_score: -10.0,
                 struct_bonus: 0.0,
                 neural_score: -20.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -29.848,
@@ -11522,6 +13127,9 @@ mod tests {
                 stage1_score: -10.0,
                 struct_bonus: 0.0,
                 neural_score: -18.0, // neural_delta = +2.0 >= 1.8
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -29.796, // lead = +0.052 >= 0.04
@@ -11792,6 +13400,9 @@ mod tests {
                 stage1_score: -10.0,
                 struct_bonus: 0.0,
                 neural_score: -30.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -49.116,
@@ -11811,6 +13422,9 @@ mod tests {
                 stage1_score: -10.0,
                 struct_bonus: 0.0,
                 neural_score: -27.5, // neural_delta = +2.5
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -47.552, // lead = +1.564 (< 1.60)
@@ -11880,6 +13494,9 @@ mod tests {
                 stage1_score: -8.0,
                 struct_bonus: 0.0,
                 neural_score: -20.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -30.0,
@@ -11899,6 +13516,9 @@ mod tests {
                 stage1_score: -8.0,
                 struct_bonus: 0.0,
                 neural_score: -17.5,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -28.6, // lead = +1.40 (< 1.60)
@@ -12294,6 +13914,9 @@ mod tests {
                 stage1_score: -12.0,
                 struct_bonus: 0.0,
                 neural_score: -25.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -41.797,
@@ -12313,6 +13936,9 @@ mod tests {
                 stage1_score: -12.0,
                 struct_bonus: 0.0,
                 neural_score: -23.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -41.603, // lead = +0.194
@@ -12431,6 +14057,9 @@ mod tests {
                 stage1_score: -12.0,
                 struct_bonus: 0.0,
                 neural_score: -25.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -49.106,
@@ -12450,6 +14079,9 @@ mod tests {
                 stage1_score: -12.0,
                 struct_bonus: 0.0,
                 neural_score: -23.5,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -47.738, // lead = +1.368 >= 0.50
@@ -12863,6 +14495,9 @@ mod tests {
                 stage1_score: -10.0,
                 struct_bonus: 0.0,
                 neural_score: -30.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -49.116,
@@ -12882,6 +14517,9 @@ mod tests {
                 stage1_score: -10.0,
                 struct_bonus: 0.0,
                 neural_score: -27.5, // neural_delta = +2.5 >= 1.8
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -47.552, // lead = +1.564
@@ -12958,6 +14596,9 @@ mod tests {
                 stage1_score: -12.0,
                 struct_bonus: 0.0,
                 neural_score: -25.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -49.50,
@@ -12977,6 +14618,9 @@ mod tests {
                 stage1_score: -12.0,
                 struct_bonus: 0.0,
                 neural_score: -23.0, // neural_delta = +2.0 >= 1.8
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -49.20, // lead = +0.30 (< 0.45)
@@ -13720,6 +15364,9 @@ mod tests {
             stage1_score: s1,
             struct_bonus: 0.0,
             neural_score: 0.0,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
             user_score: 0.0,
             subword_user_score: 0.0,
             final_score: s1,
@@ -16187,6 +17834,9 @@ mod tests {
             stage1_score: 10.0,
             struct_bonus: 0.0,
             neural_score: 0.0,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
             user_score: 0.0,
             subword_user_score: 0.0,
             final_score: 10.0,
@@ -16232,6 +17882,9 @@ mod tests {
                 stage1_score: score,
                 struct_bonus: 0.0,
                 neural_score: 0.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: score,
@@ -16701,6 +18354,9 @@ mod tests {
                 stage1_score: -5.0,
                 struct_bonus: 0.0,
                 neural_score: 0.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: -5.0,
@@ -16720,6 +18376,9 @@ mod tests {
                 stage1_score: 2.0,
                 struct_bonus: 0.0,
                 neural_score: 0.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
                 user_score: 0.0,
             subword_user_score: 0.0,
                 final_score: 2.0,
@@ -17646,6 +19305,9 @@ mod tests {
             stage1_score: 0.0,
             struct_bonus: 0.0,
             neural_score: 0.0,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
             user_score: 0.0,
             subword_user_score: 0.0,
             final_score: 0.0,
@@ -17834,6 +19496,2656 @@ mod tests {
         assert_eq!(
             picked_3syl, 0,
             "3-syllable differing slot must not relax promotion margin via 2-char subword_user_delta"
+        );
+    }
+
+    #[test]
+    fn batch1_right_boundary_closure_routing_anti_modal_hijack_and_stage3_rank0_retention() {
+        // 1. Right-boundary closure mode routing matches training-time boundary rules.
+        assert_eq!(neural_closure_mode(""), NeuralClosureMode::EosOrSep);
+        assert_eq!(neural_closure_mode("   \t\u{3000}"), NeuralClosureMode::EosOrSep);
+        assert_eq!(neural_closure_mode("。"), NeuralClosureMode::Eos);
+        assert_eq!(neural_closure_mode(" ？"), NeuralClosureMode::Eos);
+        assert_eq!(neural_closure_mode("\n"), NeuralClosureMode::Eos);
+        assert_eq!(neural_closure_mode("，后续"), NeuralClosureMode::Sep);
+        assert_eq!(neural_closure_mode("：说明"), NeuralClosureMode::Sep);
+        assert_eq!(neural_closure_mode("”"), NeuralClosureMode::Sep);
+        assert_eq!(neural_closure_mode("\"，行吗"), NeuralClosureMode::Sep);
+        assert_eq!(neural_closure_mode("（明天上线）"), NeuralClosureMode::Sep);
+        assert_eq!(neural_closure_mode("问题解决"), NeuralClosureMode::None);
+        assert_eq!(neural_closure_mode(" 问题解决"), NeuralClosureMode::None);
+        assert_eq!(neural_closure_mode("API改一下"), NeuralClosureMode::None);
+        assert_eq!(neural_closure_mode(" API改一下"), NeuralClosureMode::None);
+        assert_eq!(neural_closure_mode("100个"), NeuralClosureMode::None);
+        assert_eq!(neural_closure_mode("《规范》改一下"), NeuralClosureMode::None);
+        assert_eq!(neural_closure_mode("“接口”改一下"), NeuralClosureMode::None);
+        assert_eq!(neural_closure_mode("`API`改一下"), NeuralClosureMode::None);
+        assert_eq!(neural_closure_mode("\"API\"改一下"), NeuralClosureMode::None);
+        assert_eq!(neural_closure_mode(" 'test'"), NeuralClosureMode::None);
+
+        // 2. Prefix-sharing helper edge cases (UTF-8 Han, k=0, equal strings, short strings).
+        assert!(shares_n_minus_k_char_prefix("这都不能组成词", "这都不能组成此", 1));
+        assert!(!shares_n_minus_k_char_prefix("这都不能组成词", "这都不能组成词", 1));
+        assert!(!shares_n_minus_k_char_prefix("这都不能组成词", "这都不能组成此", 0));
+        assert!(shares_n_minus_k_char_prefix("按这个方案改吧", "按这个方案该把", 2));
+        assert!(!shares_n_minus_k_char_prefix("词", "此", 1));
+
+        let (lex, lm) = test_lexicon_and_lm();
+        let personal = HashSet::new();
+        let hints = Stage1Hints::default();
+
+        let mk_rc = |id: u64,
+                     term: &str,
+                     pinyin: &str,
+                     terms: &[&str],
+                     term_pinyin: &[&str],
+                     cov: usize,
+                     rank: Option<usize>,
+                     source: CandidateSource| {
+            let cand = Candidate {
+                stable_id: id,
+                term: term.to_owned(),
+                pinyin: pinyin.to_owned(),
+                weight: 1000.0,
+                score_kind: CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: cov,
+                    total_syllables: pinyin.split_ascii_whitespace().count(),
+                },
+                terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+                term_pinyin: term_pinyin.iter().map(|s| (*s).to_owned()).collect(),
+            };
+            RankedCandidate {
+                candidate: cand,
+                source,
+                primary_rank: rank,
+                lexical_score: 0.0,
+                char_lp: -20.0,
+                unknown_chars: false,
+                covered_syllables: cov,
+                stage1_score: -10.0,
+                struct_bonus: 0.0,
+                neural_score: -30.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
+                user_score: 0.0,
+                subword_user_score: 0.0,
+                final_score: -10.0,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+                spoken_total_bonus: 0.0,
+            }
+        };
+
+        // 3. Catastrophic tail closure (`lse=-5.60`, `Δlse=+3.78`) relaxes promotion margin for
+        //    same `n-1` prefix sibling (`这都不能组成此` vs `这都不能组成词`).
+        let mut r0_ci = mk_rc(
+            1,
+            "这都不能组成此",
+            "zhe dou bu neng zu cheng ci",
+            &["这都", "不能", "组成", "此"],
+            &["zhe dou", "bu neng", "zu cheng", "ci"],
+            6,
+            Some(0),
+            CandidateSource::Primary,
+        );
+        let mut r1_ci = mk_rc(
+            2,
+            "这都不能组成词",
+            "zhe dou bu neng zu cheng ci",
+            &["这都", "不能", "组成", "词"],
+            &["zhe dou", "bu neng", "zu cheng", "ci"],
+            6,
+            None,
+            CandidateSource::Substitution,
+        );
+        r0_ci.neural_score = -40.0;
+        r0_ci.neural_closure = Some(-5.60);
+        r0_ci.neural_eos = Some(-6.74);
+        r0_ci.final_score = -40.88;
+        r1_ci.neural_score = -38.0;
+        r1_ci.neural_closure = Some(-1.82);
+        r1_ci.neural_eos = Some(-3.47);
+        r1_ci.final_score = -40.78; // +0.10 lead clears 0.05 catastrophic-tail margin
+        let base_ci = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "zhedoubunengzuchengci".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![r0_ci.candidate.clone()],
+        };
+        let rows_ci = vec![(r0_ci.candidate.clone(), "zhedoubunengzuchengci".len())];
+        let req_ci = base_request(&lex, &lm, &personal, "zhedoubunengzuchengci", &base_ci, &rows_ci);
+        let picked_ci = select_top_candidate_with_soft_carry_and_hints(
+            &req_ci,
+            &[r0_ci, r1_ci],
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            7,
+            &StructuredContextSlots::default(),
+            &hints,
+        );
+        assert_eq!(picked_ci, 1, "catastrophic tail closure must promote 这都不能组成词");
+
+        // 4. Modal rescue over non-closing 2-char glue (`按这个方案该把` vs `按这个方案改吧`)
+        //    succeeds even when `按这个方案改吧` came from Guided/Substitution (consistent `dominates_primary`).
+        let mut r0_ba = mk_rc(
+            3,
+            "按这个方案该把",
+            "an zhe ge fang an gai ba",
+            &["按", "这个", "方案", "该把"],
+            &["an", "zhe ge", "fang an", "gai ba"],
+            6,
+            Some(0),
+            CandidateSource::Primary,
+        );
+        let mut r1_ba = mk_rc(
+            4,
+            "按这个方案改吧",
+            "an zhe ge fang an gai ba",
+            &["按", "这个", "方案", "改", "吧"],
+            &["an", "zhe ge", "fang an", "gai", "ba"],
+            4,
+            None,
+            CandidateSource::Guided,
+        );
+        r0_ba.neural_score = -34.0;
+        r0_ba.neural_closure = Some(-3.18);
+        r0_ba.neural_eos = Some(-6.59);
+        r0_ba.neural_closure_bonus = -1.70;
+        r0_ba.final_score = -35.50;
+        r1_ba.neural_score = -31.5;
+        r1_ba.neural_closure = Some(-0.05);
+        r1_ba.neural_eos = Some(-0.56);
+        r1_ba.neural_closure_bonus = 0.0;
+        r1_ba.final_score = -34.80; // +0.70 lead clears 0.35 modal rescue margin & dominates_primary
+        let base_ba = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "anzhegefangangaiba".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![r0_ba.candidate.clone()],
+        };
+        let rows_ba = vec![(r0_ba.candidate.clone(), "anzhegefangangaiba".len())];
+        let req_ba = base_request(&lex, &lm, &personal, "anzhegefangangaiba", &base_ba, &rows_ba);
+        let picked_ba = select_top_candidate_with_soft_carry_and_hints(
+            &req_ba,
+            &[r0_ba, r1_ba],
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            7,
+            &StructuredContextSlots::default(),
+            &hints,
+        );
+        assert_eq!(picked_ba, 1, "non-closing 该把 tail must yield to 改吧");
+
+        // 5. Anti-modal-hijack guard: modal clitic (`看待|吗`) MUST NOT hijack healthy Trusted
+        //    multi-char tail (`看|代码`) purely via modal closure inflation.
+        let mut r0_dm = mk_rc(
+            5,
+            "看代码",
+            "kan dai ma",
+            &["看", "代码"],
+            &["kan", "dai ma"],
+            2,
+            Some(0),
+            CandidateSource::Primary,
+        );
+        let mut r1_dm = mk_rc(
+            6,
+            "看待吗",
+            "kan dai ma",
+            &["看待", "吗"],
+            &["kan dai", "ma"],
+            2,
+            Some(1),
+            CandidateSource::Primary,
+        );
+        r0_dm.neural_score = -19.5;
+        r0_dm.neural_closure = Some(-2.78); // healthy multi-char word (> -3.0)
+        r0_dm.neural_eos = Some(-4.62); // healthy eos (> -5.5)
+        r0_dm.neural_closure_bonus = -1.60;
+        r0_dm.final_score = -20.0;
+        r1_dm.neural_score = -19.0;
+        r1_dm.neural_closure = Some(-0.24);
+        r1_dm.neural_eos = Some(-1.78);
+        r1_dm.neural_closure_bonus = 0.0;
+        r1_dm.final_score = -18.2; // +1.80 lead ONLY because of +1.84 closure advantage!
+        let base_dm = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "kandaima".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![r0_dm.candidate.clone(), r1_dm.candidate.clone()],
+        };
+        let rows_dm = vec![
+            (r0_dm.candidate.clone(), "kandaima".len()),
+            (r1_dm.candidate.clone(), "kandaima".len()),
+        ];
+        let req_dm = base_request(&lex, &lm, &personal, "kandaima", &base_dm, &rows_dm);
+        let picked_dm = select_top_candidate_with_soft_carry_and_hints(
+            &req_dm,
+            &[r0_dm, r1_dm],
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            3,
+            &StructuredContextSlots::default(),
+            &hints,
+        );
+        assert_eq!(
+            picked_dm, 0,
+            "modal clitic 看待吗 must NEVER hijack healthy Trusted multi-char tail 看代码 via closure"
+        );
+
+        // 6. Same multi-char final term guard (`任务|效果` vs `人无|效果`): closure noise must not
+        //    overthrow rank0 when both end in the exact same multi-char term.
+        let mut r0_rw = mk_rc(
+            7,
+            "任务效果",
+            "ren wu xiao guo",
+            &["任务", "效果"],
+            &["ren wu", "xiao guo"],
+            4,
+            Some(0),
+            CandidateSource::Primary,
+        );
+        let mut r1_rw = mk_rc(
+            8,
+            "人无效果",
+            "ren wu xiao guo",
+            &["人无", "效果"],
+            &["ren wu", "xiao guo"],
+            4,
+            Some(1),
+            CandidateSource::Primary,
+        );
+        r0_rw.neural_closure = Some(-3.20);
+        r0_rw.neural_closure_bonus = -1.80;
+        r0_rw.final_score = -20.0;
+        r1_rw.neural_closure = Some(-1.40);
+        r1_rw.neural_closure_bonus = 0.0;
+        r1_rw.final_score = -18.3; // +1.70 lead ONLY from closure noise on identical tail 效果
+        let base_rw = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "renwuxiaoguo".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![r0_rw.candidate.clone(), r1_rw.candidate.clone()],
+        };
+        let rows_rw = vec![
+            (r0_rw.candidate.clone(), "renwuxiaoguo".len()),
+            (r1_rw.candidate.clone(), "renwuxiaoguo".len()),
+        ];
+        let req_rw = base_request(&lex, &lm, &personal, "renwuxiaoguo", &base_rw, &rows_rw);
+        let picked_rw = select_top_candidate_with_soft_carry_and_hints(
+            &req_rw,
+            &[r0_rw.clone(), r1_rw.clone()],
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            4,
+            &StructuredContextSlots::default(),
+            &hints,
+        );
+        assert_eq!(
+            picked_rw, 0,
+            "closure noise on identical multi-char tail 效果 must not flip 任务效果 -> 人无效果"
+        );
+
+        // 6b. Same structural-particle final char (`挑大梁|了` vs `挑|打量了`): closure noise on
+        //     identical trailing `'了'` must not flip earlier words.
+        let mut r0_tdl = mk_rc(
+            9,
+            "果然出来挑大梁了",
+            "guo ran chu lai tiao da liang le",
+            &["果然", "出来", "挑大梁", "了"],
+            &["guo ran", "chu lai", "tiao da liang", "le"],
+            7,
+            Some(0),
+            CandidateSource::Primary,
+        );
+        let mut r1_tdl = mk_rc(
+            10,
+            "果然出来挑打量了",
+            "guo ran chu lai tiao da liang le",
+            &["果然", "出来", "挑", "打量了"],
+            &["guo ran", "chu lai", "tiao", "da liang le"],
+            7,
+            None,
+            CandidateSource::Guided,
+        );
+        r0_tdl.neural_closure = Some(-2.40);
+        r0_tdl.neural_closure_bonus = -0.50;
+        r0_tdl.final_score = -47.93;
+        r1_tdl.neural_closure = Some(-1.40);
+        r1_tdl.neural_closure_bonus = 0.0;
+        r1_tdl.final_score = -47.50; // +0.43 lead purely from +0.575 closure delta on shared tail 了
+        let base_tdl = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "guoranchulaitiaodaliangle".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![r0_tdl.candidate.clone()],
+        };
+        let rows_tdl = vec![(r0_tdl.candidate.clone(), "guoranchulaitiaodaliangle".len())];
+        let req_tdl = base_request(&lex, &lm, &personal, "guoranchulaitiaodaliangle", &base_tdl, &rows_tdl);
+        let picked_tdl = select_top_candidate_with_soft_carry_and_hints(
+            &req_tdl,
+            &[r0_tdl, r1_tdl],
+            &HashMap::new(),
+            "",
+            false,
+            0.0,
+            8,
+            &StructuredContextSlots::default(),
+            &hints,
+        );
+        assert_eq!(
+            picked_tdl, 0,
+            "closure noise on shared trailing particle 了 must not flip 果然出来挑大梁了 -> 果然出来挑打量了"
+        );
+
+        // 6c. Chimera rank0 anti-shield: closure bias must not let a chimera-flagged rank0
+        //     (`拔丝地瓜能拉斯`, chi=true) defeat a clean sibling (`拔丝地瓜能拉丝`, chi=false) that
+        //     decisively wins on both neural prefix and closure-free total score.
+        let mut r0_bs = mk_rc(
+            11,
+            "拔丝地瓜能拉斯",
+            "ba si di gua neng la si",
+            &["拔丝地瓜", "能拉", "斯"],
+            &["ba si di gua", "neng la", "si"],
+            6,
+            Some(0),
+            CandidateSource::Primary,
+        );
+        let mut r1_bs = mk_rc(
+            12,
+            "拔丝地瓜能拉丝",
+            "ba si di gua neng la si",
+            &["拔丝地瓜", "能拉", "丝"],
+            &["ba si di gua", "neng la", "si"],
+            6,
+            Some(1),
+            CandidateSource::Primary,
+        );
+        r0_bs.chimera_penalized = true;
+        r0_bs.neural_score = -48.91;
+        r0_bs.neural_closure = Some(-1.42);
+        r0_bs.neural_eos = Some(-2.08);
+        r0_bs.neural_closure_bonus = -0.03;
+        r0_bs.final_score = -54.23;
+        r1_bs.chimera_penalized = false;
+        r1_bs.neural_score = -49.79; // prefix=-45.62 (+3.26 better than r0 prefix -48.88!)
+        r1_bs.neural_closure = Some(-4.09);
+        r1_bs.neural_eos = Some(-4.34);
+        r1_bs.neural_closure_bonus = -4.17;
+        r1_bs.final_score = -57.55; // no-closure final = -52.75 (+1.45 better than r0 -54.20!)
+        let base_bs = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "basidiguanenglasi".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![r0_bs.candidate.clone(), r1_bs.candidate.clone()],
+        };
+        let rows_bs = vec![
+            (r0_bs.candidate.clone(), "basidiguanenglasi".len()),
+            (r1_bs.candidate.clone(), "basidiguanenglasi".len()),
+        ];
+        let req_bs = base_request(&lex, &lm, &personal, "basidiguanenglasi", &base_bs, &rows_bs);
+        let picked_bs = select_top_candidate_with_soft_carry_and_hints(
+            &req_bs,
+            &[r0_bs, r1_bs],
+            &HashMap::new(),
+            "刚出锅的时候，",
+            false,
+            1.0,
+            7,
+            &StructuredContextSlots::default(),
+            &hints,
+        );
+        assert_eq!(
+            picked_bs, 1,
+            "closure noise on chimera rank0 拔丝地瓜能拉斯 must not block clean prefix winner 拔丝地瓜能拉丝"
+        );
+
+        // 7. Stage 3 retains a clean full-coverage displaced Decoded rank0 within 10.5 nats.
+        let mut displaced_r0 = r0_rw;
+        let mut winning_r1 = r1_rw;
+        displaced_r0.final_score = -28.0; // 8.0 nats behind top (> fallback_window 6.0, <= 10.5)
+        winning_r1.final_score = -20.0;
+        let win = stage3_format_window(
+            &req_rw,
+            vec![displaced_r0, winning_r1],
+            &HashMap::new(),
+            1,
+            4,
+        )
+        .expect("stage3_format_window");
+        assert!(
+            win.iter().any(|(c, _)| c.term == "任务效果"),
+            "Stage 3 must retain clean full-coverage displaced rank0 within 10.5 nats, got {:?}",
+            win.iter().map(|(c, _)| c.term.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(feature = "ort")]
+    #[test]
+    fn real_assets_batch1_score_with_closure_parity_and_tail_protection() {
+        let mut asset_dir: Option<std::path::PathBuf> = std::env::var_os("CNIME_TEST_ASSETS_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| {
+                p.join("system.lexicon").is_file()
+                    && p.join("model-runtime/lattice-lm.bin").is_file()
+                    && p.join("model-runtime/onnxruntime.dll").is_file()
+                    && p.join("model-runtime/primary-neural.onnx").is_file()
+                    && p.join("model-runtime/primary-neural-vocab.json").is_file()
+            });
+        if asset_dir.is_none() {
+            let install_root = std::path::Path::new(r"C:\Program Files\MaNongIme");
+            if let Ok(raw) = std::fs::read_to_string(install_root.join("engine-current.json"))
+                && let Some(after_key) = raw.split("\"version_directory\"").nth(1)
+                && let Some(after_colon) = after_key.split(':').nth(1)
+                && let Some(ver_rel) = after_colon.split('"').nth(1)
+                && !ver_rel.is_empty()
+                && !ver_rel.contains("..")
+            {
+                let active = install_root.join(ver_rel);
+                if active.join("system.lexicon").is_file()
+                    && active.join("model-runtime/lattice-lm.bin").is_file()
+                    && active.join("model-runtime/onnxruntime.dll").is_file()
+                    && active.join("model-runtime/primary-neural.onnx").is_file()
+                    && active.join("model-runtime/primary-neural-vocab.json").is_file()
+                {
+                    asset_dir = Some(active);
+                }
+            }
+        }
+        let mut best_mtime = std::time::SystemTime::UNIX_EPOCH;
+        if asset_dir.is_none() {
+            if let Ok(vers) = std::fs::read_dir(r"C:\Program Files\MaNongIme\versions") {
+                for v in vers.flatten() {
+                    let p = v.path();
+                    if p.join("system.lexicon").is_file()
+                        && p.join("model-runtime/lattice-lm.bin").is_file()
+                        && p.join("model-runtime/onnxruntime.dll").is_file()
+                        && p.join("model-runtime/primary-neural.onnx").is_file()
+                        && p.join("model-runtime/primary-neural-vocab.json").is_file()
+                    {
+                        let mt = p
+                            .join("system.lexicon")
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                        if asset_dir.is_none() || mt > best_mtime {
+                            best_mtime = mt;
+                            asset_dir = Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(files) = asset_dir else {
+            return;
+        };
+        let mut lexicon =
+            Lexicon::open(&files.join("system.lexicon")).expect("open system.lexicon");
+        let lm = std::sync::Arc::new(
+            HybridLanguageModel::open(&files.join("model-runtime/lattice-lm.bin"))
+                .expect("open lattice-lm.bin"),
+        );
+        let rule = ime_lexicon::standalone_table::DEFAULT_STANDALONE_TERMS;
+        lexicon.set_standalone_extension(Some(ime_lexicon::StandaloneExtension {
+            characters: ime_lexicon::standalone_table::characters(&rule),
+            reach: ime_lexicon::standalone_table::STANDALONE_REACH,
+            edges: rule.edges,
+            results: rule.results,
+        }));
+        lexicon.set_word_transition_model(
+            std::sync::Arc::clone(&lm) as std::sync::Arc<dyn ime_lexicon::WordTransitionModel>
+        );
+        let Ok(mut model) = NeuralLanguageModel::load(
+            &files.join("model-runtime/onnxruntime.dll"),
+            &files.join("model-runtime/primary-neural.onnx"),
+            &files.join("model-runtime/primary-neural-vocab.json"),
+            1,
+        ) else {
+            return;
+        };
+
+        // 1. Exact numerical parity: `score_with_closure().prefix == score()` and
+        //    `score_with_closure().first_edge == score_with_first_edge().1`.
+        let probe_cands = ["这都不能组成此", "这都不能组成词", "按这个方案该把", "按这个方案改吧"];
+        let plain = model.score("", &probe_cands, 48).expect("score");
+        let first_e = model
+            .score_with_first_edge("", &probe_cands, 48)
+            .expect("score_with_first_edge");
+        let closed = model
+            .score_with_closure("", &probe_cands, 48)
+            .expect("score_with_closure");
+        for i in 0..probe_cands.len() {
+            assert!(
+                (closed[i].prefix - plain[i]).abs() < 1e-4,
+                "score_with_closure prefix drifted from score() on {}: {} vs {}",
+                probe_cands[i],
+                closed[i].prefix,
+                plain[i]
+            );
+            assert!(
+                (closed[i].first_edge - first_e[i].1).abs() < 1e-4,
+                "score_with_closure first_edge drifted on {}: {} vs {}",
+                probe_cands[i],
+                closed[i].first_edge,
+                first_e[i].1
+            );
+            assert!(closed[i].eos <= 0.0 && closed[i].sep <= 0.0);
+        }
+        assert!(
+            closed[1].eos_or_sep() > closed[0].eos_or_sep() + 2.0,
+            "这都不能组成词 closure ({}) must beat 这都不能组成此 ({}) by > 2.0",
+            closed[1].eos_or_sep(),
+            closed[0].eos_or_sep()
+        );
+        assert!(
+            closed[3].eos_or_sep() > closed[2].eos_or_sep() + 2.0,
+            "按这个方案改吧 closure ({}) must beat 按这个方案该把 ({}) by > 2.0",
+            closed[3].eos_or_sep(),
+            closed[2].eos_or_sep()
+        );
+
+        // 2. End-to-end real-asset ranking for Batch 1 targets, right-context boundaries & guards.
+        //    Match desktop production weight tier (`for_large_neural()` for `>= 16 MiB` models).
+        let production_weights = if model.is_large_tier() {
+            EngineWeights::for_large_neural()
+        } else {
+            EngineWeights::default()
+        };
+        let neural_mtx = Mutex::new(model);
+        let personal = HashSet::new();
+        for (py, ctx, rctx, expected) in [
+            ("zhedoubunengzuchengci", "", "", "这都不能组成词"),
+            ("zhedoubunengzuchengci", "", "。", "这都不能组成词"),
+            ("zhedoubunengzuchengci", "", "，太奇怪了", "这都不能组成词"),
+            ("anzhegefangangaiba", "", "", "按这个方案改吧"),
+            ("anzhegefangangaiba", "", "。", "按这个方案改吧"),
+            ("anzhegefangangaiba", "", "，明天上线", "按这个方案改吧"),
+            ("anzhegefangangaiba", "", "”", "按这个方案改吧"),
+            ("anzhegefangangaiba", "", "`。", "按这个方案改吧"),
+            ("anzhegefangangaiba", "", "`，明天上线", "按这个方案改吧"),
+            ("anzhegefangangaiba", "", "`", "按这个方案改吧"),
+            ("anzhegefangangaiba", "", "（明天上线）", "按这个方案改吧"),
+            ("anzhegefangangaiba", "", "问题解决", "按这个方案该把"),
+            ("anzhegefangangaiba", "", "API改一下", "按这个方案该把"),
+            ("anzhegefangangaiba", "", "API v2 改一下", "按这个方案该把"),
+            ("anzhegefangangaiba", "", "《规范》改一下", "按这个方案该把"),
+            ("anzhegefangangaiba", "", "“接口”改一下", "按这个方案该把"),
+            ("anzhegefangangaiba", "", "`API`改一下", "按这个方案该把"),
+            ("anzhegefangangaiba", "", "\"API\"改一下", "按这个方案该把"),
+            ("anzhegefanganbawentijiejue", "", "", "按这个方案把问题解决"),
+            ("kandaima", "", "", "看代码"),
+            ("nazhehuoba", "", "", "拿着火把"),
+            ("xiehaodance", "", "", "写好单测"),
+            ("womenxianxiehaodance", "", "", "我们先写好单测"),
+            ("zuijinxiage", "百度网盘下载不用开会员了", "", "最近下个"),
+            ("jianhaocangku", "先把", "", "建好仓库"),
+            ("shaoxieleyigezi", "", "", "少写了一个字"),
+            ("basidiguanenglasi", "刚出锅的时候，", "", "拔丝地瓜能拉丝"),
+        ] {
+            let mut dec = ime_lexicon::IncrementalDecoder::default();
+            let base = dec.resolve(&lexicon, py, 16, 24).unwrap().unwrap();
+            let rows: Vec<(Candidate, usize)> = base
+                .candidates
+                .iter()
+                .cloned()
+                .map(|c| (c, py.len()))
+                .collect();
+            let mut q = base_request(&lexicon, &lm, &personal, py, &base, &rows);
+            q.weights = production_weights;
+            q.context = ctx;
+            q.document_right_context = rctx;
+            q.neural = Some(&neural_mtx);
+            let out = rank_and_format(q).expect("rank_and_format");
+            assert_eq!(
+                out[0].0.term,
+                expected,
+                "real-asset Batch 1 case ({py}, ctx={ctx:?}, rctx={rctx:?}) expected {expected}, got {:?}",
+                out.iter().take(4).map(|(c, _)| c.term.as_str()).collect::<Vec<_>>()
+            );
+        }
+
+        // 3. Direct real-ONNX regression check for an all-shared-`n-1`-prefix candidate pool:
+        //    `run_neural_tree_with_hints` must NOT bail out early when `chosen.len() == 1` before
+        //    `tail_sibs` is populated, and any unscored 6th candidate must get `<= min(scored)`.
+        let tail_chars = ["此", "词", "次", "刺", "辞", "瓷"];
+        let mut all_shared_pool: Vec<RankedCandidate> = tail_chars
+            .iter()
+            .enumerate()
+            .map(|(i, ch)| {
+                let term = format!("这都不能组成{ch}");
+                RankedCandidate {
+                    candidate: Candidate {
+                        stable_id: 9000 + i as u64,
+                        term,
+                        pinyin: "zhe dou bu neng zu cheng ci".into(),
+                        weight: 1000.0 - i as f32,
+                        score_kind: CandidateScoreKind::DecoderLogScore,
+                        source_role: LexiconLayerRole::Trusted,
+                        lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                            covered_syllables: 5,
+                            total_syllables: 7,
+                        },
+                        terms: vec!["这".into(), "都不能".into(), "组成".into(), (*ch).into()],
+                        term_pinyin: vec![
+                            "zhe".into(),
+                            "dou bu neng".into(),
+                            "zu cheng".into(),
+                            "ci".into(),
+                        ],
+                    },
+                    source: if i == 0 {
+                        CandidateSource::Primary
+                    } else {
+                        CandidateSource::Substitution
+                    },
+                    primary_rank: (i == 0).then_some(0),
+                    lexical_score: 30.0 - i as f32 * 0.2,
+                    char_lp: -40.0,
+                    unknown_chars: false,
+                    covered_syllables: 5,
+                    stage1_score: 5.0 - i as f32 * 0.5,
+                    struct_bonus: 0.0,
+                    neural_score: 0.0,
+                    neural_closure: None,
+                    neural_eos: None,
+                    neural_closure_bonus: 0.0,
+                    user_score: 0.0,
+                    subword_user_score: 0.0,
+                    final_score: 0.0,
+                    is_personal: false,
+                    has_whole_entry: false,
+                    chimera_penalized: false,
+                    spoken_total_bonus: 0.0,
+                }
+            })
+            .collect();
+        let s1_order: Vec<usize> = (0..all_shared_pool.len()).collect();
+        let ran = run_neural_tree_with_hints(
+            Some(&neural_mtx),
+            "",
+            &mut all_shared_pool,
+            &s1_order,
+            8,
+            64,
+            7,
+            &Stage1Hints::default(),
+            NeuralClosureMode::EosOrSep,
+            DECODED_CLOSURE_SCALE_MULTI_TAIL_LONG,
+            DECODED_CLOSURE_SCALE_SINGLE_TAIL_NO_LM_EOS,
+        );
+        assert!(
+            ran,
+            "all-shared-(n-1)-prefix pool must run neural + closure scoring via tail_sibs"
+        );
+        for (i, rc) in all_shared_pool.iter().enumerate().take(5) {
+            assert!(
+                rc.neural_closure.is_some(),
+                "expected rank0 + top 4 tail_sibs (idx={i}) to receive neural_closure"
+            );
+        }
+        assert!(
+            all_shared_pool[5].neural_closure.is_none(),
+            "6th tail sibling should remain unscored beyond the 4 tail_sib seats"
+        );
+        let min_scored = all_shared_pool[..5]
+            .iter()
+            .map(|r| r.neural_score)
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            all_shared_pool[5].neural_score <= min_scored + 1e-5,
+            "unscored candidate floor ({}) must never exceed min scored tail_sib ({})",
+            all_shared_pool[5].neural_score,
+            min_scored
+        );
+        assert!(
+            all_shared_pool[1].neural_score > all_shared_pool[0].neural_score,
+            "这都不能组成词 ({}) must outscore 这都不能组成此 ({}) under closure scoring",
+            all_shared_pool[1].neural_score,
+            all_shared_pool[0].neural_score
+        );
+    }
+
+    #[test]
+    fn batch1_audit_fixes_tail_sib_plan_floor_sep_scale_soft_nw_and_tail_symmetry() {
+        let mk_rc = |id: u64,
+                     term: &str,
+                     pinyin: &str,
+                     terms: &[&str],
+                     term_pinyin: &[&str],
+                     cov: usize,
+                     rank: Option<usize>,
+                     source: CandidateSource,
+                     s1: f32| {
+            RankedCandidate {
+                candidate: Candidate {
+                    stable_id: id,
+                    term: term.to_owned(),
+                    pinyin: pinyin.to_owned(),
+                    weight: 1000.0,
+                    score_kind: CandidateScoreKind::DecoderLogScore,
+                    source_role: LexiconLayerRole::Trusted,
+                    lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                        covered_syllables: cov,
+                        total_syllables: pinyin.split_ascii_whitespace().count(),
+                    },
+                    terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+                    term_pinyin: term_pinyin.iter().map(|s| (*s).to_owned()).collect(),
+                },
+                source,
+                primary_rank: rank,
+                lexical_score: 20.0,
+                char_lp: -25.0,
+                unknown_chars: false,
+                covered_syllables: cov,
+                stage1_score: s1,
+                struct_bonus: 0.0,
+                neural_score: -30.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
+                user_score: 0.0,
+                subword_user_score: 0.0,
+                final_score: -10.0,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+                spoken_total_bonus: 0.0,
+            }
+        };
+
+        // 1. All-shared-(n-1)-prefix candidate pool: `plan_neural_tree_candidates` must NOT return
+        //    `None` before collecting `tail_sibs`, and `compute_neural_floor` must fall back to
+        //    the minimum across all `accepted` scores when `base_chosen_len < 2` or `< 2` base
+        //    candidates fit under `edge_budget`.
+        #[cfg(feature = "ort")]
+        {
+            let tail_pool: Vec<RankedCandidate> = ["此", "词", "次", "刺", "辞", "瓷"]
+                .iter()
+                .enumerate()
+                .map(|(i, ch)| {
+                    mk_rc(
+                        100 + i as u64,
+                        &format!("这都不能组成{ch}"),
+                        "zhe dou bu neng zu cheng ci",
+                        &["这", "都不能", "组成", ch],
+                        &["zhe", "dou bu neng", "zu cheng", "ci"],
+                        5,
+                        (i == 0).then_some(0),
+                        if i == 0 {
+                            CandidateSource::Primary
+                        } else {
+                            CandidateSource::Substitution
+                        },
+                        6.0 - i as f32 * 0.5,
+                    )
+                })
+                .collect();
+            let order: Vec<usize> = (0..tail_pool.len()).collect();
+            let plan = plan_neural_tree_candidates(
+                "",
+                &tail_pool,
+                &order,
+                8,
+                7,
+                &Stage1Hints::default(),
+            )
+            .expect("all-shared-(n-1)-prefix pool must produce a neural tree plan");
+            assert_eq!(plan.base_chosen_len, 1);
+            assert_eq!(plan.eval_order, vec![0, 1, 2, 3, 4]);
+            // Suppose rank0 (idx=0) scored -20.0 (highest) while tail_sibs scored lower (-35.0..-25.0).
+            // Floor must be -35.0 (min across accepted), NEVER -20.0 (scores[chosen[0]]).
+            let floor_all_shared = compute_neural_floor(
+                &[0, 1, 2, 3, 4],
+                &[-20.0, -25.0, -30.0, -35.0, -28.0],
+                &plan.base_set,
+                plan.base_chosen_len,
+            );
+            assert!((floor_all_shared - (-35.0)).abs() < 1e-6);
+
+            // When `base_chosen_len == 2` (`base_set = {0, 5}`), if `edge_budget` drops idx=5 leaving
+            // only 1 base element in `accepted = [0, 1, 2]`, floor must still fall back to min(accepted).
+            let base_set_2: HashSet<usize> = [0, 5].into_iter().collect();
+            assert!(
+                (compute_neural_floor(&[0, 1, 2], &[-18.0, -22.0, -29.0], &base_set_2, 2) - (-29.0))
+                    .abs()
+                    < 1e-6
+            );
+            // When BOTH base elements {0, 5} ARE accepted, standard `base_floor` applies (min over {0, 5}).
+            assert!(
+                (compute_neural_floor(&[0, 1, 5], &[-18.0, -40.0, -24.0], &base_set_2, 2) - (-24.0))
+                    .abs()
+                    < 1e-6
+            );
+
+            // Fallback when all competing (n-1)-prefix siblings have wide stage1 gap (> 14 nats):
+            // neural evaluation still runs instead of returning None.
+            let wide_gap_pool = vec![
+                mk_rc(
+                    200,
+                    "这都不能组成此",
+                    "zhe dou bu neng zu cheng ci",
+                    &["这", "都不能", "组成", "此"],
+                    &["zhe", "dou bu neng", "zu cheng", "ci"],
+                    5,
+                    Some(0),
+                    CandidateSource::Primary,
+                    10.0,
+                ),
+                mk_rc(
+                    201,
+                    "这都不能组成词",
+                    "zhe dou bu neng zu cheng ci",
+                    &["这", "都不能", "组成", "词"],
+                    &["zhe", "dou bu neng", "zu cheng", "ci"],
+                    5,
+                    None,
+                    CandidateSource::Substitution,
+                    -10.0, // 20 nats behind s1_top (> 14.0)
+                ),
+            ];
+            let wide_plan = plan_neural_tree_candidates(
+                "",
+                &wide_gap_pool,
+                &[0, 1],
+                8,
+                7,
+                &Stage1Hints::default(),
+            )
+            .expect("wide-gap all-shared-(n-1)-prefix pool must fall back instead of skipping neural");
+            assert_eq!(wide_plan.eval_order, vec![0, 1]);
+        }
+
+        // 2. `decoded_single_tail_closure_scale` mode parity with `lm_eos_closure_bonus`:
+        //    In `Sep` mode, `lm_eos_closure_bonus` is inactive, so `has_char_eos == true` MUST keep
+        //    the full `1.55` scale instead of dropping to `1.00`.
+        assert_eq!(
+            decoded_single_tail_closure_scale(3, true, NeuralClosureMode::Eos),
+            DECODED_CLOSURE_SCALE_SINGLE_TAIL_SHORT
+        );
+        assert_eq!(
+            decoded_single_tail_closure_scale(7, false, NeuralClosureMode::Eos),
+            DECODED_CLOSURE_SCALE_SINGLE_TAIL_NO_LM_EOS
+        );
+        assert_eq!(
+            decoded_single_tail_closure_scale(7, false, NeuralClosureMode::Sep),
+            DECODED_CLOSURE_SCALE_SINGLE_TAIL_NO_LM_EOS
+        );
+        assert_eq!(
+            decoded_single_tail_closure_scale(7, true, NeuralClosureMode::Eos),
+            DECODED_CLOSURE_SCALE_SINGLE_TAIL_WITH_LM_EOS
+        );
+        assert_eq!(
+            decoded_single_tail_closure_scale(7, true, NeuralClosureMode::EosOrSep),
+            DECODED_CLOSURE_SCALE_SINGLE_TAIL_WITH_LM_EOS
+        );
+        assert_eq!(
+            decoded_single_tail_closure_scale(7, true, NeuralClosureMode::Sep),
+            DECODED_CLOSURE_SCALE_SINGLE_TAIL_NO_LM_EOS
+        );
+
+        // 3. `shares_last_k_chars` & `same_final_tail` across differing tail segmentations
+        //    (`少写了|一个字` vs `烧|写了一个|字`): closure noise must not flip earlier words.
+        assert!(shares_last_k_chars("少写了一个字", "烧写了一个字", 2));
+        assert!(!shares_last_k_chars("去办事", "去半事", 2));
+        assert!(!shares_last_k_chars("字", "字", 2));
+        assert!(!shares_last_k_chars("少写了一个字", "烧写了一个字", 0));
+
+        let (lex, lm) = test_lexicon_and_lm();
+        let personal = HashSet::new();
+        let mut r0_zi = mk_rc(
+            300,
+            "少写了一个字",
+            "shao xie le yi ge zi",
+            &["少写了", "一个字"],
+            &["shao xie le", "yi ge zi"],
+            6,
+            Some(0),
+            CandidateSource::Primary,
+            5.0,
+        );
+        let mut r1_zi = mk_rc(
+            301,
+            "烧写了一个字",
+            "shao xie le yi ge zi",
+            &["烧", "写了一个", "字"],
+            &["shao", "xie le yi ge", "zi"],
+            6,
+            Some(1),
+            CandidateSource::Primary,
+            5.0,
+        );
+        r0_zi.neural_closure = Some(-3.20);
+        r0_zi.neural_closure_bonus = -1.80;
+        r0_zi.final_score = -23.0;
+        r1_zi.neural_closure = Some(-1.40);
+        r1_zi.neural_closure_bonus = 0.0;
+        r1_zi.final_score = -21.2; // +1.80 lead ONLY from closure noise on shared suffix "个字"
+        let base_zi = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "shaoxieleyigezi".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![r0_zi.candidate.clone(), r1_zi.candidate.clone()],
+        };
+        let rows_zi = vec![
+            (r0_zi.candidate.clone(), "shaoxieleyigezi".len()),
+            (r1_zi.candidate.clone(), "shaoxieleyigezi".len()),
+        ];
+        let req_zi = base_request(&lex, &lm, &personal, "shaoxieleyigezi", &base_zi, &rows_zi);
+        let picked_zi = select_top_candidate_with_soft_carry_clause_and_hints(
+            &req_zi,
+            &[r0_zi.clone(), r1_zi.clone()],
+            &HashMap::new(),
+            "",
+            "",
+            false,
+            0.0,
+            6,
+            &StructuredContextSlots::default(),
+            &Stage1Hints::default(),
+        );
+        assert_eq!(
+            picked_zi, 0,
+            "closure noise on shared 2-char suffix 个字 across different segmentations must not flip 少写了一个字 -> 烧写了一个字"
+        );
+
+        // 4. `effective_neural_weight_for_soft_carry` parity between Stage-2 and Stage-2.5:
+        //    When `soft_weight = 0.45` and `soft_clause = ""`, effective neural weight MUST stay
+        //    unscaled (`1.15`), whereas with non-empty `soft_clause` it scales by `0.45 + 0.55*0.45`.
+        let base_nw = req_zi.weights.neural_weight;
+        assert!(
+            (effective_neural_weight_for_soft_carry(base_nw, "", 0.45) - base_nw).abs() < 1e-6
+        );
+        let expected_scaled = base_nw * (0.45 + 0.55 * 0.45);
+        assert!(
+            (effective_neural_weight_for_soft_carry(base_nw, "上一句，", 0.45) - expected_scaled)
+                .abs()
+                < 1e-6
+        );
+        // Verify Stage-2.5 unscaling uses the exact Stage-2 `eff_nw`:
+        // `lead = 3.20`, `delta_bonus = 1.80`:
+        //   - empty `soft_clause` (`eff_nw = 1.15`): `3.20 - 1.15 * 1.80 = 1.13 < 1.60` -> holds rank0 (0)
+        //   - non-empty `soft_clause` (`eff_nw = 0.802125`): `3.20 - 0.802125 * 1.80 = 1.756 >= 1.60` -> promotes (1)
+        let mut r0_sw = r0_zi;
+        let mut r1_sw = r1_zi;
+        r0_sw.final_score = -23.0;
+        r1_sw.final_score = -19.8; // lead = +3.20
+        let picked_empty_clause = select_top_candidate_with_soft_carry_clause_and_hints(
+            &req_zi,
+            &[r0_sw.clone(), r1_sw.clone()],
+            &HashMap::new(),
+            "",
+            "",
+            false,
+            0.45,
+            6,
+            &StructuredContextSlots::default(),
+            &Stage1Hints::default(),
+        );
+        let picked_with_clause = select_top_candidate_with_soft_carry_clause_and_hints(
+            &req_zi,
+            &[r0_sw, r1_sw],
+            &HashMap::new(),
+            "",
+            "上一句，",
+            false,
+            0.45,
+            6,
+            &StructuredContextSlots::default(),
+            &Stage1Hints::default(),
+        );
+        assert_eq!(
+            picked_empty_clause, 0,
+            "empty soft_clause with soft_weight=0.45 must use unscaled Stage-2 eff_nw"
+        );
+        assert_eq!(
+            picked_with_clause, 1,
+            "non-empty soft_clause with soft_weight=0.45 must use scaled Stage-2 eff_nw"
+        );
+
+        // 5. Unscored candidate (`neural_closure == None`) sharing the same tail must NOT be
+        //    falsely docked by `-eff_nw * rank0.neural_closure_bonus`, and symmetric `promo_order`
+        //    must let a shared-tail earlier-word winner overcome negative closure noise that pulled
+        //    its raw `final_score` below `rank0.final_score`.
+        let mut r0_unscored_guard = mk_rc(
+            310,
+            "任务效果",
+            "ren wu xiao guo",
+            &["任务", "效果"],
+            &["ren wu", "xiao guo"],
+            4,
+            Some(0),
+            CandidateSource::Primary,
+            5.0,
+        );
+        let mut r1_unscored_cand = mk_rc(
+            311,
+            "人务效果",
+            "ren wu xiao guo",
+            &["人务", "效果"],
+            &["ren wu", "xiao guo"],
+            4,
+            Some(1),
+            CandidateSource::Primary,
+            5.0,
+        );
+        r0_unscored_guard.neural_closure = Some(-4.0);
+        r0_unscored_guard.neural_closure_bonus = -2.5;
+        r0_unscored_guard.final_score = -25.0;
+        r1_unscored_cand.neural_closure = None; // unscored: received floor, NOT +2.5 closure bonus!
+        r1_unscored_cand.neural_closure_bonus = 0.0;
+        r1_unscored_cand.final_score = -23.0; // genuine +2.0 lead >= 1.60
+        let base_ug = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "renwuxiaoguo".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![
+                r0_unscored_guard.candidate.clone(),
+                r1_unscored_cand.candidate.clone(),
+            ],
+        };
+        let rows_ug = vec![
+            (r0_unscored_guard.candidate.clone(), "renwuxiaoguo".len()),
+            (r1_unscored_cand.candidate.clone(), "renwuxiaoguo".len()),
+        ];
+        let req_ug = base_request(&lex, &lm, &personal, "renwuxiaoguo", &base_ug, &rows_ug);
+        let picked_ug = select_top_candidate_with_soft_carry_clause_and_hints(
+            &req_ug,
+            &[r0_unscored_guard, r1_unscored_cand],
+            &HashMap::new(),
+            "",
+            "",
+            false,
+            0.0,
+            4,
+            &StructuredContextSlots::default(),
+            &Stage1Hints::default(),
+        );
+        assert_eq!(
+            picked_ug, 1,
+            "unscored shared-tail candidate (neural_closure=None) must not be falsely docked by rank0's closure penalty"
+        );
+
+        let mut r0_neg_noise = mk_rc(
+            312,
+            "我有申请了个",
+            "wo you shen qing le ge",
+            &["我", "有", "申请了", "个"],
+            &["wo", "you", "shen qing le", "ge"],
+            3,
+            Some(0),
+            CandidateSource::Primary,
+            5.0,
+        );
+        let mut r1_neg_noise = mk_rc(
+            313,
+            "我又申请了个",
+            "wo you shen qing le ge",
+            &["我又", "申请了", "个"],
+            &["wo you", "shen qing le", "ge"],
+            5,
+            Some(1),
+            CandidateSource::Primary,
+            5.0,
+        );
+        // Raw final_score of r1 (-33.0) is BELOW r0 (-32.5) solely due to -2.0 closure noise
+        // (-2.30 final_score swing) on the identical tail "申请了个". Closure-free lead = +1.80 >= 1.60!
+        r0_neg_noise.neural_closure = Some(-3.0);
+        r0_neg_noise.neural_closure_bonus = -2.0;
+        r0_neg_noise.final_score = -32.5;
+        r1_neg_noise.neural_closure = Some(-4.3);
+        r1_neg_noise.neural_closure_bonus = -4.0;
+        r1_neg_noise.final_score = -33.0;
+        let base_nn = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "woyoushenqinglege".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![
+                r0_neg_noise.candidate.clone(),
+                r1_neg_noise.candidate.clone(),
+            ],
+        };
+        let rows_nn = vec![
+            (r0_neg_noise.candidate.clone(), "woyoushenqinglege".len()),
+            (r1_neg_noise.candidate.clone(), "woyoushenqinglege".len()),
+        ];
+        let req_nn = base_request(&lex, &lm, &personal, "woyoushenqinglege", &base_nn, &rows_nn);
+        let picked_nn = select_top_candidate_with_soft_carry_clause_and_hints(
+            &req_nn,
+            &[r0_neg_noise, r1_neg_noise],
+            &HashMap::new(),
+            "",
+            "",
+            false,
+            0.0,
+            6,
+            &StructuredContextSlots::default(),
+            &Stage1Hints::default(),
+        );
+        assert_eq!(
+            picked_nn, 1,
+            "negative closure noise on shared tail 申请了个 must not push winning 我又申请了个 behind rank0 and short-circuit promotion"
+        );
+
+        // 6. Crowded `top_k = MAX_NEURAL_CANDIDATES` pool: reserved `tail_sibs` must NEVER be
+        //    starved to 0 seats when `chosen` fills 16 non-sibling candidates, and `eval_order.len()`
+        //    must stay strictly `<= MAX_NEURAL_CANDIDATES`.
+        #[cfg(feature = "ort")]
+        {
+            let mut crowded_pool = Vec::<RankedCandidate>::new();
+            crowded_pool.push(mk_rc(
+                400,
+                "这都不能组成此",
+                "zhe dou bu neng zu cheng ci",
+                &["这", "都不能", "组成", "此"],
+                &["zhe", "dou bu neng", "zu cheng", "ci"],
+                5,
+                Some(0),
+                CandidateSource::Primary,
+                10.0,
+            ));
+            // Stage-1 #2 is an (n-1)-prefix tail sibling that gets skipped during `chosen` loop.
+            crowded_pool.push(mk_rc(
+                401,
+                "这都不能组成词",
+                "zhe dou bu neng zu cheng ci",
+                &["这", "都不能", "组成", "词"],
+                &["zhe", "dou bu neng", "zu cheng", "ci"],
+                5,
+                Some(1),
+                CandidateSource::Primary,
+                9.9,
+            ));
+            // 18 non-sibling candidates with lower stage1 scores that would fill all 16 `chosen` slots.
+            let prefixes = [
+                "者", "折", "哲", "遮", "浙", "蛰", "锗", "蔗", "摺", "辙", "柘", "赭", "褶",
+                "辄", "磔", "鹧", "蜇", "詟",
+            ];
+            for (k, ch) in prefixes.iter().enumerate() {
+                crowded_pool.push(mk_rc(
+                    410 + k as u64,
+                    &format!("{ch}都不能组成此"),
+                    "zhe dou bu neng zu cheng ci",
+                    &[ch, "都不能", "组成", "此"],
+                    &["zhe", "dou bu neng", "zu cheng", "ci"],
+                    5,
+                    None,
+                    CandidateSource::Recall,
+                    9.0 - k as f32 * 0.1,
+                ));
+            }
+            let order: Vec<usize> = (0..crowded_pool.len()).collect();
+            let plan = plan_neural_tree_candidates(
+                "",
+                &crowded_pool,
+                &order,
+                MAX_NEURAL_CANDIDATES,
+                7,
+                &Stage1Hints::default(),
+            )
+            .expect("crowded pool plan");
+            assert!(
+                plan.eval_order.len() <= MAX_NEURAL_CANDIDATES,
+                "eval_order must respect MAX_NEURAL_CANDIDATES, got {}",
+                plan.eval_order.len()
+            );
+            assert!(
+                plan.eval_order.contains(&1),
+                "Stage-1 #2 tail sibling (idx=1) must NEVER be starved when chosen fills 16 seats: {:?}",
+                plan.eval_order
+            );
+
+            // 7. `closure_raw_and_penalty` keeps healthy multi-char nouns well below the hijack
+            //    threshold (`lse=-1.60` pays `0.0`), strongly penalizes unclosable multi-char
+            //    glue (`eos=-6.56`), and caps extreme single-char fragment outliers
+            //    (`lse=-7.98, eos=-9.13`) at `CLOSURE_MAX_PENALTY`.
+            let healthy_noun = ime_model_ort::NeuralClosureScore {
+                prefix: -30.4,
+                first_edge: -3.0,
+                eos: -2.02,
+                sep: -2.86,
+            };
+            let (_, noun_pen) = closure_raw_and_penalty(
+                NeuralClosureMode::EosOrSep,
+                healthy_noun,
+                true,
+                false,
+            );
+            assert!(
+                noun_pen.abs() < 1e-6,
+                "healthy multi-char noun (lse=-1.66 >= -1.85) must pay 0.0 penalty, got {noun_pen}"
+            );
+            let bad_glue = ime_model_ort::NeuralClosureScore {
+                prefix: -30.7,
+                first_edge: -3.0,
+                eos: -6.56,
+                sep: -3.26,
+            };
+            let (_, glue_pen) =
+                closure_raw_and_penalty(NeuralClosureMode::EosOrSep, bad_glue, true, false);
+            assert!(
+                glue_pen < -2.8,
+                "unclosable multi-char glue (该把, eos=-6.56) must still receive strong penalty, got {glue_pen}"
+            );
+            let extreme_frag = ime_model_ort::NeuralClosureScore {
+                prefix: -19.4,
+                first_edge: -3.0,
+                eos: -9.13,
+                sep: -8.33,
+            };
+            let (_, frag_pen) =
+                closure_raw_and_penalty(NeuralClosureMode::EosOrSep, extreme_frag, true, true);
+            assert!(
+                (frag_pen - CLOSURE_MAX_PENALTY).abs() < 1e-6,
+                "extreme single-char fragment outlier must clamp to CLOSURE_MAX_PENALTY ({CLOSURE_MAX_PENALTY}), got {frag_pen}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch1_stage1_tail_compensation_anti_fragmentation_and_sep_lm_eos_gating() {
+        let entries_no_multi = vec![
+            SourceEntry { term: "少写了".into(), pinyin: "shao xie le".into(), weight: 5_500.0 },
+            SourceEntry { term: "烧".into(), pinyin: "shao".into(), weight: 235_000.0 },
+            SourceEntry { term: "少".into(), pinyin: "shao".into(), weight: 1_940_000.0 },
+            SourceEntry { term: "写了一个".into(), pinyin: "xie le yi ge".into(), weight: 18_000.0 },
+            SourceEntry { term: "子".into(), pinyin: "zi".into(), weight: 8_600_000.0 },
+            SourceEntry { term: "字".into(), pinyin: "zi".into(), weight: 900_000.0 },
+        ];
+        let mut entries_with_multi = entries_no_multi.clone();
+        entries_with_multi.push(SourceEntry {
+            term: "一个字".into(),
+            pinyin: "yi ge zi".into(),
+            weight: 25_000.0,
+        });
+        let lexicon_no_multi = Lexicon::from_bytes(encode(&entries_no_multi).unwrap()).unwrap();
+        let lexicon_with_multi = Lexicon::from_bytes(encode(&entries_with_multi).unwrap()).unwrap();
+        let lm_with_eos = HybridLanguageModel::from_bytes(
+            encode_hybrid_lm(HybridLmBuildInput {
+                words: vec![("<unk>".into(), 1e-6, 0.9), ("<s>".into(), 1e-4, 0.9)],
+                chars: vec![
+                    ('\0', 1e-6, 0.9),
+                    ('\x01', 1e-4, 0.9),
+                    ('\x02', 0.05, 0.5), // explicit <eos>
+                    ('少', 0.02, 0.5),
+                    ('烧', 0.01, 0.5),
+                    ('写', 0.02, 0.5),
+                    ('了', 0.05, 0.5),
+                    ('一', 0.05, 0.5),
+                    ('个', 0.05, 0.5),
+                    ('字', 0.02, 0.5),
+                    ('子', 0.04, 0.5),
+                ],
+                word_bigrams: vec![],
+                word_trigrams: vec![],
+                // Give `'字'` a low P(<eos> | 字) = 0.005 (ln = -5.30 < LM_EOS_HEALTHY_CEILING -1.60)
+                // so `lm_eos_closure_bonus` is strictly negative in Eos/EosOrSep and 0.0 in Sep.
+                char_bigrams: vec![(9, 2, 0.005, 0.5), (10, 2, 0.25, 0.5)],
+                char_trigrams: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(lm_with_eos.has_char_eos());
+
+        let mk_cand = |id: u64, term: &str, terms: &[&str], term_py: &[&str], cov: usize| Candidate {
+            stable_id: id,
+            term: term.to_owned(),
+            pinyin: "shao xie le yi ge zi".into(),
+            weight: 1000.0,
+            score_kind: CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: cov,
+                total_syllables: 6,
+            },
+            terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+            term_pinyin: term_py.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let c_r0_zi = mk_cand(
+            1,
+            "少写了一个子",
+            &["少", "写了一个", "子"],
+            &["shao", "xie le yi ge", "zi"],
+            4,
+        );
+        let c_frag_zi = mk_cand(
+            2,
+            "烧写了一个字",
+            &["烧", "写了一个", "字"],
+            &["shao", "xie le yi ge", "zi"],
+            4,
+        );
+        let c_whole_zi = mk_cand(
+            3,
+            "少写了一个字",
+            &["少写了", "一个字"],
+            &["shao xie le", "yi ge zi"],
+            6,
+        );
+        let personal = HashSet::new();
+        let slots = StructuredContextSlots::default();
+
+        // 1. Without a higher-coverage multi-char tail word and without spoken V...O boost,
+        //    `烧|写了一个|字` receives `tail_single_lex_compensation` (~+1.58).
+        let run_s1 = |lex: &Lexicon,
+                      cands: &[Candidate],
+                      rctx: &str,
+                      spoken: Option<&dyn crate::spoken_collocations::SpokenCollocationScorer>|
+         -> f32 {
+            let base = CandidateResolution {
+                kind: CandidateResolutionKind::Decoded,
+                consumed_input_bytes: "shaoxieleyigezi".len(),
+                correction_count: 0,
+                correction_cost: 0,
+                correction: None,
+                candidates: cands.to_vec(),
+            };
+            let rows: Vec<(Candidate, usize)> = cands
+                .iter()
+                .cloned()
+                .map(|c| (c, "shaoxieleyigezi".len()))
+                .collect();
+            let mut req = base_request(lex, &lm_with_eos, &personal, "shaoxieleyigezi", &base, &rows);
+            req.document_right_context = rctx;
+            req.spoken_collocations = spoken;
+            let complete_rows: Vec<(usize, &Candidate)> =
+                rows.iter().enumerate().map(|(i, (c, _))| (i, c)).collect();
+            let (ranked, _, _) = stage1_collect_and_score(
+                &req,
+                &complete_rows,
+                "",
+                "",
+                0.0,
+                false,
+                false,
+                6,
+                &slots,
+            )
+            .unwrap();
+            ranked
+                .iter()
+                .find(|r| r.candidate.term == "烧写了一个字")
+                .unwrap()
+                .stage1_score
+        };
+
+        // 1a. Verify `lm_eos_closure_bonus` is active in Eos ("。") and EosOrSep (""), and 0.0 in
+        //     Sep ("，后续") — matching `decoded_single_tail_closure_scale`'s Sep exemption.
+        let s1_sep_no_multi =
+            run_s1(&lexicon_no_multi, &[c_r0_zi.clone(), c_frag_zi.clone()], "，后续", None);
+        let s1_eos_no_multi =
+            run_s1(&lexicon_no_multi, &[c_r0_zi.clone(), c_frag_zi.clone()], "。", None);
+        let s1_empty_no_multi =
+            run_s1(&lexicon_no_multi, &[c_r0_zi.clone(), c_frag_zi.clone()], "", None);
+        let s1_none_no_multi =
+            run_s1(&lexicon_no_multi, &[c_r0_zi.clone(), c_frag_zi.clone()], "继续", None);
+        // Expected `tail_single_lex_compensation` = 0.70 * ln(8_600_000 / 900_000) ≈ 1.580
+        let expected_comp = (TAIL_SINGLE_LEX_DAMP * (8_600_000.0_f32 / 900_000.0_f32).ln()).min(2.2);
+        assert!(
+            ((s1_sep_no_multi - s1_none_no_multi) - expected_comp).abs() < 1e-3,
+            "Sep mode must apply tail_single_lex_compensation ({expected_comp}) and ZERO lm_eos_closure_bonus, got delta={}",
+            s1_sep_no_multi - s1_none_no_multi
+        );
+        assert!(
+            s1_eos_no_multi < s1_empty_no_multi && s1_empty_no_multi < s1_sep_no_multi - 0.5,
+            "Eos ({s1_eos_no_multi}) < EosOrSep ({s1_empty_no_multi}) < Sep ({s1_sep_no_multi}) must reflect lm_eos_closure_bonus weights"
+        );
+
+        // 1b. With higher-coverage multi-char tail word `少写了|一个字` (`cov=6 > 4`) in pool,
+        //     `breaks_higher_cov_multi_tail` suppresses the fragmentation subsidy on `烧|写了一个|字`.
+        let s1_sep_with_multi = run_s1(
+            &lexicon_with_multi,
+            &[c_r0_zi.clone(), c_frag_zi.clone(), c_whole_zi],
+            "，后续",
+            None,
+        );
+        assert!(
+            ((s1_sep_no_multi - s1_sep_with_multi) - expected_comp).abs() < 1e-3,
+            "presence of higher-cov multi-char tail 一个字 must suppress tail_single_lex_compensation ({expected_comp}), got drop={}",
+            s1_sep_no_multi - s1_sep_with_multi
+        );
+
+        // 1c. Positive guard: a higher-coverage competing multi-char tail word with a DIFFERENT
+        //     tail surface (e.g. `一个子` vs `一个字`) must NOT suppress `tail_single_lex_compensation`
+        //     for a clean single-char tail (`字`).
+        let mut entries_diff_multi = entries_no_multi.clone();
+        entries_diff_multi.push(SourceEntry {
+            term: "一个子".into(),
+            pinyin: "yi ge zi".into(),
+            weight: 25_000.0,
+        });
+        let lexicon_diff_multi =
+            Lexicon::from_bytes(encode(&entries_diff_multi).unwrap()).unwrap();
+        let c_diff_multi = mk_cand(
+            4,
+            "少写了一个子",
+            &["少写了", "一个子"],
+            &["shao xie le", "yi ge zi"],
+            6,
+        );
+        let s1_sep_diff_multi = run_s1(
+            &lexicon_diff_multi,
+            &[c_diff_multi.clone(), c_frag_zi.clone()],
+            "，后续",
+            None,
+        );
+        let s1_none_diff_multi = run_s1(
+            &lexicon_diff_multi,
+            &[c_diff_multi, c_frag_zi.clone()],
+            "继续",
+            None,
+        );
+        assert!(
+            ((s1_sep_diff_multi - s1_none_diff_multi) - expected_comp).abs() < 1e-3,
+            "different-surface multi-char tail 一个子 must NOT suppress tail_single_lex_compensation on 字 (delta={})",
+            s1_sep_diff_multi - s1_none_diff_multi
+        );
+
+        // 1d. RecallOnly guard: a `RecallOnly` multi-char tail entry (`w = 2_000`) must NOT
+        //     suppress `tail_single_lex_compensation` on a legitimate single-char tail (`Trusted` only).
+        let mut layered_entries: Vec<ime_lexicon::LayeredSourceEntry> = entries_no_multi
+            .iter()
+            .cloned()
+            .map(|entry| ime_lexicon::LayeredSourceEntry {
+                entry,
+                role: LexiconLayerRole::Trusted,
+            })
+            .collect();
+        layered_entries.push(ime_lexicon::LayeredSourceEntry {
+            entry: SourceEntry {
+                term: "一个字".into(),
+                pinyin: "yi ge zi".into(),
+                weight: 2_000.0,
+            },
+            role: LexiconLayerRole::RecallOnly,
+        });
+        let lexicon_recall_only_multi =
+            Lexicon::from_bytes(ime_lexicon::encode_layered(&layered_entries).unwrap()).unwrap();
+        let c_recall_whole = mk_cand(
+            5,
+            "少写了一个字",
+            &["少写了", "一个字"],
+            &["shao xie le", "yi ge zi"],
+            6,
+        );
+        let s1_sep_recall_multi = run_s1(
+            &lexicon_recall_only_multi,
+            &[c_r0_zi, c_frag_zi.clone(), c_recall_whole.clone()],
+            "，后续",
+            None,
+        );
+        let s1_none_recall_multi = run_s1(
+            &lexicon_recall_only_multi,
+            &[c_frag_zi, c_recall_whole],
+            "继续",
+            None,
+        );
+        assert!(
+            ((s1_sep_recall_multi - s1_none_recall_multi) - expected_comp).abs() < 1e-3,
+            "RecallOnly multi-char tail must NOT suppress tail_single_lex_compensation (delta={})",
+            s1_sep_recall_multi - s1_none_recall_multi
+        );
+    }
+
+    #[test]
+    fn b1_right_context_han_head_and_mid_sentence_modal_suppression() {
+        // Direct Han and Han immediately inside opening quotes/guillemets (`is_direct_han = true`)
+        assert_eq!(
+            extract_right_context_han_head("问题解决"),
+            Some(("问题解决".to_owned(), true))
+        );
+        assert_eq!(
+            extract_right_context_han_head(" 问题解决后面"),
+            Some(("问题解决".to_owned(), true))
+        );
+        assert_eq!(
+            extract_right_context_han_head("《规范》改一下"),
+            Some(("规范".to_owned(), true))
+        );
+        assert_eq!(
+            extract_right_context_han_head("“接口”改一下"),
+            Some(("接口".to_owned(), true))
+        );
+        // Leading short inline ASCII/code/quoted span before Han (`is_direct_han = false`)
+        assert_eq!(
+            extract_right_context_han_head("API改一下"),
+            Some(("改一下".to_owned(), false))
+        );
+        assert_eq!(
+            extract_right_context_han_head("API v2 改一下"),
+            Some(("改一下".to_owned(), false))
+        );
+        assert_eq!(
+            extract_right_context_han_head("`API`改一下"),
+            Some(("改一下".to_owned(), false))
+        );
+        assert_eq!(
+            extract_right_context_han_head("`API v2`改一下"),
+            Some(("改一下".to_owned(), false))
+        );
+        assert_eq!(
+            extract_right_context_han_head("\"API\"改一下"),
+            Some(("改一下".to_owned(), false))
+        );
+        // Closing backticks & symmetric quotes must classify as Sep (NOT None) and return None
+        for closing_delim in ["`", "`。", "`，下次再说", "\"", "\"。", "\"，下次再说", "'。", "”"] {
+            assert_eq!(
+                neural_closure_mode(closing_delim),
+                NeuralClosureMode::Sep,
+                "closing delimiter {closing_delim:?} must classify as Sep, not mid-sentence None"
+            );
+            assert_eq!(
+                extract_right_context_han_head(closing_delim),
+                None,
+                "closing delimiter {closing_delim:?} must not extract a mid-sentence Han head"
+            );
+        }
+        // Clause-break comma after ASCII must NOT jump across the comma
+        assert_eq!(extract_right_context_han_head("API, 改一下"), None);
+        // Sentence/clause closing punctuation & empty right context must return None
+        for closing in ["", "   ", "。", "，明天上线", "”", "（明天上线）", "；后续"] {
+            assert_eq!(
+                extract_right_context_han_head(closing),
+                None,
+                "closing right context {closing:?} must not extract a mid-sentence Han head"
+            );
+        }
+
+        // Modal frame suppression targets clause-final modal clitics (`吧/吗/呢/啊/呀`) only,
+        // leaving aspectual particles (`了/过/着`) untouched.
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            mid_sentence_modal_frame_suppression(
+                &s(&["按", "这个", "方案", "改", "吧"]),
+                &s(&["an", "zhe ge", "fang an", "gai", "ba"])
+            ),
+            2.0
+        );
+        assert_eq!(
+            mid_sentence_modal_frame_suppression(
+                &s(&["不", "知道", "吗"]),
+                &s(&["bu", "zhi dao", "ma"])
+            ),
+            5.0
+        );
+        assert_eq!(
+            mid_sentence_modal_frame_suppression(
+                &s(&["按", "这个", "方案", "改", "了"]),
+                &s(&["an", "zhe ge", "fang an", "gai", "le"])
+            ),
+            0.0
+        );
+        assert_eq!(
+            mid_sentence_modal_frame_suppression(
+                &s(&["按", "这个", "方案", "该", "把"]),
+                &s(&["an", "zhe ge", "fang an", "gai", "ba"])
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn a1_stage3_retains_strong_2p1_trusted_composition_under_exact_3char_homophone() {
+        let entries = vec![
+            SourceEntry { term: "充值卡".into(), pinyin: "chong zhi ka".into(), weight: 62_930.0 },
+            SourceEntry { term: "充值".into(), pinyin: "chong zhi".into(), weight: 111_790.0 },
+            SourceEntry { term: "重置".into(), pinyin: "chong zhi".into(), weight: 46_281.0 },
+            SourceEntry { term: "重制".into(), pinyin: "chong zhi".into(), weight: 3_759.0 },
+            SourceEntry { term: "卡".into(), pinyin: "ka".into(), weight: 402_256.0 },
+            SourceEntry { term: "咖".into(), pinyin: "ka".into(), weight: 75_454.0 },
+        ];
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm = HybridLanguageModel::from_bytes(
+            encode_hybrid_lm(HybridLmBuildInput {
+                words: vec![
+                    ("<unk>".into(), 1e-6, 1.0),
+                    ("<s>".into(), 1e-4, 1.0),
+                    ("充值卡".into(), 0.005, 0.5),
+                    ("重置".into(), 0.005, 0.5),
+                    ("卡".into(), 0.010, 0.5),
+                ],
+                chars: vec![
+                    ('\0', 1e-6, 1.0),
+                    ('\x01', 1e-4, 1.0),
+                    ('充', 0.01, 0.5),
+                    ('值', 0.01, 0.5),
+                    ('重', 0.01, 0.5),
+                    ('置', 0.01, 0.5),
+                    ('制', 0.01, 0.5),
+                    ('卡', 0.01, 0.5),
+                    ('咖', 0.002, 0.5),
+                ],
+                word_bigrams: vec![],
+                word_trigrams: vec![],
+                char_bigrams: vec![],
+                char_trigrams: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let personal = HashSet::new();
+
+        let mk_rc = |id: u64, term: &str, terms: &[&str], readings: &[&str], whole: bool, cov: usize, score: f32, pr: Option<usize>| RankedCandidate {
+            candidate: Candidate {
+                stable_id: id,
+                term: term.to_owned(),
+                pinyin: "chong zhi ka".into(),
+                weight: 1000.0,
+                score_kind: CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: cov,
+                    total_syllables: 3,
+                },
+                terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+                term_pinyin: readings.iter().map(|s| (*s).to_owned()).collect(),
+            },
+            source: CandidateSource::Primary,
+            primary_rank: pr,
+            lexical_score: score,
+            char_lp: -18.0,
+            unknown_chars: false,
+            covered_syllables: cov,
+            stage1_score: score,
+            struct_bonus: 0.0,
+            neural_score: -20.0,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
+            user_score: 0.0,
+            subword_user_score: 0.0,
+            final_score: score,
+            is_personal: false,
+            has_whole_entry: whole,
+            chimera_penalized: false,
+            spoken_total_bonus: 0.0,
+        };
+
+        let top_exact = mk_rc(1, "充值卡", &["充值卡"], &["chong zhi ka"], true, 3, -20.0, Some(0));
+        let strong_2p1 = mk_rc(2, "重置卡", &["重置", "卡"], &["chong zhi", "ka"], false, 2, -31.5, Some(1));
+        let weak_2p1 = mk_rc(3, "重制卡", &["重制", "卡"], &["chong zhi", "ka"], false, 2, -32.0, Some(2));
+        let non_anchor = mk_rc(4, "重置咖", &["重置", "咖"], &["chong zhi", "ka"], false, 2, -31.0, Some(3));
+
+        let res = CandidateResolution {
+            kind: CandidateResolutionKind::Exact,
+            consumed_input_bytes: 10,
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![
+                top_exact.candidate.clone(),
+                strong_2p1.candidate.clone(),
+                weak_2p1.candidate.clone(),
+                non_anchor.candidate.clone(),
+            ],
+        };
+        let rows: Vec<(Candidate, usize)> = res.candidates.iter().cloned().map(|c| (c, 10)).collect();
+        let req = base_request(&lex, &lm, &personal, "chongzhika", &res, &rows);
+        let mut wt = HashMap::new();
+        wt.insert("充值卡".to_owned(), true);
+
+        let out = stage3_format_window(
+            &req,
+            vec![top_exact, strong_2p1, weak_2p1, non_anchor],
+            &wt,
+            0,
+            3,
+        )
+        .unwrap();
+        let terms: Vec<&str> = out.iter().take(3).map(|(c, _)| c.term.as_str()).collect();
+        assert_eq!(terms[0], "充值卡", "exact whole word stays #1: {terms:?}");
+        assert!(
+            terms.contains(&"重置卡"),
+            "strong 2+1 Trusted composition 重置+卡 must survive into Top-3: {terms:?}"
+        );
+        assert!(
+            !terms.contains(&"重制卡") && !terms.contains(&"重置咖"),
+            "weak or non-anchor 2+1 compositions must not enter Top-3: {terms:?}"
+        );
+    }
+
+    #[test]
+    fn held_by_dictionary_protects_trusted_whole_two_char_word_over_uncovered_split() {
+        let entries = vec![
+            SourceEntry { term: "除权".into(), pinyin: "chu quan".into(), weight: 18_600.0 },
+            SourceEntry { term: "出圈".into(), pinyin: "chu quan".into(), weight: 15_158.0 },
+            SourceEntry { term: "除".into(), pinyin: "chu".into(), weight: 400_000.0 },
+            SourceEntry { term: "全".into(), pinyin: "quan".into(), weight: 500_000.0 },
+        ];
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm = HybridLanguageModel::from_bytes(
+            encode_hybrid_lm(ime_lexicon::hybrid_lm::HybridLmBuildInput {
+                words: vec![
+                    ("<unk>".into(), 1e-6, 1.0),
+                    ("<s>".into(), 1e-4, 1.0),
+                    ("除权".into(), 0.01, 0.5),
+                    ("出圈".into(), 0.01, 0.5),
+                ],
+                chars: vec![
+                    ('\0', 1e-6, 1.0),
+                    ('\x01', 1e-4, 1.0),
+                    ('除', 0.01, 0.5),
+                    ('权', 0.01, 0.5),
+                    ('出', 0.01, 0.5),
+                    ('圈', 0.01, 0.5),
+                    ('全', 0.01, 0.5),
+                ],
+                word_bigrams: vec![],
+                word_trigrams: vec![],
+                char_bigrams: vec![(2, 3, 0.05, 0.2), (2, 6, 0.08, 0.2), (4, 5, 0.015, 0.2)],
+                char_trigrams: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let personal = HashSet::new();
+        let mk_rc = |id: u64, term: &str, terms: &[&str], tp: &[&str], whole: bool, cov: usize, lex_s: f32, clp: f32| RankedCandidate {
+            candidate: Candidate {
+                stable_id: id,
+                term: term.to_owned(),
+                pinyin: "chu quan".to_owned(),
+                weight: lex_s,
+                score_kind: CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: cov,
+                    total_syllables: 2,
+                },
+                terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+                term_pinyin: tp.iter().map(|s| (*s).to_owned()).collect(),
+            },
+            source: CandidateSource::Primary,
+            primary_rank: None,
+            lexical_score: lex_s,
+            char_lp: clp,
+            unknown_chars: false,
+            covered_syllables: cov,
+            stage1_score: lex_s + clp,
+            struct_bonus: 0.0,
+            neural_score: 0.0,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
+            user_score: 0.0,
+            subword_user_score: 0.0,
+            final_score: 0.0,
+            is_personal: false,
+            has_whole_entry: whole,
+            chimera_penalized: false,
+            spoken_total_bonus: 0.0,
+        };
+        let whole_word = mk_rc(1, "出圈", &["出圈"], &["chu quan"], true, 2, 9.63, -15.2);
+        let split_1p1 = mk_rc(2, "除全", &["除", "全"], &["chu", "quan"], false, 0, 9.40, -14.2);
+        let res = CandidateResolution {
+            kind: CandidateResolutionKind::Exact,
+            consumed_input_bytes: 7,
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![whole_word.candidate.clone(), split_1p1.candidate.clone()],
+        };
+        let rows: Vec<(Candidate, usize)> = res.candidates.iter().cloned().map(|c| (c, 7)).collect();
+        let req = base_request(&lex, &lm, &personal, "chuquan", &res, &rows);
+        let mut wt = HashMap::new();
+        wt.insert("出圈".to_owned(), true);
+        let mut ranked = vec![whole_word, split_1p1];
+        let hints = Stage1Hints {
+            pron_mismatch_penalties: vec![0.0, 0.0],
+            pron_chimeras: vec![false, false],
+            ..Stage1Hints::default()
+        };
+        stage2_score_contextual(
+            &req,
+            &mut ranked,
+            &wt,
+            "",
+            "",
+            0.0,
+            2,
+            false,
+            &StructuredContextSlots::default(),
+            &hints,
+        );
+        assert!(
+            ranked[0].final_score > ranked[1].final_score,
+            "Trusted 2-char whole word 出圈 must beat uncovered 1+1 split 除全 in held_by_dictionary: whole={:.2}, split={:.2}",
+            ranked[0].final_score,
+            ranked[1].final_score
+        );
+    }
+
+    #[test]
+    fn b1_apply_document_right_context_admits_non_modal_substitution_1p1() {
+        let entries = vec![
+            SourceEntry { term: "按".into(), pinyin: "an".into(), weight: 200_000.0 },
+            SourceEntry { term: "方案".into(), pinyin: "fang an".into(), weight: 200_000.0 },
+            SourceEntry { term: "改".into(), pinyin: "gai".into(), weight: 300_000.0 },
+            SourceEntry { term: "该".into(), pinyin: "gai".into(), weight: 300_000.0 },
+            SourceEntry { term: "吧".into(), pinyin: "ba".into(), weight: 500_000.0 },
+            SourceEntry { term: "把".into(), pinyin: "ba".into(), weight: 500_000.0 },
+        ];
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        // `把 -> 问` has strong bigram support while `吧 -> 问` falls back to low unigram.
+        let lm = HybridLanguageModel::from_bytes(
+            encode_hybrid_lm(HybridLmBuildInput {
+                words: vec![
+                    ("<unk>".into(), 1e-6, 1.0),
+                    ("<s>".into(), 1e-4, 1.0),
+                    ("按".into(), 0.01, 0.5),
+                    ("方案".into(), 0.01, 0.5),
+                    ("改".into(), 0.01, 0.5),
+                    ("该".into(), 0.01, 0.5),
+                    ("吧".into(), 0.01, 0.5),
+                    ("把".into(), 0.01, 0.5),
+                ],
+                chars: vec![
+                    ('\0', 1e-6, 1.0),
+                    ('\x01', 1e-4, 1.0),
+                    ('按', 0.01, 0.5),
+                    ('方', 0.01, 0.5),
+                    ('案', 0.01, 0.5),
+                    ('改', 0.01, 0.5),
+                    ('该', 0.01, 0.5),
+                    ('吧', 0.01, 0.2),
+                    ('把', 0.01, 0.5),
+                    ('问', 0.002, 0.5),
+                    ('题', 0.002, 0.5),
+                ],
+                word_bigrams: vec![],
+                word_trigrams: vec![],
+                char_bigrams: vec![(8, 9, 0.35, 0.5), (9, 10, 0.50, 0.5)],
+                char_trigrams: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let personal = HashSet::new();
+
+        let mk_rc = |id: u64,
+                     term: &str,
+                     terms: &[&str],
+                     readings: &[&str],
+                     source: CandidateSource,
+                     pr: Option<usize>,
+                     score: f32| RankedCandidate {
+            candidate: Candidate {
+                stable_id: id,
+                term: term.to_owned(),
+                pinyin: "an fang an gai ba".into(),
+                weight: 100.0,
+                score_kind: CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: 2,
+                    total_syllables: 5,
+                },
+                terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+                term_pinyin: readings.iter().map(|s| (*s).to_owned()).collect(),
+            },
+            source,
+            primary_rank: pr,
+            lexical_score: score,
+            char_lp: -15.0,
+            unknown_chars: false,
+            covered_syllables: 2,
+            stage1_score: score,
+            struct_bonus: 0.0,
+            neural_score: 0.0,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
+            user_score: 0.0,
+            subword_user_score: 0.0,
+            final_score: score,
+            is_personal: false,
+            has_whole_entry: false,
+            chimera_penalized: false,
+            spoken_total_bonus: 0.0,
+        };
+
+        let modal_top = mk_rc(
+            1,
+            "按方案改吧",
+            &["按", "方案", "改", "吧"],
+            &["an", "fang an", "gai", "ba"],
+            CandidateSource::Primary,
+            Some(0),
+            -10.0,
+        );
+        // Recalled via B1 Substitution with covered_syllables = 2 < 5: must still be eligible in
+        // `apply_document_right_context` and win when right context strongly favors `把 -> 问题`!
+        let sub_1p1 = mk_rc(
+            2,
+            "按方案该把",
+            &["按", "方案", "该", "把"],
+            &["an", "fang an", "gai", "ba"],
+            CandidateSource::Substitution,
+            None,
+            -10.3,
+        );
+        let res = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: 13,
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![modal_top.candidate.clone()],
+        };
+        let rows: Vec<(Candidate, usize)> = vec![(modal_top.candidate.clone(), 13)];
+        let mut req = base_request(&lex, &lm, &personal, "anfangangaiba", &res, &rows);
+        req.document_right_context = "问题";
+        let hints = Stage1Hints {
+            pron_mismatch_penalties: vec![0.0, 0.0],
+            pron_chimeras: vec![false, false],
+            ..Stage1Hints::default()
+        };
+        let winner = apply_document_right_context(
+            &req,
+            &[modal_top, sub_1p1],
+            &HashMap::new(),
+            "",
+            "",
+            5,
+            0,
+            &hints,
+        );
+        assert_eq!(
+            winner, 1,
+            "B1-recalled 1+1 Substitution candidate must be eligible in apply_document_right_context and displace modal top"
+        );
+    }
+
+    #[test]
+    fn insert_pool_cand_upgrades_fragmented_singles_to_full_coverage_trusted_representation() {
+        let entries = vec![
+            SourceEntry { term: "飞".into(), pinyin: "fei".into(), weight: 1_593_760.0 },
+            SourceEntry { term: "了".into(), pinyin: "le".into(), weight: 3_481_216.0 },
+            SourceEntry { term: "好".into(), pinyin: "hao".into(), weight: 2_000_000.0 },
+            SourceEntry { term: "远".into(), pinyin: "yuan".into(), weight: 400_000.0 },
+            SourceEntry { term: "飞了".into(), pinyin: "fei le".into(), weight: 5_161.0 },
+            SourceEntry { term: "好远".into(), pinyin: "hao yuan".into(), weight: 12_650.0 },
+        ];
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let make_cand = |terms: &[&str], readings: &[&str], cov: usize| Candidate {
+            stable_id: 1,
+            term: "飞了好远".to_owned(),
+            pinyin: "fei le hao yuan".to_owned(),
+            weight: 10.0,
+            score_kind: CandidateScoreKind::DecoderLogScore,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: cov,
+                total_syllables: 4,
+            },
+            terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+            term_pinyin: readings.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let frag = make_cand(&["飞", "了", "好", "远"], &["fei", "le", "hao", "yuan"], 0);
+        let full = make_cand(&["飞了", "好远"], &["fei le", "hao yuan"], 4);
+
+        // Order 1: fragmented 0/4 arrives first, full-coverage Trusted 4/4 arrives second -> upgrades!
+        let mut pool = Vec::new();
+        let mut idx_map = HashMap::new();
+        let mut cache = HashMap::new();
+        insert_pool_cand(&lex, "feilehaoyuan", 4, &mut pool, &mut idx_map, &mut cache, frag.clone(), CandidateSource::Primary, Some(0)).unwrap();
+        insert_pool_cand(&lex, "feilehaoyuan", 4, &mut pool, &mut idx_map, &mut cache, full.clone(), CandidateSource::Substitution, None).unwrap();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].0.terms, vec!["飞了", "好远"]);
+        assert_eq!(pool[0].0.lexical_coverage.covered_syllables, 4);
+        assert_eq!(pool[0].1, CandidateSource::Primary);
+
+        // Order 2: full-coverage Trusted 4/4 arrives first, fragmented 0/4 arrives second -> protected!
+        let mut pool2 = Vec::new();
+        let mut idx_map2 = HashMap::new();
+        let mut cache2 = HashMap::new();
+        insert_pool_cand(&lex, "feilehaoyuan", 4, &mut pool2, &mut idx_map2, &mut cache2, full, CandidateSource::Primary, Some(0)).unwrap();
+        insert_pool_cand(&lex, "feilehaoyuan", 4, &mut pool2, &mut idx_map2, &mut cache2, frag, CandidateSource::Primary, Some(1)).unwrap();
+        assert_eq!(pool2.len(), 1);
+        assert_eq!(pool2[0].0.terms, vec!["飞了", "好远"]);
+        assert_eq!(pool2[0].0.lexical_coverage.covered_syllables, 4);
+    }
+
+    #[test]
+    fn exact_two_syllable_contextual_guided_recall_and_empty_context_hold() {
+        let entries = vec![
+            SourceEntry { term: "得知".into(), pinyin: "de zhi".into(), weight: 120_000.0 },
+            SourceEntry { term: "的".into(), pinyin: "de".into(), weight: 5_000_000.0 },
+            SourceEntry { term: "值".into(), pinyin: "zhi".into(), weight: 600_000.0 },
+            SourceEntry { term: "变量".into(), pinyin: "bian liang".into(), weight: 200_000.0 },
+        ];
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm = HybridLanguageModel::from_bytes(
+            encode_hybrid_lm(HybridLmBuildInput {
+                words: vec![
+                    ("<unk>".into(), 1e-6, 0.9),
+                    ("<s>".into(), 1e-4, 0.9),
+                    ("得知".into(), 0.02, 0.5),
+                    ("的".into(), 0.08, 0.5),
+                    ("值".into(), 0.04, 0.5),
+                    ("变量".into(), 0.04, 0.5),
+                ],
+                chars: vec![
+                    ('\0', 1e-6, 0.9),
+                    ('\x01', 1e-4, 0.9),
+                    ('得', 0.02, 0.5),
+                    ('知', 0.02, 0.5),
+                    ('的', 0.08, 0.5),
+                    ('值', 0.04, 0.5),
+                    ('变', 0.03, 0.5),
+                    ('量', 0.03, 0.5),
+                ],
+                word_bigrams: vec![(5, 3, 0.45, 0.5), (3, 4, 0.35, 0.5), (5, 2, 1e-4, 0.5)],
+                word_trigrams: vec![(5, 3, 4, 0.70)],
+                char_bigrams: vec![
+                    (7, 4, 0.45, 0.5),
+                    (4, 5, 0.35, 0.5),
+                    (7, 2, 1e-4, 0.5),
+                    (2, 3, 0.20, 0.5),
+                ],
+                char_trigrams: vec![(7, 4, 5, 0.70)],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let personal = HashSet::new();
+
+        let exact_cand = Candidate {
+            stable_id: ime_lexicon::stable_candidate_id("得知", "de zhi"),
+            term: "得知".into(),
+            pinyin: "de zhi".into(),
+            weight: 120_000.0,
+            score_kind: CandidateScoreKind::LexiconFrequency,
+            source_role: LexiconLayerRole::Trusted,
+            lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                covered_syllables: 2,
+                total_syllables: 2,
+            },
+            terms: vec!["得知".into()],
+            term_pinyin: vec!["de zhi".into()],
+        };
+        let baseline = CandidateResolution {
+            kind: CandidateResolutionKind::Exact,
+            consumed_input_bytes: 5,
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![exact_cand.clone()],
+        };
+        let rows = vec![(exact_cand, 5)];
+
+        // Contextual 2-syllable Exact recalls composed `的值` via Stage-1 guided pass.
+        let mut req_ctx = base_request(&lex, &lm, &personal, "dezhi", &baseline, &rows);
+        req_ctx.context = "返回变量";
+        let out_ctx = rank_and_format(req_ctx).unwrap();
+        assert!(
+            out_ctx.iter().take(3).any(|(c, _)| c.term == "的值"),
+            "contextual 2-syllable Exact must recall composed `的值` into Top-3, got {:?}",
+            out_ctx.iter().map(|(c, _)| c.term.as_str()).collect::<Vec<_>>()
+        );
+
+        // Empty context keeps dictionary hold intact (`得知` stays #1, no split hijack).
+        let req_empty = base_request(&lex, &lm, &personal, "dezhi", &baseline, &rows);
+        let out_empty = rank_and_format(req_empty).unwrap();
+        assert_eq!(out_empty[0].0.term, "得知");
+        assert!(
+            out_empty.iter().take(3).all(|(c, _)| c.term != "的值"),
+            "empty-context 2-syllable Exact must stay held by dictionary, got {:?}",
+            out_empty.iter().map(|(c, _)| c.term.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stage3_top_is_word_comp_window_and_trusted_double_single_and_long_rank0() {
+        let entries = vec![
+            SourceEntry { term: "遵守".into(), pinyin: "zun shou".into(), weight: 90_000.0 },
+            SourceEntry { term: "以下".into(), pinyin: "yi xia".into(), weight: 250_000.0 },
+            SourceEntry { term: "以".into(), pinyin: "yi".into(), weight: 800_000.0 },
+            SourceEntry { term: "下".into(), pinyin: "xia".into(), weight: 900_000.0 },
+            SourceEntry { term: "会议".into(), pinyin: "hui yi".into(), weight: 300_000.0 },
+            SourceEntry { term: "会".into(), pinyin: "hui".into(), weight: 900_000.0 },
+            SourceEntry { term: "一".into(), pinyin: "yi".into(), weight: 1_000_000.0 },
+            SourceEntry { term: "于企业".into(), pinyin: "yu qi ye".into(), weight: 100_000.0 },
+            SourceEntry { term: "案本".into(), pinyin: "an ben".into(), weight: 80_000.0 },
+        ];
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm = HybridLanguageModel::from_bytes(
+            encode_hybrid_lm(HybridLmBuildInput {
+                words: vec![
+                    ("<unk>".into(), 1e-6, 0.9),
+                    ("<s>".into(), 1e-4, 0.9),
+                    ("遵守".into(), 0.02, 0.5),
+                    ("以下".into(), 0.04, 0.5),
+                    ("会议".into(), 0.04, 0.5),
+                ],
+                chars: vec![
+                    ('\0', 1e-6, 0.9),
+                    ('\x01', 1e-4, 0.9),
+                    ('以', 0.04, 0.5),
+                    ('下', 0.04, 0.5),
+                    ('会', 0.04, 0.5),
+                    ('一', 0.04, 0.5),
+                ],
+                word_bigrams: vec![],
+                word_trigrams: vec![],
+                char_bigrams: vec![],
+                char_trigrams: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let personal = HashSet::new();
+
+        let mk_rc = |id: u64,
+                     term: &str,
+                     py: &str,
+                     terms: &[&str],
+                     readings: &[&str],
+                     whole: bool,
+                     cov: usize,
+                     score: f32,
+                     pr: Option<usize>| RankedCandidate {
+            candidate: Candidate {
+                stable_id: id,
+                term: term.to_owned(),
+                pinyin: py.to_owned(),
+                weight: 50_000.0,
+                score_kind: CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: cov,
+                    total_syllables: py.split_ascii_whitespace().count(),
+                },
+                terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+                term_pinyin: readings.iter().map(|s| (*s).to_owned()).collect(),
+            },
+            source: CandidateSource::Primary,
+            primary_rank: pr,
+            lexical_score: score,
+            char_lp: -6.0,
+            unknown_chars: false,
+            covered_syllables: cov,
+            stage1_score: score,
+            struct_bonus: 0.0,
+            neural_score: 0.0,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
+            user_score: 0.0,
+            subword_user_score: 0.0,
+            final_score: score,
+            is_personal: false,
+            has_whole_entry: whole,
+            chimera_penalized: false,
+            spoken_total_bonus: 0.0,
+        };
+
+        // 1. Fix 1B: contextual 3-syl and 2-syl `top_is_word` relax `comp_window`, while
+        //    empty-context 2-syl `top_is_word` keeps the strict 1.5 window.
+        let top_3 = mk_rc(1, "与企业", "yu qi ye", &["与企业"], &["yu qi ye"], true, 3, -10.0, Some(0));
+        let alt_3 = mk_rc(2, "于企业", "yu qi ye", &["于", "企业"], &["yu", "qi ye"], false, 2, -14.5, Some(1));
+        let res_3 = CandidateResolution {
+            kind: CandidateResolutionKind::Exact,
+            consumed_input_bytes: 6,
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![top_3.candidate.clone(), alt_3.candidate.clone()],
+        };
+        let rows_3 = vec![(top_3.candidate.clone(), 6), (alt_3.candidate.clone(), 6)];
+        let mut wt_3 = HashMap::new();
+        wt_3.insert("与企业".to_owned(), true);
+        let mut req_3 = base_request(&lex, &lm, &personal, "yuqiye", &res_3, &rows_3);
+        req_3.context = "适用";
+        let out_3 = stage3_format_window(&req_3, vec![top_3, alt_3], &wt_3, 0, 3).unwrap();
+        assert!(
+            out_3.iter().take(3).any(|(c, _)| c.term == "于企业"),
+            "contextual 3-syl top_is_word must allow composed rival at gap 4.5 <= 5.5"
+        );
+
+        let top_2 = mk_rc(3, "案本", "an ben", &["案本"], &["an ben"], true, 2, -10.0, Some(0));
+        let alt_2 = mk_rc(4, "按本", "an ben", &["按", "本"], &["an", "ben"], false, 0, -13.0, Some(1));
+        let res_2 = CandidateResolution {
+            kind: CandidateResolutionKind::Exact,
+            consumed_input_bytes: 5,
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![top_2.candidate.clone(), alt_2.candidate.clone()],
+        };
+        let rows_2 = vec![(top_2.candidate.clone(), 5), (alt_2.candidate.clone(), 5)];
+        let mut wt_2 = HashMap::new();
+        wt_2.insert("案本".to_owned(), true);
+        let mut req_2_ctx = base_request(&lex, &lm, &personal, "anben", &res_2, &rows_2);
+        req_2_ctx.context = "应当";
+        let out_2_ctx = stage3_format_window(
+            &req_2_ctx,
+            vec![top_2.clone(), alt_2.clone()],
+            &wt_2,
+            0,
+            2,
+        )
+        .unwrap();
+        assert!(
+            out_2_ctx.iter().take(3).any(|(c, _)| c.term == "按本"),
+            "contextual 2-syl top_is_word must allow composed rival at gap 3.0 <= 4.0"
+        );
+        let req_2_empty = base_request(&lex, &lm, &personal, "anben", &res_2, &rows_2);
+        let out_2_empty =
+            stage3_format_window(&req_2_empty, vec![top_2, alt_2], &wt_2, 0, 2).unwrap();
+        assert!(
+            out_2_empty.iter().all(|(c, _)| c.term != "按本"),
+            "empty-context 2-syl top_is_word must keep tight 1.5 window and drop gap=3.0 split"
+        );
+
+        // 2. Fix 3A: `ends_with_two_singles` exempts trusted 2-char tail (`以|下` -> `以下`)
+        //    while still dropping unattested garbage double-single tail (`会|一`).
+        let top_zs = mk_rc(
+            11,
+            "遵守一下",
+            "zun shou yi xia",
+            &["遵守", "一下"],
+            &["zun shou", "yi xia"],
+            false,
+            4,
+            15.0,
+            Some(0),
+        );
+        let alt_zs = mk_rc(
+            12,
+            "遵守以下",
+            "zun shou yi xia",
+            &["遵守", "以", "下"],
+            &["zun shou", "yi", "xia"],
+            false,
+            2,
+            12.0,
+            Some(1),
+        );
+        let res_zs = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "zunshouyixia".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![top_zs.candidate.clone()],
+        };
+        let rows_zs = vec![(top_zs.candidate.clone(), "zunshouyixia".len())];
+        let req_zs = base_request(&lex, &lm, &personal, "zunshouyixia", &res_zs, &rows_zs);
+        let out_zs =
+            stage3_format_window(&req_zs, vec![top_zs, alt_zs], &HashMap::new(), 0, 4).unwrap();
+        assert!(
+            out_zs.iter().take(3).any(|(c, _)| c.term == "遵守以下"),
+            "trusted 2-char tail `以|下` (`以下` >= 20_000) must survive ends_with_two_singles"
+        );
+
+        let top_hy = mk_rc(
+            13,
+            "明天有重要的会议",
+            "ming tian you zhong yao de hui yi",
+            &["明天", "有", "重要的", "会议"],
+            &["ming tian", "you", "zhong yao de", "hui yi"],
+            false,
+            7,
+            15.0,
+            Some(0),
+        );
+        let bad_hy = mk_rc(
+            14,
+            "明天有重要的会一",
+            "ming tian you zhong yao de hui yi",
+            &["明天", "有", "重要的", "会", "一"],
+            &["ming tian", "you", "zhong yao de", "hui", "yi"],
+            false,
+            5,
+            12.0,
+            Some(1),
+        );
+        let res_hy = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "mingtianyouzhongyaodehuiyi".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![top_hy.candidate.clone()],
+        };
+        let rows_hy = vec![(top_hy.candidate.clone(), "mingtianyouzhongyaodehuiyi".len())];
+        let req_hy = base_request(
+            &lex,
+            &lm,
+            &personal,
+            "mingtianyouzhongyaodehuiyi",
+            &res_hy,
+            &rows_hy,
+        );
+        let out_hy =
+            stage3_format_window(&req_hy, vec![top_hy, bad_hy], &HashMap::new(), 0, 8).unwrap();
+        assert!(
+            out_hy.iter().all(|(c, _)| c.term != "明天有重要的会一"),
+            "unattested double-single tail `会|一` must stay dropped"
+        );
+
+        // 3. Fix 3B: long sentence (`syllables >= 6`) retains clean `covered == syllables - 1`
+        //    displaced `rank0` (gap <= 10.5) and full-cov `rank0` (gap <= 13.5), while still
+        //    blocking chimera `rank0`.
+        let r0_long_near = mk_rc(
+            21,
+            "夹持器本身上必须",
+            "jia chi qi ben shen shang bi xu",
+            &["夹持器", "本身", "上", "必须"],
+            &["jia chi qi", "ben shen", "shang", "bi xu"],
+            false,
+            7,
+            -29.0, // gap = 9.0 <= 10.5
+            Some(0),
+        );
+        let top_long = mk_rc(
+            22,
+            "加齿器本身上必须",
+            "jia chi qi ben shen shang bi xu",
+            &["加齿器", "本身", "上", "必须"],
+            &["jia chi qi", "ben shen", "shang", "bi xu"],
+            false,
+            7,
+            -20.0,
+            Some(1),
+        );
+        let res_long = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "jiachiqibenshenshangbixu".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![r0_long_near.candidate.clone()],
+        };
+        let rows_long = vec![(r0_long_near.candidate.clone(), "jiachiqibenshenshangbixu".len())];
+        let req_long = base_request(
+            &lex,
+            &lm,
+            &personal,
+            "jiachiqibenshenshangbixu",
+            &res_long,
+            &rows_long,
+        );
+        let out_long = stage3_format_window(
+            &req_long,
+            vec![r0_long_near.clone(), top_long.clone()],
+            &HashMap::new(),
+            1,
+            8,
+        )
+        .unwrap();
+        assert_eq!(
+            out_long[1].0.term, "夹持器本身上必须",
+            "clean 7/8-covered displaced rank0 on 8-syl sentence must be retained at #2"
+        );
+
+        let mut r0_chimera = r0_long_near;
+        r0_chimera.final_score = -24.0;
+        r0_chimera.chimera_penalized = true;
+        let out_chimera = stage3_format_window(
+            &req_long,
+            vec![r0_chimera, top_long],
+            &HashMap::new(),
+            1,
+            8,
+        )
+        .unwrap();
+        assert!(
+            out_chimera.iter().all(|(c, _)| c.term != "夹持器本身上必须"),
+            "chimera-penalized rank0 must still be dropped"
+        );
+    }
+
+    #[test]
+    fn stage3_two_tier_window_keeps_page1_page2_untouched_and_surfaces_deferred_completes() {
+        let singles = [
+            "是", "时", "事", "实", "十", "市", "使", "世", "示", "式", "视", "试",
+        ];
+        let entries: Vec<SourceEntry> = singles
+            .iter()
+            .enumerate()
+            .map(|(i, s)| SourceEntry {
+                term: (*s).into(),
+                pinyin: "shi".into(),
+                weight: 1_000_000.0 - (i as f32) * 10_000.0,
+            })
+            .collect();
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm = HybridLanguageModel::from_bytes(
+            encode_hybrid_lm(HybridLmBuildInput {
+                words: vec![("<unk>".into(), 1e-6, 0.9), ("<s>".into(), 1e-4, 0.9)],
+                chars: vec![('\0', 1e-6, 0.9), ('\x01', 1e-4, 0.9)],
+                word_bigrams: vec![],
+                word_trigrams: vec![],
+                char_bigrams: vec![],
+                char_trigrams: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let personal = HashSet::new();
+
+        let mk_sent = |id: u64, term: &str, t0: &str, t1: &str, score: f32, pr: Option<usize>| {
+            RankedCandidate {
+                candidate: Candidate {
+                    stable_id: id,
+                    term: term.to_owned(),
+                    pinyin: "shi jian fang an".into(),
+                    weight: score,
+                    score_kind: CandidateScoreKind::DecoderLogScore,
+                    source_role: LexiconLayerRole::Trusted,
+                    lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                        covered_syllables: 4,
+                        total_syllables: 4,
+                    },
+                    terms: vec![t0.to_owned(), t1.to_owned()],
+                    term_pinyin: vec!["shi jian".into(), "fang an".into()],
+                },
+                source: CandidateSource::Primary,
+                primary_rank: pr,
+                lexical_score: score,
+                char_lp: -5.0,
+                unknown_chars: false,
+                covered_syllables: 4,
+                stage1_score: score,
+                struct_bonus: 0.0,
+                neural_score: 0.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
+                user_score: 0.0,
+                subword_user_score: 0.0,
+                final_score: score,
+                is_personal: false,
+                has_whole_entry: false,
+                chimera_penalized: false,
+                spoken_total_bonus: 0.0,
+            }
+        };
+
+        let mut floor_rescued = mk_sent(7, "示建方案", "示建", "方案", 16.5, Some(6));
+        floor_rescued.final_score = 5.0; // gap = 15.0 > 12.5 (simulates neural_floor), but s1_gap = 3.5 <= 9.0 -> rescued!
+        let cands = vec![
+            mk_sent(1, "时间方案", "时间", "方案", 20.0, Some(0)),
+            mk_sent(2, "实践方案", "实践", "方案", 19.0, Some(1)),
+            mk_sent(3, "事件方案", "事件", "方案", 18.0, Some(2)),
+            mk_sent(4, "实件方案", "实件", "方案", 17.0, Some(3)),
+            mk_sent(5, "时建方案", "时建", "方案", 16.0, Some(4)),
+            mk_sent(6, "试建方案", "试建", "方案", 15.0, Some(5)),
+            floor_rescued,
+            mk_sent(8, "远差方案", "远差", "方案", 4.0, Some(7)), // gap = 16.0 > 12.5 & s1_gap = 16.0 > 9.0 -> excluded
+        ];
+        let res = CandidateResolution {
+            kind: CandidateResolutionKind::Decoded,
+            consumed_input_bytes: "shijianfangan".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: vec![cands[0].candidate.clone()],
+        };
+        let rows = vec![(cands[0].candidate.clone(), "shijianfangan".len())];
+        let mut req = base_request(&lex, &lm, &personal, "shijianfangan", &res, &rows);
+        req.limit = 20;
+
+        let out = stage3_format_window(&req, cands, &HashMap::new(), 0, 4).unwrap();
+        let terms: Vec<&str> = out.iter().map(|(c, _)| c.term.as_str()).collect();
+        // Page 1 ranks 1..=3: Tier-1 top + 2 composed alts (max_composed_alternatives = 2).
+        assert_eq!(&terms[0..3], &["时间方案", "实践方案", "事件方案"]);
+        // Ranks 4..=10: 7 leading single chars (Page 1 & Page 2 leading singles untouched).
+        assert!(
+            terms[3..10].iter().all(|t| t.chars().count() == 1),
+            "ranks 4..=10 must stay leading singles before deferred completes, got {terms:?}"
+        );
+        // Page 3 ranks 11..=14: clean overflow + Stage-1-strong neural-floor candidate ahead of rare singles.
+        assert_eq!(
+            &terms[10..14],
+            &["实件方案", "时建方案", "试建方案", "示建方案"],
+            "clean overflow & Stage-1-strong neural-floor completes must surface at Page 3, got {terms:?}"
+        );
+        // Large-gap weak Stage-1 noise must never enter Tier-1 or Tier-2.
+        assert!(
+            !terms.contains(&"远差方案"),
+            "large-gap weak-Stage-1 candidate must stay excluded from deferred completes, got {terms:?}"
+        );
+    }
+
+    #[test]
+    fn large_neural_score_scale_preserves_recall_only_and_held_dictionary_hygiene() {
+        // 1. Scale invariant: baseline 1.15 stays strictly 1.0; large tier (2.25) scales > 1.0.
+        assert!((neural_score_scale(1.15) - 1.0).abs() < 1e-6);
+        assert!((neural_score_scale(0.80) - 1.0).abs() < 1e-6);
+        let large_w = EngineWeights::for_large_neural();
+        assert!((large_w.neural_weight - 2.25).abs() < 1e-6);
+        assert!(neural_score_scale(large_w.neural_weight) > 1.35);
+
+        // 2. Protection counterexample: empty-context 2-syllable Exact (`held_by_dictionary`)
+        //    must NOT widen `recall_only_word_window` (9.5) under `for_large_neural()`, keeping
+        //    low-weight `RecallOnly` terms (`raw_gap = 10.5 > 9.5`, yet `10.5 / 1.386 = 7.57 < 9.5`)
+        //    strictly off Page 1.
+        let entries = vec![
+            SourceEntry {
+                term: "几把".into(),
+                pinyin: "ji ba".into(),
+                weight: 120_000.0,
+            },
+            SourceEntry {
+                term: "即把".into(),
+                pinyin: "ji ba".into(),
+                weight: 60_000.0,
+            },
+            SourceEntry {
+                term: "几".into(),
+                pinyin: "ji".into(),
+                weight: 80_000.0,
+            },
+        ];
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm = HybridLanguageModel::from_bytes(
+            encode_hybrid_lm(HybridLmBuildInput {
+                words: vec![("<unk>".into(), 1e-6, 0.9), ("<s>".into(), 1e-4, 0.9)],
+                chars: vec![('\0', 1e-6, 0.9), ('\x01', 1e-4, 0.9)],
+                word_bigrams: vec![],
+                word_trigrams: vec![],
+                char_bigrams: vec![],
+                char_trigrams: vec![],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let personal = HashSet::new();
+        let mk_whole = |id: u64, term: &str, weight: f32, role: LexiconLayerRole, score: f32, pr: usize| {
+            RankedCandidate {
+                candidate: Candidate {
+                    stable_id: id,
+                    term: term.to_owned(),
+                    pinyin: "ji ba".to_owned(),
+                    weight,
+                    score_kind: CandidateScoreKind::LexiconFrequency,
+                    source_role: role,
+                    lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                        covered_syllables: 2,
+                        total_syllables: 2,
+                    },
+                    terms: vec![term.to_owned()],
+                    term_pinyin: vec!["ji ba".to_owned()],
+                },
+                source: CandidateSource::Primary,
+                primary_rank: Some(pr),
+                lexical_score: score,
+                char_lp: 0.0,
+                unknown_chars: false,
+                covered_syllables: 2,
+                stage1_score: score,
+                struct_bonus: 0.0,
+                neural_score: 0.0,
+                neural_closure: None,
+                neural_eos: None,
+                neural_closure_bonus: 0.0,
+                user_score: 0.0,
+                subword_user_score: 0.0,
+                final_score: score,
+                is_personal: false,
+                has_whole_entry: true,
+                chimera_penalized: false,
+                spoken_total_bonus: 0.0,
+            }
+        };
+        let cands = vec![
+            mk_whole(1, "几把", 120_000.0, LexiconLayerRole::Trusted, 20.0, 0),
+            mk_whole(2, "即把", 60_000.0, LexiconLayerRole::Trusted, 18.0, 1),
+            mk_whole(3, "低频词", 500.0, LexiconLayerRole::RecallOnly, 9.5, 4), // raw_gap = 10.5 > 9.5
+        ];
+        let res = CandidateResolution {
+            kind: CandidateResolutionKind::Exact,
+            consumed_input_bytes: "jiba".len(),
+            correction_count: 0,
+            correction_cost: 0,
+            correction: None,
+            candidates: cands.iter().map(|c| c.candidate.clone()).collect(),
+        };
+        let rows: Vec<_> = cands.iter().map(|c| (c.candidate.clone(), "jiba".len())).collect();
+        let mut req = base_request(&lex, &lm, &personal, "jiba", &res, &rows);
+        req.weights = large_w;
+        req.limit = 10;
+
+        let mut wt = HashMap::new();
+        wt.insert("几把".to_owned(), true);
+        wt.insert("即把".to_owned(), true);
+        let out = stage3_format_window(&req, cands, &wt, 0, 2).unwrap();
+        let terms: Vec<&str> = out.iter().map(|(c, _)| c.term.as_str()).collect();
+        assert!(
+            !terms.contains(&"低频词"),
+            "RecallOnly term past recall_only_word_window (9.5) must stay off Page 1 under for_large_neural(), got {terms:?}"
         );
     }
 }

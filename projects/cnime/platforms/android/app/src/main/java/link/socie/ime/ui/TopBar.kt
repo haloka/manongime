@@ -8,6 +8,8 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
+import android.os.Handler
+import android.os.Looper
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextUtils
@@ -16,6 +18,7 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.SuperscriptSpan
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -58,6 +61,8 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         fun onLinkStatusClick() {}
         /** Long-pressing the toolbar's link status chip opens the collaboration settings tab. */
         fun onLinkStatusLongClick() {}
+        /** Called when touch/fling interaction on the collapsed candidate strip finishes. */
+        fun onCandidateStripInteractionEnded() {}
     }
 
     enum class ToolbarAction { CLIPBOARD, EDIT, SCRIPT, LAYOUT, PUNCT, SKIN, SETTINGS, HIDE }
@@ -148,10 +153,24 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
     private val lockedRow = LinearLayout(context)
     private val pinyinView = TextView(context)
     private val pill = TextView(context)
-    private val candScroll = HorizontalScrollView(context)
+    private val candScroll = TrackingHorizontalScrollView(context)
     private val candRow = LinearLayout(context)
     private val expandDivider = View(context)
     private val expandButton = ImageView(context)
+
+    /** True while the user is touching or horizontally flinging the collapsed candidate strip. */
+    val isCandidateStripInteracting: Boolean
+        get() = mode == Mode.COMPOSING && candScroll.isTouchOrFlingActive
+
+    fun cancelCandidateStripInteraction() {
+        candScroll.resetInteractionState()
+    }
+
+    private fun notifyCandidateStripInteractionMaybeEnded() {
+        if (!candScroll.isTouchOrFlingActive) {
+            listener.onCandidateStripInteractionEnded()
+        }
+    }
 
     private val head = LinearLayout(context)
     private val headPinyin = TextView(context)
@@ -586,7 +605,7 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         candidates = items
         render()
         if (modeChanged || resetScroll) {
-            candScroll.scrollTo(0, 0)
+            candScroll.scrollToStartProgrammatically()
         }
     }
 
@@ -606,7 +625,7 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
             mode = Mode.COMPOSING
             candidates = emptyList()
             render()
-            candScroll.scrollTo(0, 0)
+            candScroll.scrollToStartProgrammatically()
             return
         }
         renderLockedT9Chips()
@@ -696,6 +715,9 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
     }
 
     private fun render() {
+        if (mode != Mode.COMPOSING) {
+            candScroll.resetInteractionState()
+        }
         toolbar.visibility = if (mode == Mode.TOOLBAR) VISIBLE else GONE
         composing.visibility = if (mode == Mode.COMPOSING) VISIBLE else GONE
         head.visibility = if (mode == Mode.HEAD) VISIBLE else GONE
@@ -1160,6 +1182,54 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
             cornerRadius = dp(radiusDp)
         }
         return RippleDrawable(ColorStateList.valueOf(rippleColor), null, mask)
+    }
+
+    private inner class TrackingHorizontalScrollView(context: Context) : HorizontalScrollView(context) {
+        private val scrollHandler = Handler(Looper.getMainLooper())
+        private val tracker = ScrollInteractionTracker(
+            scheduleDelayed = { delayMs, runnable ->
+                if (delayMs <= 0L) scrollHandler.post(runnable) else scrollHandler.postDelayed(runnable, delayMs)
+            },
+            cancelScheduled = { runnable -> scrollHandler.removeCallbacks(runnable) },
+            onInteractionEnded = { notifyCandidateStripInteractionMaybeEnded() },
+        )
+
+        val isTouchOrFlingActive: Boolean
+            get() = tracker.isActive
+
+        fun resetInteractionState() {
+            tracker.reset()
+        }
+
+        fun scrollToStartProgrammatically() {
+            tracker.runProgrammaticScroll { scrollTo(0, 0) }
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            // Track touch lifecycle in dispatchTouchEvent rather than onInterceptTouchEvent so
+            // child click handling can never swallow ACTION_UP/ACTION_CANCEL and strand `touching`.
+            val action = ev.actionMasked
+            if (action == MotionEvent.ACTION_DOWN) {
+                tracker.onTouchDown()
+            }
+            return try {
+                super.dispatchTouchEvent(ev)
+            } finally {
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    tracker.onTouchUpOrCancel()
+                }
+            }
+        }
+
+        override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+            super.onScrollChanged(l, t, oldl, oldt)
+            tracker.onScrollChanged(l != oldl)
+        }
+
+        override fun onDetachedFromWindow() {
+            resetInteractionState()
+            super.onDetachedFromWindow()
+        }
     }
 
     private inner class MaxWidthHorizontalScrollView(context: Context) : HorizontalScrollView(context) {

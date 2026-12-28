@@ -1485,6 +1485,26 @@ impl HybridLanguageModel {
         bo2 + bi_or_uni
     }
 
+    /// Computes pure MKN character bigram log-probability `ln P(next | prev)` without prepending
+    /// `<BOS>` trigram/backoff context. Returns `None` when either character is out of vocabulary.
+    #[must_use]
+    pub fn char_bigram_log_prob(&self, prev: char, next: char) -> Option<f32> {
+        let c2 = self.lookup_char(prev)?;
+        let c3 = self.lookup_char(next)?;
+        if c2 == UNK_ID || c3 == UNK_ID {
+            return None;
+        }
+        if usize::from(c2) < self.char_vocab_size
+            && let Some((lp, _)) =
+                self.lookup_bigram(self.cbi_dir, self.cbi_recs, self.cbi_cnt, c2, c3)
+        {
+            return Some(lp);
+        }
+        let bo1 = self.char_uni_bo(c2).unwrap_or(0.0);
+        let uni = self.char_uni_ln(c3).unwrap_or(-14.0);
+        Some(bo1 + uni)
+    }
+
     /// Forward max-match tokenizer over UTF-8 text slices with zero intermediate String allocs.
     pub fn tokenize_words(&self, text: &str) -> Vec<u32> {
         let mut ids = Vec::with_capacity(8);
@@ -1623,7 +1643,8 @@ impl HybridLanguageModel {
     /// Measures how strongly two high-frequency single-character words `(u_ch, v_ch)` repel each
     /// other when competing against an attested 2-syllable dictionary word on the same span.
     /// Returns `0.0` whenever `(u_ch, v_ch)` has an attested word bigram with `PMI >= -1.2`,
-    /// whenever characters are below high-frequency cutoffs (`uni_u + uni_v < -12.6 || uni_v < -5.8`),
+    /// whenever characters are below frequency cutoffs
+    /// (`uni_u < -8.5 || uni_v < -7.5 || uni_u + uni_v < -15.5`),
     /// or whenever char-bigram `PMI >= -1.2`.
     #[must_use]
     pub fn repelling_singleton_pair_deficit(&self, u_ch: char, v_ch: char) -> f32 {
@@ -1635,7 +1656,7 @@ impl HybridLanguageModel {
         let (Some(uni_u), Some(uni_v)) = (self.char_uni_ln(cu), self.char_uni_ln(cv)) else {
             return 0.0;
         };
-        if uni_u + uni_v < -12.6 || uni_v < -5.8 {
+        if uni_u < -8.5 || uni_v < -7.5 || uni_u + uni_v < -15.5 {
             return 0.0;
         }
         let mut u_buf = [0_u8; 4];
@@ -1777,11 +1798,126 @@ impl HybridLanguageModel {
         pmi
     }
 
+    /// Cross-term word-collocation PMI for T9 scoring that closes two PMI-farming exploits without
+    /// altering 26-key `score_word_pmi_with_state`:
+    /// 1. When an OOV dictionary term (e.g. `"发端于"`, `"一贯道"`, `"薄雾"`, `"重案"`) is split via
+    ///    `tokenize_words`, ONLY the first sub-token crosses the boundary from the previous term;
+    ///    intra-term sub-token transitions never earn free PMI.
+    /// 2. At any term index `i` flagged in `suppress_positive_at` (where `terms[i-1] + terms[i]`
+    ///    is already an attested lexicon word, e.g. `"暗" | "物质"` splitting `"暗物质"`), positive
+    ///    boundary PMI is clamped to `0.0` so splitting a word never farms collocation bonuses.
+    pub fn score_word_pmi_cross_term_with_state(
+        &self,
+        mut w1: Option<u32>,
+        mut w2: u32,
+        terms: &[String],
+        suppress_positive_at: &[bool],
+    ) -> f32 {
+        if terms.is_empty() {
+            return 0.0;
+        }
+        let mut pmi = 0.0_f32;
+        for (term_idx, term) in terms.iter().enumerate() {
+            let suppress_pos = suppress_positive_at.get(term_idx).copied().unwrap_or(false);
+            if let Some(id) = self.lookup_word(term.as_str()) {
+                if w2 != WORD_BOS_ID
+                    && w2 != WORD_UNK_ID
+                    && id != WORD_UNK_ID
+                    && let Some(cond) = self.direct_word_log_prob(w1, w2, id)
+                {
+                    let uni = self.word_uni_ln(id).unwrap_or(-12.0);
+                    let mut delta = (cond - uni).clamp(-2.0, 4.5);
+                    if suppress_pos && delta > 0.0 {
+                        delta = 0.0;
+                    }
+                    pmi += delta;
+                }
+                w1 = Some(w2);
+                w2 = id;
+            } else {
+                for (sub_idx, w3) in self.tokenize_words(term).into_iter().enumerate() {
+                    if sub_idx == 0
+                        && w2 != WORD_BOS_ID
+                        && w2 != WORD_UNK_ID
+                        && w3 != WORD_UNK_ID
+                        && let Some(cond) = self.direct_word_log_prob(w1, w2, w3)
+                    {
+                        let uni = self.word_uni_ln(w3).unwrap_or(-12.0);
+                        let mut delta = (cond - uni).clamp(-2.0, 4.5);
+                        if suppress_pos && delta > 0.0 {
+                            delta = 0.0;
+                        }
+                        pmi += delta;
+                    }
+                    w1 = Some(w2);
+                    w2 = w3;
+                }
+            }
+        }
+        pmi
+    }
+
     /// Character-level MKN 3-gram continuation score after trailing Han clause in `history`,
     /// returning `(log_probability, unknown_characters)` without word-count bias.
     pub fn char_continuation_score(&self, history: &str, text: &str) -> (f32, bool) {
         let (c1, c2) = self.char_context_state(history);
         self.score_char_with_state(c1, c2, text)
+    }
+
+    /// Returns `true` when the char table contains an explicit `<eos>` (`'\x02'`) closure token.
+    #[must_use]
+    pub fn has_char_eos(&self) -> bool {
+        self.lookup_char('\x02').is_some()
+    }
+
+    /// Returns `true` when the word table contains an explicit `</s>` / `<eos>` closure token.
+    #[must_use]
+    pub fn has_word_eos(&self) -> bool {
+        self.lookup_word("</s>")
+            .or_else(|| self.lookup_word("<eos>"))
+            .is_some()
+    }
+
+    /// Character-level right-boundary closure log-probability `ln P(<eos> | text)` when compiled
+    /// with `<eos>` (`'\x02'`) transitions, or `None` on legacy `CNIMELM1` binaries or empty/non-Han text.
+    #[must_use]
+    pub fn char_eos_log_prob(&self, text: &str) -> Option<f32> {
+        let eos_id = self.lookup_char('\x02')?;
+        let clause = Self::trailing_han_slice(text, 4);
+        if clause.is_empty() {
+            return None;
+        }
+        let (c1, c2) = self.char_context_state(clause);
+        Some(self.char_log_prob(c1, c2, eos_id))
+    }
+
+    /// Word-level right-boundary closure log-probability `ln P(</s> | terms)` when compiled
+    /// with `</s>` / `<eos>` transitions, or `None` on legacy `CNIMELM1` binaries or empty terms.
+    #[must_use]
+    pub fn word_eos_log_prob(&self, terms: &[String]) -> Option<f32> {
+        let eos_id = self
+            .lookup_word("</s>")
+            .or_else(|| self.lookup_word("<eos>"))?;
+        let mut w1 = Some(WORD_BOS_ID);
+        let mut w2 = WORD_BOS_ID;
+        let mut saw_token = false;
+        for term in terms {
+            if let Some(id) = self.lookup_word(term.as_str()) {
+                w1 = Some(w2);
+                w2 = id;
+                saw_token = true;
+            } else {
+                for id in self.tokenize_words(term) {
+                    w1 = Some(w2);
+                    w2 = id;
+                    saw_token = true;
+                }
+            }
+        }
+        if !saw_token {
+            return None;
+        }
+        Some(self.word_log_prob(w1, w2, eos_id))
     }
 
     /// Word-level MKN 3-gram continuation log-probability `ln P_word(word | history)` for a single
@@ -1947,6 +2083,70 @@ impl HybridLanguageModel {
         }
         let c1 = self.char_id(u_penult);
         let c2 = self.char_id(u_last);
+        let c3 = self.char_id(v_first);
+        let c4 = self.char_id(v_second);
+        if c2 == UNK_ID || c3 == UNK_ID {
+            return 0.0;
+        }
+        if c1 != UNK_ID
+            && usize::from(c1) < self.char_vocab_size
+            && self
+                .lookup_trigram(self.ctri_dir, self.ctri_recs, self.ctri_cnt, c1, c2, c3)
+                .is_some()
+        {
+            return 0.0;
+        }
+        if c4 != UNK_ID
+            && usize::from(c2) < self.char_vocab_size
+            && self
+                .lookup_trigram(self.ctri_dir, self.ctri_recs, self.ctri_cnt, c2, c3, c4)
+                .is_some()
+        {
+            return 0.0;
+        }
+        if usize::from(c2) < self.char_vocab_size
+            && let Some((bi_lp, _)) =
+                self.lookup_bigram(self.cbi_dir, self.cbi_recs, self.cbi_cnt, c2, c3)
+            && let Some(uni_v) = self.char_uni_ln(c3)
+        {
+            let pmi = bi_lp - uni_v;
+            if pmi > 2.2 {
+                return (0.70 * (pmi - 1.5)).clamp(0.0, 3.8);
+            }
+        }
+        0.0
+    }
+
+    /// Detects unattested cross-word char-bigram theft across a `1 + (>=2)` word boundary
+    /// `u_ch | v` (e.g. `喜欢 | 神 | 色调` borrowing `神 -> 色` from `"神色"` when neither word
+    /// bigram `("神", "色调")` nor char trigrams `(prev_char, u_ch, v_first)` /
+    /// `(u_ch, v_first, v_second)` are attested). Intended strictly as a soft score offset;
+    /// callers must NOT flag candidates as `chimera` from this signal alone.
+    #[must_use]
+    pub fn unattested_single_into_multi_char_bigram_excess(
+        &self,
+        prev_char: Option<char>,
+        u_ch: char,
+        v: &str,
+    ) -> f32 {
+        if is_boundary_pmi_function_char(u_ch) {
+            return 0.0;
+        }
+        let mut v_it = v.chars();
+        let (Some(v_first), Some(v_second)) = (v_it.next(), v_it.next()) else {
+            return 0.0;
+        };
+        let mut u_buf = [0_u8; 4];
+        let u_str: &str = u_ch.encode_utf8(&mut u_buf);
+        if let (Some(wu), Some(wv)) = (self.lookup_word(u_str), self.lookup_word(v))
+            && (wu as usize) < self.word_vocab_size
+            && wv != WORD_UNK_ID
+            && self.lookup_word_bigram(wu, wv).is_some()
+        {
+            return 0.0;
+        }
+        let c1 = prev_char.map_or(UNK_ID, |ch| self.char_id(ch));
+        let c2 = self.char_id(u_ch);
         let c3 = self.char_id(v_first);
         let c4 = self.char_id(v_second);
         if c2 == UNK_ID || c3 == UNK_ID {
@@ -2844,5 +3044,104 @@ mod next_word_tests {
         let pmi_unk = lm.boundary_char_pmi(Some("魑"), "机", "命令行");
         let pmi_bos = lm.boundary_char_pmi(Some("<s>"), "机", "命令行");
         assert!((pmi_unk - pmi_bos).abs() < 1e-6);
+    }
+
+    #[test]
+    fn t9_single_into_multi_bigram_excess_and_cross_term_pmi_hygiene() {
+        // Synthetic LM mirroring:
+        // 1) `喜欢 | 神 | 色调` stealing `神 -> 色` char bigram (`神色`) without word bigram or trigram.
+        // 2) `发端于` (OOV in word vocab, split into `发端` + `于`) farming intra-term PMI.
+        // 3) `暗 | 物质 | 见` farming positive PMI across split boundary `暗 -> 物质`.
+        let words = vec![
+            ("<unk>".to_owned(), 1e-6_f64, 0.5_f64),
+            ("<s>".to_owned(), 1e-6, 0.5),
+            ("神".to_owned(), 0.01, 0.5),
+            ("色调".to_owned(), 0.005, 0.5),
+            ("好".to_owned(), 0.02, 0.5),
+            ("暗".to_owned(), 0.005, 0.5),
+            ("物质".to_owned(), 0.005, 0.5),
+            ("见".to_owned(), 0.02, 0.5),
+            ("发端".to_owned(), 0.002, 0.5),
+            ("于".to_owned(), 0.02, 0.5),
+        ];
+        // word ids: 2=神, 3=色调, 4=好, 5=暗, 6=物质, 7=见, 8=发端, 9=于
+        let chars = vec![
+            ('\u{0000}', 1e-6_f64, 0.5_f64),
+            ('\u{0001}', 1e-6, 0.5),
+            ('欢', 0.01, 0.5),
+            ('神', 0.01, 0.5),
+            ('色', 0.005, 0.5),
+            ('调', 0.005, 0.5),
+            ('深', 0.01, 0.5),
+            ('的', 0.05, 0.5),
+            ('好', 0.02, 0.5),
+        ];
+        // char ids: 2=欢, 3=神, 4=色, 5=调, 6=深, 7=的, 8=好
+        let bytes = encode_hybrid_lm_v2(HybridLmBuildInputV2 {
+            words,
+            chars,
+            word_bigrams: vec![
+                (4, 3, 0.30, 0.5), // 好 -> 色调 attested word bigram
+                (5, 6, 0.45, 0.5), // 暗 -> 物质 high PMI
+                (8, 9, 0.60, 0.5), // 发端 -> 于 high PMI (intra-OOV for 发端于)
+            ],
+            word_trigrams: vec![],
+            char_bigrams: vec![
+                (3, 4, 0.40, 0.5), // 神 -> 色 huge PMI (> 4.0)
+                (6, 4, 0.40, 0.5), // 深 -> 色 huge PMI
+                (7, 4, 0.40, 0.5), // 的 -> 色 (function char)
+                (8, 4, 0.40, 0.5), // 好 -> 色 (has word bigram 好->色调)
+            ],
+            char_trigrams: vec![
+                (6, 4, 5, 0.50), // 深 -> 色 -> 调 attested trigram
+            ],
+        })
+        .expect("encode v2");
+        let lm = HybridLanguageModel::from_bytes(bytes).expect("open v2");
+
+        // 1) `喜欢 | 神 | 色调` triggers positive soft excess; attested trigram `深色调`,
+        //    attested word bigram `好 | 色调`, and function char `的 | 色调` all return 0.0.
+        let excess_shen =
+            lm.unattested_single_into_multi_char_bigram_excess(Some('欢'), '神', "色调");
+        assert!(
+            excess_shen > 1.0 && excess_shen <= 3.8,
+            "expected soft excess for 神|色调, got {excess_shen}"
+        );
+        assert_eq!(
+            lm.unattested_single_into_multi_char_bigram_excess(Some('欢'), '深', "色调"),
+            0.0,
+            "attested char trigram 深->色->调 must not be penalized"
+        );
+        assert_eq!(
+            lm.unattested_single_into_multi_char_bigram_excess(Some('欢'), '好', "色调"),
+            0.0,
+            "attested word bigram 好->色调 must not be penalized"
+        );
+        assert_eq!(
+            lm.unattested_single_into_multi_char_bigram_excess(Some('欢'), '的', "色调"),
+            0.0,
+            "function char 的 must not be penalized"
+        );
+
+        // 2) OOV single term `发端于` farms intra-term PMI under legacy `score_word_pmi_with_state`,
+        //    but gets 0.0 under `score_word_pmi_cross_term_with_state`.
+        let (w1, w2) = lm.word_context_state("");
+        let oov_terms = vec!["发端于".to_owned()];
+        assert!(lm.score_word_pmi_with_state(w1, w2, &oov_terms) > 2.0);
+        assert_eq!(
+            lm.score_word_pmi_cross_term_with_state(w1, w2, &oov_terms, &[false]),
+            0.0
+        );
+
+        // 3) Split-word boundary suppression blocks `暗 | 物质` from farming positive PMI.
+        let split_terms = vec!["暗".to_owned(), "物质".to_owned(), "见".to_owned()];
+        assert!(
+            lm.score_word_pmi_cross_term_with_state(w1, w2, &split_terms, &[false, false, false])
+                > 2.0
+        );
+        assert_eq!(
+            lm.score_word_pmi_cross_term_with_state(w1, w2, &split_terms, &[false, true, false]),
+            0.0
+        );
     }
 }

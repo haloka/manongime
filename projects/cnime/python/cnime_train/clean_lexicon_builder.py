@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import gzip
 import json
 import lzma
 import re
@@ -180,14 +181,64 @@ HIGH_CONFIDENCE_COLLOQUIAL_PATTERNS = re.compile(
 EXPLICIT_BENCHMARK_RELPATHS = [
     "u/size-audit-20261030/cases/validation.jsonl",
     "u/size-audit-20261030/cases/test.jsonl",
+    "u/size-audit-20261030/cases/test.synthetic-quarantined.jsonl",
     "u/neural-big-20261111/requests/heldout.jsonl",
     "u/pk-20261109/cases/sim-dev.jsonl",
     "u/pk-20261109/cases/sim-test.jsonl",
+    "u/pk-20261109/cases/spell-dev.jsonl",
+    "u/pk-20261109/cases/spell-test.jsonl",
+    "u/dev-collocation-boost-20261130/cases/dev-holdout.jsonl",
     "u/dev-collocation-boost-20261130/cases/dev-probe-cases.jsonl",
     "u/dev-collocation-boost-20261130/cases/jianhaocangku-17.jsonl",
     "u/dev-collocation-boost-20261130/install-r/production-cases.jsonl",
     "u/dev-collocation-boost-20261130/install-r/production-new.jsonl",
+    "u/dev-collocation-boost-20261130/install-r/production-159.jsonl",
+    "u/dev-collocation-boost-20261130/install-r/production-161.jsonl",
+    "u/option3-benji-20261224/benji_and_guards.jsonl",
+    "cnime-research/experiments/classics-layer-20261217/curated/homophone_guard_100.jsonl",
+    "cnime-research/experiments/classics-layer-20261217/curated/modern_abbr_guard_55.jsonl",
+    "cnime-research/experiments/classics-layer-20261217/cases/classics-eval-v1.jsonl",
+    "cnime-research/experiments/idiomatic-spoken-zh-20261218/l4_slang_dual_track_cases.jsonl",
 ]
+
+
+def _extract_row_targets(row: dict) -> list[str]:
+    targets: list[str] = []
+    seen_t: set[str] = set()
+    for key in ("target", "expected", "expect_top1", "expected_top1", "expected_first"):
+        val = row.get(key)
+        if isinstance(val, str):
+            v = val.strip()
+            if v and v not in seen_t:
+                seen_t.add(v)
+                targets.append(v)
+    for key in ("expect_any_candidate", "expected_any", "expected_top3", "accepted_targets"):
+        val = row.get(key)
+        if isinstance(val, str):
+            v = val.strip()
+            if v and v not in seen_t:
+                seen_t.add(v)
+                targets.append(v)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str):
+                    v = item.strip()
+                    if v and v not in seen_t:
+                        seen_t.add(v)
+                        targets.append(v)
+    steps = row.get("steps")
+    if isinstance(steps, list):
+        for st in steps:
+            if not isinstance(st, dict):
+                continue
+            for skey in ("expect_text", "expected", "target"):
+                sval = st.get(skey)
+                if isinstance(sval, str):
+                    v = sval.strip()
+                    if v and v not in seen_t:
+                        seen_t.add(v)
+                        targets.append(v)
+    return targets
 
 
 class BenchmarkExclusionFilter:
@@ -213,6 +264,7 @@ class BenchmarkExclusionFilter:
         *,
         min_span_han: int = 4,
         strict_4char_dir_markers: tuple[str, ...] = (),
+        extra_paths: list[Path] | tuple[Path, ...] = (),
     ) -> "BenchmarkExclusionFilter":
         if root is None or not root.exists():
             return cls(set(), set(), 0)
@@ -230,12 +282,31 @@ class BenchmarkExclusionFilter:
                     if rp.is_file() and rp not in seen:
                         seen.add(rp)
                         paths.append(rp)
+        for ep in extra_paths:
+            rp = Path(ep).resolve()
+            if rp.is_file() and rp not in seen:
+                seen.add(rp)
+                paths.append(rp)
 
         exact_sentences: set[str] = set()
         forbidden_spans: set[str] = set()
+
+        def _add_span(sp: str, eff_min: int) -> None:
+            forbidden_spans.add(sp)
+            if not any(ch.isascii() and ch.isalnum() for ch in sp):
+                han_sp = "".join(HAN_RUN_RE.findall(sp))
+                if len(han_sp) >= eff_min and han_sp != sp:
+                    forbidden_spans.add(han_sp)
+
         for p in paths:
             eff_min_han = 4 if any(marker in p.parts for marker in strict_4char_dir_markers) else min_span_han
-            with p.open("r", encoding="utf-8", errors="ignore") as f:
+            is_gz = p.name.endswith(".gz")
+            opener = (
+                gzip.open(p, "rt", encoding="utf-8", errors="ignore")
+                if is_gz
+                else p.open("r", encoding="utf-8", errors="ignore")
+            )
+            with opener as f:
                 for line in f:
                     line = line.strip()
                     if not line:
@@ -244,42 +315,77 @@ class BenchmarkExclusionFilter:
                         row = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    # Support list-of-utterances split files (e.g. lccc_base_valid/test.jsonl.gz)
+                    if isinstance(row, list):
+                        for utt in row:
+                            if not isinstance(utt, str):
+                                continue
+                            han_u = "".join(HAN_RUN_RE.findall(utt))
+                            if len(han_u) >= 8:
+                                forbidden_spans.add(han_u)
+                            elif len(han_u) >= 4:
+                                exact_sentences.add(han_u)
+                        continue
                     if not isinstance(row, dict):
                         continue
-                    target = row.get("target") or row.get("expected") or ""
-                    ctx = row.get("left_context") or row.get("context") or ""
-                    if not isinstance(target, str) or not target:
+                    targets = _extract_row_targets(row)
+                    if not targets:
                         continue
+                    ctx = row.get("left_context") or row.get("context") or row.get("initial_left_context") or ""
                     if not isinstance(ctx, str):
                         ctx = ""
-                    han_count_tgt = sum(1 for ch in target if "\u4e00" <= ch <= "\u9fff")
                     spans = HAN_RUN_RE.findall(ctx)
                     tail = spans[-1][-eff_min_han:] if (spans and ctx.endswith(spans[-1])) else ""
-                    tlen = len(target)
-                    if tlen >= 4:
-                        # Only add targets containing >= eff_min_han Han chars (or mixed Han+ASCII >=6 chars) so generic 4-char phrases/ASCII never purge healthy tech lines
-                        if han_count_tgt >= eff_min_han or (han_count_tgt >= 2 and tlen >= 6 and eff_min_han <= 4):
-                            forbidden_spans.add(target)
-                        else:
+                    for target in targets:
+                        han_count_tgt = sum(1 for ch in target if "\u3400" <= ch <= "\u4dbf" or "\u4e00" <= ch <= "\u9fff")
+                        tlen = len(target)
+                        if tlen >= 4:
+                            # Only add targets containing >= eff_min_han Han chars (or mixed Han+ASCII >=6 chars) so generic 4-char phrases/ASCII never purge healthy tech lines
+                            if han_count_tgt >= eff_min_han or (han_count_tgt >= 2 and tlen >= 6 and eff_min_han <= 4):
+                                _add_span(target, eff_min_han)
+                            else:
+                                combined_span = (tail + target) if tail else ""
+                                han_count_comb = sum(
+                                    1 for ch in combined_span if "\u3400" <= ch <= "\u4dbf" or "\u4e00" <= ch <= "\u9fff"
+                                )
+                                if tail and han_count_comb >= eff_min_han:
+                                    _add_span(combined_span, eff_min_han)
+                                elif han_count_tgt >= 2:
+                                    exact_sentences.add("".join(HAN_RUN_RE.findall(target)))
+                        elif 2 <= tlen < 4:
                             combined_span = (tail + target) if tail else ""
-                            han_count_comb = sum(1 for ch in combined_span if "\u4e00" <= ch <= "\u9fff")
+                            han_count_comb = sum(
+                                1 for ch in combined_span if "\u3400" <= ch <= "\u4dbf" or "\u4e00" <= ch <= "\u9fff"
+                            )
                             if tail and han_count_comb >= eff_min_han:
-                                forbidden_spans.add(combined_span)
-                            elif han_count_tgt >= 2:
-                                exact_sentences.add(target)
-                    elif 2 <= tlen < 4:
-                        combined_span = (tail + target) if tail else ""
-                        han_count_comb = sum(1 for ch in combined_span if "\u4e00" <= ch <= "\u9fff")
-                        if tail and han_count_comb >= eff_min_han:
-                            forbidden_spans.add(combined_span)
-                        elif not tail and han_count_tgt >= 2:
-                            exact_sentences.add(target)
-                    elif tlen == 1 and len(tail) >= 3 and han_count_tgt == 1:
-                        cand = tail + target
-                        if sum(1 for ch in cand if "\u4e00" <= ch <= "\u9fff") >= eff_min_han:
-                            forbidden_spans.add(cand)
+                                _add_span(combined_span, eff_min_han)
+                            elif not tail and han_count_tgt >= 2:
+                                exact_sentences.add("".join(HAN_RUN_RE.findall(target)))
+                        elif tlen == 1 and len(tail) >= 3 and han_count_tgt == 1:
+                            cand = tail + target
+                            if sum(1 for ch in cand if "\u3400" <= ch <= "\u4dbf" or "\u4e00" <= ch <= "\u9fff") >= eff_min_han:
+                                _add_span(cand, eff_min_han)
 
         return cls(exact_sentences, forbidden_spans, len(paths))
+
+    def _matches_text_spans(self, text: str) -> bool:
+        if not text:
+            return False
+        if self.short_spans:
+            for sp in self.short_spans:
+                if sp in text:
+                    return True
+        by_p3 = self.by_prefix3
+        if by_p3:
+            n = len(text)
+            get = by_p3.get
+            for i in range(n - 2):
+                spans = get(text[i : i + 3])
+                if spans is not None:
+                    for sp in spans:
+                        if text.startswith(sp, i):
+                            return True
+        return False
 
     def matches_line(self, line: str) -> bool:
         if not self.by_prefix3 and not self.exact_sentences and not self.short_spans:
@@ -287,24 +393,13 @@ class BenchmarkExclusionFilter:
         s = line.strip()
         if not s:
             return False
-        if self.short_spans:
-            for sp in self.short_spans:
-                if sp in s:
-                    return True
-        by_p3 = self.by_prefix3
-        if by_p3:
-            n = len(s)
-            get = by_p3.get
-            for i in range(n - 2):
-                spans = get(s[i : i + 3])
-                if spans is not None:
-                    for sp in spans:
-                        if s.startswith(sp, i):
-                            return True
-        if self.exact_sentences:
-            han_full = "".join(HAN_RUN_RE.findall(s))
-            if han_full in self.exact_sentences:
-                return True
+        if self._matches_text_spans(s):
+            return True
+        han_full = "".join(HAN_RUN_RE.findall(s))
+        if han_full and han_full != s and self._matches_text_spans(han_full):
+            return True
+        if self.exact_sentences and han_full in self.exact_sentences:
+            return True
         return False
 
     def matches_new_term(self, term: str) -> bool:

@@ -69,6 +69,7 @@ class KeyboardRoot(
     }
 
     fun cancelAllTouches() {
+        topBar.cancelCandidateStripInteraction()
         keyboard.cancelTouch()
         panel.cancelTouch()
         clipboardPanel.cancelTouch()
@@ -89,6 +90,7 @@ class KeyboardRoot(
     }
 
     fun showPanel(items: List<TopBar.Candidate>, ruby: List<String?>?, resetScroll: Boolean = true) {
+        topBar.cancelCandidateStripInteraction()
         keyboard.cancelTouch()
         clipboardPanel.cancelTouch()
         keyboard.visibility = View.INVISIBLE

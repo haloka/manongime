@@ -331,5 +331,48 @@ class RemoteRerankCoordinator(
                 baseScores = baseScores,
             )
         }
+
+        /**
+         * Merges PC-reranked (and possibly neural-cliff-pruned) same-span candidates back into
+         * [currentWords] while preserving any stratified early prefixes (`#4/#5`) interleaved
+         * between leading and trailing full-span candidates.
+         */
+        fun <T> mergeRerankedIntoStratified(
+            currentWords: List<T>,
+            reranked: List<T>,
+            isSameSpan: (T) -> Boolean,
+        ): List<T> {
+            val headCount = currentWords.takeWhile(isSameSpan).size
+            val firstNonSameIdx = headCount
+            val lastSameIdx = currentWords.indexOfLast(isSameSpan)
+            if (headCount == 0 || lastSameIdx < firstNonSameIdx) {
+                val remaining = currentWords.filterNot(isSameSpan)
+                return reranked + remaining
+            }
+            // Stratified layout: [0..headCount) full sentences, interleaved early prefixes
+            // [firstNonSameIdx..afterInterleaved), remaining full sentences up to lastSameIdx,
+            // then trailing tail hints / remaining prefixes.
+            val earlyPrefixes = ArrayList<T>()
+            val trailingOther = ArrayList<T>()
+            for (i in firstNonSameIdx until currentWords.size) {
+                val item = currentWords[i]
+                if (isSameSpan(item)) continue
+                if (i < lastSameIdx) {
+                    earlyPrefixes.add(item)
+                } else {
+                    trailingOther.add(item)
+                }
+            }
+            if (earlyPrefixes.isEmpty()) {
+                return reranked + trailingOther
+            }
+            val splitAt = minOf(headCount, reranked.size)
+            val out = ArrayList<T>(reranked.size + earlyPrefixes.size + trailingOther.size)
+            for (i in 0 until splitAt) out.add(reranked[i])
+            out.addAll(earlyPrefixes)
+            for (i in splitAt until reranked.size) out.add(reranked[i])
+            out.addAll(trailingOther)
+            return out
+        }
     }
 }

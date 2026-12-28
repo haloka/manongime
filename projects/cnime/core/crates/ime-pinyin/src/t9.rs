@@ -7,7 +7,7 @@ const EMPTY_CHILD: u16 = u16::MAX;
 const MAX_FULL_AT_NODE: usize = 24;
 const MAX_TAIL_AT_NODE: usize = 5;
 const MAX_TAIL_ADDED_DIGITS: u8 = 4;
-const MAX_SINGLE_INIT_SYLLABLES: usize = 4;
+const MAX_SINGLE_INIT_SYLLABLES: usize = 9;
 const MAX_DIGRAPH_INIT_SYLLABLES: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -277,11 +277,11 @@ const fn digit_to_slot(digit: u8) -> Option<usize> {
 
 fn initials_for_digit(digit: u8) -> &'static [u8] {
     match digit {
-        b'2' => b"bc",
-        b'3' => b"df",
+        b'2' => b"abc",
+        b'3' => b"def",
         b'4' => b"gh",
         b'5' => b"jkl",
-        b'6' => b"mn",
+        b'6' => b"mno",
         b'7' => b"pqrs",
         b'8' => b"t",
         b'9' => b"wxzy",
@@ -1070,5 +1070,57 @@ mod tests {
                 g_closed.edges_at(pos)
             );
         }
+    }
+
+    #[test]
+    fn t9_zero_initial_vowels_and_expanded_initials_cover_an_quan_and_xu() {
+        let table = full_sample_table();
+        let trie = table.t9();
+        let w = T9Weights::default();
+
+        // Zero-initial vowels a/e/o are emitted as SingleInitial edges on digits 2/3/6.
+        let g27 = trie.build_graph("27", w).unwrap();
+        assert!(
+            g27.edges_at(0)
+                .iter()
+                .any(|e| e.kind == T9EdgeKind::SingleInitial && e.matched_token == "a" && e.syllable == "an"),
+            "digit 2 must expand zero-initial 'a' -> 'an'"
+        );
+        assert!(
+            g27.edges_at(1)
+                .iter()
+                .any(|e| e.kind == T9EdgeKind::SingleInitial && e.matched_token == "q" && e.syllable == "quan"),
+            "digit 7 must expand initial 'q' -> 'quan' for 27 安全"
+        );
+        // Sidebar must not duplicate full syllable 'a' with single initial 'a'.
+        let sidebar_27 = trie.sidebar_candidates(&g27);
+        assert_eq!(
+            sidebar_27.iter().filter(|s| s.syllable == "a").count(),
+            1,
+            "sidebar must not duplicate 'a': {sidebar_27:?}"
+        );
+
+        let g36 = trie.build_graph("36", w).unwrap();
+        assert!(
+            g36.edges_at(0)
+                .iter()
+                .any(|e| e.kind == T9EdgeKind::SingleInitial && e.matched_token == "e" && e.syllable == "er"),
+            "digit 3 must expand zero-initial 'e' -> 'er'"
+        );
+        assert!(
+            g36.edges_at(1)
+                .iter()
+                .any(|e| e.kind == T9EdgeKind::SingleInitial && e.matched_token == "o" && e.syllable == "ou"),
+            "digit 6 must expand zero-initial 'o' -> 'ou'"
+        );
+
+        let g2995 = trie.build_graph("2995", w).unwrap();
+        assert!(
+            g2995
+                .edges_at(1)
+                .iter()
+                .any(|e| e.kind == T9EdgeKind::SingleInitial && e.matched_token == "x" && e.syllable == "xu"),
+            "digit 9 must expand initial 'x' -> 'xu' for 2995 按需直连"
+        );
     }
 }

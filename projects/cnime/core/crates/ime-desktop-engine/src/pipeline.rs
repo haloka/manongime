@@ -381,6 +381,10 @@ pub fn clear_host_lua_extension() {
 /// neural experiment, or `CNIME_TEST_ENHANCED_MODEL` on an isolated test endpoint.
 pub static PRIMARY_NEURAL_FORCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// True when `PRIMARY_NEURAL` loaded a large-tier (`>= 16 MiB`) model so Stage-2 selects
+/// `EngineWeights::for_large_neural()` while compact models keep `EngineWeights::default()`.
+pub static PRIMARY_NEURAL_IS_LARGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 /// `CNIME_TEST_REPEATED_KEY_OFF` on an isolated test endpoint: no repeated-key rewrite (docs/132).
 pub static REPEATED_KEY_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -478,6 +482,18 @@ pub static SERVED_PREFIX_WORDS_OFF: std::sync::atomic::AtomicBool =
 /// soft dialogue carry-over when the current input field is empty.
 pub static CHAT_CARRY_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// `CNIME_TEST_NEURAL_WEIGHT` on an isolated test endpoint: overrides `EngineWeights::neural_weight`
+/// (stored as `round(weight * 1000.0)`; `0` keeps `EngineWeights::default().neural_weight`).
+pub static TEST_NEURAL_WEIGHT_MILLIS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+/// `CNIME_TEST_PROMOTION_MARGIN` on an isolated test endpoint: overrides `EngineWeights::promotion_margin`
+/// (stored as `round(margin * 1000.0) + 1`; `0` keeps `EngineWeights::default().promotion_margin`).
+pub static TEST_PROMOTION_MARGIN_MILLIS_PLUS1: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+/// `CNIME_TEST_NEURAL_TOP_K` on an isolated test endpoint: overrides `EngineWeights::neural_top_k`
+/// (`0` keeps `EngineWeights::default().neural_top_k`).
+pub static TEST_NEURAL_TOP_K: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 /// `CNIME_TEST_FALLBACK_RANKER_RESCUE_OFF` on an isolated test endpoint: disables rescuing a
 /// replaced composed first via `ranker_gap` past `fallback_window`, as before docs/161 (an ablation).
 /// Words of the reading looked up past the first page's two for such a row (docs/159).
@@ -6671,7 +6687,31 @@ fn decode_view_with_classics(
                             recall_candidates: &recall_candidates,
                             baseline_rows: &baseline_pairs,
                             limit: product_limit,
-                            weights: ime_engine::EngineWeights::default(),
+                            weights: {
+                                let mut w = if PRIMARY_NEURAL_IS_LARGE
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    ime_engine::EngineWeights::for_large_neural()
+                                } else {
+                                    ime_engine::EngineWeights::default()
+                                };
+                                let nw_millis = TEST_NEURAL_WEIGHT_MILLIS
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                if nw_millis > 0 {
+                                    w.neural_weight = (nw_millis as f32) / 1000.0;
+                                }
+                                let pm_p1 = TEST_PROMOTION_MARGIN_MILLIS_PLUS1
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                if pm_p1 > 0 {
+                                    w.promotion_margin = ((pm_p1 - 1) as f32) / 1000.0;
+                                }
+                                let top_k =
+                                    TEST_NEURAL_TOP_K.load(std::sync::atomic::Ordering::Relaxed);
+                                if top_k > 0 {
+                                    w.neural_top_k = top_k;
+                                }
+                                w
+                            },
                             locks_first: lock_first,
                             locks_homepage: false,
                             association_scorer: None,

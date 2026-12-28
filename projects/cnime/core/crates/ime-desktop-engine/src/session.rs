@@ -26,7 +26,7 @@ use crate::pipeline::{
     process_context_snapshot_update, process_decode_request_with_classics,
 };
 #[cfg(feature = "neural-ort")]
-use crate::pipeline::{PRIMARY_NEURAL, PRIMARY_NEURAL_FORCED};
+use crate::pipeline::{PRIMARY_NEURAL, PRIMARY_NEURAL_FORCED, PRIMARY_NEURAL_IS_LARGE};
 use crate::shift_tap::{HeldKeys, ShiftRelease, ShiftStroke, ShiftTapTracker};
 use crate::spoken_collocations;
 use crate::standalone_characters;
@@ -209,15 +209,18 @@ impl DesktopRuntimeEngine {
                 && neural_vocab.is_file()
                 && PRIMARY_NEURAL.get().is_none()
             {
+                let threads = ime_model_ort::recommended_desktop_threads(&neural_model);
                 match ime_model_ort::NeuralLanguageModel::load(
                     &dylib,
                     &neural_model,
                     &neural_vocab,
-                    1,
+                    threads,
                 ) {
                     Ok(model) => {
+                        let is_large = model.is_large_tier();
                         if PRIMARY_NEURAL.set(Mutex::new(model)).is_ok() {
                             PRIMARY_NEURAL_FORCED.store(false, std::sync::atomic::Ordering::Relaxed);
+                            PRIMARY_NEURAL_IS_LARGE.store(is_large, std::sync::atomic::Ordering::Relaxed);
                             spawn_primary_neural_benchmark();
                         }
                     }

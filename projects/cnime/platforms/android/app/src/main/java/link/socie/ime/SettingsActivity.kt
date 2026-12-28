@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.database.ContentObserver
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -140,9 +141,29 @@ class SettingsActivity : Activity() {
     private lateinit var navTabBar: SegmentedPillBar
     private val tabContainers = ArrayList<LinearLayout>(4)
 
-    // Readiness card
+    // Readiness card & onboarding wizard state
     private lateinit var readinessContainer: LinearLayout
     private var readinessExpanded: Boolean = false
+    private var onboardingFlow = ImeOnboardingFlow()
+    private var lastRenderedReadiness: ReadinessRenderState? = null
+    private var pendingPickerRunnable: Runnable? = null
+    private var delayedReadinessRefreshRunnable: Runnable? = null
+    private var imeSettingsObserverRegistered: Boolean = false
+
+    private data class ReadinessRenderState(
+        val enabled: Boolean,
+        val isDefault: Boolean,
+        val expanded: Boolean,
+        val misTapHint: Boolean,
+    )
+
+    private val imeSettingsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            if (!isFinishing && !isDestroyed) {
+                refreshReadinessCard()
+            }
+        }
+    }
 
     // Live-synced controls
     private val skinTileViews = LinkedHashMap<Int, LinearLayout>()
@@ -227,6 +248,18 @@ class SettingsActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putInt(STATE_ACTIVE_TAB, activeTabIndex)
+        outState.putBoolean(STATE_AWAITING_ENABLE, onboardingFlow.awaitingEnableSettingsReturn)
+        outState.putBoolean(STATE_PENDING_PICKER, onboardingFlow.pendingAutoShowPicker)
+        outState.putBoolean(STATE_MISTAP_HINT, onboardingFlow.returnedWithoutEnablingHint)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val requestedTab = intent.getIntExtra(EXTRA_ACTIVE_TAB, -1)
+        if (requestedTab in 0..3) {
+            selectTab(requestedTab, resetScroll = true)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -254,6 +287,14 @@ class SettingsActivity : Activity() {
             intent.getIntExtra(EXTRA_ACTIVE_TAB, TAB_APPEARANCE),
         ) ?: intent.getIntExtra(EXTRA_ACTIVE_TAB, TAB_APPEARANCE)
         activeTabIndex = activeTabIndex.coerceIn(0, 3)
+
+        if (savedInstanceState != null) {
+            onboardingFlow = ImeOnboardingFlow(
+                awaitingEnableSettingsReturn = savedInstanceState.getBoolean(STATE_AWAITING_ENABLE, false),
+                pendingAutoShowPicker = savedInstanceState.getBoolean(STATE_PENDING_PICKER, false),
+                returnedWithoutEnablingHint = savedInstanceState.getBoolean(STATE_MISTAP_HINT, false),
+            )
+        }
 
         effectiveDark = resolveEffectiveDark()
         palette = SettingsPalette.of(effectiveDark)
@@ -745,10 +786,7 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun refreshReadinessCard() {
-        if (!::readinessContainer.isInitialized) return
-        readinessContainer.removeAllViews()
-
+    private fun readImeReadiness(): Pair<Boolean, Boolean> {
         val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
         val enabled = runCatching {
             imm?.enabledInputMethodList?.any { it.packageName == packageName } == true
@@ -757,7 +795,42 @@ class SettingsActivity : Activity() {
             Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
         }.getOrNull().orEmpty()
         val isDefault = defaultId.startsWith("$packageName/")
+        return enabled to isDefault
+    }
+
+    private fun maybeScheduleAutoPicker() {
+        val (enabled, isDefault) = readImeReadiness()
+        if (!onboardingFlow.consumePendingAutoShowPicker(enabled, isDefault)) return
+        pendingPickerRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingPickerRunnable = null
+            if (isFinishing || isDestroyed || !hasWindowFocus()) return@Runnable
+            val (nowEnabled, nowDefault) = readImeReadiness()
+            if (nowEnabled && !nowDefault) {
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showInputMethodPicker()
+            }
+        }
+        pendingPickerRunnable = r
+        mainHandler.postDelayed(r, AUTO_PICKER_DELAY_MS)
+    }
+
+    private fun refreshReadinessCard(force: Boolean = false) {
+        if (!::readinessContainer.isInitialized) return
+
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        val (enabled, isDefault) = readImeReadiness()
         val allReady = enabled && isDefault
+        val showMisTapHint = !enabled && onboardingFlow.returnedWithoutEnablingHint
+        val nextState = ReadinessRenderState(
+            enabled = enabled,
+            isDefault = isDefault,
+            expanded = readinessExpanded,
+            misTapHint = showMisTapHint,
+        )
+        if (!force && lastRenderedReadiness == nextState) return
+        lastRenderedReadiness = nextState
+        readinessContainer.removeAllViews()
 
         if (allReady && !readinessExpanded) {
             val card = ui.card(
@@ -841,12 +914,49 @@ class SettingsActivity : Activity() {
                 ).apply { topMargin = ui.dp(6f) },
             )
 
+            if (!allReady) {
+                val hintText = when {
+                    showMisTapHint ->
+                        "刚才未启用即返回了：请在系统「屏幕键盘」页点击「当码农想要个输入法」最右侧开关（勿点左侧名称文字），连点 2 次「确定」后返回即可。"
+                    !enabled ->
+                        "提示：进入「屏幕键盘」后，请点最右侧开关并确认 2 次（点文字会直接返回）；启用后返回将自动弹出切换窗口。"
+                    else ->
+                        "已启用！点下方「2. 切换为默认」，在系统弹窗中选择「拼音（码农协同）」即可开始打字。"
+                }
+                val hintView = ui.label(
+                    hintText,
+                    11.5f,
+                    if (showMisTapHint) palette.warnFg else palette.inkSecondary,
+                    bold = showMisTapHint,
+                ).apply {
+                    setLineSpacing(ui.dp(2f).toFloat(), 1f)
+                    if (showMisTapHint) {
+                        setPadding(ui.dp(10f), ui.dp(7f), ui.dp(10f), ui.dp(7f))
+                        background = ui.roundedBg(palette.cardBg, 9f, palette.warnBorder, 1f)
+                    }
+                }
+                card.addView(
+                    hintView,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply { topMargin = ui.dp(8f) },
+                )
+            }
+
             val btns = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
             btns.addView(
                 ui.pillButton("1. 启用输入法", if (!enabled) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY, compact = true) {
-                    startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                    val (curEnabled, _) = readImeReadiness()
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                    }.onSuccess {
+                        onboardingFlow.onLaunchEnableSettings(curEnabled)
+                    }.onFailure {
+                        Toast.makeText(this, "无法打开系统输入法设置页", Toast.LENGTH_SHORT).show()
+                    }
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                     marginEnd = ui.dp(8f)
@@ -854,7 +964,19 @@ class SettingsActivity : Activity() {
             )
             btns.addView(
                 ui.pillButton("2. 切换为默认", if (enabled && !isDefault) ButtonStyle.PRIMARY else ButtonStyle.SECONDARY, compact = true) {
-                    imm?.showInputMethodPicker()
+                    val (curEnabled, _) = readImeReadiness()
+                    when (onboardingFlow.onStep2Clicked(curEnabled)) {
+                        ImeOnboardingFlow.Step2Action.SHOW_PICKER -> {
+                            imm?.showInputMethodPicker()
+                        }
+                        ImeOnboardingFlow.Step2Action.REQUIRE_STEP1 -> {
+                            Toast.makeText(
+                                this,
+                                "请先点「1. 启用输入法」，在系统列表最右侧打开开关",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    }
                 },
                 LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
@@ -1511,6 +1633,41 @@ class SettingsActivity : Activity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!imeSettingsObserverRegistered) {
+            runCatching {
+                contentResolver.registerContentObserver(
+                    Settings.Secure.getUriFor(Settings.Secure.DEFAULT_INPUT_METHOD),
+                    false,
+                    imeSettingsObserver,
+                )
+                contentResolver.registerContentObserver(
+                    Settings.Secure.getUriFor(Settings.Secure.ENABLED_INPUT_METHODS),
+                    false,
+                    imeSettingsObserver,
+                )
+                imeSettingsObserverRegistered = true
+            }
+        }
+    }
+
+    override fun onStop() {
+        if (imeSettingsObserverRegistered) {
+            runCatching { contentResolver.unregisterContentObserver(imeSettingsObserver) }
+            imeSettingsObserverRegistered = false
+        }
+        super.onStop()
+    }
+
+    override fun onPause() {
+        pendingPickerRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingPickerRunnable = null
+        delayedReadinessRefreshRunnable?.let { mainHandler.removeCallbacks(it) }
+        delayedReadinessRefreshRunnable = null
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
         if (resolveEffectiveDark() != effectiveDark) {
@@ -1518,8 +1675,39 @@ class SettingsActivity : Activity() {
             return
         }
         syncControlsFromPrefs()
+        val (enabled, isDefault) = readImeReadiness()
+        when (onboardingFlow.onResume(enabled, isDefault)) {
+            ImeOnboardingFlow.ReturnAction.HINT_TAP_RIGHT_SWITCH -> {
+                Toast.makeText(
+                    this,
+                    "尚未启用：请在「屏幕键盘」点最右侧开关开启（点名称文字会直接返回）",
+                    Toast.LENGTH_LONG,
+                ).show()
+            }
+            ImeOnboardingFlow.ReturnAction.AUTO_SHOW_PICKER,
+            ImeOnboardingFlow.ReturnAction.NONE -> Unit
+        }
         refreshReadinessCard()
+        if (hasWindowFocus()) {
+            maybeScheduleAutoPicker()
+        }
         refreshCollabSectionsAsync()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || isFinishing || isDestroyed) return
+        refreshReadinessCard()
+        delayedReadinessRefreshRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            delayedReadinessRefreshRunnable = null
+            if (!isFinishing && !isDestroyed) {
+                refreshReadinessCard()
+            }
+        }
+        delayedReadinessRefreshRunnable = r
+        mainHandler.postDelayed(r, POST_PICKER_REFRESH_DELAY_MS)
+        maybeScheduleAutoPicker()
     }
 
     override fun onDestroy() {
@@ -2764,6 +2952,11 @@ class SettingsActivity : Activity() {
         internal const val TAB_COLLAB = 3
 
         private const val STATE_ACTIVE_TAB = "cnime_settings_active_tab"
+        private const val STATE_AWAITING_ENABLE = "cnime_onboarding_awaiting_enable"
+        private const val STATE_PENDING_PICKER = "cnime_onboarding_pending_picker"
+        private const val STATE_MISTAP_HINT = "cnime_onboarding_mistap_hint"
+        private const val AUTO_PICKER_DELAY_MS = 150L
+        private const val POST_PICKER_REFRESH_DELAY_MS = 220L
         internal const val EXTRA_ACTIVE_TAB = "cnime_settings_extra_tab"
         private const val IMEHUB_TOPOLOGY_URL = "https://imehub.socie.link/devices"
 

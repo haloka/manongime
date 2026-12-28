@@ -162,6 +162,40 @@ class CleanLexiconBuilderHygieneTests(unittest.TestCase):
         for benign in ("我日常", "我日记", "我操作", "我操心", "今日你", "拉屎", "卧槽", "工作"):
             self.assertIsNone(STRONG_PROFANITY_RE.search(benign), f"{benign} must NOT match STRONG_PROFANITY_RE")
 
+    def test_benchmark_exclusion_catches_punctuated_spans_and_expected_fields(self) -> None:
+        import gzip
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bench_dir = root / "cnime-research" / "benchmarks" / "phase2-single-char-tail-v1"
+            bench_dir.mkdir(parents=True, exist_ok=True)
+            rows = [
+                {"case_id": "p1", "context": "", "target": "这都不能组成词"},
+                {"case_id": "p2", "context": "", "expect_any_candidate": ["按这个方案改吧", "按这个方案改改吧"]},
+                {"case_id": "p3", "context": "", "expected_top1": "费了好多时间"},
+                {"case_id": "p4", "context": "", "expected_top3": ["如果需要新开会话"]},
+            ]
+            (bench_dir / "probe.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+            gz_path = root / "lccc_valid.jsonl.gz"
+            with gzip.open(gz_path, "wt", encoding="utf-8") as fz:
+                fz.write(json.dumps(["今 天 天 气 真 不 错 啊 哈 哈", "好 的"], ensure_ascii=False) + "\n")
+
+            excl = BenchmarkExclusionFilter.from_root(root, extra_paths=[gz_path])
+            self.assertEqual(excl.files_loaded, 2)
+            # Punctuated versions MUST NOT bypass Han-stripped matching
+            self.assertTrue(excl.matches_line("我觉得，这，都不能组成词！"))
+            self.assertTrue(excl.matches_line("大家按这个方案，改吧。"))
+            self.assertTrue(excl.matches_line("最近排查费了、好多时间"))
+            self.assertTrue(excl.matches_line("如果，需要新开会话，请点击这里"))
+            self.assertTrue(excl.matches_line("今天天气真不错啊哈哈！"))
+            # Unrelated modern sentences stay allowed
+            self.assertFalse(excl.matches_line("我们今天下午讨论分布式缓存架构设计。"))
+
 
 if __name__ == "__main__":
     unittest.main()

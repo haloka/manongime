@@ -30,6 +30,7 @@ fn usage() -> &'static str {
         "  resolve --model FILE --pinyin TEXT [--top-k N] [--beam-width N] [--tolerance enabled|disabled]\n",
         "  evaluate --model FILE --cases FILE --out DIR [--top-k N] [--beam-width N]\n",
         "  calibrate-t9 --model FILE --lm FILE --benchmarks-dir DIR\n",
+        "  bench-t9-vs-26 --model FILE --lm FILE --suites-dir DIR --out DIR\n",
         "  calibrate-boundaries --model FILE --cases JSONL --out DIR (requires calibration feature)\n",
         "  benchmark --model FILE --cases FILE --out DIR [--load-iterations N] [--iterations N] [--top-k N] [--beam-width N]\n",
         "  benchmark-keypath --model FILE --pinyin TEXT --out DIR [--iterations N] [--top-k N] [--beam-width N]\n",
@@ -141,6 +142,12 @@ fn run() -> io::Result<()> {
             &PathBuf::from(required(&flags, "model")?),
             &PathBuf::from(required(&flags, "lm")?),
             &PathBuf::from(required(&flags, "benchmarks-dir")?),
+        )?,
+        "bench-t9-vs-26" => t9_calibrate::run_bench_t9_vs_26(
+            &PathBuf::from(required(&flags, "model")?),
+            &PathBuf::from(required(&flags, "lm")?),
+            &PathBuf::from(required(&flags, "suites-dir")?),
+            &PathBuf::from(required(&flags, "out")?),
         )?,
         "compile" => {
             let source = PathBuf::from(required(&flags, "source")?);

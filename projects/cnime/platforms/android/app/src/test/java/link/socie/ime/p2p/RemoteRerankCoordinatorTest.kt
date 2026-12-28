@@ -511,4 +511,61 @@ class RemoteRerankCoordinatorTest {
         assertEquals(1, hooks.offlineCalls)
         assertEquals(0, hooks.backoffCalls)
     }
+
+    @Test
+    fun buildPlanCollectsStratifiedFullSpanAndMergePreservesEarlyPrefixesAfterPrune() {
+        val stratified = listOf(
+            RemoteRerankCoordinator.CandidateInput("按需之间", "an xu zhi jian", consumed = 0, baseScore = -6.7f),
+            RemoteRerankCoordinator.CandidateInput("暗物质见", "an wu zhi jian", consumed = 0, baseScore = -6.9f),
+            RemoteRerankCoordinator.CandidateInput("案组之间", "an zu zhi jian", consumed = 0, baseScore = -8.4f),
+            // Stratified early prefixes at #4/#5 (`consumed = 4`)
+            RemoteRerankCoordinator.CandidateInput("按需", "an xu", consumed = 4, baseScore = 6.5f),
+            RemoteRerankCoordinator.CandidateInput("博物", "bo wu", consumed = 4, baseScore = 6.1f),
+            // Trailing full-span sentences for expanded panel & PC rerank pool
+            RemoteRerankCoordinator.CandidateInput("按需直连", "an xu zhi lian", consumed = 0, baseScore = -8.8f),
+            RemoteRerankCoordinator.CandidateInput("薄雾之间", "bo wu zhi jian", consumed = 0, baseScore = -8.9f),
+            // Tier-1 tail completion & Tier-2 trailing prefix
+            RemoteRerankCoordinator.CandidateInput("按与质量", "an yu zhi liang", consumed = 0, isTailCompletion = true, baseScore = -9.1f),
+            RemoteRerankCoordinator.CandidateInput("按", "an", consumed = 2, baseScore = 3.1f),
+        )
+        val plan = RemoteRerankCoordinator.buildPlan(stratified, "an xu zhi jian")!!
+        assertEquals(0, plan.targetConsumed)
+        assertEquals(
+            listOf("按需之间", "暗物质见", "案组之间", "按需直连", "薄雾之间"),
+            plan.localCandidates,
+        )
+
+        // PC keeps #1 locked, promotes `按需直连` to #2, and neural-cliff-prunes `暗物质见`.
+        val reranked = listOf(
+            stratified[0], // 按需之间
+            stratified[5], // 按需直连
+            stratified[6], // 薄雾之间
+            stratified[2], // 案组之间
+        )
+        val merged = RemoteRerankCoordinator.mergeRerankedIntoStratified(
+            currentWords = stratified,
+            reranked = reranked,
+            isSameSpan = { !it.isTailCompletion && it.consumed == 0 },
+        )
+        // Early prefixes `按需` & `博物` MUST stay right at #4/#5 (after the 3 leading full sentences),
+        // followed by remaining full sentence `案组之间`, then tail hint `按与质量` and prefix `按`.
+        assertEquals(
+            listOf("按需之间", "按需直连", "薄雾之间", "按需", "博物", "案组之间", "按与质量", "按"),
+            merged.map { it.text },
+        )
+
+        // When no early prefixes are interleaved (standard 26-key or <=3-syl T9), order is plain `reranked + remaining`.
+        val unstratified = listOf(
+            RemoteRerankCoordinator.CandidateInput("新年", "xin nian", consumed = 0),
+            RemoteRerankCoordinator.CandidateInput("信念", "xin nian", consumed = 0),
+            RemoteRerankCoordinator.CandidateInput("新娘", "xin niang", consumed = 0, isTailCompletion = true),
+            RemoteRerankCoordinator.CandidateInput("新", "xin", consumed = 3),
+        )
+        val mergedPlain = RemoteRerankCoordinator.mergeRerankedIntoStratified(
+            currentWords = unstratified,
+            reranked = listOf(unstratified[1], unstratified[0]),
+            isSameSpan = { !it.isTailCompletion && it.consumed == 0 },
+        )
+        assertEquals(listOf("信念", "新年", "新娘", "新"), mergedPlain.map { it.text })
+    }
 }

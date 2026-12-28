@@ -685,7 +685,15 @@ struct DecodeCacheGroup {
     beam_width: usize,
     recall_only_is_lexical_evidence: bool,
     completion_scoring: bool,
+    cache_lane: u8,
     caches: Vec<PathDecodeCache>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FairRecallSpec<'a> {
+    pub(crate) eligible_path_indices: &'a [usize],
+    pub(crate) min_per_path: usize,
+    pub(crate) full_cov_quota: usize,
 }
 
 impl IncrementalDecoder {
@@ -1862,6 +1870,7 @@ impl IncrementalDecoder {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_paths_scored_with_min_syllables(
         &mut self,
         lexicon: &Lexicon,
@@ -1871,6 +1880,56 @@ impl IncrementalDecoder {
         recall_only_is_lexical_evidence: bool,
         completion_scoring: bool,
         minimum_syllables: usize,
+    ) -> io::Result<Vec<DecodeResult>> {
+        self.decode_paths_scored_with_min_syllables_in_lane(
+            lexicon,
+            paths,
+            top_k,
+            beam_width,
+            recall_only_is_lexical_evidence,
+            completion_scoring,
+            minimum_syllables,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_paths_scored_with_min_syllables_in_lane(
+        &mut self,
+        lexicon: &Lexicon,
+        paths: &[Vec<String>],
+        top_k: usize,
+        beam_width: usize,
+        recall_only_is_lexical_evidence: bool,
+        completion_scoring: bool,
+        minimum_syllables: usize,
+        cache_lane: u8,
+    ) -> io::Result<Vec<DecodeResult>> {
+        self.decode_paths_scored_with_fair_recall_in_lane(
+            lexicon,
+            paths,
+            top_k,
+            beam_width,
+            recall_only_is_lexical_evidence,
+            completion_scoring,
+            minimum_syllables,
+            cache_lane,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_paths_scored_with_fair_recall_in_lane(
+        &mut self,
+        lexicon: &Lexicon,
+        paths: &[Vec<String>],
+        top_k: usize,
+        beam_width: usize,
+        recall_only_is_lexical_evidence: bool,
+        completion_scoring: bool,
+        minimum_syllables: usize,
+        cache_lane: u8,
+        fair_recall: Option<FairRecallSpec<'_>>,
     ) -> io::Result<Vec<DecodeResult>> {
         let completion_scoring = completion_scoring
             && lexicon
@@ -1884,7 +1943,8 @@ impl IncrementalDecoder {
         let mut best = BTreeMap::<DecodePathIdentity, DecodeResult>::new();
         let mut next_caches = Vec::<PathDecodeCache>::new();
         let mut best_path_results = Vec::<DecodeResult>::new();
-        for path in paths {
+        let mut fair_quotas = Vec::<(String, Vec<DecodeResult>)>::new();
+        for (path_idx, path) in paths.iter().enumerate() {
             let transitions_enabled = recall_only_is_lexical_evidence
                 && lexicon.word_transition_model.as_ref().is_some_and(|model| {
                     path.iter().map(String::len).sum::<usize>() >= model.minimum_input_bytes()
@@ -1917,6 +1977,39 @@ impl IncrementalDecoder {
                 path_best.score -= path_cost;
                 best_path_results.push(path_best);
             }
+            if let Some(spec) = fair_recall
+                && spec.eligible_path_indices.contains(&path_idx)
+                && !path_results.is_empty()
+            {
+                let mut picked =
+                    Vec::<DecodeResult>::with_capacity(spec.min_per_path + spec.full_cov_quota);
+                let mut picked_idx = Vec::<usize>::with_capacity(
+                    spec.min_per_path + spec.full_cov_quota,
+                );
+                for idx in 0..path_results.len().min(spec.min_per_path) {
+                    picked_idx.push(idx);
+                }
+                let mut full_added = 0_usize;
+                for (idx, res) in path_results.iter().enumerate() {
+                    if full_added >= spec.full_cov_quota {
+                        break;
+                    }
+                    if res.terms.len() >= 2
+                        && res.lexical_coverage.covered_syllables >= path.len()
+                        && !picked_idx.contains(&idx)
+                    {
+                        picked_idx.push(idx);
+                        full_added += 1;
+                    }
+                }
+                let py_key = path_results[0].pinyin.clone();
+                for idx in picked_idx {
+                    let mut res = path_results[idx].clone();
+                    res.score -= path_cost;
+                    picked.push(res);
+                }
+                fair_quotas.push((py_key, picked));
+            }
             for mut result in path_results.drain(..) {
                 result.score -= path_cost;
                 let identity = DecodePathIdentity::from(&result);
@@ -1936,6 +2029,7 @@ impl IncrementalDecoder {
             group.beam_width == beam_width
                 && group.recall_only_is_lexical_evidence == recall_only_is_lexical_evidence
                 && group.completion_scoring == completion_scoring
+                && group.cache_lane == cache_lane
         }) {
             self.cache_groups.remove(index);
         }
@@ -1946,6 +2040,7 @@ impl IncrementalDecoder {
             beam_width,
             recall_only_is_lexical_evidence,
             completion_scoring,
+            cache_lane,
             caches: next_caches,
         });
         best_path_results.sort_by(compare_decode_result);
@@ -1998,6 +2093,49 @@ impl IncrementalDecoder {
             results.extend(unique_repeated_rescues);
             results.extend(unique_pairwise_rescues);
             results.sort_by(compare_decode_result);
+        }
+        if let Some(spec) = fair_recall
+            && !fair_quotas.is_empty()
+        {
+            let mut surviving_ids = results
+                .iter()
+                .map(DecodePathIdentity::from)
+                .collect::<BTreeSet<_>>();
+            let mut count_by_py = HashMap::<String, usize>::new();
+            let mut full_cov_by_py = HashMap::<String, usize>::new();
+            for res in &results {
+                *count_by_py.entry(res.pinyin.clone()).or_insert(0) += 1;
+                if res.terms.len() >= 2
+                    && res.lexical_coverage.covered_syllables >= res.lexical_coverage.total_syllables
+                {
+                    *full_cov_by_py.entry(res.pinyin.clone()).or_insert(0) += 1;
+                }
+            }
+            let mut added_any = false;
+            for (py_key, quota_results) in fair_quotas {
+                let mut cur_count = count_by_py.get(&py_key).copied().unwrap_or(0);
+                let mut full_count = full_cov_by_py.get(&py_key).copied().unwrap_or(0);
+                for res in quota_results {
+                    let is_composed_full = res.terms.len() >= 2
+                        && res.lexical_coverage.covered_syllables
+                            >= res.lexical_coverage.total_syllables;
+                    let need_top = cur_count < spec.min_per_path;
+                    let need_full = is_composed_full && full_count < spec.full_cov_quota;
+                    if (need_top || need_full)
+                        && surviving_ids.insert(DecodePathIdentity::from(&res))
+                    {
+                        cur_count += 1;
+                        if is_composed_full {
+                            full_count += 1;
+                        }
+                        results.push(res);
+                        added_any = true;
+                    }
+                }
+            }
+            if added_any {
+                results.sort_by(compare_decode_result);
+            }
         }
         if let Some(start) = profile {
             eprintln!(

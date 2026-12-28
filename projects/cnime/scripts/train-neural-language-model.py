@@ -103,21 +103,39 @@ def windows(stream: np.ndarray, starts: np.ndarray, length: int, device) -> tupl
     return tensor[:, :-1], tensor[:, 1:]
 
 
+def clean_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
+    """Strip any torch.compile `_orig_mod.` prefix so checkpoints match CharacterLanguageModel schema."""
+    raw = model._orig_mod.state_dict() if hasattr(model, "_orig_mod") else model.state_dict()
+    return {k.removeprefix("_orig_mod."): v for k, v in raw.items()}
+
+
 @torch.no_grad()
-def evaluate(model, stream, starts, length, device, batch, autocast) -> float:
-    model.eval()
+def evaluate(
+    model,
+    stream,
+    starts,
+    length,
+    device,
+    batch,
+    autocast: bool,
+    autocast_dtype: torch.dtype = torch.float16,
+) -> float:
+    # Unwrap torch.compile during validation so eval batch=64 and tail batch=(N % 64)
+    # do not trigger two extra Inductor compilations while sharing identical weights.
+    eval_model = getattr(model, "_orig_mod", model)
+    eval_model.eval()
     total, count = 0.0, 0
     for offset in range(0, len(starts), batch):
         inputs, targets = windows(stream, starts[offset:offset + batch], length, device)
-        with torch.autocast("cuda", dtype=torch.float16, enabled=autocast):
-            logits = model(inputs)
+        with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast):
+            logits = eval_model(inputs)
         loss = F.cross_entropy(logits.float().reshape(-1, logits.size(-1)), targets.reshape(-1), reduction="sum")
         total, count = total + loss.item(), count + targets.numel()
-    model.train()
+    eval_model.train()
     return total / count / math.log(2)  # bits per token
 
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--corpus", type=Path, required=True, help="directory with train/validation.sentences.txt")
     parser.add_argument("--out", type=Path, required=True)
@@ -136,10 +154,16 @@ def main():
     parser.add_argument("--validation-windows", type=int, default=2000)
     parser.add_argument("--seed", type=int, default=20261001)
     # GTX 16-series GPUs have no tensor cores; cuBLAS fp16 GEMM measured 8x slower than fp32 there.
-    parser.add_argument("--precision", choices=["fp32", "fp16"], default="fp32")
+    # On T4 use --precision fp16; on Ampere/Ada/Hopper (L4/A100) use --precision bf16 (no GradScaler needed).
+    parser.add_argument("--precision", choices=["fp32", "fp16", "bf16"], default="fp32")
+    parser.add_argument("--compile", action="store_true", help="Enable torch.compile(model) for faster GPU training")
     parser.add_argument("--init", type=Path, help="model.pt to continue from; its vocabulary and shape replace "
                                                   "--vocabulary/--width/--layers/--heads/--hidden/--context/--dropout")
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_arg_parser().parse_args()
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     device = torch.device("cuda")
@@ -160,17 +184,21 @@ def main():
     model = CharacterLanguageModel(len(vocabulary), args.width, args.layers, args.heads, args.hidden,
                                    args.context, args.dropout).to(device)
     if initial:
-        model.load_state_dict(initial["state"])
+        init_state = {k.removeprefix("_orig_mod."): v for k, v in initial["state"].items()}
+        model.load_state_dict(init_state)
     parameters = sum(p.numel() for p in model.parameters())
     decay = [p for n, p in model.named_parameters() if p.dim() >= 2]
     plain = [p for n, p in model.named_parameters() if p.dim() < 2]
     optimizer = torch.optim.AdamW([{"params": decay, "weight_decay": 0.1}, {"params": plain, "weight_decay": 0.0}],
                                   lr=args.learning_rate, betas=(0.9, 0.95))
-    autocast = args.precision == "fp16"
-    scaler = torch.amp.GradScaler("cuda", enabled=autocast)
+    if args.compile:
+        model = torch.compile(model)
+    autocast = args.precision in ("fp16", "bf16")
+    autocast_dtype = torch.bfloat16 if args.precision == "bf16" else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(args.precision == "fp16"))
     validation_starts = np.random.default_rng(args.seed + 1).integers(0, validation.size - args.context - 1,
                                                                       args.validation_windows)
-    best, history, last = float("inf"), [], time.monotonic()
+    best, history, last, last_eval_step = float("inf"), [], time.monotonic(), 0
     config = {"vocabulary": len(vocabulary), "width": args.width, "layers": args.layers, "heads": args.heads,
               "hidden": args.hidden, "context": args.context, "dropout": args.dropout, "specials": SPECIALS}
     for step in range(1, args.steps + 1):
@@ -178,7 +206,7 @@ def main():
         for group in optimizer.param_groups:
             group["lr"] = args.learning_rate * scale
         inputs, targets = windows(train, rng.integers(0, train.size - args.context - 1, args.batch), args.context, device)
-        with torch.autocast("cuda", dtype=torch.float16, enabled=autocast):
+        with torch.autocast("cuda", dtype=autocast_dtype, enabled=autocast):
             logits = model(inputs)
             loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)).float(), targets.reshape(-1))
         optimizer.zero_grad(set_to_none=True)
@@ -188,20 +216,22 @@ def main():
         scaler.step(optimizer)
         scaler.update()
         if step % args.evaluate_every == 0 or step == args.steps:
-            bits = evaluate(model, validation, validation_starts, args.context, device, 64, autocast)
+            bits = evaluate(model, validation, validation_starts, args.context, device, 64, autocast, autocast_dtype)
             now = time.monotonic()
+            steps_delta = max(step - last_eval_step, 1)
             row = {"step": step, "train_loss": round(loss.item(), 4), "validation_bits_per_token": round(bits, 4),
-                   "tokens_per_second": round(args.evaluate_every * args.batch * args.context / (now - last)),
+                   "tokens_per_second": round(steps_delta * args.batch * args.context / max(now - last, 1e-6)),
                    "epochs": round(step * args.batch * args.context / train.size, 3), "seconds": round(now - started)}
             last = now
+            last_eval_step = step
             history.append(row)
             print(json.dumps(row), flush=True)
             if bits < best:
                 best = bits
-                torch.save({"config": config, "vocabulary": vocabulary, "state": model.state_dict(), "step": step,
+                torch.save({"config": config, "vocabulary": vocabulary, "state": clean_state_dict(model), "step": step,
                             "validation_bits_per_token": bits}, args.out / "model.pt")
     report = {"schema": "cnime-neural-language-training-v1", "config": config, "parameters": parameters,
-              "training": {k: getattr(args, k) for k in ("batch", "steps", "learning_rate", "warmup", "seed", "precision")},
+              "training": {k: getattr(args, k) for k in ("batch", "steps", "learning_rate", "warmup", "seed", "precision", "compile")},
               "init": None if not args.init else {"path": str(args.init), "sha256": digest(args.init)},
               "corpus_report_sha256": digest(args.corpus / "corpus-report.json"),
               "train_sha256": digest(train_path), "validation_sha256": digest(validation_path),

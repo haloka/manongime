@@ -68,6 +68,92 @@ object CustomPhraseStore {
             .toList()
     }
 
+    fun letterToT9Digit(ch: Char): Char? = when (ch.lowercaseChar()) {
+        'a', 'b', 'c' -> '2'
+        'd', 'e', 'f' -> '3'
+        'g', 'h', 'i' -> '4'
+        'j', 'k', 'l' -> '5'
+        'm', 'n', 'o' -> '6'
+        'p', 'q', 'r', 's' -> '7'
+        't', 'u', 'v' -> '8'
+        'w', 'x', 'y', 'z' -> '9'
+        else -> null
+    }
+
+    /**
+     * Converts a purely alphabetic custom-phrase abbreviation (e.g. `anxuzhilian` or `axzl`)
+     * into its T9 digit key (`26989445426` or `2995`). Returns `null` if [abbr] is empty or
+     * contains digits/underscores/non-ASCII letters.
+     */
+    fun abbrToT9Digits(abbr: String): String? {
+        if (abbr.isEmpty()) return null
+        val sb = StringBuilder(abbr.length)
+        for (ch in abbr) {
+            val d = letterToT9Digit(ch) ?: return null
+            sb.append(d)
+        }
+        return sb.toString()
+    }
+
+    /** Builds an O(1) T9 digit-key lookup index for [phrases], ordered by ascending [CustomPhrase.rank]. */
+    fun buildT9Index(phrases: List<CustomPhrase>): Map<String, List<CustomPhrase>> {
+        if (phrases.isEmpty()) return emptyMap()
+        val grouped = HashMap<String, MutableList<CustomPhrase>>()
+        for (phrase in phrases) {
+            val digits = abbrToT9Digits(phrase.abbr) ?: continue
+            grouped.getOrPut(digits) { ArrayList() }.add(phrase)
+        }
+        for (bucket in grouped.values) {
+            bucket.sortWith(compareBy<CustomPhrase> { it.rank }.thenBy { it.abbr }.thenBy { it.text })
+        }
+        return grouped
+    }
+
+    /**
+     * Direct T9 digit lookup for custom phrases (independent of Stage-0 T9 path recall), supporting
+     * both full-pinyin abbreviations (`26989445426` -> `anxuzhilian`) and jianpin abbreviations
+     * (`2995` -> `axzl`) as well as locked leading syllables (`["an"]` + `"989445426"`).
+     */
+    fun matchT9(
+        phrases: List<CustomPhrase>,
+        lockedSyllables: List<String>,
+        rawDigits: String,
+        t9Index: Map<String, List<CustomPhrase>>? = null,
+    ): List<CustomPhrase> {
+        if (phrases.isEmpty()) return emptyList()
+        val lockedPrefixBuilder = StringBuilder()
+        val keyBuilder = StringBuilder()
+        for (syl in lockedSyllables) {
+            val clean = syl.trim().lowercase()
+            if (clean.isEmpty()) continue
+            val digits = abbrToT9Digits(clean) ?: return emptyList()
+            lockedPrefixBuilder.append(clean)
+            keyBuilder.append(digits)
+        }
+        for (ch in rawDigits) {
+            when {
+                ch in '2'..'9' -> keyBuilder.append(ch)
+                ch == '\'' || ch == '-' || ch == '1' || ch.isWhitespace() -> Unit
+                else -> return emptyList()
+            }
+        }
+        val key = keyBuilder.toString()
+        if (key.isEmpty()) return emptyList()
+        val lockedPrefix = lockedPrefixBuilder.toString()
+        val bucket = if (t9Index != null) {
+            t9Index[key] ?: return emptyList()
+        } else {
+            phrases.filter { abbrToT9Digits(it.abbr) == key }
+        }
+        if (bucket.isEmpty()) return emptyList()
+        return bucket
+            .asSequence()
+            .filter { lockedPrefix.isEmpty() || it.abbr.startsWith(lockedPrefix, ignoreCase = true) }
+            .sortedBy { it.rank }
+            .take(MAX_MATCHES)
+            .toList()
+    }
+
     fun encodeJson(phrases: List<CustomPhrase>): String {
         val arr = phrases.take(MAX_ENTRIES).map { p ->
             linkedMapOf<String, Any?>(

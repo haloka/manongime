@@ -103,7 +103,11 @@ foreach ($req in $requiredDataFiles) {
 
 $outputRoot = [IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
-$archiveName = "manongime-data-$BundleTag.7z"
+$archiveSuffix = $BundleTag -replace '^(?i)data-', ''
+if ([string]::IsNullOrWhiteSpace($archiveSuffix)) {
+    throw "Invalid BundleTag (empty archive suffix after stripping 'data-'): $BundleTag"
+}
+$archiveName = "manongime-data-$archiveSuffix.7z"
 $archivePath = Join-Path $outputRoot $archiveName
 if (Test-Path -LiteralPath $archivePath) {
     throw "Archive already exists (choose a new BundleTag or remove it first): $archivePath"
@@ -155,7 +159,8 @@ try {
     if (-not $DoNotUpdateLock) {
         $lockFull = [IO.Path]::GetFullPath($LockPath)
         New-Item -ItemType Directory -Path (Split-Path -Parent $lockFull) -Force | Out-Null
-        $lock | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $lockFull -Encoding utf8
+        $lockJson = (($lock | ConvertTo-Json -Depth 6) -replace "`r`n", "`n").TrimEnd("`n") + "`n"
+        [IO.File]::WriteAllText($lockFull, $lockJson, [Text.UTF8Encoding]::new($false))
     }
 
     [ordered]@{

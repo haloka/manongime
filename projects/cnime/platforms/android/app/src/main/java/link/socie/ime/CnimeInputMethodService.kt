@@ -188,7 +188,8 @@ class CnimeInputMethodService :
                 syncInlineComposing()
             }
             ImePrefs.KEY_CUSTOM_PHRASES -> {
-                customPhrases = ImePrefs.customPhrases(this)
+                val loaded = ImePrefs.customPhrases(this)
+                customPhraseSnapshot = CustomPhraseSnapshot(loaded, CustomPhraseStore.buildT9Index(loaded))
                 if (hasComposition() && !emojiSearch) updateComposition()
             }
             ImePrefs.KEY_PINYIN_SYMBOLS -> if (hasComposition() && !emojiSearch) updateComposition()
@@ -345,7 +346,16 @@ class CnimeInputMethodService :
     private var fuzzyFinals = false
     private var inlineComposingEnabled = true
     private val inlineComposing = InlineComposingTracker()
-    @Volatile private var customPhrases: List<CustomPhrase> = emptyList()
+    private data class CustomPhraseSnapshot(
+        val list: List<CustomPhrase>,
+        val t9Index: Map<String, List<CustomPhrase>>,
+    ) {
+        companion object {
+            val EMPTY = CustomPhraseSnapshot(emptyList(), emptyMap())
+        }
+    }
+
+    @Volatile private var customPhraseSnapshot: CustomPhraseSnapshot = CustomPhraseSnapshot.EMPTY
     private val autoReplaceUndoBuffer = AutoReplaceUndoBuffer()
     private val composedUndoBuffer = ComposedUndoBuffer()
     private var lastEnglishSpaceAtElapsed = 0L
@@ -826,7 +836,8 @@ class CnimeInputMethodService :
         fuzzyInitials = ImePrefs.fuzzyInitials(this)
         fuzzyFinals = ImePrefs.fuzzyFinals(this)
         inlineComposingEnabled = ImePrefs.inlineComposing(this)
-        customPhrases = ImePrefs.customPhrases(this)
+        val initialPhrases = ImePrefs.customPhrases(this)
+        customPhraseSnapshot = CustomPhraseSnapshot(initialPhrases, CustomPhraseStore.buildT9Index(initialPhrases))
         family = ImePrefs.symbolFamily(this)
         for (f in SymbolFamily.entries) sections[f.ordinal] = ImePrefs.symbolSection(this, f)
         recommendedRunMode = runCatching { runStartupBenchmark().recommendedMode }.getOrDefault(RunMode.SMART_COLLABORATIVE)
@@ -1584,7 +1595,7 @@ class CnimeInputMethodService :
         val isPwd = isPassword
         val pinyinSyms = ImePrefs.pinyinSymbols(this)
         val tradOn = traditionalOutput
-        val phraseSnapshot = if (isPwd || isEmoji) emptyList() else customPhrases
+        val phraseSnapshot = if (isPwd || isEmoji) CustomPhraseSnapshot.EMPTY else customPhraseSnapshot
         val nextGen = allocateNextGeneration()
         remoteRerankCoordinator.cancelPendingAndInFlight()
         pendingRemoteCandidates = null
@@ -1629,7 +1640,7 @@ class CnimeInputMethodService :
             isPassword,
             ImePrefs.pinyinSymbols(this),
             traditionalOutput,
-            if (isPassword || isEmoji) emptyList() else customPhrases,
+            if (isPassword || isEmoji) CustomPhraseSnapshot.EMPTY else customPhraseSnapshot,
             composing.toString(),
             t9LockedSyllables.toList(),
             t9Digits.toString(),
@@ -1646,7 +1657,7 @@ class CnimeInputMethodService :
         isPwd: Boolean,
         pinyinSymbolsOn: Boolean,
         traditionalOn: Boolean,
-        phraseList: List<CustomPhrase>,
+        phraseSnapshot: CustomPhraseSnapshot,
         raw26: String,
         lockedCopy: List<String>,
         digitsCopy: String,
@@ -1692,11 +1703,14 @@ class CnimeInputMethodService :
                     val fallback = normPy.replace(" ", "").replace("'", "")
                     if (fallback.isNotEmpty()) listOf(fallback) else emptyList()
                 }
-            val matchedCustom = if (!isPwd && exactReadings.isNotEmpty()) {
+            val matchedCustom = if (!isPwd && phraseSnapshot.list.isNotEmpty()) {
                 val seenTexts = LinkedHashSet<String>()
                 val matched = ArrayList<CustomPhrase>()
+                for (phrase in CustomPhraseStore.matchT9(phraseSnapshot.list, lockedCopy, digitsCopy, phraseSnapshot.t9Index)) {
+                    if (seenTexts.add(phrase.text)) matched.add(phrase)
+                }
                 for (reading in exactReadings) {
-                    for (phrase in CustomPhraseStore.matchExact(phraseList, reading)) {
+                    for (phrase in CustomPhraseStore.matchExact(phraseSnapshot.list, reading)) {
                         if (seenTexts.add(phrase.text)) matched.add(phrase)
                     }
                 }
@@ -1782,7 +1796,7 @@ class CnimeInputMethodService :
                 localMeta = emptyMap(),
             )
         }
-        val matchedCustom = if (!isPwd) CustomPhraseStore.matchExact(phraseList, raw26) else emptyList()
+        val matchedCustom = if (!isPwd) CustomPhraseStore.matchExact(phraseSnapshot.list, raw26) else emptyList()
         val nextExtras = symbolExtras(raw26, words, isPwd, pinyinSymbolsOn, traditionalOn)
         val finalCands = mergeCustomAndExtras(words, matchedCustom, nextExtras)
         val meta = words.associate { it.text to LocalMeta(it.pinyin, it.consumed, it.isTailCompletion, it.baseScore) }
@@ -2302,7 +2316,7 @@ class CnimeInputMethodService :
                     isPassword,
                     ImePrefs.pinyinSymbols(this),
                     traditionalOutput,
-                    if (isPassword) emptyList() else customPhrases,
+                    if (isPassword) CustomPhraseSnapshot.EMPTY else customPhraseSnapshot,
                     composing.toString(),
                     t9LockedSyllables.toList(),
                     t9Digits.toString(),
@@ -2738,7 +2752,6 @@ class CnimeInputMethodService :
             contentDescription = "已连接电脑，点按查看当前通道",
         )
         val currentWords = candidates.filter { !it.extra }
-        val remainingWords = currentWords.filter { it.isTailCompletion || it.consumed != request.targetConsumed }
         val reranked = response.candidates.map { item ->
             val meta = localMeta[item.text]
             Cand(
@@ -2750,10 +2763,18 @@ class CnimeInputMethodService :
                 baseScore = meta?.baseScore,
             )
         }
-        val merged = mergeCustomAndExtras(reranked + remainingWords, customMatches, extras)
-        if (expanded && root?.panel?.isInteracting == true) {
-            // Defer applying reordered candidates until the user finishes touching/scrolling/menu
-            // so we never cancelTouch(), hide menus, reset scroll, or mis-index a tap.
+        val mergedWords = RemoteRerankCoordinator.mergeRerankedIntoStratified(
+            currentWords = currentWords,
+            reranked = reranked,
+            isSameSpan = { !it.isTailCompletion && it.consumed == request.targetConsumed },
+        )
+        val merged = mergeCustomAndExtras(mergedWords, customMatches, extras)
+        val interacting = (expanded && root?.panel?.isInteracting == true) ||
+            (!expanded && root?.topBar?.isCandidateStripInteracting == true)
+        if (interacting) {
+            // Defer applying reordered candidates until the user finishes touching/scrolling/flinging
+            // the expanded panel OR the collapsed top-bar candidate strip, so async PC reranks can
+            // never shift chips mid-tap or cancel an active horizontal fling.
             pendingRemoteCandidates = Triple(request.epoch, request.generation, merged)
             renderTopBar(resetCandidateScroll = false)
             return
@@ -3948,7 +3969,11 @@ class CnimeInputMethodService :
     override fun onExpandCandidates() {
         if (!hasComposition()) return
         ensureLatestDecodedSync()
+        val pending = pendingRemoteCandidates
         pendingRemoteCandidates = null
+        if (pending != null && pending.first == epoch && pending.second == generation) {
+            candidates = pending.third
+        }
         expanded = true
         render()
     }
@@ -3961,6 +3986,15 @@ class CnimeInputMethodService :
         }
         expanded = false
         render(resetCandidateScroll = false)
+    }
+
+    override fun onCandidateStripInteractionEnded() {
+        val pending = pendingRemoteCandidates ?: return
+        if (expanded || !hasComposition() || root?.topBar?.isCandidateStripInteracting == true) return
+        pendingRemoteCandidates = null
+        if (pending.first != epoch || pending.second != generation) return
+        candidates = pending.third
+        renderTopBar(resetCandidateScroll = false)
     }
 
     override fun onPanelInteractionEnded() {

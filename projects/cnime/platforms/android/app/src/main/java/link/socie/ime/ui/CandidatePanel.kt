@@ -182,32 +182,23 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
 
     private inner class TrackingScrollView(context: Context) : ScrollView(context) {
         private val scrollHandler = Handler(Looper.getMainLooper())
-        private var touching = false
-        private var flinging = false
-        private var programmaticScroll = false
-        private val flingSettleRunnable = Runnable {
-            if (flinging) {
-                flinging = false
-                notifyInteractionMaybeEnded()
-            }
-        }
+        private val tracker = ScrollInteractionTracker(
+            scheduleDelayed = { delayMs, runnable ->
+                if (delayMs <= 0L) scrollHandler.post(runnable) else scrollHandler.postDelayed(runnable, delayMs)
+            },
+            cancelScheduled = { runnable -> scrollHandler.removeCallbacks(runnable) },
+            onInteractionEnded = { notifyInteractionMaybeEnded() },
+        )
 
         val isTouchOrFlingActive: Boolean
-            get() = touching || flinging
+            get() = tracker.isActive
 
         fun resetInteractionState() {
-            scrollHandler.removeCallbacks(flingSettleRunnable)
-            touching = false
-            flinging = false
+            tracker.reset()
         }
 
         fun scrollToTopProgrammatically() {
-            programmaticScroll = true
-            try {
-                scrollTo(0, 0)
-            } finally {
-                programmaticScroll = false
-            }
+            tracker.runProgrammaticScroll { scrollTo(0, 0) }
         }
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -216,28 +207,20 @@ class CandidatePanel(context: Context, private val listener: Listener) : LinearL
             // never swallow ACTION_UP/ACTION_CANCEL and strand `touching = true`.
             val action = ev.actionMasked
             if (action == MotionEvent.ACTION_DOWN) {
-                touching = true
-                scrollHandler.removeCallbacks(flingSettleRunnable)
+                tracker.onTouchDown()
             }
             return try {
                 super.dispatchTouchEvent(ev)
             } finally {
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                    touching = false
-                    if (!flinging) {
-                        notifyInteractionMaybeEnded()
-                    }
+                    tracker.onTouchUpOrCancel()
                 }
             }
         }
 
         override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
             super.onScrollChanged(l, t, oldl, oldt)
-            if (!programmaticScroll && t != oldt) {
-                flinging = true
-                scrollHandler.removeCallbacks(flingSettleRunnable)
-                scrollHandler.postDelayed(flingSettleRunnable, 180L)
-            }
+            tracker.onScrollChanged(t != oldt)
         }
 
         override fun onDetachedFromWindow() {

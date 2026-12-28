@@ -3,8 +3,9 @@
 mod neural_language;
 
 pub use neural_language::{
-    MAX_NEURAL_CANDIDATE_CHARACTERS, MAX_NEURAL_CANDIDATES, MAX_NEURAL_CONTEXT_TOKENS,
-    NeuralLanguageModel,
+    LARGE_NEURAL_MODEL_BYTES, MAX_NEURAL_CANDIDATE_CHARACTERS, MAX_NEURAL_CANDIDATES,
+    MAX_NEURAL_CONTEXT_TOKENS, NeuralClosureScore, NeuralLanguageModel,
+    recommended_desktop_threads,
 };
 
 use std::error::Error;
@@ -111,7 +112,7 @@ fn tensor_schema_matches(
             .all(|(index, expected)| shape.get(*index) == Some(expected))
 }
 
-fn validate_regular_file(path: &Path, maximum: Option<u64>) -> Result<(), OrtModelError> {
+fn validate_regular_file(path: &Path, maximum: Option<u64>) -> Result<u64, OrtModelError> {
     let metadata = fs::metadata(path).map_err(|_| OrtModelError::MissingFile(path.to_owned()))?;
     if !metadata.is_file() {
         return Err(OrtModelError::NotAFile(path.to_owned()));
@@ -125,7 +126,7 @@ fn validate_regular_file(path: &Path, maximum: Option<u64>) -> Result<(), OrtMod
             bytes: metadata.len(),
         });
     }
-    Ok(())
+    Ok(metadata.len())
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, OrtModelError> {

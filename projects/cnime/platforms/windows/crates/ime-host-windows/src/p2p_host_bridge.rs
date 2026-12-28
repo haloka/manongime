@@ -334,7 +334,14 @@ mod tests {
             let resp = RankResponsePayload::decode(&reply.payload).expect("decode resp");
             assert_eq!(resp.context_epoch, 7);
             assert_eq!(resp.pool_revision, 11);
-            assert_eq!(resp.model_id, "cnime-host-pqc");
+            assert!(
+                matches!(
+                    resp.model_id.as_str(),
+                    "cnime-host-base" | "cnime-host-lm" | "cnime-host-neural"
+                ),
+                "unexpected model_id: {}",
+                resp.model_id
+            );
             assert_eq!(resp.scores.len(), 2);
             conn.close(0u32.into(), b"done");
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;

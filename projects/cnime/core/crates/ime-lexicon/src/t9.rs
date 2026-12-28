@@ -3,21 +3,28 @@ use std::io;
 
 use ime_pinyin::{T9EdgeKind, T9Graph, T9SidebarItem, T9SidebarKind, T9Weights};
 
+#[cfg(not(feature = "calibration"))]
+use crate::MULTI_SYLLABLE_REWARD;
 use crate::{
-    Candidate, CandidateResolution, CandidateResolutionKind, CandidateScoreKind,
+    Candidate, CandidateResolution, CandidateResolutionKind, CandidateScoreKind, FairRecallSpec,
     IncrementalDecoder, Lexicon, LexiconLayerRole, MAX_EDGE_CANDIDATES, MAX_GUIDED_SYLLABLES,
-    MAX_TOP_K, MULTI_SYLLABLE_REWARD, WORD_COST, compare_candidate, extra_segmentation_cost,
-    stable_candidate_id,
+    MAX_TOP_K, WORD_COST, compare_candidate, extra_segmentation_cost, stable_candidate_id,
 };
 
 const T9_LOCKED_BEAM_WIDTH: usize = 8;
-const T9_LANE_A_BEAM_WIDTH: usize = 20;
-const T9_LANE_A_PRUNED_HEAD_WIDTH: usize = 12;
-const T9_LANE_C_BEAM_WIDTH: usize = 16;
-const T9_HEAD_PRUNE_THRESHOLD_DIGITS: usize = 14;
-const T9_HEAD_KEEP_TAIL_DIGITS: usize = 8;
+const T9_LANE_A_BEAM_WIDTH: usize = 28;
+const T9_LANE_C_BEAM_WIDTH: usize = 24;
+const T9_MAX_SELECTED_PATHS: usize = 20;
+const T9_LANE_A_FINAL_PATHS: usize = 18;
 const T9_DIVERSITY_SCORE_WINDOW: f32 = 2.5;
+const T9_BOUNDARY_RESERVE_WINDOW: f32 = 4.0;
 const T9_PREFIX_MIN_WEIGHT: f32 = 1_500.0;
+const T9_CACHE_LANE_EXACT: u8 = 0;
+const T9_CACHE_LANE_TAIL: u8 = 1;
+const T9_FAIR_RECALL_TOP_PATHS: usize = 8;
+const T9_FAIR_RECALL_SCORE_WINDOW: f32 = 3.5;
+const T9_FAIR_RECALL_MIN_PER_PATH: usize = 3;
+const T9_FAIR_RECALL_FULL_COV_QUOTA: usize = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct T9PathChoice {
@@ -37,6 +44,7 @@ pub struct T9Resolution {
     pub path_penalties: BTreeMap<String, f32>,
     pub path_is_tail: BTreeMap<String, bool>,
     pub path_priors: BTreeMap<String, f32>,
+    pub path_raw_ends: BTreeMap<String, Vec<usize>>,
     pub has_exact_paths: bool,
     pub sidebar: Vec<T9SidebarItem>,
     pub consumed_digits_bytes: usize,
@@ -131,7 +139,10 @@ impl Lexicon {
                 #[cfg(not(feature = "calibration"))]
                 let reward = MULTI_SYLLABLE_REWARD;
                 let base_cum = prev.cum_scores[span - 1];
-                let trust_adj = if trusted { 0.35 } else { -0.8 };
+                // Keep Trusted at 0.0 (never positive per-edge!) so splitting into extra edges
+                // cannot farm `+0.35 * edges` over longer multi-syllable words; retain the exact
+                // 1.15 penalty gap against non-trusted RecallOnly entries.
+                let trust_adj = if trusted { 0.0 } else { -1.15 };
                 let cand_lex = base_cum
                     + weight.max(0.0001).ln()
                     + reward * span.saturating_sub(1) as f32
@@ -174,6 +185,11 @@ impl Lexicon {
         next_syllables.push(syllable);
         let mut next_raw_ends = prev.raw_ends.clone();
         next_raw_ends.push(raw_end);
+        let prior_scale = if is_init {
+            weights.w_prior_scale * 0.35
+        } else {
+            weights.w_prior_scale
+        };
         Ok(T9DpState {
             syl_ids: next_syl_ids,
             syllables: next_syllables,
@@ -185,7 +201,7 @@ impl Lexicon {
                 prev.cum_scores[2],
             ],
             penalty: prev.penalty + edge_penalty,
-            prior_sum: prev.prior_sum + weights.w_prior_scale * edge_prior,
+            prior_sum: prev.prior_sum + prior_scale * edge_prior,
             is_tail_completion: prev.is_tail_completion || is_tail_completion,
             init_mask: new_init_mask,
             dp_lone: [next_lone, prev.dp_lone[0], prev.dp_lone[1], prev.dp_lone[2]],
@@ -362,14 +378,9 @@ impl Lexicon {
             if lane_a_states[pos].is_empty() || min_syls_a[pos] == usize::MAX {
                 continue;
             }
-            let beam_limit = if n > T9_HEAD_PRUNE_THRESHOLD_DIGITS
-                && pos + T9_HEAD_KEEP_TAIL_DIGITS <= n
-            {
-                T9_LANE_A_PRUNED_HEAD_WIDTH
-            } else {
-                T9_LANE_A_BEAM_WIDTH
-            };
-            truncate_two_stratum(&mut lane_a_states[pos], min_syls_a[pos], beam_limit);
+            // Keep full Lane-A beam width regardless of input digit length (do not halve on >14
+            // digits) so 9–12 syllable T9 sentences preserve competing reading/boundary families.
+            truncate_two_stratum(&mut lane_a_states[pos], min_syls_a[pos], T9_LANE_A_BEAM_WIDTH);
             let frontier = lane_a_states[pos].clone();
 
             for state in &frontier {
@@ -512,7 +523,7 @@ impl Lexicon {
         // --- Merge Lanes ---
         if !lane_a_states[n].is_empty() {
             let mut choices_a = states_to_choices(std::mem::take(&mut lane_a_states[n]), min_syls_a[n]);
-            finalize_path_choices(&mut choices_a, max_paths.min(12));
+            finalize_path_choices(&mut choices_a, max_paths.min(T9_LANE_A_FINAL_PATHS));
 
             let mut out = choices_a;
             if !lane_b_states.is_empty() && out.len() < max_paths {
@@ -542,16 +553,25 @@ impl Lexicon {
         }
 
         if !lane_b_states.is_empty() {
+            let has_lane_c = !lane_c_states[n].is_empty();
             let mut out = states_to_choices(lane_b_states, lane_b_min);
-            finalize_path_choices(&mut out, max_paths.min(7));
-            if !lane_c_states[n].is_empty() && out.len() < max_paths {
+            // When Lane C jianpin paths exist (e.g. `27` -> `an quan` alongside single-vowel
+            // tail completions `a qi/a shi`), cap Lane B so jianpin paths are never starved.
+            let lane_b_cap = if has_lane_c {
+                max_paths.min(3)
+            } else {
+                max_paths.min(7)
+            };
+            finalize_path_choices(&mut out, lane_b_cap);
+            if has_lane_c && out.len() < max_paths {
                 let min_c = lane_c_states[n]
                     .iter()
                     .map(|s| s.syllables.len())
                     .min()
                     .unwrap_or(1);
                 let mut choices_c = states_to_choices(std::mem::take(&mut lane_c_states[n]), min_c);
-                finalize_path_choices(&mut choices_c, 3);
+                let c_cap = max_paths.saturating_sub(out.len());
+                finalize_path_choices(&mut choices_c, c_cap);
                 extend_unique_choices(&mut out, choices_c, max_paths);
             }
             return Ok((out, graph.total_raw_bytes(), false));
@@ -606,18 +626,91 @@ fn truncate_two_stratum(states: &mut Vec<T9DpState>, min_syls: usize, limit: usi
         return;
     }
 
+    let best_score = states[0].score_with_min(min_syls);
     let min_reserve = limit / 2;
+    let boundary_reserve = (limit / 5).clamp(2, 4);
     let mut selected = Vec::<T9DpState>::with_capacity(limit);
     let mut picked = vec![false; states.len()];
+    let mut prefix_counts = HashMap::<Vec<u16>, usize>::new();
+    let mut seen_boundaries = BTreeSet::<Vec<usize>>::new();
+    let mut seen_prefix2 = BTreeSet::<(u16, u16)>::new();
+
+    let record_pick = |s: &T9DpState,
+                       prefix_counts: &mut HashMap<Vec<u16>, usize>,
+                       seen_boundaries: &mut BTreeSet<Vec<usize>>,
+                       seen_prefix2: &mut BTreeSet<(u16, u16)>| {
+        if s.syl_ids.len() >= 3 {
+            *prefix_counts
+                .entry(s.syl_ids[..s.syl_ids.len() - 1].to_vec())
+                .or_insert(0) += 1;
+        }
+        seen_boundaries.insert(s.raw_ends.clone());
+        if s.syl_ids.len() >= 2 {
+            seen_prefix2.insert((s.syl_ids[0], s.syl_ids[1]));
+        }
+    };
+
+    // Stratum 1: minimal-syllable reservation (capped to <= 3 variants per (len-1) prefix so
+    // a single dominant prefix like `an wu zhi *` cannot starve `an xu zhi lian`).
     for (idx, s) in states.iter().enumerate() {
         if selected.len() >= min_reserve {
             break;
         }
         if s.syllables.len() == min_syls {
+            let fam_full = s.syl_ids.len() >= 3
+                && prefix_counts
+                    .get(&s.syl_ids[..s.syl_ids.len() - 1])
+                    .copied()
+                    .unwrap_or(0)
+                    >= 3;
+            if !fam_full {
+                record_pick(s, &mut prefix_counts, &mut seen_boundaries, &mut seen_prefix2);
+                selected.push(s.clone());
+                picked[idx] = true;
+            }
+        }
+    }
+    // Stratum 2: primary score-ordered fill (leaving `boundary_reserve` slots for competing
+    // boundary/prefix families within `T9_BOUNDARY_RESERVE_WINDOW`).
+    let primary_target = limit.saturating_sub(boundary_reserve);
+    for (idx, s) in states.iter().enumerate() {
+        if selected.len() >= primary_target {
+            break;
+        }
+        if picked[idx] {
+            continue;
+        }
+        let fam_full = s.syl_ids.len() >= 3
+            && prefix_counts
+                .get(&s.syl_ids[..s.syl_ids.len() - 1])
+                .copied()
+                .unwrap_or(0)
+                >= 3;
+        if !fam_full {
+            record_pick(s, &mut prefix_counts, &mut seen_boundaries, &mut seen_prefix2);
             selected.push(s.clone());
             picked[idx] = true;
         }
     }
+    // Stratum 3: reserve slots for distinct boundary families (`raw_ends`) or distinct leading
+    // 2-syllable prefixes within a bounded score window to prevent boundary-family starvation
+    // on long 9–12 syllable T9 inputs.
+    for (idx, s) in states.iter().enumerate() {
+        if selected.len() >= limit {
+            break;
+        }
+        if picked[idx] || (best_score - s.score_with_min(min_syls)) > T9_BOUNDARY_RESERVE_WINDOW {
+            continue;
+        }
+        let new_boundary = !seen_boundaries.contains(&s.raw_ends);
+        let new_p2 = s.syl_ids.len() >= 2 && !seen_prefix2.contains(&(s.syl_ids[0], s.syl_ids[1]));
+        if new_boundary || new_p2 {
+            record_pick(s, &mut prefix_counts, &mut seen_boundaries, &mut seen_prefix2);
+            selected.push(s.clone());
+            picked[idx] = true;
+        }
+    }
+    // Backfill any remaining slots purely by score so beam capacity is never under-utilized.
     for (idx, s) in states.iter().enumerate() {
         if selected.len() >= limit {
             break;
@@ -681,21 +774,72 @@ fn finalize_path_choices(paths: &mut Vec<T9PathChoice>, max_paths: usize) {
         *paths = deduped;
         return;
     }
-    let best_score = deduped[0].score;
+    let best_score = if deduped.len() >= 2 && (deduped[0].score - deduped[1].score) > 1.5 {
+        deduped[1].score
+    } else {
+        deduped[0].score
+    };
     let primary_keep = max_paths.saturating_sub(2);
     let mut selected = Vec::<T9PathChoice>::with_capacity(max_paths);
     let mut used_indices = BTreeSet::<usize>::new();
     let mut seen_first_syl = BTreeSet::<String>::new();
     let mut seen_lens = BTreeSet::<usize>::new();
+    let mut seen_boundaries = BTreeSet::<Vec<usize>>::new();
+    let mut seen_prefix2 = BTreeSet::<(String, String)>::new();
+    let mut prefix_counts = HashMap::<Vec<String>, usize>::new();
 
-    for (idx, p) in deduped.iter().enumerate().take(primary_keep) {
+    let record_selected = |p: &T9PathChoice,
+                           seen_first_syl: &mut BTreeSet<String>,
+                           seen_lens: &mut BTreeSet<usize>,
+                           seen_boundaries: &mut BTreeSet<Vec<usize>>,
+                           seen_prefix2: &mut BTreeSet<(String, String)>,
+                           prefix_counts: &mut HashMap<Vec<String>, usize>| {
         if let Some(first) = p.syllables.first() {
             seen_first_syl.insert(first.clone());
         }
         seen_lens.insert(p.syllables.len());
+        seen_boundaries.insert(p.syllable_raw_ends.clone());
+        if p.syllables.len() >= 2 {
+            seen_prefix2.insert((p.syllables[0].clone(), p.syllables[1].clone()));
+            *prefix_counts
+                .entry(p.syllables[..p.syllables.len() - 1].to_vec())
+                .or_insert(0) += 1;
+        }
+    };
+
+    // Pass 1: score-ordered primary fill, capping each `(len-1)` prefix at `<= 2` endings
+    // (or `<= 1` per leading syllable on 2-syllable jianpin paths so dominant `b/c` prefixes
+    // cannot starve zero-initial `an quan` / `ai qing` before Pass 3).
+    for (idx, p) in deduped.iter().enumerate() {
+        if selected.len() >= primary_keep {
+            break;
+        }
+        let pass1_cap = if p.syllables.len() == 2 && p.penalty > 0.01 {
+            1
+        } else {
+            2
+        };
+        let fam_capped = p.syllables.len() >= 2
+            && prefix_counts
+                .get(&p.syllables[..p.syllables.len() - 1])
+                .copied()
+                .unwrap_or(0)
+                >= pass1_cap;
+        if fam_capped {
+            continue;
+        }
+        record_selected(
+            p,
+            &mut seen_first_syl,
+            &mut seen_lens,
+            &mut seen_boundaries,
+            &mut seen_prefix2,
+            &mut prefix_counts,
+        );
         selected.push(p.clone());
         used_indices.insert(idx);
     }
+    // Pass 2: score-bounded diversity slots (`first_syl`, `len`, `boundary`, `prefix2`).
     for (idx, p) in deduped.iter().enumerate() {
         if selected.len() >= max_paths {
             break;
@@ -703,20 +847,75 @@ fn finalize_path_choices(paths: &mut Vec<T9PathChoice>, max_paths: usize) {
         if used_indices.contains(&idx) || (best_score - p.score) > T9_DIVERSITY_SCORE_WINDOW {
             continue;
         }
+        let pass2_cap = if p.syllables.len() == 2 && p.penalty > 0.01 {
+            1
+        } else {
+            2
+        };
+        let fam_capped = p.syllables.len() >= 2
+            && prefix_counts
+                .get(&p.syllables[..p.syllables.len() - 1])
+                .copied()
+                .unwrap_or(0)
+                >= pass2_cap;
+        if fam_capped {
+            continue;
+        }
         let new_first = p
             .syllables
             .first()
             .is_some_and(|s| !seen_first_syl.contains(s));
         let new_len = !seen_lens.contains(&p.syllables.len());
-        if new_first || new_len {
-            if let Some(first) = p.syllables.first() {
-                seen_first_syl.insert(first.clone());
-            }
-            seen_lens.insert(p.syllables.len());
+        let new_boundary = !seen_boundaries.contains(&p.syllable_raw_ends);
+        let new_p2 = p.syllables.len() >= 3
+            && !seen_prefix2.contains(&(p.syllables[0].clone(), p.syllables[1].clone()));
+        if new_first || new_len || new_boundary || new_p2 {
+            record_selected(
+                p,
+                &mut seen_first_syl,
+                &mut seen_lens,
+                &mut seen_boundaries,
+                &mut seen_prefix2,
+                &mut prefix_counts,
+            );
             selected.push(p.clone());
             used_indices.insert(idx);
         }
     }
+    // Pass 3: allow 3rd ending per `(len-1)` prefix (or 2nd on 2-syllable jianpin) in score order.
+    for (idx, p) in deduped.iter().enumerate() {
+        if selected.len() >= max_paths {
+            break;
+        }
+        if used_indices.contains(&idx) {
+            continue;
+        }
+        let pass3_cap = if p.syllables.len() == 2 && p.penalty > 0.01 {
+            2
+        } else {
+            3
+        };
+        let fam_capped = p.syllables.len() >= 2
+            && prefix_counts
+                .get(&p.syllables[..p.syllables.len() - 1])
+                .copied()
+                .unwrap_or(0)
+                >= pass3_cap;
+        if fam_capped {
+            continue;
+        }
+        record_selected(
+            p,
+            &mut seen_first_syl,
+            &mut seen_lens,
+            &mut seen_boundaries,
+            &mut seen_prefix2,
+            &mut prefix_counts,
+        );
+        selected.push(p.clone());
+        used_indices.insert(idx);
+    }
+    // Pass 4: backfill any remaining slots purely by score.
     for (idx, p) in deduped.into_iter().enumerate() {
         if selected.len() >= max_paths {
             break;
@@ -756,7 +955,12 @@ impl IncrementalDecoder {
         };
 
         let (selected_paths, consumed_digits_bytes, has_lane_a_exact) =
-            lexicon.select_t9_paths_inner(locked_syllables, graph.as_ref(), weights, 14)?;
+            lexicon.select_t9_paths_inner(
+                locked_syllables,
+                graph.as_ref(),
+                weights,
+                T9_MAX_SELECTED_PATHS,
+            )?;
         let base_sidebar = graph
             .as_ref()
             .map(|g| lexicon.pinyin.t9().sidebar_candidates(g))
@@ -770,6 +974,7 @@ impl IncrementalDecoder {
                 path_penalties: BTreeMap::new(),
                 path_is_tail: BTreeMap::new(),
                 path_priors: BTreeMap::new(),
+                path_raw_ends: BTreeMap::new(),
                 has_exact_paths: false,
                 sidebar: base_sidebar,
                 consumed_digits_bytes: 0,
@@ -779,13 +984,16 @@ impl IncrementalDecoder {
         let mut path_penalties = BTreeMap::<String, f32>::new();
         let mut path_is_tail = BTreeMap::<String, bool>::new();
         let mut path_priors = BTreeMap::<String, f32>::new();
+        let mut path_raw_ends = BTreeMap::<String, Vec<usize>>::new();
         let mut exact_raw_paths = Vec::<Vec<String>>::new();
+        let mut exact_scored = Vec::<(usize, &T9PathChoice)>::new();
         let mut tail_raw_paths = Vec::<Vec<String>>::new();
         let mut min_zero_pen_syls = None::<usize>;
         let mut min_exact_any_syls = usize::MAX;
         let mut min_any_syls = usize::MAX;
         for choice in &selected_paths {
             let key = choice.syllables.join(" ");
+            let prev_is_tail = path_is_tail.get(&key).copied();
             path_penalties
                 .entry(key.clone())
                 .and_modify(|p| *p = p.min(choice.penalty))
@@ -796,9 +1004,12 @@ impl IncrementalDecoder {
                 .and_modify(|t| *t &= choice.is_tail_completion)
                 .or_insert(choice.is_tail_completion);
             path_priors
-                .entry(key)
+                .entry(key.clone())
                 .and_modify(|pr| *pr = pr.max(choice.prior_sum))
                 .or_insert(choice.prior_sum);
+            if prev_is_tail.is_none() || (prev_is_tail == Some(true) && !choice.is_tail_completion) {
+                path_raw_ends.insert(key, choice.syllable_raw_ends.clone());
+            }
             min_any_syls = min_any_syls.min(choice.syllables.len());
             if !choice.is_tail_completion {
                 min_exact_any_syls = min_exact_any_syls.min(choice.syllables.len());
@@ -807,6 +1018,9 @@ impl IncrementalDecoder {
                         min_zero_pen_syls
                             .map_or(choice.syllables.len(), |cur| cur.min(choice.syllables.len())),
                     );
+                    if choice.syllables.len() >= 2 {
+                        exact_scored.push((exact_raw_paths.len(), choice));
+                    }
                 }
                 exact_raw_paths.push(choice.syllables.clone());
             } else {
@@ -822,10 +1036,9 @@ impl IncrementalDecoder {
             })
             .max(1);
 
-        let pool_k = top_k.max(32).min(MAX_TOP_K);
-        // Decode TailCompletion and Exact pools separately so unpenalized high-frequency
-        // tail completions never evict exact Lane-A paths during retain_diverse_decode_results.
-        // Run tail first and exact last so exact frontiers stay warm in the incremental cache.
+        let pool_k = top_k.max(48).min(MAX_TOP_K);
+        // Decode TailCompletion and Exact pools in isolated incremental cache lanes so tail
+        // completions never evict exact frontiers between consecutive keystrokes.
         let tail_k = pool_k.min(12);
         let tail_direct = if tail_raw_paths.is_empty() {
             Vec::new()
@@ -841,7 +1054,7 @@ impl IncrementalDecoder {
                 .min()
                 .unwrap_or(minimum_syllables)
                 .max(1);
-            self.decode_paths_scored_with_min_syllables(
+            self.decode_paths_scored_with_min_syllables_in_lane(
                 lexicon,
                 &tail_raw_paths,
                 tail_k,
@@ -849,6 +1062,7 @@ impl IncrementalDecoder {
                 true,
                 false,
                 tail_min_syls,
+                T9_CACHE_LANE_TAIL,
             )?
         };
         let exact_direct = if exact_raw_paths.is_empty() {
@@ -856,10 +1070,43 @@ impl IncrementalDecoder {
         } else {
             lexicon.query_paths(&exact_raw_paths, pool_k)?
         };
+        // Single-pass multi-path recall fairness: capture per-path top-scored + full-coverage
+        // quotas during the exact-lane decode pass (zero redundant frontier re-decoding!) so
+        // word-transition-inflated sibling paths cannot starve top zero-penalty exact paths
+        // (e.g. `an xu zhi jian` behind `bo/an wu zhi jian`) out of the shared `pool_k` window.
+        let fair_recall_indices =
+            if has_exact_paths && exact_raw_paths.len() >= 2 && !exact_scored.is_empty() {
+                exact_scored.sort_by(|a, b| {
+                    b.1.score
+                        .total_cmp(&a.1.score)
+                        .then_with(|| a.1.syllables.len().cmp(&b.1.syllables.len()))
+                        .then_with(|| a.1.syllables.cmp(&b.1.syllables))
+                });
+                let best_exact_score = if exact_scored.len() >= 2
+                    && (exact_scored[0].1.score - exact_scored[1].1.score) > 1.5
+                {
+                    exact_scored[1].1.score
+                } else {
+                    exact_scored[0].1.score
+                };
+                exact_scored
+                    .into_iter()
+                    .filter(|(_, c)| (best_exact_score - c.score) <= T9_FAIR_RECALL_SCORE_WINDOW)
+                    .take(T9_FAIR_RECALL_TOP_PATHS)
+                    .map(|(idx, _)| idx)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
         let exact_decoded = if exact_raw_paths.is_empty() {
             Vec::new()
         } else {
-            self.decode_paths_scored_with_min_syllables(
+            let fair_spec = (!fair_recall_indices.is_empty()).then_some(FairRecallSpec {
+                eligible_path_indices: &fair_recall_indices,
+                min_per_path: T9_FAIR_RECALL_MIN_PER_PATH,
+                full_cov_quota: T9_FAIR_RECALL_FULL_COV_QUOTA,
+            });
+            self.decode_paths_scored_with_fair_recall_in_lane(
                 lexicon,
                 &exact_raw_paths,
                 pool_k,
@@ -867,6 +1114,8 @@ impl IncrementalDecoder {
                 true,
                 false,
                 minimum_syllables,
+                T9_CACHE_LANE_EXACT,
+                fair_spec,
             )?
         };
 
@@ -1008,7 +1257,7 @@ impl IncrementalDecoder {
             &base_sidebar,
             locked_count,
             total_units,
-            pool_k,
+            pool_k.max(40),
         )?;
 
         let sidebar = order_t9_sidebar(
@@ -1025,6 +1274,7 @@ impl IncrementalDecoder {
             path_penalties,
             path_is_tail,
             path_priors,
+            path_raw_ends,
             has_exact_paths,
             sidebar,
             consumed_digits_bytes,
@@ -1044,10 +1294,11 @@ fn collect_t9_prefix_candidates(
     let mut out = Vec::<(Candidate, usize)>::new();
     let mut seen_terms = BTreeSet::<String>::new();
 
+    let mut multi_out = Vec::<(Candidate, usize)>::new();
+    let mut queried_prefix_keys = BTreeSet::<(String, usize)>::new();
     for path in paths
         .iter()
         .filter(|p| !has_exact_paths || !p.is_tail_completion)
-        .take(4)
     {
         let syls = &path.syllables;
         if syls.len() <= 2 {
@@ -1064,17 +1315,29 @@ fn collect_t9_prefix_candidates(
                 continue;
             }
             let key = syls[..k].join(" ");
+            if !queried_prefix_keys.insert((key.clone(), consumed)) {
+                continue;
+            }
             for cand in lexicon.query_dictionary_key(&key, 6)? {
                 if cand.term.chars().count() == k
                     && cand.source_role.is_trusted()
                     && cand.weight >= T9_PREFIX_MIN_WEIGHT
                     && seen_terms.insert(cand.term.clone())
                 {
-                    out.push((cand, consumed));
+                    multi_out.push((cand, consumed));
                 }
             }
         }
     }
+    multi_out.sort_by(|a, b| {
+        b.0.weight
+            .total_cmp(&a.0.weight)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.term.cmp(&b.0.term))
+    });
+    let multi_cap = limit.saturating_sub(12).max(16);
+    multi_out.truncate(multi_cap);
+    out.extend(multi_out);
 
     let mut single_lists = Vec::<Vec<(Candidate, usize)>>::new();
     if locked_count > 0 {
@@ -1408,6 +1671,236 @@ mod tests {
             res.prefix_candidates.iter().any(|(c, _)| c.term == "新书"),
             "Trusted high-weight prefix missing: {:?}",
             res.prefix_candidates
+        );
+    }
+
+    #[test]
+    fn t9_cache_lane_isolation_zero_initial_jianpin_and_path_raw_ends() {
+        let entries = vec![
+            SourceEntry { term: "啊".into(), pinyin: "a".into(), weight: 500_000.0 },
+            SourceEntry { term: "安".into(), pinyin: "an".into(), weight: 600_000.0 },
+            SourceEntry { term: "全".into(), pinyin: "quan".into(), weight: 500_000.0 },
+            SourceEntry { term: "安全".into(), pinyin: "an quan".into(), weight: 800_000.0 },
+            SourceEntry { term: "起".into(), pinyin: "qi".into(), weight: 400_000.0 },
+            SourceEntry { term: "阿七".into(), pinyin: "a qi".into(), weight: 20_000.0 },
+            SourceEntry { term: "你".into(), pinyin: "ni".into(), weight: 500_000.0 },
+            SourceEntry { term: "好".into(), pinyin: "hao".into(), weight: 500_000.0 },
+            SourceEntry { term: "哈".into(), pinyin: "ha".into(), weight: 300_000.0 },
+            SourceEntry { term: "你好".into(), pinyin: "ni hao".into(), weight: 900_000.0 },
+            SourceEntry { term: "你哈".into(), pinyin: "ni ha".into(), weight: 5_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let mut decoder = IncrementalDecoder::default();
+
+        // 1) Zero-initial jianpin `27` recalls `an quan` -> `安全` despite Lane B `a qi`.
+        let res27 = decoder
+            .resolve_t9(&lexicon, &[], "27", 16, 16, T9Weights::default())
+            .unwrap();
+        let cands27 = &res27.resolution.as_ref().expect("27 resolution").candidates;
+        assert!(
+            cands27.iter().any(|c| c.term == "安全" && c.pinyin == "an quan"),
+            "27 must recall 安全 via zero-initial 'a' + Lane C: {cands27:?}"
+        );
+
+        // 2) Sequential resolve_t9 with BOTH exact (`ni ha`) and tail (`ni hao`) retains TWO
+        //    distinct cache_groups (lane 0 exact + lane 1 tail) so neither evicts the other.
+        decoder.reset();
+        let res_6442 = decoder
+            .resolve_t9(&lexicon, &[], "6442", 16, 16, T9Weights::default())
+            .unwrap();
+        assert!(res_6442.has_exact_paths);
+        assert_eq!(res_6442.path_raw_ends.get("ni ha"), Some(&vec![2, 4]));
+        assert_eq!(
+            decoder.cache_groups.len(),
+            2,
+            "exact (lane 0) and tail (lane 1) must occupy separate cache groups: {:?}",
+            decoder
+                .cache_groups
+                .iter()
+                .map(|g| (g.cache_lane, g.caches.len()))
+                .collect::<Vec<_>>()
+        );
+        let lanes: BTreeSet<u8> = decoder.cache_groups.iter().map(|g| g.cache_lane).collect();
+        assert_eq!(lanes, BTreeSet::from([T9_CACHE_LANE_EXACT, T9_CACHE_LANE_TAIL]));
+
+        // Locked syllable `["ni"]` + `"426"` keeps exact raw ends `[0, 3]`.
+        let res_locked = decoder
+            .resolve_t9(&lexicon, &["ni".to_owned()], "426", 16, 16, T9Weights::default())
+            .unwrap();
+        assert_eq!(res_locked.path_raw_ends.get("ni hao"), Some(&vec![0, 3]));
+    }
+
+    #[test]
+    fn t9_multipath_recall_fairness_rescues_starved_high_prior_exact_path() {
+        use std::sync::Arc;
+
+        struct SkewedTransition;
+        impl crate::WordTransitionModel for SkewedTransition {
+            fn bonus(&self, previous: &str, next: &str) -> f32 {
+                self.transition_score(None, Some(previous), next)
+            }
+            fn minimum_input_bytes(&self) -> usize {
+                1
+            }
+            fn supports_signed_transition(&self) -> bool {
+                true
+            }
+            fn transition_score(
+                &self,
+                _prev2: Option<&str>,
+                prev1: Option<&str>,
+                next: &str,
+            ) -> f32 {
+                match (prev1, next) {
+                    (Some("按需"), "之间") => -2.5,
+                    (Some("按需"), _) => -4.0,
+                    (Some(_), _) if next.starts_with('甲') || next.starts_with('乙') => 4.5,
+                    _ => 0.0,
+                }
+            }
+        }
+
+        // Build competing 4-syllable paths on `26989445426`: `an xu zhi jian` (`按需|之间`),
+        // plus sibling paths `an zu/wu/yu zhi liao` & `bo wu zhi liao` packed with homophones
+        // boosted by `SkewedTransition` so they completely exhaust the shared `pool_k = 48` bucket
+        // and starve `an xu zhi jian` down to 0 candidates before per-path fairness rescue.
+        let mut entries = vec![
+            SourceEntry { term: "按".into(), pinyin: "an".into(), weight: 500_000.0 },
+            SourceEntry { term: "需".into(), pinyin: "xu".into(), weight: 200_000.0 },
+            SourceEntry { term: "之".into(), pinyin: "zhi".into(), weight: 400_000.0 },
+            SourceEntry { term: "间".into(), pinyin: "jian".into(), weight: 400_000.0 },
+            SourceEntry { term: "按需".into(), pinyin: "an xu".into(), weight: 80_000.0 },
+            SourceEntry { term: "之间".into(), pinyin: "zhi jian".into(), weight: 500_000.0 },
+        ];
+        let flood_heads = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"];
+        let flood_tails = ["甲子", "乙丑", "甲寅", "乙卯", "甲辰", "乙巳", "甲午", "乙未"];
+        for (pi, p2) in ["an zu", "an wu", "an yu", "bo wu"].iter().enumerate() {
+            let mut syls = p2.split_ascii_whitespace();
+            let s0 = syls.next().unwrap();
+            let s1 = syls.next().unwrap();
+            entries.push(SourceEntry { term: "安".into(), pinyin: s0.into(), weight: 300_000.0 });
+            entries.push(SourceEntry { term: "物".into(), pinyin: s1.into(), weight: 300_000.0 });
+            for (hi, h) in flood_heads.iter().enumerate() {
+                entries.push(SourceEntry {
+                    term: format!("{h}{}", flood_heads[(hi + pi) % flood_heads.len()]),
+                    pinyin: (*p2).into(),
+                    weight: 60_000.0 - (hi as f32) * 1_000.0,
+                });
+            }
+        }
+        for (ti, t) in flood_tails.iter().enumerate() {
+            entries.push(SourceEntry {
+                term: (*t).into(),
+                pinyin: "zhi liao".into(),
+                weight: 450_000.0 - (ti as f32) * 5_000.0,
+            });
+        }
+        let mut lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        lexicon.set_word_transition_model(Arc::new(SkewedTransition));
+
+        let mut decoder = IncrementalDecoder::default();
+        let res = decoder
+            .resolve_t9(&lexicon, &[], "26989445426", 16, 16, T9Weights::default())
+            .unwrap();
+        assert!(res.has_exact_paths);
+        assert!(
+            res.recall_candidates
+                .iter()
+                .any(|c| c.term == "按需之间" && c.pinyin == "an xu zhi jian"),
+            "starved top exact path `an xu zhi jian` (`按需之间`) must be rescued into recall_candidates: {:?}",
+            res.recall_candidates
+                .iter()
+                .map(|c| (&c.term, &c.pinyin))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn t9_multipath_fair_recall_survives_single_outlier_and_direct_entries() {
+        use std::sync::Arc;
+
+        struct OutlierSkew;
+        impl crate::WordTransitionModel for OutlierSkew {
+            fn bonus(&self, previous: &str, next: &str) -> f32 {
+                self.transition_score(None, Some(previous), next)
+            }
+            fn minimum_input_bytes(&self) -> usize {
+                1
+            }
+            fn supports_signed_transition(&self) -> bool {
+                true
+            }
+            fn transition_score(
+                &self,
+                _prev2: Option<&str>,
+                prev1: Option<&str>,
+                next: &str,
+            ) -> f32 {
+                match (prev1, next) {
+                    (Some("按需"), "之间") => -2.5,
+                    (Some(_), _) if next.starts_with('甲') || next.starts_with('乙') => 4.5,
+                    _ => 0.0,
+                }
+            }
+        }
+
+        // Path #0 (`an zu zhi liao`) has a single-outlier ultra-high-weight 4-char whole word so
+        // `score[0] - score[1] > 5.0` (which previously locked sibling paths out of
+        // `T9_FAIR_RECALL_SCORE_WINDOW = 3.5`), AND `an xu zhi jian` also has 3 low-weight
+        // `exact_direct` entries (which previously masked the starved composed path in `count_by_py`).
+        let mut entries = vec![
+            SourceEntry { term: "按".into(), pinyin: "an".into(), weight: 500_000.0 },
+            SourceEntry { term: "需".into(), pinyin: "xu".into(), weight: 200_000.0 },
+            SourceEntry { term: "之".into(), pinyin: "zhi".into(), weight: 400_000.0 },
+            SourceEntry { term: "间".into(), pinyin: "jian".into(), weight: 400_000.0 },
+            SourceEntry { term: "按需".into(), pinyin: "an xu".into(), weight: 80_000.0 },
+            SourceEntry { term: "之间".into(), pinyin: "zhi jian".into(), weight: 500_000.0 },
+            // 3 obscure direct whole-word entries on `an xu zhi jian`:
+            SourceEntry { term: "按须之见".into(), pinyin: "an xu zhi jian".into(), weight: 100.0 },
+            SourceEntry { term: "暗许之间".into(), pinyin: "an xu zhi jian".into(), weight: 100.0 },
+            SourceEntry { term: "岸续之箭".into(), pinyin: "an xu zhi jian".into(), weight: 100.0 },
+            // Huge single-outlier 4-char whole word on sibling path `an zu zhi liao`:
+            SourceEntry { term: "安足治疗".into(), pinyin: "an zu zhi liao".into(), weight: 50_000_000.0 },
+        ];
+        let flood_heads = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"];
+        let flood_tails = ["甲子", "乙丑", "甲寅", "乙卯", "甲辰", "乙巳", "甲午", "乙未"];
+        for (pi, p2) in ["an zu", "an wu", "an yu", "bo wu"].iter().enumerate() {
+            let mut syls = p2.split_ascii_whitespace();
+            let s0 = syls.next().unwrap();
+            let s1 = syls.next().unwrap();
+            entries.push(SourceEntry { term: "安".into(), pinyin: s0.into(), weight: 300_000.0 });
+            entries.push(SourceEntry { term: "物".into(), pinyin: s1.into(), weight: 300_000.0 });
+            for (hi, h) in flood_heads.iter().enumerate() {
+                entries.push(SourceEntry {
+                    term: format!("{h}{}", flood_heads[(hi + pi) % flood_heads.len()]),
+                    pinyin: (*p2).into(),
+                    weight: 60_000.0 - (hi as f32) * 1_000.0,
+                });
+            }
+        }
+        for (ti, t) in flood_tails.iter().enumerate() {
+            entries.push(SourceEntry {
+                term: (*t).into(),
+                pinyin: "zhi liao".into(),
+                weight: 450_000.0 - (ti as f32) * 5_000.0,
+            });
+        }
+        let mut lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        lexicon.set_word_transition_model(Arc::new(OutlierSkew));
+
+        let mut decoder = IncrementalDecoder::default();
+        let res = decoder
+            .resolve_t9(&lexicon, &[], "26989445426", 16, 16, T9Weights::default())
+            .unwrap();
+        assert!(
+            res.recall_candidates
+                .iter()
+                .any(|c| c.term == "按需之间" && c.pinyin == "an xu zhi jian"),
+            "single-outlier path + direct entries must not starve composed `按需之间`: {:?}",
+            res.recall_candidates
+                .iter()
+                .map(|c| (&c.term, &c.pinyin))
+                .collect::<Vec<_>>()
         );
     }
 }

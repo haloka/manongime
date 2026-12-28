@@ -527,7 +527,16 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             .as_ref()
             .ok_or("the neural language model needs the engine's ONNX Runtime")?
             .onnx_runtime;
-        let threads = options.primary_neural_threads.unwrap_or(1);
+        let threads = options
+            .primary_neural_threads
+            .or_else(|| {
+                options
+                    .endpoint_scope
+                    .as_ref()
+                    .and_then(|_| std::env::var("CNIME_TEST_NEURAL_THREADS").ok())
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or_else(|| ime_model_ort::recommended_desktop_threads(&model_path));
         match ime_model_ort::NeuralLanguageModel::load(
             runtime,
             &model_path,
@@ -535,9 +544,11 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             threads,
         ) {
             Ok(model) => {
+                let is_large = model.is_large_tier();
                 PRIMARY_NEURAL
                     .set(Mutex::new(model))
                     .map_err(|_| "primary neural model already initialized")?;
+                PRIMARY_NEURAL_IS_LARGE.store(is_large, std::sync::atomic::Ordering::Relaxed);
                 // Production follows the user's enhanced-model preference per request.
                 let forced = options.primary_neural_experiment.is_some()
                     || (options.endpoint_scope.is_some()
@@ -805,6 +816,33 @@ fn run(arguments: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
             && std::env::var_os("CNIME_TEST_CHAT_CARRY_OFF").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
+    let test_nw_millis = options
+        .endpoint_scope
+        .as_ref()
+        .and_then(|_| std::env::var("CNIME_TEST_NEURAL_WEIGHT").ok())
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|w| w.is_finite() && *w > 0.0 && *w <= 10.0)
+        .map_or(0, |w| (w * 1000.0).round() as u32);
+    ime_desktop_engine::pipeline::TEST_NEURAL_WEIGHT_MILLIS
+        .store(test_nw_millis, std::sync::atomic::Ordering::Relaxed);
+    let test_pm_p1 = options
+        .endpoint_scope
+        .as_ref()
+        .and_then(|_| std::env::var("CNIME_TEST_PROMOTION_MARGIN").ok())
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|m| m.is_finite() && *m >= 0.0 && *m <= 10.0)
+        .map_or(0, |m| (m * 1000.0).round() as u32 + 1);
+    ime_desktop_engine::pipeline::TEST_PROMOTION_MARGIN_MILLIS_PLUS1
+        .store(test_pm_p1, std::sync::atomic::Ordering::Relaxed);
+    let test_top_k = options
+        .endpoint_scope
+        .as_ref()
+        .and_then(|_| std::env::var("CNIME_TEST_NEURAL_TOP_K").ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&k| (1..=16).contains(&k))
+        .unwrap_or(0);
+    ime_desktop_engine::pipeline::TEST_NEURAL_TOP_K
+        .store(test_top_k, std::sync::atomic::Ordering::Relaxed);
     if let Some(lexicon) = lexicon.as_mut()
         && let Some(lexicon) = Arc::get_mut(lexicon)
         && !(options.endpoint_scope.is_some()

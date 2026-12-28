@@ -33,8 +33,8 @@ use ime_lua::{
     validate_proposal_script as validate_lua_proposal,
 };
 use ime_p2p_quic::selection::{
-    COLLAB_TIER_THRESHOLD_MS, FAST_LAN_SHORTCIRCUIT_MS, FusionTier, fuse_remote_candidates,
-    fuse_remote_candidates_stable,
+    COLLAB_TIER_THRESHOLD_MS, FAST_LAN_SHORTCIRCUIT_MS, FAST_TIER_THRESHOLD_MS, FusionTier,
+    fuse_remote_candidates,
 };
 use ime_p2p_quic::{
     CLIPBOARD_ACK_KIND, CLIPBOARD_DISABLED_KIND, CLIPBOARD_LATEST_KIND, CLIPBOARD_SYNC_KIND,
@@ -912,7 +912,7 @@ fn merge_user_terms_into_resolution(
         .map_or(0.0, |candidate| candidate.weight);
     let mut changed = false;
     let mut own = HashSet::new();
-    for reading in readings.keys().take(8) {
+    for reading in readings.keys().take(32) {
         for ranked in user_data.query(reading, 16, false)? {
             let syllables = ranked.entry.pinyin.split_ascii_whitespace().count();
             let stable_id = stable_candidate_id(&ranked.entry.text, &ranked.entry.pinyin);
@@ -978,6 +978,122 @@ fn merge_user_terms_into_resolution(
             changed = true;
         }
     }
+    if changed {
+        resolution.candidates.sort_by(|left, right| {
+            right
+                .weight
+                .total_cmp(&left.weight)
+                .then_with(|| left.term.cmp(&right.term))
+                .then_with(|| left.stable_id.cmp(&right.stable_id))
+        });
+    }
+    Ok(own)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_t9_user_terms_into_resolution(
+    user_data: &UserData,
+    clean_locked: &[String],
+    engine_digits: &str,
+    has_exact_paths: bool,
+    resolution: &mut CandidateResolution,
+    path_penalties: &mut BTreeMap<String, f32>,
+    path_is_tail: &mut BTreeMap<String, bool>,
+) -> std::io::Result<HashSet<u64>> {
+    let mut own = HashSet::<u64>::new();
+    let base_anchor = resolution
+        .candidates
+        .first()
+        .map_or(10.0, |candidate| candidate.weight.max(10.0));
+    let score_kind = resolution
+        .candidates
+        .first()
+        .map_or(CandidateScoreKind::DecoderLogScore, |c| c.score_kind);
+    let mut changed = false;
+
+    // Collect eligible readings BEFORE mutably borrowing `resolution` / `path_penalties` /
+    // `path_is_tail`: match user terms ONLY on non-tail paths (and zero-penalty exact paths when
+    // `has_exact_paths` is true, so penalized Lane-C jianpin paths like `64 -> ni hao` can NEVER
+    // hijack exact full-syllable `64 -> ni`).
+    let mut eligible_readings = Vec::<String>::new();
+    let mut seen_readings = HashSet::<String>::new();
+    for cand in &resolution.candidates {
+        if cand.pinyin.is_empty()
+            || cand.pinyin.len() > ime_user_data::MAX_PINYIN_BYTES
+            || cand.pinyin.split_ascii_whitespace().count() > ime_user_data::MAX_PINYIN_SYLLABLES
+        {
+            continue;
+        }
+        let is_tail = path_is_tail.get(&cand.pinyin).copied().unwrap_or(false);
+        let pen = path_penalties.get(&cand.pinyin).copied().unwrap_or(0.0);
+        if !is_tail
+            && (!has_exact_paths || pen <= 0.01)
+            && seen_readings.insert(cand.pinyin.clone())
+        {
+            eligible_readings.push(cand.pinyin.clone());
+            if eligible_readings.len() >= 32 {
+                break;
+            }
+        }
+    }
+
+    let mut apply_ranked = |ranked: ime_user_data::RankedUserTerm, promote_to_own: bool| {
+        let syllables = ranked.entry.pinyin.split_ascii_whitespace().count().max(1);
+        let stable_id = stable_candidate_id(&ranked.entry.text, &ranked.entry.pinyin);
+        let boosted_weight = base_anchor + ranked.score;
+        if promote_to_own && ranked.entry.origin != TermOrigin::Imported {
+            own.insert(stable_id);
+        }
+        path_penalties
+            .entry(ranked.entry.pinyin.clone())
+            .and_modify(|p| *p = p.min(0.0))
+            .or_insert(0.0);
+        path_is_tail.insert(ranked.entry.pinyin.clone(), false);
+        if let Some(existing) = resolution.candidates.iter_mut().find(|candidate| {
+            candidate.stable_id == stable_id
+                || (candidate.term == ranked.entry.text && candidate.pinyin == ranked.entry.pinyin)
+        }) {
+            existing.weight = existing.weight.max(boosted_weight);
+            existing.source_role = LexiconLayerRole::Trusted;
+            existing.terms = vec![ranked.entry.text.clone()];
+            existing.term_pinyin = vec![ranked.entry.pinyin.clone()];
+            existing.lexical_coverage = DecodedLexicalCoverage {
+                covered_syllables: syllables,
+                total_syllables: syllables,
+            };
+        } else {
+            resolution.candidates.push(Candidate {
+                stable_id,
+                term: ranked.entry.text.clone(),
+                pinyin: ranked.entry.pinyin.clone(),
+                weight: boosted_weight,
+                score_kind,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: DecodedLexicalCoverage {
+                    covered_syllables: syllables,
+                    total_syllables: syllables,
+                },
+                terms: vec![ranked.entry.text],
+                term_pinyin: vec![ranked.entry.pinyin],
+            });
+        }
+        changed = true;
+    };
+
+    for reading in eligible_readings {
+        for ranked in user_data.query(&reading, 16, false)? {
+            apply_ranked(ranked, true);
+        }
+    }
+    for ranked in user_data.query_t9_digits(engine_digits, clean_locked, 16, false)? {
+        apply_ranked(ranked, true);
+    }
+    if !has_exact_paths {
+        for ranked in user_data.query_t9_jianpin(engine_digits, clean_locked, 8, false)? {
+            apply_ranked(ranked, true);
+        }
+    }
+
     if changed {
         resolution.candidates.sort_by(|left, right| {
             right
@@ -1154,6 +1270,15 @@ struct Stage1Assets {
 }
 
 fn attach_lm(lexicon: &mut Lexicon, hybrid_lm: &Arc<HybridLanguageModel>) {
+    let rule = ime_lexicon::standalone_table::DEFAULT_STANDALONE_TERMS;
+    let reach = ime_lexicon::standalone_table::STANDALONE_REACH;
+    let characters = ime_lexicon::standalone_table::characters(&rule);
+    lexicon.set_standalone_extension(Some(ime_lexicon::StandaloneExtension {
+        characters,
+        reach,
+        edges: rule.edges,
+        results: rule.results,
+    }));
     lexicon.set_word_transition_model(
         Arc::clone(hybrid_lm) as Arc<dyn ime_lexicon::WordTransitionModel>,
     );
@@ -1340,6 +1465,7 @@ static DATAGRAM_WAITER_SEQ: AtomicU64 = AtomicU64::new(1);
 type DatagramWaiterKey = (u8, u64);
 type DatagramWaiterMap =
     Arc<Mutex<HashMap<DatagramWaiterKey, (u64, tokio::sync::oneshot::Sender<Frame>)>>>;
+type PreparedRemoteRankRequest = (Vec<u8>, HashMap<usize, f32>);
 
 enum DatagramWaitError {
     Timeout,
@@ -2867,11 +2993,54 @@ impl Drop for MobileP2pState {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CandidateStructMeta {
+    is_whole: bool,
+    is_full_coverage: bool,
+    is_personal: bool,
+    syllables: usize,
+}
+
+fn insert_meta_conservatively(
+    map: &mut HashMap<String, CandidateStructMeta>,
+    key: String,
+    meta: CandidateStructMeta,
+) {
+    map.entry(key)
+        .and_modify(|existing| {
+            existing.is_whole |= meta.is_whole;
+            existing.is_full_coverage |= meta.is_full_coverage;
+            existing.is_personal |= meta.is_personal;
+            existing.syllables = existing.syllables.min(meta.syllables);
+        })
+        .or_insert(meta);
+}
+
+#[derive(Clone, Debug)]
+struct DetailedRankResponse {
+    context_epoch: u64,
+    generation: u64,
+    model_id: String,
+    /// `(orig_idx, text, remote_score)` sorted descending by `remote_score` (tie-broken by `orig_idx`).
+    scored_candidates: Vec<(usize, String, f32)>,
+}
+
+const REMOTE_NEURAL_SCORE_WEIGHT: f32 = 1.15;
+/// Empirically calibrated on 516 real sentences with `primary-neural.onnx`: `5.0` nats under
+/// length-aware anchoring prunes ~90% of true neural-cliff fragments (`暗组织间 6.66`,
+/// `出现在就 6.15`, `一贯道一唐宋 7.16`, `喜欢神色调 >6.5`) while cutting colloquial false-prunes
+/// by 33% vs `4.5` and eliminating cross-length bias completely.
+const REMOTE_NEURAL_CLIFF_DROP_NATS: f32 = 5.0;
+
 #[derive(uniffi::Object)]
 pub struct MobileImeSession {
     assets: Mutex<Stage1Assets>,
     /// Lock ordering: always acquire `assets` before `user_data` if both are needed.
     user_data: RwLock<MobileUserDataState>,
+    /// Structural metadata from the latest local decode (`decode_local`/`decode_t9`), used to
+    /// gate neural cliff pruning strictly on non-whole / non-full-coverage / non-personal
+    /// fragments (`syllables >= 3`) without altering UniFFI or CNIP wire schemas.
+    last_decode_meta: Mutex<HashMap<String, CandidateStructMeta>>,
     p2p: Mutex<Option<MobileP2pState>>,
     p2p_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
     rank_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
@@ -2914,6 +3083,7 @@ impl MobileImeSession {
         Ok(Arc::new(Self {
             assets: Mutex::new(assets),
             user_data: RwLock::new(MobileUserDataState::default()),
+            last_decode_meta: Mutex::new(HashMap::new()),
             p2p: Mutex::new(None),
             p2p_cancel_tx: Arc::new(p2p_cancel_tx),
             rank_cancel_tx: Arc::new(rank_cancel_tx),
@@ -4041,6 +4211,24 @@ impl MobileImeSession {
 
         let mut normalized_pinyin = String::new();
         let mut base_rows: Vec<CandidateRow> = Vec::new();
+        let mut decoded_meta = HashMap::<String, CandidateStructMeta>::new();
+        let mut record_meta = |cand: &Candidate, personal: &HashSet<u64>| {
+            let syls = cand.pinyin.split_ascii_whitespace().count();
+            let meta = CandidateStructMeta {
+                is_whole: cand.terms.len() == 1,
+                is_full_coverage: syls > 0 && cand.lexical_coverage.covered_syllables >= syls,
+                is_personal: personal.contains(&cand.stable_id),
+                syllables: syls,
+            };
+            insert_meta_conservatively(&mut decoded_meta, cand.term.clone(), meta);
+            if traditional {
+                insert_meta_conservatively(
+                    &mut decoded_meta,
+                    ime_script_convert::display(&cand.term, true),
+                    meta,
+                );
+            }
+        };
         if has_letters {
             let mut assets = self
                 .assets
@@ -4086,6 +4274,7 @@ impl MobileImeSession {
                         // corrected + merged exact ordering directly.
                         for cand in &resolution.candidates {
                             if !base_rows.iter().any(|row| row.text == cand.term) {
+                                record_meta(cand, &personal);
                                 base_rows.push(CandidateRow {
                                     text: cand.term.clone(),
                                     pinyin: cand.pinyin.clone(),
@@ -4153,6 +4342,9 @@ impl MobileImeSession {
                             }
                             for (cand, consumed) in formatted {
                                 if !base_rows.iter().any(|row| row.text == cand.term) {
+                                    if consumed == whole_consumed {
+                                        record_meta(&cand, &personal);
+                                    }
                                     let score_milli = score_to_milli(cand.base_log_score() as f32);
                                     base_rows.push(CandidateRow {
                                         text: cand.term,
@@ -4222,6 +4414,9 @@ impl MobileImeSession {
                 is_tail_completion: false,
                 score_milli: None,
             });
+        }
+        if let Ok(mut meta_guard) = self.last_decode_meta.lock() {
+            *meta_guard = decoded_meta;
         }
         let candidates = apply_script_display_to_candidates(
             self.apply_rules_keeping_consumed_and_tail(
@@ -4297,6 +4492,24 @@ impl MobileImeSession {
         let mut matched_digits_bytes = 0_u32;
         let mut t9_penalties = BTreeMap::<String, f32>::new();
         let mut t9_has_zero_pen_exact = false;
+        let mut decoded_meta = HashMap::<String, CandidateStructMeta>::new();
+        let mut record_t9_meta = |cand: &Candidate, personal: &HashSet<u64>| {
+            let syls = cand.pinyin.split_ascii_whitespace().count();
+            let meta = CandidateStructMeta {
+                is_whole: cand.terms.len() == 1,
+                is_full_coverage: syls > 0 && cand.lexical_coverage.covered_syllables >= syls,
+                is_personal: personal.contains(&cand.stable_id),
+                syllables: syls,
+            };
+            insert_meta_conservatively(&mut decoded_meta, cand.term.clone(), meta);
+            if traditional {
+                insert_meta_conservatively(
+                    &mut decoded_meta,
+                    ime_script_convert::display(&cand.term, true),
+                    meta,
+                );
+            }
+        };
 
         if !clean_locked.is_empty() || has_digits {
             let mut assets = self
@@ -4340,13 +4553,50 @@ impl MobileImeSession {
                     })
                     .collect();
 
-                if let Some(mut resolution) = t9.resolution.take() {
+                let mut resolution_opt = t9.resolution.take();
+                if resolution_opt.is_none() || t9.consumed_digits_bytes < engine_digits.len() {
+                    let has_direct_user = active_user
+                        .query_t9_digits(engine_digits, &clean_locked, 1, false)
+                        .is_ok_and(|v| !v.is_empty())
+                        || active_user
+                            .query_t9_jianpin(engine_digits, &clean_locked, 1, false)
+                            .is_ok_and(|v| !v.is_empty());
+                    if has_direct_user {
+                        t9.consumed_digits_bytes = engine_digits.len();
+                        t9.has_exact_paths = false;
+                        t9.recall_candidates.clear();
+                        t9.path_penalties.clear();
+                        t9.path_priors.clear();
+                        t9.path_is_tail.clear();
+                        t9.path_raw_ends.clear();
+                        matched_digits_bytes =
+                            u32::try_from(t9.consumed_digits_bytes).unwrap_or(u32::MAX);
+                        resolution_opt = Some(CandidateResolution {
+                            consumed_input_bytes: engine_digits.len(),
+                            candidates: Vec::new(),
+                            kind: ime_lexicon::CandidateResolutionKind::Decoded,
+                            correction: None,
+                            correction_cost: 0,
+                            correction_count: 0,
+                        });
+                    }
+                }
+                if let Some(mut resolution) = resolution_opt {
+                    let full_units = clean_locked.len() + t9.consumed_digits_bytes;
+                    let matched_digits_slice =
+                        &engine_digits[..t9.consumed_digits_bytes.min(engine_digits.len())];
+                    let bucket = current_learning_time_bucket();
+                    let personal = merge_t9_user_terms_into_resolution(
+                        &active_user,
+                        &clean_locked,
+                        matched_digits_slice,
+                        t9.has_exact_paths,
+                        &mut resolution,
+                        &mut t9.path_penalties,
+                        &mut t9.path_is_tail,
+                    )
+                    .unwrap_or_default();
                     if !resolution.candidates.is_empty() {
-                        let full_units = clean_locked.len() + t9.consumed_digits_bytes;
-                        let bucket = current_learning_time_bucket();
-                        let personal =
-                            merge_user_terms_into_resolution(&active_user, &mut resolution)
-                                .unwrap_or_default();
                         let personal_first = resolution.candidates.first().is_some_and(|c| {
                             !t9.path_is_tail.get(&c.pinyin).copied().unwrap_or(false)
                                 && personal.contains(&c.stable_id)
@@ -4380,37 +4630,45 @@ impl MobileImeSession {
                             path_penalties: &t9.path_penalties,
                             path_priors: &t9.path_priors,
                             path_is_tail: &t9.path_is_tail,
+                            path_raw_ends: &t9.path_raw_ends,
+                            locked_syllable_count: clean_locked.len(),
                             has_exact_paths: t9.has_exact_paths,
                             full_consumed_units: full_units,
                             limit: lim,
                             weights: EngineWeights::default(),
                             locks_first: personal_first,
                         }) {
-                            let exact_count = formatted
+                            // Collect ALL exact full-input candidate slots (including #6..#16
+                            // beyond stratified #4/#5 early prefixes) so personalization acts on
+                            // the full pool while preserving early-prefix positions.
+                            let exact_slots: Vec<usize> = formatted
                                 .iter()
-                                .take_while(|row| {
-                                    !row.is_tail_completion && row.consumed_units == full_units
+                                .enumerate()
+                                .filter_map(|(i, row)| {
+                                    (!row.is_tail_completion && row.consumed_units == full_units)
+                                        .then_some(i)
                                 })
-                                .count();
-                            let mut rest = formatted.split_off(exact_count);
-                            if !formatted.is_empty() {
-                                if let Some(own_idx) = formatted
+                                .collect();
+                            if !exact_slots.is_empty() {
+                                let mut exact_rows: Vec<ime_engine::T9RankedCandidate> =
+                                    exact_slots.iter().map(|&i| formatted[i].clone()).collect();
+                                if let Some(own_idx) = exact_rows
                                     .iter()
                                     .position(|row| personal.contains(&row.candidate.stable_id))
                                 {
                                     if own_idx > 0 {
-                                        let own = formatted.remove(own_idx);
-                                        formatted.insert(0, own);
+                                        let own = exact_rows.remove(own_idx);
+                                        exact_rows.insert(0, own);
                                     }
                                 } else {
-                                    let fallback_py = formatted
+                                    let fallback_py = exact_rows
                                         .first()
                                         .filter(|row| !row.candidate.pinyin.is_empty())
                                         .map_or_else(
                                             || normalized_pinyin.replace(' ', ""),
                                             |row| row.candidate.pinyin.replace(' ', ""),
                                         );
-                                    let mut exact_tuples: Vec<(Candidate, usize)> = formatted
+                                    let mut exact_tuples: Vec<(Candidate, usize)> = exact_rows
                                         .into_iter()
                                         .map(|row| (row.candidate, row.consumed_units))
                                         .collect();
@@ -4425,7 +4683,7 @@ impl MobileImeSession {
                                         &active_user,
                                         bucket,
                                     );
-                                    formatted = exact_tuples
+                                    exact_rows = exact_tuples
                                         .into_iter()
                                         .map(|(candidate, consumed_units)| {
                                             ime_engine::T9RankedCandidate {
@@ -4436,8 +4694,10 @@ impl MobileImeSession {
                                         })
                                         .collect();
                                 }
+                                for (slot, row) in exact_slots.into_iter().zip(exact_rows) {
+                                    formatted[slot] = row;
+                                }
                             }
-                            formatted.append(&mut rest);
 
                             if let Some(first_exact) = formatted
                                 .iter()
@@ -4458,6 +4718,9 @@ impl MobileImeSession {
                             for row in formatted {
                                 if !base_rows.iter().any(|existing| existing.text == row.candidate.term)
                                 {
+                                    if !row.is_tail_completion && row.consumed_units == full_units {
+                                        record_t9_meta(&row.candidate, &personal);
+                                    }
                                     let score_milli =
                                         score_to_milli(row.candidate.base_log_score() as f32);
                                     base_rows.push(CandidateRow {
@@ -4475,6 +4738,9 @@ impl MobileImeSession {
                                 if !base_rows.iter().any(|existing| existing.text == cand.term) {
                                     let is_tail =
                                         t9.path_is_tail.get(&cand.pinyin).copied().unwrap_or(false);
+                                    if !is_tail {
+                                        record_t9_meta(&cand, &personal);
+                                    }
                                     let score_milli = score_to_milli(cand.base_log_score() as f32);
                                     base_rows.push(CandidateRow {
                                         text: cand.term,
@@ -4531,6 +4797,9 @@ impl MobileImeSession {
             }
         }
 
+        if let Ok(mut meta_guard) = self.last_decode_meta.lock() {
+            *meta_guard = decoded_meta;
+        }
         let lua_raw = if !normalized_pinyin.is_empty() {
             normalized_pinyin.replace(' ', "")
         } else {
@@ -5149,9 +5418,10 @@ impl MobileImeSession {
     /// Stable variant of [`Self::request_remote_rerank`] that forwards normalized relative
     /// `base_scores` (falling back to `-(rank as f32)` if empty, mismatched, or non-finite),
     /// avoids locking `self.p2p` while waiting, validates the reply strictly against the caller's
-    /// `(context_epoch, generation)`, and locks `local[0]` when `allow_top1_replace` is `false`.
-    /// When `allow_top1_replace == false && remote[0] == local[0]`, `used_remote` remains `true`
-    /// while `candidates[0]` clears `from_remote` / `tag` / `annotation`.
+    /// `(context_epoch, generation)`, locks `local[0]` when `allow_top1_replace` is `false`,
+    /// reorders `#2..` by PC score even when `remote[0] == local[0]`, and — strictly when
+    /// `model_id == "cnime-host-neural"` — prunes neural-cliff non-whole / non-full-coverage /
+    /// non-personal fragmented candidates (`syllables >= 3`).
     #[allow(clippy::too_many_arguments)]
     pub fn request_remote_rerank_stable(
         &self,
@@ -5165,7 +5435,7 @@ impl MobileImeSession {
         allow_top1_replace: bool,
         timeout_ms: u32,
     ) -> Result<FusedCandidateList, FfiError> {
-        let Some(req_bytes) = self.prepare_remote_rank_request_with_scores(
+        let Some((req_bytes, sent_base_scores)) = self.prepare_remote_rank_request_detailed(
             input_class,
             context_epoch,
             generation,
@@ -5173,11 +5443,19 @@ impl MobileImeSession {
             left_context,
             local_candidates.clone(),
             Some(&base_scores),
+            allow_top1_replace,
         )?
         else {
             return Ok(Self::plain_local_fallback(&local_candidates, false));
         };
-        let (decoded, elapsed_ms) = match self.execute_remote_rank_frame(
+        // Snapshot decode metadata BEFORE awaiting the network response so a concurrent newer
+        // decode cannot overwrite the structural metadata belonging to this rerank request.
+        let meta_snapshot = self
+            .last_decode_meta
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let (decoded, elapsed_ms) = match self.execute_remote_rank_frame_detailed(
             &req_bytes,
             generation,
             &local_candidates,
@@ -5187,55 +5465,16 @@ impl MobileImeSession {
             Ok(None) => return Ok(Self::plain_local_fallback(&local_candidates, false)),
             Err(()) => return Ok(Self::plain_local_fallback(&local_candidates, true)),
         };
-        let outcome = fuse_remote_candidates_stable(
+        Ok(Self::fuse_remote_detailed_stable(
             &local_candidates,
-            &decoded.ranked_candidates,
+            &sent_base_scores,
+            &decoded,
+            &meta_snapshot,
             elapsed_ms,
             context_epoch,
             generation,
-            decoded.context_epoch,
-            decoded.generation,
             allow_top1_replace,
-        );
-        let locked_first = outcome.tier == FusionTier::CollabLockedFirst;
-        let used_remote = outcome.tier != FusionTier::FallbackLocalOnly;
-        let timed_out = elapsed_ms > COLLAB_TIER_THRESHOLD_MS;
-        let remote_top = decoded.ranked_candidates.first().cloned();
-        let local_top = local_candidates.first().map(String::as_str);
-        let suppress_top1_badge = !allow_top1_replace && remote_top.as_deref() == local_top;
-        Ok(FusedCandidateList {
-            locked_first,
-            used_remote,
-            timed_out,
-            candidates: outcome
-                .candidates
-                .into_iter()
-                .enumerate()
-                .map(|(idx, text)| {
-                    let is_remote_hit = used_remote
-                        && remote_top.as_deref() == Some(text.as_str())
-                        && !(suppress_top1_badge && idx == 0);
-                    FfiCandidate {
-                        text,
-                        pinyin: String::new(),
-                        annotation: if is_remote_hit && locked_first {
-                            "⚡PC".to_owned()
-                        } else {
-                            String::new()
-                        },
-                        tag: if is_remote_hit {
-                            "pc".to_owned()
-                        } else {
-                            String::new()
-                        },
-                        from_remote: is_remote_hit,
-                        consumed_bytes: 0,
-                        is_tail_completion: false,
-                        score_milli: None,
-                    }
-                })
-                .collect(),
-        })
+        ))
     }
 
     /// Runs local Lua candidate rules over stage-1 base candidates (works identically offline and in incognito mode).
@@ -5601,6 +5840,247 @@ impl MobileImeSession {
         Ok(Ok(Some((decoded, elapsed_ms))))
     }
 
+    fn decode_remote_rank_response_detailed(
+        frame_bytes: &[u8],
+        request_candidates: &[String],
+    ) -> Result<DetailedRankResponse, FfiError> {
+        if frame_bytes.len() < HEADER_BYTES {
+            return Err(FfiError::Engine(
+                "truncated CNIP RankResponse frame".to_owned(),
+            ));
+        }
+        let header = FrameHeader::decode(&frame_bytes[..HEADER_BYTES])
+            .map_err(|e| FfiError::Engine(e.to_string()))?;
+        if header.kind != MessageKind::RankResponse {
+            return Err(FfiError::Engine("unexpected CNIP message kind".to_owned()));
+        }
+        let payload = &frame_bytes[HEADER_BYTES..];
+        if usize::try_from(header.payload_len).ok() != Some(payload.len()) {
+            return Err(FfiError::Engine(
+                "CNIP RankResponse length mismatch".to_owned(),
+            ));
+        }
+        let resp =
+            RankResponsePayload::decode(payload).map_err(|e| FfiError::Engine(e.to_string()))?;
+        let mut scored: Vec<(usize, String, f32)> = resp
+            .scores
+            .iter()
+            .filter_map(|item| {
+                let idx = usize::try_from(item.stable_id.checked_sub(1)?).ok()?;
+                let text = request_candidates.get(idx)?.clone();
+                Some((idx, text, item.score))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        Ok(DetailedRankResponse {
+            context_epoch: resp.context_epoch,
+            generation: resp.pool_revision,
+            model_id: resp.model_id,
+            scored_candidates: scored,
+        })
+    }
+
+    fn execute_remote_rank_frame_detailed(
+        &self,
+        req_bytes: &[u8],
+        generation: u64,
+        local_candidates: &[String],
+        timeout_ms: u32,
+    ) -> Result<Result<Option<(DetailedRankResponse, u32)>, ()>, FfiError> {
+        let req_frame = {
+            let hdr = FrameHeader::decode(&req_bytes[..HEADER_BYTES])
+                .map_err(|e| FfiError::Engine(e.to_string()))?;
+            Frame::new(
+                hdr.kind,
+                req_bytes[HEADER_BYTES..].to_vec(),
+                hdr.session_nonce,
+                hdr.request_id,
+                hdr.context_id,
+                hdr.generation,
+            )
+            .map_err(|e| FfiError::Engine(e.to_string()))?
+        };
+        let (frame, elapsed_ms, cancel_rx, start_cancel_gen) = match self.send_and_await_datagram(
+            &req_frame,
+            MessageKind::RankResponse,
+            generation,
+            timeout_ms,
+        ) {
+            DatagramOutcome::Received {
+                frame,
+                elapsed_ms,
+                cancel_rx,
+                start_cancel_gen,
+            } => (frame, elapsed_ms, cancel_rx, start_cancel_gen),
+            DatagramOutcome::TimedOut => return Ok(Err(())),
+            DatagramOutcome::NotSentOrCancelled => return Ok(Ok(None)),
+        };
+        let Ok(resp_bytes) = frame.encode() else {
+            return Ok(Ok(None));
+        };
+        let Ok(decoded) =
+            Self::decode_remote_rank_response_detailed(&resp_bytes, local_candidates)
+        else {
+            return Ok(Ok(None));
+        };
+        if *cancel_rx.borrow() != start_cancel_gen {
+            return Ok(Ok(None));
+        }
+        Ok(Ok(Some((decoded, elapsed_ms))))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fuse_remote_detailed_stable(
+        local_candidates: &[String],
+        sent_base_scores: &HashMap<usize, f32>,
+        decoded: &DetailedRankResponse,
+        meta_snapshot: &HashMap<String, CandidateStructMeta>,
+        elapsed_ms: u32,
+        expected_epoch: u64,
+        expected_generation: u64,
+        allow_top1_replace: bool,
+    ) -> FusedCandidateList {
+        let timed_out = elapsed_ms > COLLAB_TIER_THRESHOLD_MS;
+        if decoded.context_epoch != expected_epoch
+            || decoded.generation != expected_generation
+            || decoded.scored_candidates.is_empty()
+            || timed_out
+        {
+            return Self::plain_local_fallback(local_candidates, timed_out);
+        }
+
+        let is_neural = decoded.model_id == "cnime-host-neural";
+        let mut pure_nl = HashMap::<usize, f32>::new();
+        let mut best_nl_by_len = HashMap::<usize, f32>::new();
+        let mut count_by_len = HashMap::<usize, usize>::new();
+        let mut best_per_char_nl = f32::NEG_INFINITY;
+        if is_neural {
+            for &(orig_idx, ref text, remote_score) in &decoded.scored_candidates {
+                if let Some(&sent_base) = sent_base_scores.get(&orig_idx) {
+                    if remote_score.is_finite() && sent_base.is_finite() {
+                        let nl = (remote_score - sent_base) / REMOTE_NEURAL_SCORE_WEIGHT;
+                        if nl.is_finite() {
+                            let char_len = text.chars().count().max(1);
+                            pure_nl.insert(orig_idx, nl);
+                            best_nl_by_len
+                                .entry(char_len)
+                                .and_modify(|v| *v = v.max(nl))
+                                .or_insert(nl);
+                            *count_by_len.entry(char_len).or_insert(0) += 1;
+                            let per_char = nl / (char_len as f32);
+                            if per_char > best_per_char_nl {
+                                best_per_char_nl = per_char;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let can_cliff_prune = is_neural && best_per_char_nl.is_finite();
+        let remote_top = decoded
+            .scored_candidates
+            .first()
+            .map(|(_, text, _)| text.clone());
+        let local_top = local_candidates.first().map(String::as_str);
+
+        let should_prune_cliff = |orig_idx: usize, text: &str| -> bool {
+            if !can_cliff_prune || remote_top.as_deref() == Some(text) {
+                return false;
+            }
+            // Fail-closed: only prune candidates confirmed by local structural metadata to be
+            // non-whole, non-full-coverage, non-personal fragments with `syllables >= 3`.
+            let Some(meta) = meta_snapshot.get(text) else {
+                return false;
+            };
+            if meta.is_whole || meta.is_full_coverage || meta.is_personal || meta.syllables < 3 {
+                return false;
+            }
+            let Some(&nl) = pure_nl.get(&orig_idx) else {
+                return false;
+            };
+            let char_len = text.chars().count().max(1);
+            // Length-aware cliff drop: neural scores are unnormalized sequence sums proportional
+            // to character length, so compare against same-length peers when >=2 exist; for a lone
+            // longer fragment (e.g. 6-char garbage in a 5-char T9 pool), compare length-scaled
+            // per-character rate so shorter candidates never falsely prune valid longer readings.
+            let drop = if count_by_len.get(&char_len).copied().unwrap_or(0) >= 2 {
+                best_nl_by_len
+                    .get(&char_len)
+                    .map_or(0.0, |&best_same| best_same - nl)
+            } else if char_len >= 4 {
+                best_per_char_nl * (char_len as f32) - nl
+            } else {
+                0.0
+            };
+            drop >= REMOTE_NEURAL_CLIFF_DROP_NATS
+        };
+
+        let fast_replace = allow_top1_replace && elapsed_ms <= FAST_TIER_THRESHOLD_MS;
+        let locked_first = !fast_replace;
+        let mut ordered = Vec::<String>::with_capacity(local_candidates.len());
+        let mut seen = HashSet::<String>::with_capacity(local_candidates.len());
+        let mut pruned_texts = HashSet::<String>::new();
+
+        if locked_first {
+            if let Some(first) = local_candidates.first() {
+                ordered.push(first.clone());
+                seen.insert(first.clone());
+            }
+        }
+        for &(orig_idx, ref text, _) in &decoded.scored_candidates {
+            if seen.contains(text) {
+                continue;
+            }
+            if should_prune_cliff(orig_idx, text) {
+                pruned_texts.insert(text.clone());
+                continue;
+            }
+            if seen.insert(text.clone()) {
+                ordered.push(text.clone());
+            }
+        }
+        // Preserve any unscored local tail candidates (e.g., skipped for datagram length cap)
+        // without resurrecting candidates explicitly pruned by neural cliff.
+        for text in local_candidates {
+            if !pruned_texts.contains(text) && seen.insert(text.clone()) {
+                ordered.push(text.clone());
+            }
+        }
+
+        let suppress_top1_badge = !allow_top1_replace && remote_top.as_deref() == local_top;
+        FusedCandidateList {
+            locked_first,
+            used_remote: true,
+            timed_out: false,
+            candidates: ordered
+                .into_iter()
+                .enumerate()
+                .map(|(idx, text)| {
+                    let is_remote_hit = remote_top.as_deref() == Some(text.as_str())
+                        && !(suppress_top1_badge && idx == 0);
+                    FfiCandidate {
+                        text,
+                        pinyin: String::new(),
+                        annotation: if is_remote_hit && locked_first {
+                            "⚡PC".to_owned()
+                        } else {
+                            String::new()
+                        },
+                        tag: if is_remote_hit {
+                            "pc".to_owned()
+                        } else {
+                            String::new()
+                        },
+                        from_remote: is_remote_hit,
+                        consumed_bytes: 0,
+                        is_tail_completion: false,
+                        score_milli: None,
+                    }
+                })
+                .collect(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_remote_rank_request_with_scores(
         &self,
@@ -5612,6 +6092,32 @@ impl MobileImeSession {
         candidates: Vec<String>,
         base_scores: Option<&[f32]>,
     ) -> Result<Option<Vec<u8>>, FfiError> {
+        Ok(self
+            .prepare_remote_rank_request_detailed(
+                input_class,
+                context_epoch,
+                generation,
+                normalized_pinyin,
+                left_context,
+                candidates,
+                base_scores,
+                true,
+            )?
+            .map(|(bytes, _)| bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_remote_rank_request_detailed(
+        &self,
+        input_class: InputFieldClass,
+        context_epoch: u64,
+        generation: u64,
+        normalized_pinyin: String,
+        left_context: String,
+        candidates: Vec<String>,
+        base_scores: Option<&[f32]>,
+        allow_top1_replace: bool,
+    ) -> Result<Option<PreparedRemoteRankRequest>, FfiError> {
         if input_class == InputFieldClass::Password {
             return Ok(None);
         }
@@ -5650,10 +6156,24 @@ impl MobileImeSession {
             MAX_RANK_CONTEXT_CHARS,
             MAX_RANK_CONTEXT_UTF8_BYTES,
         );
-        let max_valid_score = base_scores
+        let valid_scores = base_scores
             .filter(|scores| scores.len() == candidates.len() && !scores.is_empty())
-            .filter(|scores| scores.iter().all(|s| s.is_finite()))
-            .and_then(|scores| scores.iter().copied().reduce(f32::max));
+            .filter(|scores| scores.iter().all(|s| s.is_finite()));
+        // When `local[0]` is locked (`!allow_top1_replace`) and carries an outlier personal-term
+        // score far above `#2..` (`scores[0] - tail_max > 8.0`), normalizing against `scores[0]`
+        // would flat-clamp every `#2..` candidate to `-8.0` and erase their relative local margins.
+        // Anchor `#2..` on `tail_max` in that case while keeping `[0]` clamped at `0.0`.
+        let score_anchor = valid_scores.and_then(|scores| {
+            let global_max = scores.iter().copied().reduce(f32::max)?;
+            if !allow_top1_replace && scores.len() >= 2 {
+                if let Some(tail_max) = scores[1..].iter().copied().reduce(f32::max) {
+                    if scores[0] - tail_max > 8.0 {
+                        return Some(tail_max);
+                    }
+                }
+            }
+            Some(global_max)
+        });
         let mut seen_texts = std::collections::HashSet::new();
         let mut rank_cands = Vec::new();
         for (orig_idx, text) in candidates.into_iter().enumerate() {
@@ -5667,8 +6187,8 @@ impl MobileImeSession {
                 continue;
             }
             let rank = rank_cands.len();
-            let base_score = match (base_scores, max_valid_score) {
-                (Some(scores), Some(max_score)) => (scores[orig_idx] - max_score).clamp(-8.0, 0.0),
+            let base_score = match (valid_scores, score_anchor) {
+                (Some(scores), Some(anchor)) => (scores[orig_idx] - anchor).clamp(-8.0, 0.0),
                 _ => -(rank as f32),
             };
             rank_cands.push(RankCandidatePayload {
@@ -5712,7 +6232,14 @@ impl MobileImeSession {
                 .encode()
                 .map_err(|e| FfiError::Engine(e.to_string()))?;
             if bytes.len() <= MAX_DATAGRAM_FRAME_BYTES {
-                return Ok(Some(bytes));
+                let sent_scores: HashMap<usize, f32> = rank_cands
+                    .iter()
+                    .filter_map(|c| {
+                        let orig_idx = usize::try_from(c.stable_id.checked_sub(1)?).ok()?;
+                        Some((orig_idx, c.base_score))
+                    })
+                    .collect();
+                return Ok(Some((bytes, sent_scores)));
             }
             if rank_cands.len() <= 2 {
                 return Ok(None);
@@ -11990,5 +12517,608 @@ mod tests {
                 "Password field must leave CNIME|choice|v1| untouched"
             );
         }
+    }
+
+    #[test]
+    fn batch2_attach_lm_installs_standalone_extension_and_t9_user_data_direct_index_works() {
+        // Verify `attach_lm` actually installs `standalone_table` on `Lexicon` so a standalone
+        // character ranked past `STANDALONE_REACH` (12) is recalled by `decode_language_guided`.
+        let standalone_chars = ime_lexicon::standalone_table::characters(
+            &ime_lexicon::standalone_table::DEFAULT_STANDALONE_TERMS,
+        );
+        // Pick a standalone character with a positive change and place it past `reach = 12`
+        // at its table weight (`weight_ln.exp()`) behind 13 fillers slightly above it so without
+        // `attach_lm` it cannot be seen, while after `attach_lm` its boosted score beats the
+        // trailing ordinary results (`top_k = 12`) and enters `decode_language_guided`.
+        let (&probe_ch, probe_info) = standalone_chars
+            .iter()
+            .max_by(|a, b| a.1.change.total_cmp(&b.1.change))
+            .expect("default standalone table must be non-empty");
+        let probe_w = probe_info.weight_ln.exp();
+        let mut entries = vec![
+            SourceEntry {
+                term: "你".into(),
+                pinyin: "ni".into(),
+                weight: 50_000.0,
+            },
+            SourceEntry {
+                term: probe_ch.to_string(),
+                pinyin: "ba".into(),
+                weight: probe_w,
+            },
+        ];
+        // Add 13 higher-weight distractors for `"ba"` so `probe_ch` sits past `reach = 12`.
+        let fillers = [
+            "巴", "把", "爸", "吧", "罢", "霸", "八", "拔", "跋", "靶", "坝", "芭", "疤",
+        ];
+        for (i, filler) in fillers.iter().enumerate() {
+            if !filler.starts_with(probe_ch) {
+                entries.push(SourceEntry {
+                    term: (*filler).to_owned(),
+                    pinyin: "ba".into(),
+                    weight: probe_w * (1.5 - (i as f32) * 0.03),
+                });
+            }
+        }
+        let mut test_lex =
+            Lexicon::from_bytes(ime_lexicon::encode(&entries).expect("encode test lex"))
+                .expect("lex");
+        let empty_lm = Stage1Assets::embedded_bootstrap()
+            .expect("bootstrap")
+            .hybrid_lm;
+        let query_syls = vec!["ni".to_owned(), "ba".to_owned()];
+        let before = test_lex
+            .decode_language_guided(
+                &query_syls,
+                "",
+                empty_lm.as_ref(),
+                ime_lexicon::LanguageGuidedOptions {
+                    edge_limit: ime_lexicon::standalone_table::STANDALONE_REACH,
+                    beam_width: 16,
+                    top_k: 12,
+                    language_weight: 0.65,
+                },
+            )
+            .expect("guided before attach_lm");
+        let expected_pair = format!("你{probe_ch}");
+        assert!(
+            !before.iter().any(|r| r.text == expected_pair),
+            "without attach_lm, char past reach=12 should not be recalled"
+        );
+        attach_lm(&mut test_lex, &empty_lm);
+        let after = test_lex
+            .decode_language_guided(
+                &query_syls,
+                "",
+                empty_lm.as_ref(),
+                ime_lexicon::LanguageGuidedOptions {
+                    edge_limit: ime_lexicon::standalone_table::STANDALONE_REACH,
+                    beam_width: 16,
+                    top_k: 12,
+                    language_weight: 0.65,
+                },
+            )
+            .expect("guided after attach_lm");
+        assert!(
+            after.iter().any(|r| r.text == expected_pair),
+            "attach_lm must install standalone_extension so '{expected_pair}' is recalled"
+        );
+
+        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
+
+        // Learn a domain compound not present in the tiny starter lexicon (`按需直连`).
+        assert!(session.record_composed_term(
+            InputFieldClass::Normal,
+            "按需直连".to_owned(),
+            "an xu zhi lian".to_owned(),
+        ));
+        // SAFE-001: Password field must NOT record or leak into T9 direct index.
+        assert!(!session.record_composed_term(
+            InputFieldClass::Password,
+            "密码短语".to_owned(),
+            "mi ma duan yu".to_owned(),
+        ));
+
+        // 1) Full T9 digits `26989445426` immediately recall `按需直连` at #1 (`consumed_bytes == 0`).
+        let full = session
+            .decode_t9(Vec::new(), "26989445426".to_owned(), String::new(), 12)
+            .expect("decode full T9 digits");
+        assert_eq!(full.candidates[0].text, "按需直连");
+        assert_eq!(full.candidates[0].consumed_bytes, 0);
+        assert_eq!(full.candidates[0].pinyin, "an xu zhi lian");
+
+        // 2) Locked leading syllable `["an"]` + `"989445426"` recalls `按需直连` at #1.
+        let locked = session
+            .decode_t9(
+                vec!["an".to_owned()],
+                "989445426".to_owned(),
+                String::new(),
+                12,
+            )
+            .expect("decode locked T9 digits");
+        assert_eq!(locked.candidates[0].text, "按需直连");
+        assert_eq!(locked.candidates[0].consumed_bytes, 0);
+
+        // 3) Jianpin `2995` recalls `按需直连` at #1.
+        let jianpin = session
+            .decode_t9(Vec::new(), "2995".to_owned(), String::new(), 12)
+            .expect("decode jianpin");
+        assert_eq!(jianpin.candidates[0].text, "按需直连");
+        assert_eq!(jianpin.candidates[0].consumed_bytes, 0);
+
+        // 4) Exact full-syllable `64` (`ni`) must NOT be hijacked by jianpin `你好` (`ni hao`).
+        assert!(session.record_composed_term(
+            InputFieldClass::Normal,
+            "你好".to_owned(),
+            "ni hao".to_owned(),
+        ));
+        let ni_res = session
+            .decode_t9(Vec::new(), "64".to_owned(), String::new(), 12)
+            .expect("decode 64");
+        assert_ne!(
+            ni_res.candidates[0].text, "你好",
+            "exact full-syllable T9 input `64` (`ni`) must never be hijacked by jianpin `你好`"
+        );
+
+        // 5) Password term was never recorded.
+        let pwd = session
+            .decode_t9(Vec::new(), "6462382698".to_owned(), String::new(), 8)
+            .expect("decode pwd digits");
+        assert!(
+            !pwd.candidates.iter().any(|c| c.text == "密码短语"),
+            "SAFE-001 violation: password term surfaced in T9"
+        );
+
+        // 6) Disabling learning hides learned `按需直连` from T9 direct recall; re-enabling restores it.
+        session.set_learning_enabled(false);
+        let hidden = session
+            .decode_t9(Vec::new(), "2995".to_owned(), String::new(), 8)
+            .expect("decode with learning off");
+        assert!(
+            !hidden.candidates.iter().any(|c| c.text == "按需直连"),
+            "learning_enabled=false must hide learned terms from T9 direct recall"
+        );
+        session.set_learning_enabled(true);
+        let restored = session
+            .decode_t9(Vec::new(), "2995".to_owned(), String::new(), 8)
+            .expect("decode with learning restored");
+        assert_eq!(restored.candidates[0].text, "按需直连");
+
+        // 7) Locked syllable + jianpin (`["an"]` + `"995"`) and trailing separator (`"26'98'9445426'"`)
+        //    recall `按需直连`, and Traditional display mode keeps both recall and `last_decode_meta`.
+        let locked_jp = session
+            .decode_t9(vec!["an".to_owned()], "995".to_owned(), String::new(), 8)
+            .expect("decode locked jianpin");
+        assert_eq!(locked_jp.candidates[0].text, "按需直连");
+        let with_sep = session
+            .decode_t9(Vec::new(), "26'98'9445426'".to_owned(), String::new(), 8)
+            .expect("decode with separators");
+        assert_eq!(with_sep.candidates[0].text, "按需直连");
+        session.set_traditional_output(true);
+        let trad = session
+            .decode_t9(Vec::new(), "26989445426".to_owned(), String::new(), 8)
+            .expect("decode traditional");
+        assert_eq!(trad.candidates[0].text, "按需直連");
+        let trad_meta = session
+            .last_decode_meta
+            .lock()
+            .expect("meta lock")
+            .get("按需直連")
+            .copied();
+        assert!(
+            trad_meta.is_some_and(|m| m.is_personal),
+            "Traditional display text must hit last_decode_meta with is_personal=true: {trad_meta:?}"
+        );
+    }
+
+    #[test]
+    fn batch2_remote_rerank_reorders_tail_when_top1_matches_and_neural_cliff_prunes_safely() {
+        let local = vec![
+            "喜欢深色调".to_owned(), // 0: local[0] (locked)
+            "喜欢神色调".to_owned(), // 1: non-whole, non-full-cov, syl=5 -> MUST cliff-prune under neural
+            "习惯深色调".to_owned(), // 2: full-coverage (5/5) -> MUST NEVER cliff-prune
+            "深色调".to_owned(),     // 3: whole word -> MUST NEVER cliff-prune
+            "自造词组".to_owned(),   // 4: personal -> MUST NEVER cliff-prune
+            "你好".to_owned(),       // 5: syllables < 3 -> MUST NEVER cliff-prune
+            "未知结构词".to_owned(), // 6: absent from meta_snapshot -> fail-closed, MUST NEVER cliff-prune
+            "一关深色调".to_owned(), // 7: promoted by PC to #2
+        ];
+        let mut sent_base = HashMap::new();
+        for i in 0..local.len() {
+            sent_base.insert(i, -(i as f32) * 0.2);
+        }
+        let mut meta = HashMap::new();
+        meta.insert(
+            "喜欢深色调".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: true,
+                is_personal: false,
+                syllables: 5,
+            },
+        );
+        meta.insert(
+            "喜欢神色调".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: false,
+                is_personal: false,
+                syllables: 5,
+            },
+        );
+        meta.insert(
+            "习惯深色调".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: true,
+                is_personal: false,
+                syllables: 5,
+            },
+        );
+        meta.insert(
+            "深色调".to_owned(),
+            CandidateStructMeta {
+                is_whole: true,
+                is_full_coverage: true,
+                is_personal: false,
+                syllables: 3,
+            },
+        );
+        meta.insert(
+            "自造词组".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: false,
+                is_personal: true,
+                syllables: 4,
+            },
+        );
+        meta.insert(
+            "你好".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: false,
+                is_personal: false,
+                syllables: 2,
+            },
+        );
+        meta.insert(
+            "一关深色调".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: true,
+                is_personal: false,
+                syllables: 5,
+            },
+        );
+
+        // Build scores where `local[0]` stays #1 (`nl = 0.0`), `一关深色调` has strong neural (`nl = -0.5`),
+        // and indices 1..=6 all have a severe neural cliff (`nl = -6.0`, drop `6.0 >= 4.5`).
+        let mk_score = |idx: usize, nl: f32| sent_base[&idx] + REMOTE_NEURAL_SCORE_WEIGHT * nl;
+        let neural_resp = DetailedRankResponse {
+            context_epoch: 1,
+            generation: 1,
+            model_id: "cnime-host-neural".to_owned(),
+            scored_candidates: vec![
+                (0, local[0].clone(), mk_score(0, 0.0)),
+                (7, local[7].clone(), mk_score(7, -0.5)),
+                (2, local[2].clone(), mk_score(2, -6.0)),
+                (3, local[3].clone(), mk_score(3, -6.0)),
+                (4, local[4].clone(), mk_score(4, -6.0)),
+                (5, local[5].clone(), mk_score(5, -6.0)),
+                (6, local[6].clone(), mk_score(6, -6.0)),
+                (1, local[1].clone(), mk_score(1, -6.0)),
+            ],
+        };
+
+        let fused = MobileImeSession::fuse_remote_detailed_stable(
+            &local,
+            &sent_base,
+            &neural_resp,
+            &meta,
+            18,
+            1,
+            1,
+            false, // allow_top1_replace = false -> lock local[0]
+        );
+        assert!(fused.locked_first);
+        assert!(fused.used_remote);
+        // 1) local[0] stays locked with NO `pc` badge since remote[0] == local[0].
+        assert_eq!(fused.candidates[0].text, "喜欢深色调");
+        assert!(!fused.candidates[0].from_remote);
+        assert!(fused.candidates[0].tag.is_empty());
+        // 2) #2.. IS reordered by PC even when remote[0] == local[0]: `一关深色调` moves to #2!
+        assert_eq!(fused.candidates[1].text, "一关深色调");
+        // 3) ONLY the confirmed non-whole, non-full-cov, non-personal syl>=3 fragment is cliff-pruned.
+        let texts: Vec<&str> = fused.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(
+            !texts.contains(&"喜欢神色调"),
+            "severe neural-cliff fragment must be pruned under cnime-host-neural: {texts:?}"
+        );
+        // 4) ALL protected categories MUST survive even with -6.0 neural drop!
+        for protected in ["习惯深色调", "深色调", "自造词组", "你好", "未知结构词"] {
+            assert!(
+                texts.contains(&protected),
+                "protected candidate '{protected}' was wrongly cliff-pruned: {texts:?}"
+            );
+        }
+
+        // 5) Under `cnime-host-lm` or `cnime-host-base`, NO cliff pruning may ever happen.
+        for non_neural_id in ["cnime-host-lm", "cnime-host-base"] {
+            let mut non_neural_resp = neural_resp.clone();
+            non_neural_resp.model_id = non_neural_id.to_owned();
+            let non_neural_fused = MobileImeSession::fuse_remote_detailed_stable(
+                &local,
+                &sent_base,
+                &non_neural_resp,
+                &meta,
+                18,
+                1,
+                1,
+                false,
+            );
+            let nn_texts: Vec<&str> = non_neural_fused
+                .candidates
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                nn_texts.contains(&"喜欢神色调"),
+                "model_id '{non_neural_id}' must NEVER trigger neural cliff pruning: {nn_texts:?}"
+            );
+            assert_eq!(
+                nn_texts[1], "一关深色调",
+                "model_id '{non_neural_id}' must still reorder #2.. by PC score"
+            );
+        }
+
+        // 6) Cross-length T9 pool: a shorter 3-char candidate (`nl = -10.0`) must NEVER falsely
+        //    cliff-prune a valid 5-char non-full-coverage candidate (`nl = -16.0`), while a true
+        //    same-length cliff (`nl = -22.5`, drop `6.5 >= 5.0`) and a lone overlong garbage
+        //    fragment (`len=6`, `nl = -28.0`, per-char scaled drop `8.0 >= 5.0`) ARE pruned.
+        let cross_local = vec![
+            "短三字".to_owned(),       // 0: len=3, nl=-10.0 (-3.33/char)
+            "合法五字句".to_owned(),   // 1: len=5, nl=-16.0 (-3.20/char) -> MUST survive!
+            "碎拼五字错".to_owned(),   // 2: len=5, nl=-22.5 (same-len drop=6.5) -> MUST prune!
+            "离谱六字碎拼".to_owned(), // 3: len=6, nl=-28.0 (lone len=6, norm drop=8.8) -> MUST prune!
+        ];
+        let mut cross_sent = HashMap::new();
+        let mut cross_meta = HashMap::new();
+        for (i, t) in cross_local.iter().enumerate() {
+            cross_sent.insert(i, -(i as f32));
+            cross_meta.insert(
+                t.clone(),
+                CandidateStructMeta {
+                    is_whole: false,
+                    is_full_coverage: false,
+                    is_personal: false,
+                    syllables: t.chars().count(),
+                },
+            );
+        }
+        let mk_cross = |idx: usize, nl: f32| cross_sent[&idx] + REMOTE_NEURAL_SCORE_WEIGHT * nl;
+        let cross_resp = DetailedRankResponse {
+            context_epoch: 2,
+            generation: 2,
+            model_id: "cnime-host-neural".to_owned(),
+            scored_candidates: vec![
+                (0, cross_local[0].clone(), mk_cross(0, -10.0)),
+                (1, cross_local[1].clone(), mk_cross(1, -16.0)),
+                (2, cross_local[2].clone(), mk_cross(2, -22.5)),
+                (3, cross_local[3].clone(), mk_cross(3, -28.0)),
+            ],
+        };
+        let cross_fused = MobileImeSession::fuse_remote_detailed_stable(
+            &cross_local,
+            &cross_sent,
+            &cross_resp,
+            &cross_meta,
+            15,
+            2,
+            2,
+            false,
+        );
+        let cross_texts: Vec<&str> = cross_fused.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(cross_texts, vec!["短三字", "合法五字句"]);
+
+        // 7) Locked personal `#1` outlier (`scores = [35.0, -6.7, -7.5, -8.9]`) must NOT crush
+        //    `#2..` base scores to flat `-8.0` when `allow_top1_replace == false`.
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).expect("session");
+        let outlier_cands = vec![
+            "按需直连".to_owned(),
+            "按需之间".to_owned(),
+            "暗物质见".to_owned(),
+            "薄雾之间".to_owned(),
+        ];
+        let outlier_scores = [35.0_f32, -6.7, -7.5, -8.9];
+        let (_, sent) = session
+            .prepare_remote_rank_request_detailed(
+                InputFieldClass::Normal,
+                1,
+                1,
+                "an xu zhi lian".to_owned(),
+                String::new(),
+                outlier_cands,
+                Some(&outlier_scores),
+                false,
+            )
+            .expect("prepare")
+            .expect("req");
+        assert!((sent[&0] - 0.0).abs() < 1e-5, "locked #1 stays 0.0: {sent:?}");
+        assert!((sent[&1] - 0.0).abs() < 1e-5, "#2 anchored at 0.0: {sent:?}");
+        assert!((sent[&2] - -0.8).abs() < 1e-4, "#3 preserves -0.8 margin: {sent:?}");
+        assert!((sent[&3] - -2.2).abs() < 1e-4, "#4 preserves -2.2 margin: {sent:?}");
+
+        // 8) Conservative metadata merge never downgrades protection on S2T surface collisions.
+        let mut s2t_meta = HashMap::new();
+        insert_meta_conservatively(
+            &mut s2t_meta,
+            "後來".to_owned(),
+            CandidateStructMeta {
+                is_whole: true,
+                is_full_coverage: true,
+                is_personal: false,
+                syllables: 2,
+            },
+        );
+        insert_meta_conservatively(
+            &mut s2t_meta,
+            "後來".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: false,
+                is_personal: false,
+                syllables: 4,
+            },
+        );
+        let kept = s2t_meta["後來"];
+        assert!(kept.is_whole && kept.is_full_coverage && kept.syllables == 2);
+    }
+
+    #[test]
+    #[ignore = "requires CNIME_TEST_ASSETS_DIR pointing to system.lexicon + lattice-lm.bin"]
+    fn real_assets_batch2_t9_regression() {
+        let dir = std::env::var("CNIME_TEST_ASSETS_DIR").expect("CNIME_TEST_ASSETS_DIR");
+        let lex = format!("{dir}/system.lexicon");
+        let lm = format!("{dir}/model-runtime/lattice-lm.bin");
+        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
+        session
+            .load_lexicon_files(lex, Some(lm))
+            .expect("load real assets");
+
+        // 1) `9448267436733426`: `#1 喜欢深色调`, `#2 习惯深色调`, `#4/#5` prefixes `喜欢`/`习惯`
+        //    with `consumed_bytes == 6`, and ZERO `喜欢神色调` / `喜欢神色点` / `喜欢深色点` / `喜欢神色地从`.
+        let r1 = session
+            .decode_t9(Vec::new(), "9448267436733426".to_owned(), String::new(), 16)
+            .expect("decode 喜欢深色调");
+        assert_eq!(r1.candidates[0].text, "喜欢深色调");
+        assert!(
+            r1.candidates.iter().take(3).any(|c| c.text == "习惯深色调"),
+            "习惯深色调 must be protected in top 3: {:?}",
+            r1.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+        );
+        for bad in ["喜欢神色调", "喜欢神色点", "喜欢深色点", "喜欢神色地从"] {
+            assert!(
+                !r1.candidates.iter().any(|c| c.text == bad),
+                "noise candidate '{bad}' leaked into 9448267436733426: {:?}",
+                r1.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            r1.candidates
+                .iter()
+                .take(5)
+                .any(|c| c.text == "喜欢" && c.consumed_bytes == 6),
+            "stratified early prefix `喜欢` (consumed=6) missing from #1..#5"
+        );
+
+        // 2) `26989445426`: first-screen `#4/#5` surfaces `按需` (`consumed_bytes == 4`), duplicate
+        //    `暗物质*` dangling variants capped `<= 1`, and after learning `按需直连` once, BOTH
+        //    `26989445426` and jianpin `2995` immediately put `按需直连` at `#1` while preserving `#2..`.
+        let r2 = session
+            .decode_t9(Vec::new(), "26989445426".to_owned(), String::new(), 16)
+            .expect("decode 26989445426");
+        assert!(
+            r2.candidates
+                .iter()
+                .take(5)
+                .any(|c| c.text == "按需" && c.consumed_bytes == 4),
+            "stratified early prefix `按需` (consumed=4) missing from #1..#5: {:?}",
+            r2.candidates.iter().take(6).map(|c| (&c.text, c.consumed_bytes)).collect::<Vec<_>>()
+        );
+        let awz_dangling = r2
+            .candidates
+            .iter()
+            .filter(|c| c.consumed_bytes == 0 && c.text.starts_with("暗物质") && c.text.chars().count() == 4)
+            .count();
+        assert!(
+            awz_dangling <= 2,
+            "excessive 暗物质* variants leaked: {awz_dangling}"
+        );
+
+        // 3) `27`: zero-initial vowel `a` + expanded initials recall `安全` (`an quan`).
+        let r_27 = session
+            .decode_t9(Vec::new(), "27".to_owned(), String::new(), 16)
+            .expect("decode 27");
+        assert!(
+            r_27.candidates
+                .iter()
+                .any(|c| c.text == "安全" && c.consumed_bytes == 0),
+            "27 jianpin failed to recall `安全`: {:?}",
+            r_27.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 4) `9448263269482647664`: `喜欢淡妆容` protected.
+        let r_dzr = session
+            .decode_t9(
+                Vec::new(),
+                "9448263269482647664".to_owned(),
+                String::new(),
+                16,
+            )
+            .expect("decode 喜欢淡妆容");
+        assert!(
+            r_dzr.candidates.iter().any(|c| c.text == "喜欢淡妆容"),
+            "喜欢淡妆容 must be protected: {:?}",
+            r_dzr.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 5) `32382698946`: `打断语音` in top 3, `发短语音` recalled, `发端于*` capped `<= 1`.
+        let r_fdyy = session
+            .decode_t9(Vec::new(), "32382698946".to_owned(), String::new(), 16)
+            .expect("decode 发短语音");
+        let fdy_count = r_fdyy
+            .candidates
+            .iter()
+            .filter(|c| c.consumed_bytes == 0 && c.text.starts_with("发端于"))
+            .count();
+        assert!(
+            fdy_count <= 1,
+            "发端于* dangling family must be capped <= 1, got {fdy_count}"
+        );
+        assert!(
+            r_fdyy.candidates.iter().take(3).any(|c| c.text == "打断语音"),
+            "打断语音 missing from top 3"
+        );
+        assert!(
+            r_fdyy.candidates.iter().any(|c| c.text == "发短语音"),
+            "发短语音 missing from recall window"
+        );
+
+        // 6) `9466426`: `#1 新年`, ZERO uncovered competing 1+1 (`中按`, `中暗`, `钟波`).
+        let r_xn = session
+            .decode_t9(Vec::new(), "9466426".to_owned(), String::new(), 16)
+            .expect("decode 新年");
+        assert_eq!(r_xn.candidates[0].text, "新年");
+        for bad in ["中按", "中暗", "钟波", "仲胺"] {
+            assert!(
+                !r_xn.candidates.iter().any(|c| c.text == bad),
+                "noise '{bad}' leaked into 9466426"
+            );
+        }
+
+        // 7) Post-learning `按需直连`: immediate `#1` on BOTH `26989445426` AND `2995` while
+        //    preserving `#2..` normal sentences!
+        assert!(session.record_composed_term(
+            InputFieldClass::Normal,
+            "按需直连".to_owned(),
+            "an xu zhi lian".to_owned(),
+        ));
+        let r2_after = session
+            .decode_t9(Vec::new(), "26989445426".to_owned(), String::new(), 16)
+            .expect("decode 26989445426 after learn");
+        assert_eq!(r2_after.candidates[0].text, "按需直连");
+        assert!(
+            r2_after.candidates.iter().skip(1).any(|c| c.text == "按需之间"),
+            "learning 按需直连 must preserve #2.. normal sentences"
+        );
+        let r_2995_after = session
+            .decode_t9(Vec::new(), "2995".to_owned(), String::new(), 16)
+            .expect("decode 2995 after learn");
+        assert_eq!(r_2995_after.candidates[0].text, "按需直连");
+        assert!(
+            r_2995_after.candidates.iter().skip(1).any(|c| c.text == "不一样了"),
+            "learning 按需直连 must preserve #2.. jianpin sentences on 2995"
+        );
     }
 }

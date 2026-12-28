@@ -355,6 +355,8 @@ pub struct UserData {
     source_revocations: BTreeMap<String, ManualAdjustmentVersion>,
     terms: BTreeMap<u64, UserTerm>,
     pinyin_index: BTreeMap<String, Vec<u64>>,
+    t9_digits_index: BTreeMap<String, Vec<u64>>,
+    t9_jianpin_index: BTreeMap<String, Vec<u64>>,
     learned_candidates: BTreeMap<u64, LearnedCandidate>,
     contextual_entries: BTreeMap<u64, ContextualEntry>,
     new_term_evidence: BTreeMap<u64, NewTermEvidence>,
@@ -414,6 +416,8 @@ impl Default for UserData {
             source_revocations: BTreeMap::new(),
             terms: BTreeMap::new(),
             pinyin_index: BTreeMap::new(),
+            t9_digits_index: BTreeMap::new(),
+            t9_jianpin_index: BTreeMap::new(),
             learned_candidates: BTreeMap::new(),
             contextual_entries: BTreeMap::new(),
             new_term_evidence: BTreeMap::new(),
@@ -506,6 +510,8 @@ impl UserData {
                 .map(|(id, term)| (*id, term.clone()))
                 .collect(),
             pinyin_index: BTreeMap::new(),
+            t9_digits_index: BTreeMap::new(),
+            t9_jianpin_index: BTreeMap::new(),
             learned_candidates: BTreeMap::new(),
             contextual_entries: BTreeMap::new(),
             new_term_evidence: BTreeMap::new(),
@@ -1403,6 +1409,121 @@ impl UserData {
         Ok(results)
     }
 
+    /// Queries user terms directly by T9 continuous digits (`'2'..'9'`, optional `'1'`/`'\''`
+    /// forced syllable separators) plus optional locked leading syllables in O(log N) time,
+    /// avoiding `BTreeMap` reading-key truncation when competing T9 readings exceed top-8.
+    pub fn query_t9_digits(
+        &self,
+        digits: &str,
+        locked_syllables: &[String],
+        top_k: usize,
+        private: bool,
+    ) -> io::Result<Vec<RankedUserTerm>> {
+        if !(1..=64).contains(&top_k) {
+            return Err(input_error("top-k must be between 1 and 64"));
+        }
+        let Some((clean_locked, full_digits, forced_boundaries, remaining_len)) =
+            parse_t9_query_key(digits, locked_syllables)
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(ids) = self.t9_digits_index.get(&full_digits) else {
+            return Ok(Vec::new());
+        };
+        let mut results = ids
+            .iter()
+            .filter_map(|id| self.terms.get(id))
+            .filter(|entry| {
+                t9_entry_matches_locked_and_boundaries(
+                    &entry.pinyin,
+                    &clean_locked,
+                    &forced_boundaries,
+                    remaining_len,
+                )
+            })
+            .map(|entry| self.rank_user_term(entry, private))
+            .collect::<Vec<_>>();
+        sort_ranked_user_terms(&mut results);
+        results.truncate(top_k);
+        Ok(results)
+    }
+
+    /// Queries multi-syllable (`>= 2` syllables) user terms directly by 1-digit-per-syllable
+    /// T9 jianpin digits (e.g. `"2995"` or locked `["an"]` + `"995"` for `"an xu zhi lian"` -> `"按需直连"`).
+    pub fn query_t9_jianpin(
+        &self,
+        digits: &str,
+        locked_syllables: &[String],
+        top_k: usize,
+        private: bool,
+    ) -> io::Result<Vec<RankedUserTerm>> {
+        if !(1..=64).contains(&top_k) {
+            return Err(input_error("top-k must be between 1 and 64"));
+        }
+        let mut clean_locked = Vec::with_capacity(locked_syllables.len());
+        let mut jp_key = String::with_capacity(locked_syllables.len() + digits.len());
+        for token in locked_syllables {
+            let clean: String = token
+                .bytes()
+                .filter_map(|b| {
+                    let lower = b.to_ascii_lowercase();
+                    lower.is_ascii_lowercase().then_some(char::from(lower))
+                })
+                .collect();
+            if clean.is_empty() {
+                continue;
+            }
+            let Some(first_digit) = clean.as_bytes().first().copied().and_then(ascii_letter_to_t9_digit) else {
+                return Ok(Vec::new());
+            };
+            jp_key.push(char::from(first_digit));
+            clean_locked.push(clean);
+        }
+        let mut rem_digit_count = 0_usize;
+        for b in digits.bytes() {
+            match b {
+                b'2'..=b'9' => {
+                    jp_key.push(char::from(b));
+                    rem_digit_count += 1;
+                }
+                b'\'' | b'1' | b' ' | b'\t' => {}
+                _ => return Ok(Vec::new()),
+            }
+        }
+        // Require at least 2 total syllables and (when leading syllables are locked) at least 1
+        // trailing jianpin digit so pure locked-syllable lookups stay on full `query_t9_digits`.
+        if jp_key.len() < 2 || (!clean_locked.is_empty() && rem_digit_count == 0) {
+            return Ok(Vec::new());
+        }
+        let Some(ids) = self.t9_jianpin_index.get(&jp_key) else {
+            return Ok(Vec::new());
+        };
+        let mut results = ids
+            .iter()
+            .filter_map(|id| self.terms.get(id))
+            .filter(|entry| {
+                clean_locked.is_empty()
+                    || t9_jianpin_matches_locked(&entry.pinyin, &clean_locked)
+            })
+            .map(|entry| self.rank_user_term(entry, private))
+            .collect::<Vec<_>>();
+        sort_ranked_user_terms(&mut results);
+        results.truncate(top_k);
+        Ok(results)
+    }
+
+    fn rank_user_term(&self, entry: &UserTerm, private: bool) -> RankedUserTerm {
+        let learned = if private || !self.learning_enabled {
+            0.0
+        } else {
+            (entry.selection_count as f32).ln_1p()
+        };
+        RankedUserTerm {
+            entry: entry.clone(),
+            score: 100.0 + f32::from(entry.manual_adjustment) + learned,
+        }
+    }
+
     pub fn next_word_pair_count(&self) -> usize {
         self.next_word_pairs.len()
     }
@@ -1529,6 +1650,8 @@ impl UserData {
         self.tombstones.clear();
         self.source_revocations.clear();
         self.pinyin_index.clear();
+        self.t9_digits_index.clear();
+        self.t9_jianpin_index.clear();
         self.learned_candidates.clear();
         self.contextual_entries.clear();
         self.new_term_evidence.clear();
@@ -1876,6 +1999,8 @@ impl UserData {
             self.tombstones.clear();
             self.source_revocations.clear();
             self.pinyin_index.clear();
+            self.t9_digits_index.clear();
+            self.t9_jianpin_index.clear();
             self.learned_candidates.clear();
             self.contextual_entries.clear();
             self.new_term_evidence.clear();
@@ -1956,23 +2081,15 @@ impl UserData {
                 let combined = combine_user_terms(existing.clone(), incoming);
                 let mut mutated = combined != existing;
                 if combined.entry_id != eid {
-                    if let Some(bucket) = this.pinyin_index.get_mut(&existing.pinyin) {
-                        bucket.retain(|&x| x != eid);
-                    }
-                    let bucket = this.pinyin_index.entry(combined.pinyin.clone()).or_default();
-                    if let Err(pos) = bucket.binary_search(&combined.entry_id) {
-                        bucket.insert(pos, combined.entry_id);
-                    }
+                    this.unindex_term_entry(eid, &existing.pinyin);
+                    this.index_term_entry(combined.entry_id, &combined.pinyin);
                     mutated = true;
                 }
                 this.terms.insert(combined.entry_id, combined);
                 mutated
             } else {
                 let id = incoming.entry_id;
-                let bucket = this.pinyin_index.entry(incoming.pinyin.clone()).or_default();
-                if let Err(pos) = bucket.binary_search(&id) {
-                    bucket.insert(pos, id);
-                }
+                this.index_term_entry(id, &incoming.pinyin);
                 this.terms.insert(id, incoming);
                 true
             }
@@ -2158,6 +2275,8 @@ impl UserData {
             source_revocations: BTreeMap::new(),
             terms: BTreeMap::new(),
             pinyin_index: BTreeMap::new(),
+            t9_digits_index: BTreeMap::new(),
+            t9_jianpin_index: BTreeMap::new(),
             learned_candidates: BTreeMap::new(),
             contextual_entries: BTreeMap::new(),
             new_term_evidence: BTreeMap::new(),
@@ -2304,21 +2423,49 @@ impl UserData {
             }
             return Ok(());
         }
-        let bucket = self.pinyin_index.entry(entry.pinyin.clone()).or_default();
-        if let Err(position) = bucket.binary_search(&entry.entry_id) {
-            bucket.insert(position, entry.entry_id);
-        }
+        self.index_term_entry(entry.entry_id, &entry.pinyin);
         self.terms.insert(entry.entry_id, entry);
         Ok(())
     }
 
+    fn index_term_entry(&mut self, entry_id: u64, pinyin: &str) {
+        insert_sorted_id(&mut self.pinyin_index, pinyin, entry_id);
+        let (full_t9, jp_t9) = pinyin_t9_keys(pinyin);
+        if let Some(digits) = full_t9 {
+            insert_sorted_id(&mut self.t9_digits_index, &digits, entry_id);
+        }
+        if let Some(jp) = jp_t9 {
+            insert_sorted_id(&mut self.t9_jianpin_index, &jp, entry_id);
+        }
+    }
+
+    fn unindex_term_entry(&mut self, entry_id: u64, pinyin: &str) {
+        remove_sorted_id(&mut self.pinyin_index, pinyin, entry_id);
+        let (full_t9, jp_t9) = pinyin_t9_keys(pinyin);
+        if let Some(digits) = full_t9 {
+            remove_sorted_id(&mut self.t9_digits_index, &digits, entry_id);
+        }
+        if let Some(jp) = jp_t9 {
+            remove_sorted_id(&mut self.t9_jianpin_index, &jp, entry_id);
+        }
+    }
+
     fn rebuild_pinyin_index(&mut self) {
         self.pinyin_index.clear();
+        self.t9_digits_index.clear();
+        self.t9_jianpin_index.clear();
         for (&id, term) in &self.terms {
             self.pinyin_index
                 .entry(term.pinyin.clone())
                 .or_default()
                 .push(id);
+            let (full_t9, jp_t9) = pinyin_t9_keys(&term.pinyin);
+            if let Some(digits) = full_t9 {
+                self.t9_digits_index.entry(digits).or_default().push(id);
+            }
+            if let Some(jp) = jp_t9 {
+                self.t9_jianpin_index.entry(jp).or_default().push(id);
+            }
         }
     }
 
@@ -3174,6 +3321,176 @@ const fn origin_priority(origin: TermOrigin) -> u8 {
         TermOrigin::Learned => 1,
         TermOrigin::Imported => 2,
     }
+}
+
+fn sort_ranked_user_terms(results: &mut [RankedUserTerm]) {
+    results.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| {
+                origin_priority(left.entry.origin).cmp(&origin_priority(right.entry.origin))
+            })
+            .then_with(|| left.entry.text.cmp(&right.entry.text))
+            .then_with(|| left.entry.entry_id.cmp(&right.entry.entry_id))
+    });
+}
+
+fn insert_sorted_id(index: &mut BTreeMap<String, Vec<u64>>, key: &str, entry_id: u64) {
+    let bucket = index.entry(key.to_owned()).or_default();
+    if let Err(pos) = bucket.binary_search(&entry_id) {
+        bucket.insert(pos, entry_id);
+    }
+}
+
+fn remove_sorted_id(index: &mut BTreeMap<String, Vec<u64>>, key: &str, entry_id: u64) {
+    let empty = if let Some(bucket) = index.get_mut(key) {
+        bucket.retain(|&id| id != entry_id);
+        bucket.is_empty()
+    } else {
+        false
+    };
+    if empty {
+        index.remove(key);
+    }
+}
+
+const fn ascii_letter_to_t9_digit(byte: u8) -> Option<u8> {
+    match byte.to_ascii_lowercase() {
+        b'a' | b'b' | b'c' => Some(b'2'),
+        b'd' | b'e' | b'f' => Some(b'3'),
+        b'g' | b'h' | b'i' => Some(b'4'),
+        b'j' | b'k' | b'l' => Some(b'5'),
+        b'm' | b'n' | b'o' => Some(b'6'),
+        b'p' | b'q' | b'r' | b's' => Some(b'7'),
+        b't' | b'u' | b'v' => Some(b'8'),
+        b'w' | b'x' | b'y' | b'z' => Some(b'9'),
+        _ => None,
+    }
+}
+
+fn pinyin_t9_keys(pinyin: &str) -> (Option<String>, Option<String>) {
+    let mut full = String::with_capacity(pinyin.len());
+    let mut jianpin = String::new();
+    let mut syllable_count = 0_usize;
+    for syl in pinyin.split_ascii_whitespace() {
+        let mut first_digit = None;
+        for b in syl.bytes() {
+            let Some(d) = ascii_letter_to_t9_digit(b) else {
+                return (None, None);
+            };
+            full.push(char::from(d));
+            if first_digit.is_none() {
+                first_digit = Some(char::from(d));
+            }
+        }
+        if let Some(ch) = first_digit {
+            jianpin.push(ch);
+            syllable_count += 1;
+        }
+    }
+    let full_opt = (!full.is_empty()).then_some(full);
+    let jp_opt = (syllable_count >= 2).then_some(jianpin);
+    (full_opt, jp_opt)
+}
+
+fn parse_t9_query_key(
+    digits: &str,
+    locked_syllables: &[String],
+) -> Option<(Vec<String>, String, Vec<usize>, usize)> {
+    let mut clean_locked = Vec::with_capacity(locked_syllables.len());
+    let mut full_digits = String::with_capacity(digits.len() + locked_syllables.len() * 4);
+    for token in locked_syllables {
+        let clean: String = token
+            .bytes()
+            .filter_map(|b| {
+                let lower = b.to_ascii_lowercase();
+                lower.is_ascii_lowercase().then_some(char::from(lower))
+            })
+            .collect();
+        if clean.is_empty() {
+            continue;
+        }
+        for b in clean.bytes() {
+            full_digits.push(char::from(ascii_letter_to_t9_digit(b)?));
+        }
+        clean_locked.push(clean);
+    }
+    let mut forced_boundaries = Vec::new();
+    let mut rem_digits_len = 0_usize;
+    let mut last_was_sep = false;
+    for b in digits.bytes() {
+        match b {
+            b'2'..=b'9' => {
+                full_digits.push(char::from(b));
+                rem_digits_len += 1;
+                last_was_sep = false;
+            }
+            b'\'' | b'1' => {
+                if rem_digits_len > 0 && !last_was_sep {
+                    forced_boundaries.push(rem_digits_len);
+                    last_was_sep = true;
+                }
+            }
+            b' ' | b'\t' => {}
+            _ => return None,
+        }
+    }
+    if full_digits.is_empty() {
+        return None;
+    }
+    Some((clean_locked, full_digits, forced_boundaries, rem_digits_len))
+}
+
+fn t9_entry_matches_locked_and_boundaries(
+    pinyin: &str,
+    clean_locked: &[String],
+    forced_boundaries: &[usize],
+    remaining_digits_len: usize,
+) -> bool {
+    let syls: Vec<&str> = pinyin.split_ascii_whitespace().collect();
+    if clean_locked.len() > syls.len() {
+        return false;
+    }
+    for (lock, syl) in clean_locked.iter().zip(&syls) {
+        if *syl != lock.as_str() {
+            return false;
+        }
+    }
+    if forced_boundaries.is_empty() {
+        return true;
+    }
+    let mut cum = 0_usize;
+    let mut valid_ends = Vec::with_capacity(syls.len().saturating_sub(clean_locked.len()));
+    for syl in &syls[clean_locked.len()..] {
+        cum += syl.len();
+        valid_ends.push(cum);
+    }
+    forced_boundaries
+        .iter()
+        .all(|&b| b == remaining_digits_len || valid_ends.contains(&b))
+}
+
+/// Locked-token matcher for T9 jianpin queries: aligns with `ime-lexicon`'s sidebar locking by
+/// matching 1-letter initials (`"a"`, `"x"`, `"q"`, ...) and digraph initials (`"zh"`, `"ch"`,
+/// `"sh"`) as syllable prefixes while requiring exact equality for full multi-letter syllables.
+fn t9_jianpin_matches_locked(pinyin: &str, clean_locked: &[String]) -> bool {
+    let syls: Vec<&str> = pinyin.split_ascii_whitespace().collect();
+    if clean_locked.len() > syls.len() {
+        return false;
+    }
+    for (lock, syl) in clean_locked.iter().zip(&syls) {
+        let is_initial = lock.len() == 1 || matches!(lock.as_str(), "zh" | "ch" | "sh");
+        let matched = if is_initial {
+            syl.starts_with(lock.as_str())
+        } else {
+            *syl == lock.as_str()
+        };
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 fn stable_entry_id(kind: &str, source: &str, text: &str, pinyin: &str) -> u64 {
@@ -4118,5 +4435,153 @@ mod tests {
                 "CRDT mismatch for id={id:#x}: a={ca}, b={cb}, expected={expected}"
             );
         }
+    }
+
+    #[test]
+    fn t9_direct_digits_and_jianpin_indices_track_learned_manual_locked_boundaries_and_sync() {
+        let mut pc = UserData::default();
+        pc.set_node_id(derive_node_id(b"pc-t9-sync"));
+        assert_eq!(
+            pc.record_composed_term(100, "按需直连", "an xu zhi lian", false),
+            LearningOutcome::Updated
+        );
+        pc.add_explicit(TermInput::new("西安", "xi an")).unwrap();
+        pc.add_explicit(TermInput::new("先", "xian")).unwrap();
+
+        // Direct full-digit T9 lookup (26989445426) and locked-syllable lookup.
+        let full_hits = pc.query_t9_digits("26989445426", &[], 8, false).unwrap();
+        assert_eq!(full_hits.len(), 1);
+        assert_eq!(full_hits[0].entry.text, "按需直连");
+        let locked_hits = pc
+            .query_t9_digits("989445426", &["an".to_owned()], 8, false)
+            .unwrap();
+        assert_eq!(locked_hits.len(), 1);
+        assert_eq!(locked_hits[0].entry.text, "按需直连");
+        assert!(
+            pc.query_t9_digits("989445426", &["bo".to_owned()], 8, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Jianpin direct T9 lookup (2995 -> an xu zhi lian), including locked leading syllables
+        // AND locked T9 sidebar single/digraph initials (`a`, `x`, `zh`) consistent with lexicon.
+        pc.add_explicit(TermInput::new("直连", "zhi lian")).unwrap();
+        pc.add_explicit(TermInput::new("自恋", "zi lian")).unwrap();
+        pc.add_explicit(TermInput::new("昂需直连", "ang xu zhi lian"))
+            .unwrap();
+        let jp_hits = pc.query_t9_jianpin("2995", &[], 8, false).unwrap();
+        assert!(jp_hits.iter().any(|h| h.entry.text == "按需直连"));
+        let locked_jp_hits = pc
+            .query_t9_jianpin("995", &["an".to_owned()], 8, false)
+            .unwrap();
+        assert_eq!(locked_jp_hits.len(), 1);
+        assert_eq!(locked_jp_hits[0].entry.text, "按需直连");
+        assert!(
+            pc.query_t9_jianpin("995", &["bo".to_owned()], 8, false)
+                .unwrap()
+                .is_empty()
+        );
+        // Single-letter sidebar initial `["a"]` matches `an`/`ang` and excludes `["b"]`.
+        let init_a_hits = pc
+            .query_t9_jianpin("995", &["a".to_owned()], 8, false)
+            .unwrap();
+        assert!(init_a_hits.iter().any(|h| h.entry.text == "按需直连"));
+        assert!(
+            pc.query_t9_jianpin("995", &["b".to_owned()], 8, false)
+                .unwrap()
+                .is_empty()
+        );
+        // Mixed locked full syllable + single initial `["an", "x"]` matches `an xu zhi lian`.
+        let mixed_init_hits = pc
+            .query_t9_jianpin("95", &["an".to_owned(), "x".to_owned()], 8, false)
+            .unwrap();
+        assert_eq!(mixed_init_hits.len(), 1);
+        assert_eq!(mixed_init_hits[0].entry.text, "按需直连");
+        assert!(
+            pc.query_t9_jianpin("95", &["an".to_owned(), "w".to_owned()], 8, false)
+                .unwrap()
+                .is_empty()
+        );
+        // Digraph sidebar initial `["zh"]` matches `zhi lian` (直连) and excludes `zi lian` (自恋).
+        let digraph_hits = pc
+            .query_t9_jianpin("5", &["zh".to_owned()], 8, false)
+            .unwrap();
+        assert_eq!(digraph_hits.len(), 1);
+        assert_eq!(digraph_hits[0].entry.text, "直连");
+        assert!(
+            pc.query_t9_jianpin("", &["an".to_owned(), "xu".to_owned()], 8, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Forced separator 94'26 matches "xi an" (西安) and excludes "xian" (先).
+        let sep_hits = pc.query_t9_digits("94'26", &[], 8, false).unwrap();
+        assert_eq!(sep_hits.len(), 1);
+        assert_eq!(sep_hits[0].entry.text, "西安");
+        let cont_hits = pc.query_t9_digits("9426", &[], 8, false).unwrap();
+        assert_eq!(cont_hits.len(), 2);
+
+        // Snapshot never serializes derived T9 indices and preserves equality.
+        let bytes = pc.encode_snapshot().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("t9_digits_index"));
+        assert!(!text.contains("t9_jianpin_index"));
+        let decoded = UserData::decode_snapshot(&bytes).unwrap();
+        assert_eq!(decoded, pc);
+        assert_eq!(
+            decoded
+                .query_t9_digits("26989445426", &[], 8, false)
+                .unwrap()[0]
+                .entry
+                .text,
+            "按需直连"
+        );
+
+        // CRDT sync from PC to phone immediately populates phone's T9 indices.
+        let mut phone = UserData::default();
+        phone.set_node_id(derive_node_id(b"phone-t9-sync"));
+        let chunks = pc.export_sync_chunks(0, 64 * 1024).unwrap();
+        assert!(phone.apply_sync_chunks(&chunks).unwrap());
+        assert_eq!(
+            phone
+                .query_t9_digits("26989445426", &[], 8, false)
+                .unwrap()[0]
+                .entry
+                .text,
+            "按需直连"
+        );
+        assert_eq!(
+            phone.query_t9_jianpin("2995", &[], 8, false).unwrap()[0]
+                .entry
+                .text,
+            "按需直连"
+        );
+
+        // Manual snapshot excludes learned terms (SAFE-001 / learning disabled) while keeping explicit.
+        let manual = phone.manual_dictionary_snapshot();
+        assert!(
+            manual
+                .query_t9_digits("26989445426", &[], 8, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            manual.query_t9_digits("94'26", &[], 8, false).unwrap()[0]
+                .entry
+                .text,
+            "西安"
+        );
+
+        // CRDT clear_all_epoch wipes derived T9 indices completely.
+        let mut wiped_remote = pc.clone();
+        wiped_remote.clear_all();
+        assert!(phone.merge_crdt(&wiped_remote));
+        assert!(
+            phone
+                .query_t9_digits("26989445426", &[], 8, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(phone.query_t9_jianpin("2995", &[], 8, false).unwrap().is_empty());
     }
 }

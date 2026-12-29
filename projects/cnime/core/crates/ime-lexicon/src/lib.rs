@@ -4074,6 +4074,7 @@ impl Lexicon {
         for end in common_prefix + 1..=path.len() {
             let minimum_start = end.saturating_sub(self.metadata.max_key_syllables);
             let mut next_states = Vec::<PendingBeamState<'_>>::new();
+            let mut trusted_two_syl_at_end = Vec::<Arc<str>>::new();
             for start in minimum_start..end {
                 if states[start].is_empty() {
                     continue;
@@ -4111,12 +4112,17 @@ impl Lexicon {
                     let boundary_reward = self.multi_syllable_reward;
                     #[cfg(not(feature = "calibration"))]
                     let boundary_reward = MULTI_SYLLABLE_REWARD;
+                    let term_arc: Arc<str> = Arc::from(term);
+                    let edge_score = record.weight.max(0.0001).ln()
+                        + boundary_reward * (end - start).saturating_sub(1) as f32
+                        - WORD_COST;
+                    if transitions_enabled && end - start == 2 && role.is_trusted() {
+                        trusted_two_syl_at_end.push(Arc::clone(&term_arc));
+                    }
                     edges.push(BeamEdge {
                         id,
-                        score: record.weight.max(0.0001).ln()
-                            + boundary_reward * (end - start).saturating_sub(1) as f32
-                            - WORD_COST,
-                        term: Arc::from(term),
+                        score: edge_score,
+                        term: term_arc,
                         reading: Arc::from(reading),
                         role,
                     });
@@ -4149,20 +4155,37 @@ impl Lexicon {
                             && let Some(model) = &self.word_transition_model
                             && let Some(previous) = state.terms.last()
                         {
+                            let suppress_shatter_bonus = end - start == 1
+                                && !trusted_two_syl_at_end.is_empty()
+                                && state
+                                    .term_pinyin
+                                    .last()
+                                    .is_some_and(|r| !r.contains(' '))
+                                && trusted_two_syl_at_end.iter().any(|word| {
+                                    word.len() == previous.len() + edge.term.len()
+                                        && word.starts_with(previous.as_ref())
+                                        && word.ends_with(edge.term.as_ref())
+                                });
                             if model.supports_signed_transition() {
                                 let prev2 = state
                                     .terms
                                     .len()
                                     .checked_sub(2)
                                     .map(|idx| state.terms[idx].as_ref());
-                                let bonus =
+                                let mut bonus =
                                     model.transition_score(prev2, Some(previous), &edge.term);
                                 if bonus.is_finite() {
+                                    if suppress_shatter_bonus && bonus > 0.0 {
+                                        bonus = 0.0;
+                                    }
                                     score += bonus.clamp(-4.0, 5.0);
                                 }
                             } else {
-                                let bonus = model.bonus(previous, &edge.term);
+                                let mut bonus = model.bonus(previous, &edge.term);
                                 if bonus.is_finite() {
+                                    if suppress_shatter_bonus && bonus > 0.0 {
+                                        bonus = 0.0;
+                                    }
                                     score += bonus.clamp(0.0, 3.0);
                                 }
                             }

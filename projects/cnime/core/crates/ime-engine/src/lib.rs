@@ -358,8 +358,17 @@ fn build_soft_carry_clause(soft_carry_context: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.chars().next_back().is_some_and(han) {
-        trimmed.push('，');
+    // Cross-message / cross-window carry starts a new sentence rather than continuing an
+    // unfinished subordinate clause. Normalize trailing intra-clause punctuation after Han
+    // and terminate bare Han carry with `'。'` so neural context emits `<eos><bos>` while
+    // retaining cross-sentence topical self-attention (pure non-Han technical carry stays bare).
+    let stripped_clause = trimmed.trim_end_matches(['，', ',', '、', '：', ':', ' ', '\u{3000}']);
+    if stripped_clause.len() < trimmed.len() && stripped_clause.chars().next_back().is_some_and(han)
+    {
+        trimmed.truncate(stripped_clause.len());
+        trimmed.push('。');
+    } else if trimmed.chars().next_back().is_some_and(han) {
+        trimmed.push('。');
     }
     trimmed
 }
@@ -1947,7 +1956,9 @@ fn rank_single_syllable(
 }
 
 fn trailing_han_tail_slice(text: &str, max_chars: usize) -> &str {
-    let trimmed = text.trim_end_matches(['，', ',', '、', ' ', '\u{3000}']);
+    let trimmed = text.trim_end_matches([
+        '，', ',', '、', '。', '！', '？', '!', '?', '；', ';', '：', ':', ' ', '\u{3000}',
+    ]);
     let mut start = trimmed.len();
     for (taken, (idx, ch)) in trimmed.char_indices().rev().enumerate() {
         if !han(ch) || taken >= max_chars {
@@ -4280,6 +4291,193 @@ fn slice_terms_before_syllable(
         offset = end;
     }
     Some((out_terms, out_readings))
+}
+
+/// Bounded Stage-1 cross-boundary `1 + 2 + 1 -> 2 + 2` full-coverage recall.
+///
+/// When a top Primary or Guided segmentation leaves a `1-syl | 2-syl | 1-syl` window
+/// (2/4 syllables covered), checks whether the re-segmented `2 + 2` syllable spans both
+/// have Trusted 2-char lexicon entries (`weight >= 2_500.0`) and composes up to 6
+/// higher-coverage `2 + 2` alternatives before 1-word substitution runs.
+#[allow(clippy::too_many_arguments)]
+fn stage1_cross_boundary_2x2_recall(
+    req: &EngineRequest<'_>,
+    min_syls: usize,
+    syllables: usize,
+    pool: &mut Vec<(Candidate, CandidateSource, Option<usize>, f32, bool)>,
+    best_idx_by_term: &mut HashMap<String, usize>,
+    weight_cache: &mut HashMap<(String, String), Option<f32>>,
+    two_syl_cache: &mut HashMap<String, Option<f32>>,
+) -> io::Result<()> {
+    if !(4..=10).contains(&syllables) || pool.is_empty() || pool.len() >= 40 {
+        return Ok(());
+    }
+    let has_121_window = |cand: &Candidate| -> bool {
+        if cand.terms.len() < 3 || cand.terms.len() != cand.term_pinyin.len() {
+            return false;
+        }
+        let syl_lens: Vec<usize> = cand
+            .term_pinyin
+            .iter()
+            .map(|r| r.split_ascii_whitespace().count())
+            .collect();
+        syl_lens
+            .windows(3)
+            .any(|w| w[0] == 1 && w[1] == 2 && w[2] == 1)
+    };
+
+    let mut bases = Vec::<Candidate>::with_capacity(2);
+    for (cand, source, _, _, _) in pool.iter() {
+        if *source == CandidateSource::Primary
+            && has_121_window(cand)
+            && !bases.iter().any(|b| b.term_pinyin == cand.term_pinyin)
+        {
+            bases.push(cand.clone());
+            break;
+        }
+    }
+    let mut guided_indices: Vec<usize> = pool
+        .iter()
+        .enumerate()
+        .filter(|(_, (cand, source, _, _, _))| {
+            *source == CandidateSource::Guided && has_121_window(cand)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    guided_indices.sort_by(|&a, &b| pool[b].3.total_cmp(&pool[a].3).then_with(|| a.cmp(&b)));
+    for idx in guided_indices {
+        let cand = &pool[idx].0;
+        if !bases.iter().any(|b| b.term_pinyin == cand.term_pinyin) {
+            bases.push(cand.clone());
+            if bases.len() >= 2 {
+                break;
+            }
+        }
+    }
+    if bases.is_empty() {
+        return Ok(());
+    }
+
+    const MIN_TRUSTED_2C_WEIGHT: f32 = 2_500.0;
+    const MAX_INSERTED: usize = 4;
+    let mut inserted = 0_usize;
+    let mut dict_cache = HashMap::<String, Vec<(String, f32)>>::new();
+
+    'outer: for base in &bases {
+        let syl_lens: Vec<usize> = base
+            .term_pinyin
+            .iter()
+            .map(|r| r.split_ascii_whitespace().count())
+            .collect();
+        for i in 0..base.terms.len().saturating_sub(2) {
+            if syl_lens[i] != 1 || syl_lens[i + 1] != 2 || syl_lens[i + 2] != 1 {
+                continue;
+            }
+            let Some((mid_s1, mid_s2)) = base.term_pinyin[i + 1].split_once(' ') else {
+                continue;
+            };
+            let left_reading = format!("{} {mid_s1}", base.term_pinyin[i]);
+            let right_reading = format!("{mid_s2} {}", base.term_pinyin[i + 2]);
+            if trusted_two_syl_top_weight_cached(
+                req.lexicon,
+                &left_reading,
+                MIN_TRUSTED_2C_WEIGHT,
+                two_syl_cache,
+            )?
+            .is_none()
+                || trusted_two_syl_top_weight_cached(
+                    req.lexicon,
+                    &right_reading,
+                    MIN_TRUSTED_2C_WEIGHT,
+                    two_syl_cache,
+                )?
+                .is_none()
+            {
+                continue;
+            }
+            for reading in [&left_reading, &right_reading] {
+                if !dict_cache.contains_key(reading) {
+                    let entries = req
+                        .lexicon
+                        .query_dictionary_key(reading, 4)?
+                        .into_iter()
+                        .filter(|e| {
+                            e.source_role.is_trusted()
+                                && e.weight >= MIN_TRUSTED_2C_WEIGHT
+                                && e.term.chars().count() == 2
+                                && e.term.chars().all(han)
+                        })
+                        .take(2)
+                        .map(|e| (e.term, e.weight))
+                        .collect();
+                    dict_cache.insert(reading.clone(), entries);
+                }
+            }
+            let left_cands = &dict_cache[&left_reading];
+            let right_cands = &dict_cache[&right_reading];
+            if left_cands.is_empty() || right_cands.is_empty() {
+                continue;
+            }
+            let mut pairs: Vec<(f32, &str, &str)> =
+                Vec::with_capacity(left_cands.len() * right_cands.len());
+            for (lt, lw) in left_cands {
+                for (rt, rw) in right_cands {
+                    pairs.push((lw.ln() + rw.ln(), lt.as_str(), rt.as_str()));
+                }
+            }
+            pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, lt, rt) in pairs {
+                let mut preview = String::with_capacity(base.term.len());
+                for t in &base.terms[..i] {
+                    preview.push_str(t);
+                }
+                preview.push_str(lt);
+                preview.push_str(rt);
+                for t in &base.terms[i + 3..] {
+                    preview.push_str(t);
+                }
+                if best_idx_by_term.contains_key(&preview) {
+                    continue;
+                }
+                let mut new_terms = Vec::with_capacity(base.terms.len() - 1);
+                let mut new_readings = Vec::with_capacity(base.term_pinyin.len() - 1);
+                new_terms.extend_from_slice(&base.terms[..i]);
+                new_readings.extend_from_slice(&base.term_pinyin[..i]);
+                new_terms.push(lt.to_owned());
+                new_readings.push(left_reading.clone());
+                new_terms.push(rt.to_owned());
+                new_readings.push(right_reading.clone());
+                new_terms.extend_from_slice(&base.terms[i + 3..]);
+                new_readings.extend_from_slice(&base.term_pinyin[i + 3..]);
+                if let Ok(Some(rebuilt)) = req.lexicon.compose_selectable_path_with_min_syls(
+                    &new_terms,
+                    &new_readings,
+                    min_syls,
+                    STAGE1_RECALL_ONLY_MIN_WEIGHT,
+                ) {
+                    let is_new = !best_idx_by_term.contains_key(&rebuilt.term);
+                    insert_pool_cand(
+                        req.lexicon,
+                        req.raw_pinyin,
+                        min_syls,
+                        pool,
+                        best_idx_by_term,
+                        weight_cache,
+                        rebuilt,
+                        CandidateSource::Recall,
+                        None,
+                    )?;
+                    if is_new {
+                        inserted += 1;
+                        if inserted >= MAX_INSERTED {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7265,6 +7463,17 @@ fn stage1_collect_and_score(
             &mut two_syl_cache,
         )?;
     }
+    if use_pools && syllables >= 4 {
+        stage1_cross_boundary_2x2_recall(
+            req,
+            min_syls,
+            syllables,
+            &mut pool,
+            &mut best_idx_by_term,
+            &mut weight_cache,
+            &mut two_syl_cache,
+        )?;
+    }
 
     // S1.1 & S1.3 & C6: Bounded 1-word homophone substitution over at most 3 bases (`rank0` +
     // 1 distinct-segmentation Guided + 1 distinct-segmentation Recall). When `pool.len() >= 32`
@@ -10226,6 +10435,26 @@ fn select_top_candidate_with_soft_carry_clause_and_hints(
             && rank0.spoken_total_bonus == 0.0
         {
             required = required.min(0.55);
+        }
+        // Symmetric coverage fairness: a clean full-coverage Primary candidate replacing a
+        // fragmented `rank0` (missing at least 2 syllables of lexical coverage and lacking a
+        // protected syntactic frame) should not pay the full static inertia margin.
+        if !exact_res
+            && !rank0_trusted
+            && !cand.chimera_penalized
+            && !protect_rank0_modal
+            && rank0_construction == 0.0
+            && cand.source == CandidateSource::Primary
+            && cand.candidate.pinyin == rank0.candidate.pinyin
+            && cand.covered_syllables == syllables
+            && rank0.covered_syllables < syllables
+        {
+            let cap = if rank0.covered_syllables + 2 <= syllables {
+                0.85
+            } else {
+                1.25
+            };
+            required = required.min(cap);
         }
         let is_single_zai_twin = cand.candidate.pinyin == rank0.candidate.pinyin
             && contrasts_single_zai_char(&cand.candidate.term, &rank0.candidate.term);
@@ -24110,6 +24339,207 @@ mod tests {
             (pair_eval[1].final_score - (-76.08 + expected_boost)).abs() < 1e-3,
             "evaluated 3rd-person BOS twin pair must receive bounded neural prior offset {expected_boost}, got {}",
             pair_eval[1].final_score - (-76.08)
+        );
+    }
+
+    #[test]
+    fn soft_carry_sentence_boundary_full_coverage_fairness_and_cross_boundary_2x2_recall() {
+        // 1. Cross-window soft carry terminates bare Han and intra-clause comma/colon tails
+        //    with `'。'` (emitting `<eos><bos>`), leaves sentence-final marks and pure ASCII untouched,
+        //    and `trailing_han_tail_slice` still extracts the preceding Han tail for Stage-1 decay.
+        assert_eq!(build_soft_carry_clause("任务已完成"), "任务已完成。");
+        assert_eq!(build_soft_carry_clause("请核对一下，"), "请核对一下。");
+        assert_eq!(build_soft_carry_clause("注意： "), "注意。");
+        assert_eq!(build_soft_carry_clause("真的吗？"), "真的吗？");
+        assert_eq!(build_soft_carry_clause("收到！"), "收到！");
+        assert_eq!(build_soft_carry_clause("Redis"), "Redis");
+        assert_eq!(build_soft_carry_clause("   "), "");
+        assert_eq!(trailing_han_tail_slice("任务已完成。", 8), "任务已完成");
+        assert_eq!(trailing_han_tail_slice("今天进度不错！", 4), "进度不错");
+
+        // 2. Stage-2.5 symmetric full-coverage Primary fairness against fragmented `rank0`:
+        //    a clean 6/6 Primary candidate beating a 5/6 (or 4/6) fragmented `rank0` by 1.40
+        //    promotes without needing the full 1.60 static inertia margin, while equal-coverage
+        //    (6/6 vs 6/6) still respects `promotion_margin = 1.60`.
+        let (lex_base, lm_base) = test_lexicon_and_lm();
+        let empty_personal = HashSet::new();
+        let make_rc = |id: u64,
+                       term: &str,
+                       terms: &[&str],
+                       pys: &[&str],
+                       cov: usize,
+                       score: f32,
+                       pr: Option<usize>| RankedCandidate {
+            candidate: Candidate {
+                stable_id: id,
+                term: term.to_owned(),
+                pinyin: pys.join(" "),
+                weight: score,
+                score_kind: CandidateScoreKind::DecoderLogScore,
+                source_role: LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: cov,
+                    total_syllables: 6,
+                },
+                terms: terms.iter().map(|s| (*s).to_owned()).collect(),
+                term_pinyin: pys.iter().map(|s| (*s).to_owned()).collect(),
+            },
+            source: CandidateSource::Primary,
+            primary_rank: pr,
+            lexical_score: score,
+            char_lp: -12.0,
+            unknown_chars: false,
+            covered_syllables: cov,
+            stage1_score: score,
+            struct_bonus: 0.0,
+            neural_score: 0.0,
+            neural_evaluated: false,
+            neural_closure: None,
+            neural_eos: None,
+            neural_closure_bonus: 0.0,
+            user_score: 0.0,
+            subword_user_score: 0.0,
+            final_score: score,
+            is_personal: false,
+            has_whole_entry: false,
+            chimera_penalized: false,
+            spoken_total_bonus: 0.0,
+        };
+        let frag_r0 = make_rc(
+            1,
+            "甲乙丙丁戊己",
+            &["甲", "乙丙丁", "戊己"],
+            &["jia", "yi bing ding", "wu ji"],
+            5,
+            10.0,
+            Some(0),
+        );
+        let full_cand = make_rc(
+            2,
+            "甲乙丙丁戊己换",
+            &["甲乙", "丙丁戊己"],
+            &["jia yi", "bing ding wu ji"],
+            6,
+            11.40,
+            Some(1),
+        );
+        let full_r0 = make_rc(
+            3,
+            "甲乙丙丁戊己",
+            &["甲乙", "丙丁戊己"],
+            &["jia yi", "bing ding wu ji"],
+            6,
+            10.0,
+            Some(0),
+        );
+        let base_res = CandidateResolution {
+            consumed_input_bytes: 12,
+            candidates: vec![frag_r0.candidate.clone(), full_cand.candidate.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows = vec![
+            (frag_r0.candidate.clone(), 12),
+            (full_cand.candidate.clone(), 12),
+        ];
+        let req = base_request(&lex_base, &lm_base, &empty_personal, "jiayibingdingwuji", &base_res, &rows);
+        let empty_wt = HashMap::new();
+        assert_eq!(
+            select_top_candidate(&req, &[frag_r0, full_cand.clone()], &empty_wt, "", false, 6),
+            1,
+            "clean 6/6 Primary leading 5/6 fragmented rank0 by 1.40 must promote"
+        );
+        assert_eq!(
+            select_top_candidate(&req, &[full_r0, full_cand], &empty_wt, "", false, 6),
+            0,
+            "equal 6/6 Primary leading by 1.40 (< 1.60) must keep rank0"
+        );
+
+        // 3. Stage-1 cross-boundary `(1, 2, 1) -> (2, 2)` recall composes clean 2+2 Trusted pairs
+        //    from a fragmented `1 | 2 | 1` base without requiring forced recall.
+        let entries = vec![
+            SourceEntry { term: "蓝".into(), pinyin: "lan".into(), weight: 200_000.0 },
+            SourceEntry { term: "图更".into(), pinyin: "tu geng".into(), weight: 180_000.0 },
+            SourceEntry { term: "新".into(), pinyin: "xin".into(), weight: 200_000.0 },
+            SourceEntry { term: "蓝图".into(), pinyin: "lan tu".into(), weight: 40_000.0 },
+            SourceEntry { term: "更新".into(), pinyin: "geng xin".into(), weight: 50_000.0 },
+            SourceEntry { term: "流程".into(), pinyin: "liu cheng".into(), weight: 60_000.0 },
+        ];
+        let lex_2x2 = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm_2x2 = build_mini_lm(
+            &[("蓝图", 0.01), ("更新", 0.01), ("流程", 0.01), ("图更", 0.01)],
+            &[
+                ('蓝', 0.01),
+                ('图', 0.01),
+                ('更', 0.01),
+                ('新', 0.01),
+                ('流', 0.01),
+                ('程', 0.01),
+            ],
+            &[(0, 1, 0.40), (1, 2, 0.40)],
+            &[
+                (0, 1, 0.40),
+                (1, 2, 0.40),
+                (2, 3, 0.40),
+                (3, 4, 0.40),
+                (4, 5, 0.40),
+            ],
+            &[],
+        );
+        let base_121 = lex_2x2
+            .compose_exact_path(
+                &["蓝".into(), "图更".into(), "新".into(), "流程".into()],
+                &["lan".into(), "tu geng".into(), "xin".into(), "liu cheng".into()],
+            )
+            .unwrap()
+            .unwrap();
+        let res_121 = CandidateResolution {
+            consumed_input_bytes: "lantugengxinliucheng".len(),
+            candidates: vec![base_121.clone()],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let rows_121 = vec![(base_121.clone(), "lantugengxinliucheng".len())];
+        let req_121 = base_request(
+            &lex_2x2,
+            &lm_2x2,
+            &empty_personal,
+            "lantugengxinliucheng",
+            &res_121,
+            &rows_121,
+        );
+        let mut pool = vec![(base_121, CandidateSource::Primary, Some(0), 10.0, false)];
+        let mut best_idx = HashMap::from([("蓝图更新流程".to_owned(), 0_usize)]);
+        // Use a distinct surface base so `蓝图更新流程` (2+2) is strictly a new surface recalled.
+        pool[0].0.term = "蓝图更新流程_old".to_owned();
+        best_idx.clear();
+        best_idx.insert("蓝图更新流程_old".to_owned(), 0);
+        let mut w_cache = HashMap::new();
+        let mut two_cache = HashMap::new();
+        stage1_cross_boundary_2x2_recall(
+            &req_121,
+            6,
+            6,
+            &mut pool,
+            &mut best_idx,
+            &mut w_cache,
+            &mut two_cache,
+        )
+        .unwrap();
+        let recalled = pool
+            .iter()
+            .find(|(c, src, _, _, _)| {
+                *src == CandidateSource::Recall
+                    && c.terms == vec!["蓝图", "更新", "流程"]
+            });
+        assert!(
+            recalled.is_some(),
+            "stage1_cross_boundary_2x2_recall must compose 2+2 Trusted pair from (1,2,1) window; pool={:?}",
+            pool.iter().map(|(c, ..)| &c.terms).collect::<Vec<_>>()
         );
     }
 }

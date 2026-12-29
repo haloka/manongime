@@ -4308,3 +4308,63 @@ fn zero_edit_double_consonant_boundary_blocks_extra_letter_hijack_while_preservi
         "ExtraLetter must compare on unified base_log_score scale without 4.0-nat frequency bias"
     );
 }
+
+#[test]
+fn lattice_suppresses_positive_transition_farming_when_shattering_trusted_two_char_word() {
+    struct StaticBoostModel;
+    impl WordTransitionModel for StaticBoostModel {
+        fn bonus(&self, previous: &str, next: &str) -> f32 {
+            match (previous, next) {
+                ("方", "案") | ("系", "统") | ("甲", "乙") => 3.0,
+                _ => 0.0,
+            }
+        }
+        fn minimum_input_bytes(&self) -> usize {
+            1
+        }
+        fn supports_signed_transition(&self) -> bool {
+            true
+        }
+        fn transition_score(&self, _prev2: Option<&str>, prev1: Option<&str>, next: &str) -> f32 {
+            prev1.map_or(0.0, |p| self.bonus(p, next))
+        }
+    }
+
+    let entries = vec![
+        SourceEntry { term: "方".into(), pinyin: "fang".into(), weight: 500_000.0 },
+        SourceEntry { term: "案".into(), pinyin: "an".into(), weight: 500_000.0 },
+        SourceEntry { term: "方案".into(), pinyin: "fang an".into(), weight: 120_000.0 },
+        SourceEntry { term: "系".into(), pinyin: "xi".into(), weight: 500_000.0 },
+        SourceEntry { term: "统".into(), pinyin: "tong".into(), weight: 500_000.0 },
+        SourceEntry { term: "系统".into(), pinyin: "xi tong".into(), weight: 120_000.0 },
+        SourceEntry { term: "甲".into(), pinyin: "jia".into(), weight: 100_000.0 },
+        SourceEntry { term: "乙".into(), pinyin: "yi".into(), weight: 100_000.0 },
+        SourceEntry { term: "丙".into(), pinyin: "jia".into(), weight: 120_000.0 },
+    ];
+    let mut lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+    lexicon.set_word_transition_model(Arc::new(StaticBoostModel));
+
+    let mut dec = IncrementalDecoder::default();
+    let res = dec
+        .resolve(&lexicon, "fanganxitong", 8, 16)
+        .expect("resolve")
+        .expect("candidates");
+    assert_eq!(res.candidates[0].term, "方案系统");
+    assert_eq!(
+        res.candidates[0].terms,
+        vec!["方案", "系统"],
+        "intact Trusted 2-char words must beat 1+1 shatter farming"
+    );
+
+    // When NO intact Trusted 2-char word exists (`jia yi` has only single chars),
+    // positive 1+1 transition bonus remains active (`甲|乙` beats higher-unigram `丙|乙`).
+    let mut dec2 = IncrementalDecoder::default();
+    let res2 = dec2
+        .resolve(&lexicon, "jiayi", 8, 16)
+        .expect("resolve")
+        .expect("candidates");
+    assert_eq!(
+        res2.candidates[0].term, "甲乙",
+        "1+1 transition bonus must remain active when no intact 2-char Trusted entry exists"
+    );
+}

@@ -106,7 +106,8 @@ impl RecentDialogueMemory {
                 (RECENT_DIALOGUE_MAX_TTL - RECENT_DIALOGUE_FULL_HOLD).as_secs_f32().max(1.0);
             let progress = ((elapsed - RECENT_DIALOGUE_FULL_HOLD).as_secs_f32() / decay_span)
                 .clamp(0.0, 1.0);
-            1.0 - progress * (1.0 - RECENT_DIALOGUE_MIN_DECAY_WEIGHT)
+            let raw = 1.0 - progress * (1.0 - RECENT_DIALOGUE_MIN_DECAY_WEIGHT);
+            ((raw * 20.0).round() / 20.0).clamp(RECENT_DIALOGUE_MIN_DECAY_WEIGHT, 1.0)
         };
         Some((self.last_clause.clone(), weight))
     }
@@ -654,5 +655,24 @@ mod tests {
         // Ordinary numbers like "12" must NOT overwrite technical carry across Enter.
         mem.record_document_snapshot(ContextSnapshotSource::DocumentSnapshot, "12", t0);
         assert_eq!(mem.active_carry(t0).expect("12 ignored").0, "Redis");
+    }
+
+    #[test]
+    fn recent_dialogue_memory_quantizes_decay_weight_to_prevent_subsecond_jitter() {
+        let mut mem = RecentDialogueMemory::default();
+        let t0 = Instant::now();
+        mem.record_document_snapshot(ContextSnapshotSource::DocumentSnapshot, "方案进度已更新", t0);
+        let (_, w1) = mem
+            .active_carry(t0 + Duration::from_secs(300))
+            .expect("decay active");
+        let (_, w2) = mem
+            .active_carry(t0 + Duration::from_secs(300) + Duration::from_millis(250))
+            .expect("decay active 250ms later");
+        assert_eq!(w1, w2, "decay weight must stay stable across sub-second probes");
+        let scaled = w1 * 20.0;
+        assert!(
+            (scaled - scaled.round()).abs() < 1e-5,
+            "decay weight {w1} must be quantized to 0.05 increments"
+        );
     }
 }

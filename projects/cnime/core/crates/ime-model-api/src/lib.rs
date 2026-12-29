@@ -11,7 +11,9 @@ pub const MAX_RANK_CONTEXT_CHARS: usize = 64;
 pub const MAX_RANK_PINYIN_BYTES: usize = 64;
 pub const MAX_RANK_SYLLABLES: usize = 16;
 pub const MAX_RANK_CANDIDATES: usize = 16;
-pub const MAX_RANK_CANDIDATE_CHARS: usize = 8;
+pub const LEGACY_MAX_RANK_CANDIDATE_CHARS: usize = 8;
+pub const MAX_RANK_CANDIDATE_CHARS: usize = 12;
+pub const MAX_RANK_CANDIDATE_UTF8_BYTES: usize = MAX_RANK_CANDIDATE_CHARS * 4;
 pub const MAX_MODEL_ID_BYTES: usize = 64;
 pub const MAX_MODEL_VERSION_BYTES: usize = 32;
 pub const MAX_RANK_DEADLINE_MS: u16 = 45;
@@ -983,6 +985,15 @@ mod tests {
         assert!(matches!(
             RankCandidate::new(CandidateId(1), "现金", f32::NAN, 0, 7),
             Err(ModelApiError::NonFiniteBaseScore)
+        ));
+        assert_eq!(LEGACY_MAX_RANK_CANDIDATE_CHARS, 8);
+        assert_eq!(MAX_RANK_CANDIDATE_CHARS, 12);
+        assert_eq!(MAX_RANK_CANDIDATE_UTF8_BYTES, 48);
+        assert!(RankCandidate::new(CandidateId(1), "一二三四五六七八九", 1.0, 0, 27).is_ok());
+        assert!(RankCandidate::new(CandidateId(1), "一二三四五六七八九十甲乙", 1.0, 0, 36).is_ok());
+        assert!(matches!(
+            RankCandidate::new(CandidateId(1), "一二三四五六七八九十甲乙丙", 1.0, 0, 39),
+            Err(ModelApiError::CandidateTextLength(13))
         ));
         assert!(matches!(
             RankRequest::from_pool(

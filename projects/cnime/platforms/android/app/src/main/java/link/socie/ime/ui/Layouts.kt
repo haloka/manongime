@@ -36,6 +36,12 @@ sealed interface KeyAction {
     data class T9Digit(val digit: Char) : KeyAction
     data object T9One : KeyAction
     data class T9LockSyllable(val syllable: String, val consumedDigits: Int) : KeyAction
+    /** Applies an arbitrary-interval T9 slot constraint `[startDigit, endDigit) = syllable`. */
+    data class T9ConstrainSlot(val startDigit: Int, val endDigit: Int, val syllable: String) : KeyAction
+    /** Clears any active T9 slot constraint overlapping `[startDigit, endDigit)`. */
+    data class T9ClearSlotConstraint(val startDigit: Int, val endDigit: Int) : KeyAction
+    /** Restores the collapsed T9 left rail from temporary slot mode back to `slot 0` prefix mode. */
+    data object T9ResetRailToSlot0 : KeyAction
     data object ClearComposition : KeyAction
     data class Text(val text: String) : KeyAction
     /** An opening and closing pair, inserted with the cursor left between them. */
@@ -294,12 +300,35 @@ object Layouts {
         flickUp = digit.toString(),
     )
 
+    /** One reachable option in a T9 slot disambiguation rail (same-interval or cross-boundary). */
+    data class T9CollapsedSlotOption(
+        val startDigit: Int,
+        val endDigit: Int,
+        val syllable: String,
+        val isCrossBoundary: Boolean = false,
+    )
+
+    /**
+     * Temporary collapsed-rail state when the user taps a top-bar T9 syllable pill: lists
+     * reachable options for `[startDigit, endDigit)` with a compact header and `↩首音` reset button.
+     */
+    data class T9CollapsedSlotRail(
+        val startDigit: Int,
+        val endDigit: Int,
+        val slotOrdinal: Int,
+        val options: List<T9CollapsedSlotOption>,
+        val activeSyllable: String? = null,
+        val leadSyllable: String? = null,
+    )
+
     /**
      * Chinese 9-key (T9) layout using a unified 5-column aligned grid (`columnGrid = true`):
      * - Left scrolling rail (54 dp, Col 0 Row 0..2):
      *   - Idle: deduplicated punctuation list (`scrollKey = "t9_punct"`, keeping `@ / .` reachable).
-     *   - Composing: stratified pinyin syllables & initials (`scrollKey = "t9_sidebar"`, never falls
-     *     back to punctuation when empty).
+     *   - Composing (default `slotRail == null`): stratified `slot 0` pinyin syllables & initials
+     *     (`scrollKey = "t9_sidebar"`, preserving single-hand muscle memory).
+     *   - Composing (temporary `slotRail != null`): reachable two-tier options for the tapped
+     *     top-bar syllable slot with `"第k音"` header and `"↩首音"` reset button.
      * - Main keypad (all 16 keys in `FIXED`): `1..9` with upward flick to direct digits `"1".."9"`,
      *   right column `⌫` / (`。` or `.` idle, `重输` composing) / 2-row spanning `发送/确定`,
      *   and aligned bottom row `[符号 | 123 | 码农九宫 (long-press 0) | 中/英]`.
@@ -311,8 +340,91 @@ object Layouts {
         sidebar: List<String>,
         sidebarConsumed: List<Int>,
         sidebarKinds: List<T9SidebarKind> = emptyList(),
+        slotRail: T9CollapsedSlotRail? = null,
     ): KeyboardLayout {
-        val sideRows = if (composing) {
+        val sideRows = if (composing && slotRail != null) {
+            val rows = ArrayList<RowSpec>(slotRail.options.size + 3)
+            rows += RowSpec(
+                listOf(
+                    KeySpec(
+                        action = KeyAction.Text(""),
+                        label = "第${slotRail.slotOrdinal}音",
+                        kind = KeyKind.HEADER,
+                        fill = 1f,
+                        labelDp = 10.5f,
+                    ),
+                ),
+                heightDp = 26f,
+                gapDp = 0f,
+            )
+            if (slotRail.activeSyllable != null) {
+                rows += RowSpec(
+                    listOf(
+                        KeySpec(
+                            action = KeyAction.T9ClearSlotConstraint(slotRail.startDigit, slotRail.endDigit),
+                            label = "全部",
+                            kind = KeyKind.LIST,
+                            fill = 1f,
+                            labelDp = 11.5f,
+                            mutedLabel = true,
+                        ),
+                    ),
+                    heightDp = 30f,
+                    gapDp = 0f,
+                )
+            }
+            var seenSame = false
+            var crossDividerPlaced = false
+            for (opt in slotRail.options) {
+                if (!opt.isCrossBoundary) seenSame = true
+                val dividerBefore = opt.isCrossBoundary && seenSame && !crossDividerPlaced
+                if (dividerBefore) crossDividerPlaced = true
+                val isSelected = slotRail.activeSyllable != null &&
+                    opt.startDigit == slotRail.startDigit &&
+                    opt.endDigit == slotRail.endDigit &&
+                    opt.syllable.equals(slotRail.activeSyllable, ignoreCase = true)
+                val isLead = slotRail.activeSyllable == null &&
+                    !opt.isCrossBoundary &&
+                    opt.syllable.equals(slotRail.leadSyllable, ignoreCase = true)
+                val action = if (isSelected) {
+                    KeyAction.T9ClearSlotConstraint(opt.startDigit, opt.endDigit)
+                } else {
+                    KeyAction.T9ConstrainSlot(opt.startDigit, opt.endDigit, opt.syllable)
+                }
+                rows += RowSpec(
+                    listOf(
+                        KeySpec(
+                            action = action,
+                            label = opt.syllable,
+                            kind = if (isSelected) KeyKind.LIST_ON else KeyKind.LIST,
+                            fill = 1f,
+                            labelDp = if (opt.isCrossBoundary) 13.5f else 14.5f,
+                            mutedLabel = opt.isCrossBoundary && !isSelected,
+                            subtleHighlight = isLead,
+                            dividerBefore = dividerBefore,
+                        ),
+                    ),
+                    heightDp = 34f,
+                    gapDp = 0f,
+                )
+            }
+            rows += RowSpec(
+                listOf(
+                    KeySpec(
+                        action = KeyAction.T9ResetRailToSlot0,
+                        label = "↩首音",
+                        kind = KeyKind.LIST,
+                        fill = 1f,
+                        labelDp = 10.5f,
+                        mutedLabel = true,
+                        dividerBefore = slotRail.options.isNotEmpty(),
+                    ),
+                ),
+                heightDp = 30f,
+                gapDp = 0f,
+            )
+            rows
+        } else if (composing) {
             var seenFull = false
             var dividerPlaced = false
             sidebar.mapIndexed { i, syl ->
@@ -426,7 +538,11 @@ object Layouts {
             sideWidthDp = T9_SIDE_DP,
             sideRowGapDp = 4f,
             mainScrollable = false,
-            scrollKey = if (composing) "t9_sidebar" else "t9_punct",
+            scrollKey = when {
+                composing && slotRail != null -> "t9_slot_rail_${slotRail.startDigit}_${slotRail.endDigit}"
+                composing -> "t9_sidebar"
+                else -> "t9_punct"
+            },
             columnGrid = true,
             sideMainGapDp = T9_SIDE_GAP_DP,
             mainColumnWeights = T9_COL_WEIGHTS,

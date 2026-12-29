@@ -568,4 +568,67 @@ class RemoteRerankCoordinatorTest {
         )
         assertEquals(listOf("信念", "新年", "新娘", "新"), mergedPlain.map { it.text })
     }
+
+    @Test
+    fun softFoldPassthroughKeepsTop1LockedAndPlacesEarlyPrefixesBeforeLowConfidenceItems() {
+        val scheduler = FakeScheduler()
+        val hooks = FakeHooks()
+        val coord = RemoteRerankCoordinator(scheduler, { scheduler.nowMs }, hooks)
+
+        val g1 = coord.nextGeneration()
+        assertTrue(coord.schedule(1uL, g1, "ji chu ci ju", "", sampleExactWords()))
+        scheduler.advanceBy(RemoteRerankCoordinator.DEBOUNCE_MS)
+        assertEquals(1, hooks.dispatched.size)
+        // Doc-175 anti-misfire invariant: allowTop1Replace is strictly false.
+        assertFalse(hooks.dispatched[0].allowTop1Replace)
+
+        assertTrue(
+            hooks.completeNext(
+                RemoteRerankCoordinator.RerankResponse(
+                    usedRemote = true,
+                    lockedFirst = true,
+                    candidates = listOf(
+                        RemoteRerankCoordinator.RerankCandidateResult("去理发", fromRemote = false, isLowConfidence = false),
+                        RemoteRerankCoordinator.RerankCandidateResult("区立法", fromRemote = true, isLowConfidence = true),
+                    ),
+                    elapsedMs = 24L,
+                ),
+            ),
+        )
+        assertEquals(1, hooks.applied.size)
+        val appliedResp = hooks.applied[0].second
+        assertFalse(appliedResp.candidates[0].isLowConfidence)
+        assertTrue(appliedResp.candidates[1].isLowConfidence)
+
+        // Stratified merge with soft-folded items: when only 2 high-confidence sentences remain
+        // (out of headCount = 3), early prefixes MUST precede the soft-folded items.
+        data class Item(val text: String, val consumed: Int, val tail: Boolean = false, val low: Boolean = false)
+        val current = listOf(
+            Item("基础此举", 0),
+            Item("基础比率", 0),
+            Item("基础笔录", 0),
+            Item("基础", 5),
+            Item("几次", 4),
+            Item("基础词库", 0),
+            Item("基础秘鲁", 0),
+            Item("基", 2),
+        )
+        val reranked = listOf(
+            Item("基础此举", 0, low = false),
+            Item("基础词库", 0, low = false),
+            Item("基础比率", 0, low = true),
+            Item("基础笔录", 0, low = true),
+            Item("基础秘鲁", 0, low = true),
+        )
+        val merged = RemoteRerankCoordinator.mergeRerankedIntoStratified(
+            currentWords = current,
+            reranked = reranked,
+            isSameSpan = { !it.tail && it.consumed == 0 },
+            isLowConfidence = { it.low },
+        )
+        assertEquals(
+            listOf("基础此举", "基础词库", "基础", "几次", "基础比率", "基础笔录", "基础秘鲁", "基"),
+            merged.map { it.text },
+        )
+    }
 }

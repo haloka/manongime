@@ -103,6 +103,20 @@ class KeyboardRoot(
         panel.visibility = View.VISIBLE
     }
 
+    fun showT9Panel(state: CandidatePanel.T9ExpandedState, resetScroll: Boolean = true) {
+        topBar.cancelCandidateStripInteraction()
+        keyboard.cancelTouch()
+        clipboardPanel.cancelTouch()
+        keyboard.visibility = View.INVISIBLE
+        clipboardPanel.visibility = View.GONE
+        val keysHeight = keyboard.keysHeightPx().takeIf { it > 0 } ?: (224 * resources.displayMetrics.density).toInt()
+        if (panel.layoutParams.height != keysHeight) {
+            panel.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, keysHeight)
+        }
+        panel.setT9ExpandedState(state, resetScroll)
+        panel.visibility = View.VISIBLE
+    }
+
     fun showClipboardPanel(entries: List<ClipboardEntry>) {
         keyboard.cancelTouch()
         panel.cancelTouch()

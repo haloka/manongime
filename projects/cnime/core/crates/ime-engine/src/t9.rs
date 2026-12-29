@@ -1683,6 +1683,12 @@ pub fn rank_t9_candidates(req: T9EngineRequest<'_>) -> io::Result<Vec<T9RankedCa
     };
     let anchor = &ranked[anchor_idx];
     let anchor_score = anchor.final_score;
+    let anchor_syls = anchor
+        .candidate
+        .pinyin
+        .split_ascii_whitespace()
+        .count()
+        .max(1);
     let anchor_theft = single_into_multi_pens[anchor_idx];
     let lm_w = req.weights.lm_weight.max(0.01);
 
@@ -1788,6 +1794,12 @@ pub fn rank_t9_candidates(req: T9EngineRequest<'_>) -> io::Result<Vec<T9RankedCa
         }
         let gap = (anchor_score - rc.final_score) / t9_score_scale;
         let is_whole = whole_entry(&rc.candidate);
+        if !main_is_mixed_tail && anchor_syls > min_syls && !is_whole && !rc.is_personal {
+            let rc_syls = rc.candidate.pinyin.split_ascii_whitespace().count().max(1);
+            if rc_syls < anchor_syls && gap + 7.0 * (anchor_syls - rc_syls) as f32 >= 9.0 {
+                continue;
+            }
+        }
         let same_py = rc.candidate.pinyin == anchor.candidate.pinyin;
         if !is_whole && !rc.is_personal && has_clean_non_chimera && rc.chimera_penalized {
             continue;
@@ -4435,5 +4447,192 @@ mod tests {
         })
         .expect("rank_t9_locked");
         assert_eq!(out_l[0].candidate.term, "再比较一下", "locked t9-zai-07 must rank 再比较一下 #1");
+    }
+
+    #[test]
+    fn t9_post_anchor_short_noise_filter_removes_true_gap_noise_and_protects_invariants() {
+        // Synthetic 9-digit input `542482458`: min_syls = 3 (`jia huai ju`), while 4-syllable
+        // `ji chu ci ku` (`基础|词库`) wins #1 anchor despite `-7.0` extra_segmentation_cost.
+        let entries = vec![
+            SourceEntry { term: "基".into(), pinyin: "ji".into(), weight: 500_000.0 },
+            SourceEntry { term: "础".into(), pinyin: "chu".into(), weight: 500_000.0 },
+            SourceEntry { term: "词".into(), pinyin: "ci".into(), weight: 500_000.0 },
+            SourceEntry { term: "库".into(), pinyin: "ku".into(), weight: 500_000.0 },
+            SourceEntry { term: "基础".into(), pinyin: "ji chu".into(), weight: 9_000_000.0 },
+            SourceEntry { term: "词库".into(), pinyin: "ci ku".into(), weight: 9_000_000.0 },
+            // 3-syllable pieces on `jia huai ju`:
+            SourceEntry { term: "加".into(), pinyin: "jia".into(), weight: 300_000.0 },
+            SourceEntry { term: "坏".into(), pinyin: "huai".into(), weight: 300_000.0 },
+            SourceEntry { term: "疽".into(), pinyin: "ju".into(), weight: 50_000.0 },
+            SourceEntry { term: "坏疽".into(), pinyin: "huai ju".into(), weight: 20_000.0 },
+            // Whole 3-char dictionary entry (must be protected by `!is_whole`):
+            SourceEntry { term: "家怀菊".into(), pinyin: "jia huai ju".into(), weight: 400.0 },
+            // Strong 3-syllable non-whole competitor (`true_gap < 9.0`, must survive):
+            SourceEntry { term: "佳".into(), pinyin: "jia".into(), weight: 4_000_000.0 },
+            SourceEntry { term: "怀句".into(), pinyin: "huai ju".into(), weight: 4_000_000.0 },
+            // Weak 3-syllable non-whole personal entry (must be protected by `!rc.is_personal`):
+            SourceEntry { term: "甲".into(), pinyin: "jia".into(), weight: 50_000.0 },
+            SourceEntry { term: "淮居".into(), pinyin: "huai ju".into(), weight: 15_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let lm_bytes = encode_hybrid_lm(ime_lexicon::hybrid_lm::HybridLmBuildInput {
+            words: vec![
+                ("<unk>".into(), 1e-6, 0.9),
+                ("<s>".into(), 1e-4, 0.9),
+                ("基础".into(), 0.25, 0.5),
+                ("词库".into(), 0.25, 0.5),
+                ("佳".into(), 0.20, 0.5),
+                ("怀句".into(), 0.20, 0.5),
+                ("加".into(), 0.05, 0.5),
+                ("坏疽".into(), 0.01, 0.5),
+                ("家怀菊".into(), 0.01, 0.5),
+                ("甲".into(), 0.01, 0.5),
+                ("淮居".into(), 0.01, 0.5),
+            ],
+            chars: vec![
+                ('\0', 1e-6, 0.9),
+                ('\x01', 1e-4, 0.9),
+                ('基', 0.1, 0.5),
+                ('础', 0.1, 0.5),
+                ('词', 0.1, 0.5),
+                ('库', 0.1, 0.5),
+                ('佳', 0.1, 0.5),
+                ('怀', 0.1, 0.5),
+                ('句', 0.1, 0.5),
+                ('加', 0.05, 0.5),
+                ('坏', 0.05, 0.5),
+                ('疽', 0.05, 0.5),
+                ('家', 0.05, 0.5),
+                ('菊', 0.05, 0.5),
+                ('甲', 0.05, 0.5),
+                ('淮', 0.05, 0.5),
+                ('居', 0.05, 0.5),
+            ],
+            word_bigrams: vec![(2, 3, 0.9, 0.1), (4, 5, 0.6, 0.2)],
+            word_trigrams: vec![],
+            char_bigrams: vec![
+                (2, 3, 0.8, 0.1),
+                (3, 4, 0.8, 0.1),
+                (4, 5, 0.8, 0.1),
+                (6, 7, 0.7, 0.2),
+                (7, 8, 0.7, 0.2),
+                (9, 10, 0.3, 0.4),
+                (10, 11, 0.3, 0.4),
+                (12, 7, 0.3, 0.4),
+                (7, 13, 0.3, 0.4),
+                (14, 15, 0.3, 0.4),
+                (15, 16, 0.3, 0.4),
+            ],
+            char_trigrams: vec![],
+        })
+        .unwrap();
+        let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
+
+        let mk_cand = |term: &str, pinyin: &str, terms: Vec<&str>, term_py: Vec<&str>, weight: f32| {
+            let syls = pinyin.split_ascii_whitespace().count();
+            let covered = terms.iter().filter(|t| t.chars().count() >= 2).map(|t| t.chars().count()).sum::<usize>();
+            Candidate {
+                stable_id: ime_lexicon::stable_candidate_id(term, pinyin),
+                term: term.to_owned(),
+                pinyin: pinyin.to_owned(),
+                weight,
+                score_kind: CandidateScoreKind::DecoderLogScore,
+                source_role: ime_lexicon::LexiconLayerRole::Trusted,
+                lexical_coverage: ime_lexicon::DecodedLexicalCoverage {
+                    covered_syllables: covered,
+                    total_syllables: syls,
+                },
+                terms: terms.into_iter().map(str::to_owned).collect(),
+                term_pinyin: term_py.into_iter().map(str::to_owned).collect(),
+            }
+        };
+
+        let anchor_cand = mk_cand("基础词库", "ji chu ci ku", vec!["基础", "词库"], vec!["ji chu", "ci ku"], 14.0);
+        let noise_cand = mk_cand("加坏疽", "jia huai ju", vec!["加", "坏疽"], vec!["jia", "huai ju"], 10.5);
+        let whole_cand = mk_cand("家怀菊", "jia huai ju", vec!["家怀菊"], vec!["jia huai ju"], 10.5);
+        let personal_cand = mk_cand("甲淮居", "jia huai ju", vec!["甲", "淮居"], vec!["jia", "huai ju"], 10.5);
+        let close_cand = mk_cand("佳怀句", "jia huai ju", vec!["佳", "怀句"], vec!["jia", "huai ju"], 13.8);
+
+        let baseline = CandidateResolution {
+            consumed_input_bytes: 9,
+            candidates: vec![
+                anchor_cand.clone(),
+                close_cand.clone(),
+                noise_cand.clone(),
+                whole_cand.clone(),
+                personal_cand.clone(),
+            ],
+            kind: CandidateResolutionKind::Decoded,
+            correction: None,
+            correction_cost: 0,
+            correction_count: 0,
+        };
+        let baseline_rows: Vec<(Candidate, usize)> = baseline
+            .candidates
+            .iter()
+            .map(|c| (c.clone(), 9))
+            .collect();
+        let path_penalties = BTreeMap::from([
+            ("ji chu ci ku".to_owned(), 0.0_f32),
+            ("jia huai ju".to_owned(), 0.0_f32),
+        ]);
+        let path_priors = BTreeMap::from([
+            ("ji chu ci ku".to_owned(), -7.0_f32),
+            ("jia huai ju".to_owned(), -6.8_f32),
+        ]);
+        let path_is_tail = BTreeMap::from([
+            ("ji chu ci ku".to_owned(), false),
+            ("jia huai ju".to_owned(), false),
+        ]);
+        let path_raw_ends = BTreeMap::from([
+            ("ji chu ci ku".to_owned(), vec![2, 5, 7, 9]),
+            ("jia huai ju".to_owned(), vec![3, 7, 9]),
+        ]);
+        // Protect personal_cand via `personal_term_ids`, while locking `anchor_cand` as #1 (not personal)
+        // so `anchor_syls = 4 > min_syls = 3` and `personal_cand` is evaluated inside the Tier-0 loop.
+        let personal = HashSet::from([personal_cand.stable_id]);
+        let out = rank_t9_candidates(T9EngineRequest {
+            lexicon: &lexicon,
+            hybrid_lm: &lm,
+            neural: None,
+            user_data: None,
+            time_bucket: 0,
+            personal_term_ids: &personal,
+            context: "",
+            converted_prefix: "",
+            baseline: &baseline,
+            recall_candidates: &baseline.candidates,
+            baseline_rows: &baseline_rows,
+            prefix_rows: &[],
+            path_penalties: &path_penalties,
+            path_priors: &path_priors,
+            path_is_tail: &path_is_tail,
+            path_raw_ends: &path_raw_ends,
+            locked_syllable_count: 0,
+            has_exact_paths: true,
+            full_consumed_units: 9,
+            limit: 12,
+            weights: EngineWeights::default(),
+            locks_first: true,
+        })
+        .expect("rank_t9_candidates");
+        let terms: Vec<&str> = out.iter().map(|r| r.candidate.term.as_str()).collect();
+        assert_eq!(terms[0], "基础词库", "#1 anchor must stay top: {terms:?}");
+        assert!(
+            !terms.contains(&"加坏疽"),
+            "3-syl non-whole non-personal short noise with true_gap >= 9.0 must be filtered: {terms:?}"
+        );
+        assert!(
+            terms.contains(&"家怀菊"),
+            "whole 3-syl dictionary word must be protected: {terms:?}"
+        );
+        assert!(
+            terms.contains(&"甲淮居"),
+            "personal 3-syl candidate must be protected: {terms:?}"
+        );
+        assert!(
+            terms.contains(&"佳怀句"),
+            "3-syl candidate with true_gap < 9.0 must survive: {terms:?}"
+        );
     }
 }

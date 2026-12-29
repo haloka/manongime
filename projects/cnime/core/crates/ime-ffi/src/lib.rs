@@ -25,8 +25,8 @@ use ime_lexicon::hybrid_lm::{HybridLanguageModel, HybridLmBuildInput, encode_hyb
 use ime_lexicon::{
     Candidate, CandidateResolution, CandidateScoreKind, DecodedLexicalCoverage,
     IncrementalDecoder, Lexicon, LexiconLayerRole, SourceEntry,
-    T9SidebarKind as CoreT9SidebarKind, T9Weights, TolerancePolicy, encode,
-    pinyin_matches_raw_input, stable_candidate_id,
+    T9SidebarKind as CoreT9SidebarKind, T9SlotConstraint as CoreT9SlotConstraint, T9Weights,
+    TolerancePolicy, encode, pinyin_matches_raw_input, stable_candidate_id,
 };
 use ime_lua::{
     LuaCandidate, LuaInputContext, LuaRuleEngine, set_local_utc_offset_minutes,
@@ -114,6 +114,28 @@ pub enum AutoCrdtSyncOutcomeFfi {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct T9SyllableSpan {
+    pub start_digit: u32,
+    pub end_digit: u32,
+    pub syllable: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct T9SlotConstraint {
+    pub start_digit: u32,
+    pub end_digit: u32,
+    pub syllable: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct T9SlotOption {
+    pub start_digit: u32,
+    pub end_digit: u32,
+    pub syllable: String,
+    pub is_cross_boundary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiCandidate {
     pub text: String,
     pub pinyin: String,
@@ -129,6 +151,10 @@ pub struct FfiCandidate {
     /// Optional local final score scaled by 1000 (`(score * 1000.0).round() as i32`) so Kotlin can
     /// pass real local score gaps into `request_remote_rerank_stable`; `None` for non-scored rows.
     pub score_milli: Option<i32>,
+    /// True only for losslessly soft-folded low-confidence remote-reranked candidates (never hard-deleted).
+    pub is_low_confidence: bool,
+    /// Pure `'2'..'9'` digit-interval syllable spans for T9 candidates (empty for 26-key / rules).
+    pub syllable_spans: Vec<T9SyllableSpan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -1253,11 +1279,65 @@ fn merge_user_terms_into_resolution(
     Ok(own)
 }
 
+fn user_reading_satisfies_constraints(
+    reading: &str,
+    locked_count: usize,
+    matched_digit_len: usize,
+    constraints: &[CoreT9SlotConstraint],
+) -> bool {
+    if constraints.is_empty() {
+        return true;
+    }
+    let syls: Vec<&str> = reading.split_ascii_whitespace().collect();
+    if syls.len() <= locked_count {
+        return false;
+    }
+    let unlocked = &syls[locked_count..];
+    let total_letters: usize = unlocked
+        .iter()
+        .map(|s| {
+            s.chars()
+                .filter(|&ch| ime_pinyin::letter_to_t9_digit(ch).is_some())
+                .count()
+        })
+        .sum();
+    let mut spans = Vec::<(usize, usize, &str)>::with_capacity(unlocked.len());
+    if total_letters == matched_digit_len {
+        let mut cursor = 0_usize;
+        for &syl in unlocked {
+            let len = syl
+                .chars()
+                .filter(|&ch| ime_pinyin::letter_to_t9_digit(ch).is_some())
+                .count();
+            spans.push((cursor, cursor + len, syl));
+            cursor += len;
+        }
+    } else if unlocked.len() == matched_digit_len {
+        for (idx, &syl) in unlocked.iter().enumerate() {
+            spans.push((idx, idx + 1, syl));
+        }
+    } else {
+        // Ambiguous jianpin / mismatched length cannot be proven compatible under active constraints.
+        return false;
+    }
+    constraints.iter().all(|c| {
+        spans.iter().any(|&(s, e, syl)| {
+            s == c.start_digit && e == c.end_digit && syl == c.syllable
+        }) && spans.iter().all(|&(s, e, syl)| {
+            e <= c.start_digit
+                || s >= c.end_digit
+                || (s == c.start_digit && e == c.end_digit && syl == c.syllable)
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_t9_user_terms_into_resolution(
     user_data: &UserData,
     clean_locked: &[String],
     engine_digits: &str,
+    matched_digit_len: usize,
+    constraints: &[CoreT9SlotConstraint],
     has_exact_paths: bool,
     resolution: &mut CandidateResolution,
     path_penalties: &mut BTreeMap<String, f32>,
@@ -1345,15 +1425,36 @@ fn merge_t9_user_terms_into_resolution(
 
     for reading in eligible_readings {
         for ranked in user_data.query(&reading, 16, false)? {
-            apply_ranked(ranked, true);
+            if user_reading_satisfies_constraints(
+                &ranked.entry.pinyin,
+                clean_locked.len(),
+                matched_digit_len,
+                constraints,
+            ) {
+                apply_ranked(ranked, true);
+            }
         }
     }
     for ranked in user_data.query_t9_digits(engine_digits, clean_locked, 16, false)? {
-        apply_ranked(ranked, true);
+        if user_reading_satisfies_constraints(
+            &ranked.entry.pinyin,
+            clean_locked.len(),
+            matched_digit_len,
+            constraints,
+        ) {
+            apply_ranked(ranked, true);
+        }
     }
     if !has_exact_paths {
         for ranked in user_data.query_t9_jianpin(engine_digits, clean_locked, 8, false)? {
-            apply_ranked(ranked, true);
+            if user_reading_satisfies_constraints(
+                &ranked.entry.pinyin,
+                clean_locked.len(),
+                matched_digit_len,
+                constraints,
+            ) {
+                apply_ranked(ranked, true);
+            }
         }
     }
 
@@ -1877,7 +1978,11 @@ static DATAGRAM_WAITER_SEQ: AtomicU64 = AtomicU64::new(1);
 type DatagramWaiterKey = (u8, u64);
 type DatagramWaiterMap =
     Arc<Mutex<HashMap<DatagramWaiterKey, (u64, tokio::sync::oneshot::Sender<Frame>)>>>;
-type PreparedRemoteRankRequest = (Vec<u8>, HashMap<usize, f32>);
+struct PreparedRemoteRankRequest {
+    bytes: Vec<u8>,
+    sent_base_scores: HashMap<usize, f32>,
+    skipped_overlong_candidate: bool,
+}
 
 enum DatagramWaitError {
     Timeout,
@@ -1953,6 +2058,7 @@ struct CandidateRow {
     consumed: usize,
     is_tail_completion: bool,
     score_milli: Option<i32>,
+    syllable_spans: Vec<T9SyllableSpan>,
 }
 
 fn spawn_incoming_bi_listener(
@@ -2218,6 +2324,7 @@ struct ProbedCandidate {
     conn: P2pConnection,
     probe: ComputePeerProbe,
     info: ActivePeerInfoFfi,
+    peer_max_rank_candidate_chars: usize,
     relay: Option<ActiveRelayResources>,
     telemetry: Arc<DialAttemptTelemetry>,
     signal_base_url: Option<String>,
@@ -3028,34 +3135,49 @@ async fn dial_single_target(
         }
         res = probe_peer_rtt(&conn, Duration::from_millis(PROBE_PING_TIMEOUT_MS)) => res,
     };
-    let (rtt_ms, device_name, infer_benchmark_ms, on_ac_power, has_neural, clipboard_sync_enabled) =
-        match probe_res {
-            Ok((rtt, pong)) => {
-                let clean_name = sanitize_device_name(&pong.device_name)
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(fallback_name);
-                (
-                    rtt,
-                    clean_name,
-                    pong.infer_benchmark_ms.clamp(1, 200),
-                    pong.on_ac_power,
-                    pong.has_neural,
-                    pong.clipboard_sync_enabled,
-                )
-            }
-            Err(_) => {
-                let est_rtt = u32::try_from(conn.rtt().as_millis()).unwrap_or(10);
-                (
-                    est_rtt,
-                    fallback_name,
-                    target.fallback_infer_ms.clamp(1, 200),
-                    target.fallback_on_ac,
-                    true,
-                    false,
-                )
-            }
-        };
+    let (
+        rtt_ms,
+        device_name,
+        infer_benchmark_ms,
+        on_ac_power,
+        has_neural,
+        clipboard_sync_enabled,
+        peer_max_rank_candidate_chars,
+    ) = match probe_res {
+        Ok((rtt, pong)) => {
+            let clean_name = sanitize_device_name(&pong.device_name)
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_name);
+            let local_cap = MAX_RANK_CANDIDATE_CHARS.max(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS);
+            let peer_max_chars = pong
+                .max_rank_candidate_chars
+                .map(usize::from)
+                .unwrap_or(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS)
+                .clamp(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS, local_cap);
+            (
+                rtt,
+                clean_name,
+                pong.infer_benchmark_ms.clamp(1, 200),
+                pong.on_ac_power,
+                pong.has_neural,
+                pong.clipboard_sync_enabled,
+                peer_max_chars,
+            )
+        }
+        Err(_) => {
+            let est_rtt = u32::try_from(conn.rtt().as_millis()).unwrap_or(10);
+            (
+                est_rtt,
+                fallback_name,
+                target.fallback_infer_ms.clamp(1, 200),
+                target.fallback_on_ac,
+                true,
+                false,
+                LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS,
+            )
+        }
+    };
 
     let probe = ComputePeerProbe {
         device_id: resolved_id,
@@ -3079,6 +3201,7 @@ async fn dial_single_target(
         conn,
         probe,
         info,
+        peer_max_rank_candidate_chars,
         relay: relay_guard,
         telemetry,
         signal_base_url: target.signal_base_url,
@@ -3503,6 +3626,7 @@ struct MobileP2pState {
     conn: Option<P2pConnection>,
     active_relay: Option<ActiveRelayResources>,
     active_peer: Option<ActivePeerInfoFfi>,
+    peer_max_rank_candidate_chars: Option<usize>,
     active_relay_node_url: Option<String>,
     last_nat_type: NatType,
     self_stun_cache: Option<(Instant, DualStunResult)>,
@@ -3574,6 +3698,7 @@ impl MobileP2pState {
             relay.shutdown();
         }
         self.active_peer = None;
+        self.peer_max_rank_candidate_chars = None;
     }
 
     fn rebind_sockets(&mut self) {
@@ -4171,6 +4296,7 @@ impl MobileP2pState {
         };
         self.active_relay = probed.relay;
         self.active_peer = Some(probed.info);
+        self.peer_max_rank_candidate_chars = Some(probed.peer_max_rank_candidate_chars);
         self.conn = Some(probed.conn.clone());
         Ok(probed.conn)
     }
@@ -5253,6 +5379,7 @@ struct CandidateStructMeta {
     is_whole: bool,
     is_full_coverage: bool,
     is_personal: bool,
+    is_t9: bool,
     syllables: usize,
 }
 
@@ -5266,6 +5393,7 @@ fn insert_meta_conservatively(
             existing.is_whole |= meta.is_whole;
             existing.is_full_coverage |= meta.is_full_coverage;
             existing.is_personal |= meta.is_personal;
+            existing.is_t9 &= meta.is_t9;
             existing.syllables = existing.syllables.min(meta.syllables);
         })
         .or_insert(meta);
@@ -5276,26 +5404,58 @@ struct DetailedRankResponse {
     context_epoch: u64,
     generation: u64,
     model_id: String,
+    model_version: String,
     /// `(orig_idx, text, remote_score)` sorted descending by `remote_score` (tie-broken by `orig_idx`).
     scored_candidates: Vec<(usize, String, f32)>,
 }
 
+const LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS: usize = 8;
 const REMOTE_NEURAL_SCORE_WEIGHT: f32 = 1.15;
 /// Empirically calibrated on 516 real sentences with `primary-neural.onnx`: `5.0` nats under
-/// length-aware anchoring prunes ~90% of true neural-cliff fragments (`暗组织间 6.66`,
-/// `出现在就 6.15`, `一贯道一唐宋 7.16`, `喜欢神色调 >6.5`) while cutting colloquial false-prunes
+/// length-aware anchoring soft-folds ~90% of true neural-cliff fragments (`暗组织间 6.66`,
+/// `出现在就 6.15`, `一贯道一唐宋 7.16`, `喜欢神色调 >6.5`) while cutting colloquial false-folds
 /// by 33% vs `4.5` and eliminating cross-length bias completely.
 const REMOTE_NEURAL_CLIFF_DROP_NATS: f32 = 5.0;
+/// Calibrated on 3,302 T9 sentences with 29.5M `primary-neural.onnx`: `6.0` nats soft-folds
+/// T9 multi-word full-coverage noise (`is_t9 && is_full_coverage`) with lossless recall.
+const REMOTE_T9_FULL_COV_CLIFF_DROP_NATS: f32 = 6.0;
+
+fn neural_rank_weight_for_model(model_id: &str, model_version: &str) -> Option<f32> {
+    match model_id {
+        "cnime-host-neural" => Some(REMOTE_NEURAL_SCORE_WEIGHT),
+        "cnime-host-neural-v2" => {
+            if let Some(rest) = model_version.strip_prefix("2-w") {
+                if let Ok(w) = rest.parse::<f32>() {
+                    if w.is_finite() && (0.5..=5.0).contains(&w) {
+                        return Some(w);
+                    }
+                }
+            }
+            Some(1.85)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Default)]
+struct LastT9ExactSpans {
+    locked: Vec<String>,
+    digits: String,
+    exact_spans: Vec<Vec<T9SyllableSpan>>,
+}
 
 #[derive(uniffi::Object)]
 pub struct MobileImeSession {
     assets: Mutex<Stage1Assets>,
     /// Lock ordering: always acquire `assets` before `user_data` if both are needed.
     user_data: RwLock<MobileUserDataState>,
-    /// Structural metadata from the latest local decode (`decode_local`/`decode_t9`), used to
-    /// gate neural cliff pruning strictly on non-whole / non-full-coverage / non-personal
-    /// fragments (`syllables >= 3`) without altering UniFFI or CNIP wire schemas.
+    /// Structural metadata from the latest local decode (`decode_local`/`decode_t9*`), used to
+    /// gate neural cliff soft-folding strictly on non-whole / non-personal fragments
+    /// (`syllables >= 3`) with 26-key full-coverage physical isolation.
     last_decode_meta: Mutex<HashMap<String, CandidateStructMeta>>,
+    /// Cached exact T9 candidate syllable spans from the latest `decode_t9_constrained` call so
+    /// `query_t9_slot_options` can order attested same-interval syllables in < 0.3ms without re-decoding.
+    last_t9_exact_spans: Mutex<LastT9ExactSpans>,
     p2p: Mutex<Option<MobileP2pState>>,
     p2p_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
     rank_cancel_tx: Arc<tokio::sync::watch::Sender<u64>>,
@@ -5340,6 +5500,7 @@ impl MobileImeSession {
             assets: Mutex::new(assets),
             user_data: RwLock::new(MobileUserDataState::default()),
             last_decode_meta: Mutex::new(HashMap::new()),
+            last_t9_exact_spans: Mutex::new(LastT9ExactSpans::default()),
             p2p: Mutex::new(None),
             p2p_cancel_tx: Arc::new(p2p_cancel_tx),
             rank_cancel_tx: Arc::new(rank_cancel_tx),
@@ -5650,6 +5811,7 @@ impl MobileImeSession {
             conn: None,
             active_relay: None,
             active_peer: None,
+            peer_max_rank_candidate_chars: None,
             active_relay_node_url: None,
             last_nat_type: NatType::Unknown,
             self_stun_cache: None,
@@ -6428,6 +6590,7 @@ impl MobileImeSession {
                 is_whole: cand.terms.len() == 1,
                 is_full_coverage: syls > 0 && cand.lexical_coverage.covered_syllables >= syls,
                 is_personal: personal.contains(&cand.stable_id),
+                is_t9: false,
                 syllables: syls,
             };
             insert_meta_conservatively(&mut decoded_meta, cand.term.clone(), meta);
@@ -6491,6 +6654,7 @@ impl MobileImeSession {
                                     consumed: whole_consumed,
                                     is_tail_completion: false,
                                     score_milli: score_to_milli(cand.base_log_score() as f32),
+                                    syllable_spans: Vec::new(),
                                 });
                             }
                         }
@@ -6562,6 +6726,7 @@ impl MobileImeSession {
                                         consumed,
                                         is_tail_completion: false,
                                         score_milli,
+                                        syllable_spans: Vec::new(),
                                     });
                                 }
                             }
@@ -6583,6 +6748,7 @@ impl MobileImeSession {
                                         consumed: whole_consumed,
                                         is_tail_completion: false,
                                         score_milli: score_to_milli(cand.base_log_score() as f32),
+                                        syllable_spans: Vec::new(),
                                     })
                                     .collect();
                                 if !fuzzy_alts.is_empty() {
@@ -6608,6 +6774,7 @@ impl MobileImeSession {
                                         consumed: whole_consumed,
                                         is_tail_completion: false,
                                         score_milli,
+                                        syllable_spans: Vec::new(),
                                     });
                                 }
                             }
@@ -6623,6 +6790,7 @@ impl MobileImeSession {
                 consumed: engine_input.len(),
                 is_tail_completion: false,
                 score_milli: None,
+                syllable_spans: Vec::new(),
             });
         }
         if let Ok(mut meta_guard) = self.last_decode_meta.lock() {
@@ -6657,41 +6825,35 @@ impl MobileImeSession {
         left_context: String,
         limit: u32,
     ) -> Result<T9DecodeResult, FfiError> {
+        self.decode_t9_constrained(locked_syllables, digits, Vec::new(), left_context, limit)
+    }
+
+    /// Runs constrained Chinese 9-key (T9) decoding with arbitrary pure `'2'..'9'` digit-interval
+    /// constraints (`T9SlotConstraint`), enforcing constraint consistency across graph edges,
+    /// `user_data` personal terms (`SA-185-04`), and outputting per-candidate `syllable_spans`.
+    pub fn decode_t9_constrained(
+        &self,
+        locked_syllables: Vec<String>,
+        digits: String,
+        constraints: Vec<T9SlotConstraint>,
+        left_context: String,
+        limit: u32,
+    ) -> Result<T9DecodeResult, FfiError> {
         let lim = usize::try_from(limit).unwrap_or(16).clamp(1, 32);
         let model_left = ime_script_convert::model_context(&left_context);
         let traditional = self.traditional_output.load(Ordering::Acquire);
-        let clean_locked: Vec<String> = locked_syllables
-            .into_iter()
-            .map(|s| {
-                s.bytes()
-                    .filter_map(|b| {
-                        let lower = b.to_ascii_lowercase();
-                        lower.is_ascii_lowercase().then_some(char::from(lower))
-                    })
-                    .collect::<String>()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut clean_digits = String::with_capacity(digits.len());
-        let mut prev_sep = false;
-        for b in digits.bytes() {
-            match b {
-                b'2'..=b'9' => {
-                    clean_digits.push(char::from(b));
-                    prev_sep = false;
-                }
-                b'\'' | b'1' if !prev_sep => {
-                    clean_digits.push('\'');
-                    prev_sep = true;
-                }
-                _ => {}
-            }
-        }
+        let clean_locked = clean_t9_locked_syllables(locked_syllables);
+        let clean_digits = clean_t9_digits_input(&digits);
         // Preserve a single trailing `'` so `ime-pinyin::T9Trie` closes the final syllable
         // and suppresses `TailCompletion` edges, keeping `total_units` 1:1 with `consumed_digits_bytes`.
         let engine_digits = clean_digits.as_str();
-        let has_digits = engine_digits.bytes().any(|b| (b'2'..=b'9').contains(&b));
+        let pure_digit_len = engine_digits
+            .bytes()
+            .filter(|b| (b'2'..=b'9').contains(b))
+            .count();
+        let has_digits = pure_digit_len > 0;
         let total_units = clean_locked.len() + engine_digits.len();
+        let core_constraints = normalize_t9_constraints(&constraints, pure_digit_len);
 
         let mut normalized_pinyin = String::new();
         let mut pinyin_display = String::new();
@@ -6707,6 +6869,7 @@ impl MobileImeSession {
                 is_whole: cand.terms.len() == 1,
                 is_full_coverage: syls > 0 && cand.lexical_coverage.covered_syllables >= syls,
                 is_personal: personal.contains(&cand.stable_id),
+                is_t9: true,
                 syllables: syls,
             };
             insert_meta_conservatively(&mut decoded_meta, cand.term.clone(), meta);
@@ -6738,10 +6901,11 @@ impl MobileImeSession {
                 hybrid_lm,
                 decoder,
             } = &mut *assets;
-            if let Ok(mut t9) = decoder.resolve_t9(
+            if let Ok(mut t9) = decoder.resolve_t9_constrained(
                 lexicon,
                 &clean_locked,
                 engine_digits,
+                &core_constraints,
                 lim,
                 16,
                 T9Weights::default(),
@@ -6764,11 +6928,29 @@ impl MobileImeSession {
                 let mut resolution_opt = t9.resolution.take();
                 if resolution_opt.is_none() || t9.consumed_digits_bytes < engine_digits.len() {
                     let has_direct_user = active_user
-                        .query_t9_digits(engine_digits, &clean_locked, 1, false)
-                        .is_ok_and(|v| !v.is_empty())
+                        .query_t9_digits(engine_digits, &clean_locked, 16, false)
+                        .is_ok_and(|v| {
+                            v.iter().any(|r| {
+                                user_reading_satisfies_constraints(
+                                    &r.entry.pinyin,
+                                    clean_locked.len(),
+                                    pure_digit_len,
+                                    &core_constraints,
+                                )
+                            })
+                        })
                         || active_user
-                            .query_t9_jianpin(engine_digits, &clean_locked, 1, false)
-                            .is_ok_and(|v| !v.is_empty());
+                            .query_t9_jianpin(engine_digits, &clean_locked, 16, false)
+                            .is_ok_and(|v| {
+                                v.iter().any(|r| {
+                                    user_reading_satisfies_constraints(
+                                        &r.entry.pinyin,
+                                        clean_locked.len(),
+                                        pure_digit_len,
+                                        &core_constraints,
+                                    )
+                                })
+                            });
                     if has_direct_user {
                         t9.consumed_digits_bytes = engine_digits.len();
                         t9.has_exact_paths = false;
@@ -6777,6 +6959,7 @@ impl MobileImeSession {
                         t9.path_priors.clear();
                         t9.path_is_tail.clear();
                         t9.path_raw_ends.clear();
+                        t9.path_digit_ends.clear();
                         matched_digits_bytes =
                             u32::try_from(t9.consumed_digits_bytes).unwrap_or(u32::MAX);
                         resolution_opt = Some(CandidateResolution {
@@ -6793,11 +6976,17 @@ impl MobileImeSession {
                     let full_units = clean_locked.len() + t9.consumed_digits_bytes;
                     let matched_digits_slice =
                         &engine_digits[..t9.consumed_digits_bytes.min(engine_digits.len())];
+                    let matched_pure_digit_len = matched_digits_slice
+                        .bytes()
+                        .filter(|b| (b'2'..=b'9').contains(b))
+                        .count();
                     let bucket = current_learning_time_bucket();
                     let personal = merge_t9_user_terms_into_resolution(
                         &active_user,
                         &clean_locked,
                         matched_digits_slice,
+                        matched_pure_digit_len,
+                        &core_constraints,
                         t9.has_exact_paths,
                         &mut resolution,
                         &mut t9.path_penalties,
@@ -6931,12 +7120,32 @@ impl MobileImeSession {
                                     }
                                     let score_milli =
                                         score_to_milli(row.candidate.base_log_score() as f32);
+                                    let row_pure_digits = if row.consumed_units <= clean_locked.len()
+                                    {
+                                        0
+                                    } else {
+                                        let raw_bytes = (row.consumed_units - clean_locked.len())
+                                            .min(engine_digits.len());
+                                        engine_digits[..raw_bytes]
+                                            .bytes()
+                                            .filter(|b| (b'2'..=b'9').contains(b))
+                                            .count()
+                                    };
+                                    let syllable_spans = reading_syllable_spans(
+                                        &row.candidate.pinyin,
+                                        clean_locked.len(),
+                                        row_pure_digits,
+                                        &t9.path_digit_ends,
+                                        &t9.path_penalties,
+                                        &t9.path_is_tail,
+                                    );
                                     base_rows.push(CandidateRow {
                                         text: row.candidate.term,
                                         pinyin: row.candidate.pinyin,
                                         consumed: row.consumed_units,
                                         is_tail_completion: row.is_tail_completion,
                                         score_milli,
+                                        syllable_spans,
                                     });
                                 }
                             }
@@ -6950,12 +7159,21 @@ impl MobileImeSession {
                                         record_t9_meta(&cand, &personal);
                                     }
                                     let score_milli = score_to_milli(cand.base_log_score() as f32);
+                                    let syllable_spans = reading_syllable_spans(
+                                        &cand.pinyin,
+                                        clean_locked.len(),
+                                        matched_pure_digit_len,
+                                        &t9.path_digit_ends,
+                                        &t9.path_penalties,
+                                        &t9.path_is_tail,
+                                    );
                                     base_rows.push(CandidateRow {
                                         text: cand.term,
                                         pinyin: cand.pinyin,
                                         consumed: full_units,
                                         is_tail_completion: is_tail,
                                         score_milli,
+                                        syllable_spans,
                                     });
                                 }
                             }
@@ -7001,6 +7219,7 @@ impl MobileImeSession {
                     consumed: total_units,
                     is_tail_completion: false,
                     score_milli: None,
+                    syllable_spans: Vec::new(),
                 });
             }
         }
@@ -7029,6 +7248,18 @@ impl MobileImeSession {
                 && (!t9_has_zero_pen_exact
                     || t9_penalties.get(&c.pinyin).copied().unwrap_or(0.0) <= 0.01)
         };
+        if let Ok(mut spans_guard) = self.last_t9_exact_spans.lock() {
+            let exact_spans = candidates
+                .iter()
+                .filter(|c| is_counted_exact(c) && !c.syllable_spans.is_empty())
+                .map(|c| c.syllable_spans.clone())
+                .collect();
+            *spans_guard = LastT9ExactSpans {
+                locked: clean_locked,
+                digits: clean_digits,
+                exact_spans,
+            };
+        }
         let exact_candidate_count =
             u32::try_from(candidates.iter().filter(|c| is_counted_exact(c)).count())
                 .unwrap_or(u32::MAX);
@@ -7047,6 +7278,84 @@ impl MobileImeSession {
             matched_digits_bytes,
             has_ambiguous_readings,
         })
+    }
+
+    /// Fast (< 0.3ms) two-tier query of reachable full-syllable options for a focused T9 digit
+    /// interval `[pill_start_digit, pill_end_digit)`, without re-running full decoding or P2P I/O.
+    pub fn query_t9_slot_options(
+        &self,
+        locked_syllables: Vec<String>,
+        digits: String,
+        constraints: Vec<T9SlotConstraint>,
+        pill_start_digit: u32,
+        pill_end_digit: u32,
+    ) -> Result<Vec<T9SlotOption>, FfiError> {
+        let Ok(pill_start) = usize::try_from(pill_start_digit) else {
+            return Ok(Vec::new());
+        };
+        let Ok(pill_end) = usize::try_from(pill_end_digit) else {
+            return Ok(Vec::new());
+        };
+        if pill_start >= pill_end {
+            return Ok(Vec::new());
+        }
+        let clean_locked = clean_t9_locked_syllables(locked_syllables);
+        let clean_digits = clean_t9_digits_input(&digits);
+        let pure_digit_len = clean_digits
+            .bytes()
+            .filter(|b| (b'2'..=b'9').contains(b))
+            .count();
+        if pure_digit_len == 0 || pill_end > pure_digit_len {
+            return Ok(Vec::new());
+        }
+        let core_constraints = normalize_t9_constraints(&constraints, pure_digit_len);
+        let attested = self
+            .last_t9_exact_spans
+            .lock()
+            .ok()
+            .map(|cache| {
+                let mut seen = HashSet::<String>::new();
+                let mut ordered = Vec::<String>::new();
+                if cache.locked == clean_locked && cache.digits == clean_digits {
+                    for spans in &cache.exact_spans {
+                        for span in spans {
+                            if span.start_digit == pill_start_digit
+                                && span.end_digit == pill_end_digit
+                                && seen.insert(span.syllable.clone())
+                            {
+                                ordered.push(span.syllable.clone());
+                            }
+                        }
+                    }
+                }
+                ordered
+            })
+            .unwrap_or_default();
+
+        let assets = self
+            .assets
+            .lock()
+            .map_err(|_| FfiError::Engine("assets mutex poisoned".to_owned()))?;
+        let options = assets
+            .lexicon
+            .query_t9_slot_options(
+                &clean_digits,
+                &core_constraints,
+                pill_start,
+                pill_end,
+                &attested,
+                T9Weights::default(),
+            )
+            .map_err(|e| FfiError::Engine(format!("query_t9_slot_options: {e}")))?;
+        Ok(options
+            .into_iter()
+            .map(|opt| T9SlotOption {
+                start_digit: u32::try_from(opt.start_digit).unwrap_or(u32::MAX),
+                end_digit: u32::try_from(opt.end_digit).unwrap_or(u32::MAX),
+                syllable: opt.syllable,
+                is_cross_boundary: opt.is_cross_boundary,
+            })
+            .collect())
     }
 
     pub fn load_user_data_bytes(&self, snapshot_bytes: Vec<u8>) -> Result<(), FfiError> {
@@ -7628,8 +7937,10 @@ impl MobileImeSession {
     /// avoids locking `self.p2p` while waiting, validates the reply strictly against the caller's
     /// `(context_epoch, generation)`, locks `local[0]` when `allow_top1_replace` is `false`,
     /// reorders `#2..` by PC score even when `remote[0] == local[0]`, and — strictly when
-    /// `model_id == "cnime-host-neural"` — prunes neural-cliff non-whole / non-full-coverage /
-    /// non-personal fragmented candidates (`syllables >= 3`).
+    /// `model_id` is a recognized neural tier (`"cnime-host-neural"` / `"cnime-host-neural-v2"`) —
+    /// losslessly soft-folds (`is_low_confidence = true`) neural-cliff non-whole / non-personal
+    /// fragmented candidates (`syllables >= 3`) while physically exempting 26-key full-coverage
+    /// compounds (`is_t9 == false`).
     #[allow(clippy::too_many_arguments)]
     pub fn request_remote_rerank_stable(
         &self,
@@ -7643,7 +7954,7 @@ impl MobileImeSession {
         allow_top1_replace: bool,
         timeout_ms: u32,
     ) -> Result<FusedCandidateList, FfiError> {
-        let Some((req_bytes, sent_base_scores)) = self.prepare_remote_rank_request_detailed(
+        let Some(prepared) = self.prepare_remote_rank_request_detailed(
             input_class,
             context_epoch,
             generation,
@@ -7664,7 +7975,7 @@ impl MobileImeSession {
             .map(|g| g.clone())
             .unwrap_or_default();
         let (decoded, elapsed_ms) = match self.execute_remote_rank_frame_detailed(
-            &req_bytes,
+            &prepared.bytes,
             generation,
             &local_candidates,
             timeout_ms,
@@ -7675,7 +7986,8 @@ impl MobileImeSession {
         };
         Ok(Self::fuse_remote_detailed_stable(
             &local_candidates,
-            &sent_base_scores,
+            &prepared.sent_base_scores,
+            prepared.skipped_overlong_candidate,
             &decoded,
             &meta_snapshot,
             elapsed_ms,
@@ -7700,6 +8012,7 @@ impl MobileImeSession {
                 consumed: 0,
                 is_tail_completion: false,
                 score_milli: None,
+                syllable_spans: Vec::new(),
             })
             .collect();
         self.apply_rules_keeping_consumed_and_tail(&raw_pinyin, &left_context, &rows, 0)
@@ -7896,6 +8209,8 @@ impl MobileImeSession {
                         consumed_bytes: 0,
                         is_tail_completion: false,
                         score_milli: None,
+                        is_low_confidence: false,
+                        syllable_spans: Vec::new(),
                     }
                 })
                 .collect(),
@@ -7918,6 +8233,8 @@ impl MobileImeSession {
                     consumed_bytes: 0,
                     is_tail_completion: false,
                     score_milli: None,
+                    is_low_confidence: false,
+                    syllable_spans: Vec::new(),
                 })
                 .collect(),
         }
@@ -8181,6 +8498,7 @@ impl MobileImeSession {
             context_epoch: resp.context_epoch,
             generation: resp.pool_revision,
             model_id: resp.model_id,
+            model_version: resp.model_version,
             scored_candidates: scored,
         })
     }
@@ -8238,6 +8556,7 @@ impl MobileImeSession {
     fn fuse_remote_detailed_stable(
         local_candidates: &[String],
         sent_base_scores: &HashMap<usize, f32>,
+        skipped_overlong_candidate: bool,
         decoded: &DetailedRankResponse,
         meta_snapshot: &HashMap<String, CandidateStructMeta>,
         elapsed_ms: u32,
@@ -8254,16 +8573,17 @@ impl MobileImeSession {
             return Self::plain_local_fallback(local_candidates, timed_out);
         }
 
-        let is_neural = decoded.model_id == "cnime-host-neural";
+        let neural_weight =
+            neural_rank_weight_for_model(&decoded.model_id, &decoded.model_version);
         let mut pure_nl = HashMap::<usize, f32>::new();
         let mut best_nl_by_len = HashMap::<usize, f32>::new();
         let mut count_by_len = HashMap::<usize, usize>::new();
         let mut best_per_char_nl = f32::NEG_INFINITY;
-        if is_neural {
+        if let Some(weight) = neural_weight {
             for &(orig_idx, ref text, remote_score) in &decoded.scored_candidates {
                 if let Some(&sent_base) = sent_base_scores.get(&orig_idx) {
                     if remote_score.is_finite() && sent_base.is_finite() {
-                        let nl = (remote_score - sent_base) / REMOTE_NEURAL_SCORE_WEIGHT;
+                        let nl = (remote_score - sent_base) / weight;
                         if nl.is_finite() {
                             let char_len = text.chars().count().max(1);
                             pure_nl.insert(orig_idx, nl);
@@ -8281,54 +8601,75 @@ impl MobileImeSession {
                 }
             }
         }
-        let can_cliff_prune = is_neural && best_per_char_nl.is_finite();
+        let can_cliff_fold = neural_weight.is_some() && best_per_char_nl.is_finite();
         let remote_top = decoded
             .scored_candidates
             .first()
             .map(|(_, text, _)| text.clone());
         let local_top = local_candidates.first().map(String::as_str);
+        let fast_replace = allow_top1_replace && elapsed_ms <= FAST_TIER_THRESHOLD_MS;
+        let locked_first = !fast_replace;
+        let dominant_syllables = local_candidates
+            .first()
+            .and_then(|t| meta_snapshot.get(t))
+            .map_or(0, |m| m.syllables);
 
-        let should_prune_cliff = |orig_idx: usize, text: &str| -> bool {
-            if !can_cliff_prune || remote_top.as_deref() == Some(text) {
+        let should_soft_fold_cliff = |orig_idx: usize, text: &str| -> bool {
+            if !can_cliff_fold
+                || (locked_first && local_top == Some(text))
+                || remote_top.as_deref() == Some(text)
+            {
                 return false;
             }
-            // Fail-closed: only prune candidates confirmed by local structural metadata to be
-            // non-whole, non-full-coverage, non-personal fragments with `syllables >= 3`.
+            // Fail-closed: only soft-fold candidates confirmed by local structural metadata to be
+            // non-whole, non-personal fragments with `syllables >= 3`.
             let Some(meta) = meta_snapshot.get(text) else {
                 return false;
             };
-            if meta.is_whole || meta.is_full_coverage || meta.is_personal || meta.syllables < 3 {
+            if meta.is_whole || meta.is_personal || meta.syllables < 3 {
+                return false;
+            }
+            // Physical 26-key isolation: 26-key full-coverage compounds are 100% exempt.
+            if !meta.is_t9 && meta.is_full_coverage {
                 return false;
             }
             let Some(&nl) = pure_nl.get(&orig_idx) else {
                 return false;
             };
             let char_len = text.chars().count().max(1);
-            // Length-aware cliff drop: neural scores are unnormalized sequence sums proportional
-            // to character length, so compare against same-length peers when >=2 exist; for a lone
-            // longer fragment (e.g. 6-char garbage in a 5-char T9 pool), compare length-scaled
-            // per-character rate so shorter candidates never falsely prune valid longer readings.
+            // BOS-safe cross-length scaling: lone 3-char scaling is allowed ONLY for shorter
+            // T9 non-full-coverage異切 fragments (`meta.syllables < dominant_syllables`), never
+            // in genuine 3-syllable pools. Skipped overlong peers also disable cross-length scaling.
+            let allow_lone_cross_len = !skipped_overlong_candidate
+                && (char_len >= 4
+                    || (meta.is_t9
+                        && char_len == 3
+                        && meta.syllables < dominant_syllables
+                        && !meta.is_full_coverage));
             let drop = if count_by_len.get(&char_len).copied().unwrap_or(0) >= 2 {
                 best_nl_by_len
                     .get(&char_len)
                     .map_or(0.0, |&best_same| best_same - nl)
-            } else if char_len >= 4 {
+            } else if allow_lone_cross_len {
                 best_per_char_nl * (char_len as f32) - nl
             } else {
                 0.0
             };
-            drop >= REMOTE_NEURAL_CLIFF_DROP_NATS
+            let threshold = if meta.is_t9 && meta.is_full_coverage {
+                REMOTE_T9_FULL_COV_CLIFF_DROP_NATS
+            } else {
+                REMOTE_NEURAL_CLIFF_DROP_NATS
+            };
+            drop >= threshold
         };
 
-        let fast_replace = allow_top1_replace && elapsed_ms <= FAST_TIER_THRESHOLD_MS;
-        let locked_first = !fast_replace;
-        let mut ordered = Vec::<String>::with_capacity(local_candidates.len());
+        let mut ordered = Vec::<(String, bool)>::with_capacity(local_candidates.len());
+        let mut soft_folded = Vec::<String>::new();
         let mut seen = HashSet::<String>::with_capacity(local_candidates.len());
-        let mut pruned_texts = HashSet::<String>::new();
 
         if locked_first {
             if let Some(first) = local_candidates.first() {
-                ordered.push(first.clone());
+                ordered.push((first.clone(), false));
                 seen.insert(first.clone());
             }
         }
@@ -8336,20 +8677,24 @@ impl MobileImeSession {
             if seen.contains(text) {
                 continue;
             }
-            if should_prune_cliff(orig_idx, text) {
-                pruned_texts.insert(text.clone());
+            if should_soft_fold_cliff(orig_idx, text) {
+                seen.insert(text.clone());
+                soft_folded.push(text.clone());
                 continue;
             }
             if seen.insert(text.clone()) {
-                ordered.push(text.clone());
+                ordered.push((text.clone(), false));
             }
         }
-        // Preserve any unscored local tail candidates (e.g., skipped for datagram length cap)
-        // without resurrecting candidates explicitly pruned by neural cliff.
+        // Preserve any unscored local tail candidates ahead of soft-folded low-confidence items.
         for text in local_candidates {
-            if !pruned_texts.contains(text) && seen.insert(text.clone()) {
-                ordered.push(text.clone());
+            if seen.insert(text.clone()) {
+                ordered.push((text.clone(), false));
             }
+        }
+        // Append soft-folded low-confidence candidates losslessly at the tail (`is_low_confidence = true`).
+        for text in soft_folded {
+            ordered.push((text, true));
         }
 
         let suppress_top1_badge = !allow_top1_replace && remote_top.as_deref() == local_top;
@@ -8360,8 +8705,9 @@ impl MobileImeSession {
             candidates: ordered
                 .into_iter()
                 .enumerate()
-                .map(|(idx, text)| {
-                    let is_remote_hit = remote_top.as_deref() == Some(text.as_str())
+                .map(|(idx, (text, is_low_confidence))| {
+                    let is_remote_hit = !is_low_confidence
+                        && remote_top.as_deref() == Some(text.as_str())
                         && !(suppress_top1_badge && idx == 0);
                     FfiCandidate {
                         text,
@@ -8380,10 +8726,24 @@ impl MobileImeSession {
                         consumed_bytes: 0,
                         is_tail_completion: false,
                         score_milli: None,
+                        is_low_confidence,
+                        syllable_spans: Vec::new(),
                     }
                 })
                 .collect(),
         }
+    }
+
+    fn effective_peer_max_rank_candidate_chars(&self) -> usize {
+        let local_cap = MAX_RANK_CANDIDATE_CHARS.max(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS);
+        if let Ok(slot) = self.p2p.lock() {
+            if let Some(state) = slot.as_ref() {
+                if let Some(peer_cap) = state.peer_max_rank_candidate_chars {
+                    return peer_cap.clamp(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS, local_cap);
+                }
+            }
+        }
+        local_cap
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8408,7 +8768,7 @@ impl MobileImeSession {
                 base_scores,
                 true,
             )?
-            .map(|(bytes, _)| bytes))
+            .map(|prepared| prepared.bytes))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8441,6 +8801,17 @@ impl MobileImeSession {
             || candidates.len() < 2
         {
             return Ok(None);
+        }
+
+        let effective_max_chars = self.effective_peer_max_rank_candidate_chars();
+        // Guardrail (`SA-185-01`): if local #1 exceeds peer's negotiated char cap, short-circuit
+        // locally (`Ok(None)`, `timed_out = false`) rather than dropping #1 and letting shorter
+        // mis-segmented noise outrank it or triggering legacy-PC silent-drop timeouts.
+        if let Some(lead) = candidates.first() {
+            let lead_chars = ime_script_convert::model_context(lead).chars().count();
+            if lead_chars == 0 || lead_chars > effective_max_chars {
+                return Ok(None);
+            }
         }
 
         let raw_syllables = normalized_pinyin.split_ascii_whitespace().count();
@@ -8481,14 +8852,18 @@ impl MobileImeSession {
         });
         let mut seen_texts = std::collections::HashSet::new();
         let mut rank_cands = Vec::new();
+        let mut skipped_overlong_candidate = false;
         for (orig_idx, text) in candidates.into_iter().enumerate() {
             if rank_cands.len() >= MAX_RANK_CANDIDATES {
                 break;
             }
             let model_text = ime_script_convert::model_context(&text);
             let chars = model_text.chars().count();
-            if chars == 0 || chars > MAX_RANK_CANDIDATE_CHARS || !seen_texts.insert(model_text.clone())
-            {
+            if chars > effective_max_chars {
+                skipped_overlong_candidate = true;
+                continue;
+            }
+            if chars == 0 || !seen_texts.insert(model_text.clone()) {
                 continue;
             }
             let rank = rank_cands.len();
@@ -8537,14 +8912,18 @@ impl MobileImeSession {
                 .encode()
                 .map_err(|e| FfiError::Engine(e.to_string()))?;
             if bytes.len() <= MAX_DATAGRAM_FRAME_BYTES {
-                let sent_scores: HashMap<usize, f32> = rank_cands
+                let sent_base_scores: HashMap<usize, f32> = rank_cands
                     .iter()
                     .filter_map(|c| {
                         let orig_idx = usize::try_from(c.stable_id.checked_sub(1)?).ok()?;
                         Some((orig_idx, c.base_score))
                     })
                     .collect();
-                return Ok(Some((bytes, sent_scores)));
+                return Ok(Some(PreparedRemoteRankRequest {
+                    bytes,
+                    sent_base_scores,
+                    skipped_overlong_candidate,
+                }));
             }
             if rank_cands.len() <= 2 {
                 return Ok(None);
@@ -8688,15 +9067,16 @@ impl MobileImeSession {
         Ok(out
             .into_iter()
             .map(|c| {
-                let (pinyin, consumed, is_tail_completion, score_milli) = rows
+                let (pinyin, consumed, is_tail_completion, score_milli, syllable_spans) = rows
                     .iter()
                     .find(|row| row.text == c.text)
-                    .map_or((String::new(), whole, false, None), |row| {
+                    .map_or((String::new(), whole, false, None, Vec::new()), |row| {
                         (
                             row.pinyin.clone(),
                             row.consumed,
                             row.is_tail_completion,
                             row.score_milli,
+                            row.syllable_spans.clone(),
                         )
                     });
                 FfiCandidate {
@@ -8713,10 +9093,203 @@ impl MobileImeSession {
                     from_remote: false,
                     is_tail_completion,
                     score_milli,
+                    is_low_confidence: false,
+                    syllable_spans,
                 }
             })
             .collect())
     }
+}
+
+fn clean_t9_locked_syllables(locked_syllables: Vec<String>) -> Vec<String> {
+    locked_syllables
+        .into_iter()
+        .map(|s| {
+            s.bytes()
+                .filter_map(|b| {
+                    let lower = b.to_ascii_lowercase();
+                    lower.is_ascii_lowercase().then_some(char::from(lower))
+                })
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn clean_t9_digits_input(digits: &str) -> String {
+    let mut clean_digits = String::with_capacity(digits.len());
+    let mut prev_sep = false;
+    for b in digits.bytes() {
+        match b {
+            b'2'..=b'9' => {
+                clean_digits.push(char::from(b));
+                prev_sep = false;
+            }
+            b'\'' | b'1' if !prev_sep => {
+                clean_digits.push('\'');
+                prev_sep = true;
+            }
+            _ => {}
+        }
+    }
+    clean_digits
+}
+
+fn normalize_t9_constraints(
+    constraints: &[T9SlotConstraint],
+    pure_digit_len: usize,
+) -> Vec<CoreT9SlotConstraint> {
+    constraints
+        .iter()
+        .filter_map(|c| {
+            let start = usize::try_from(c.start_digit).ok()?;
+            let end = usize::try_from(c.end_digit).ok()?;
+            let clean = c.syllable.trim().to_ascii_lowercase();
+            if start < end
+                && end <= pure_digit_len
+                && !clean.is_empty()
+                && clean.bytes().all(|b| b.is_ascii_lowercase())
+            {
+                Some(CoreT9SlotConstraint {
+                    start_digit: start,
+                    end_digit: end,
+                    syllable: clean,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn reading_syllable_spans(
+    pinyin: &str,
+    locked_count: usize,
+    expected_pure_digits: usize,
+    path_digit_ends: &BTreeMap<String, Vec<usize>>,
+    path_penalties: &BTreeMap<String, f32>,
+    path_is_tail: &BTreeMap<String, bool>,
+) -> Vec<T9SyllableSpan> {
+    if pinyin.is_empty() {
+        return Vec::new();
+    }
+    let syls: Vec<&str> = pinyin.split_ascii_whitespace().collect();
+    if syls.is_empty() {
+        return Vec::new();
+    }
+    if syls.len() <= locked_count {
+        return syls
+            .into_iter()
+            .map(|syl| T9SyllableSpan {
+                start_digit: 0,
+                end_digit: 0,
+                syllable: syl.to_owned(),
+            })
+            .collect();
+    }
+    let exact_ends = path_digit_ends
+        .get(pinyin)
+        .filter(|ends| ends.len() == syls.len() && ends[syls.len() - 1] == expected_pure_digits)
+        .or_else(|| {
+            let prefix_needle = format!("{pinyin} ");
+            path_digit_ends
+                .iter()
+                .filter(|(k, ends)| {
+                    k.starts_with(&prefix_needle)
+                        && ends.len() >= syls.len()
+                        && ends[syls.len() - 1] == expected_pure_digits
+                })
+                .min_by(|(ka, _), (kb, _)| {
+                    let tail_a = path_is_tail.get(*ka).copied().unwrap_or(false);
+                    let tail_b = path_is_tail.get(*kb).copied().unwrap_or(false);
+                    let pen_a = path_penalties.get(*ka).copied().unwrap_or(0.0);
+                    let pen_b = path_penalties.get(*kb).copied().unwrap_or(0.0);
+                    tail_a
+                        .cmp(&tail_b)
+                        .then_with(|| (pen_a > 0.01).cmp(&(pen_b > 0.01)))
+                        .then_with(|| pen_a.total_cmp(&pen_b))
+                        .then_with(|| ka.cmp(kb))
+                })
+                .map(|(_, ends)| ends)
+        });
+    if let Some(ends) = exact_ends {
+        let mut out = Vec::with_capacity(syls.len());
+        for (k, &syl) in syls.iter().enumerate() {
+            if k < locked_count {
+                out.push(T9SyllableSpan {
+                    start_digit: 0,
+                    end_digit: 0,
+                    syllable: syl.to_owned(),
+                });
+            } else {
+                let prev = if k == locked_count { 0 } else { ends[k - 1] };
+                let end = ends[k];
+                out.push(T9SyllableSpan {
+                    start_digit: u32::try_from(prev).unwrap_or(u32::MAX),
+                    end_digit: u32::try_from(end).unwrap_or(u32::MAX),
+                    syllable: syl.to_owned(),
+                });
+            }
+        }
+        return out;
+    }
+
+    let unlocked = &syls[locked_count..];
+    let total_letters: usize = unlocked
+        .iter()
+        .map(|syl| {
+            syl.chars()
+                .filter(|&ch| ime_pinyin::letter_to_t9_digit(ch).is_some())
+                .count()
+        })
+        .sum();
+    let mut out = Vec::with_capacity(syls.len());
+    if total_letters != expected_pure_digits && unlocked.len() == expected_pure_digits {
+        // 1-digit-per-syllable jianpin alignment (consistent with `user_reading_satisfies_constraints`),
+        // avoiding truncated empty spans such as `[4, 4)` for 4-digit jianpin user terms.
+        for (k, &syl) in syls.iter().enumerate() {
+            if k < locked_count {
+                out.push(T9SyllableSpan {
+                    start_digit: 0,
+                    end_digit: 0,
+                    syllable: syl.to_owned(),
+                });
+            } else {
+                let idx = k - locked_count;
+                out.push(T9SyllableSpan {
+                    start_digit: u32::try_from(idx).unwrap_or(u32::MAX),
+                    end_digit: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+                    syllable: syl.to_owned(),
+                });
+            }
+        }
+        return out;
+    }
+
+    let mut cursor = 0_usize;
+    for (k, &syl) in syls.iter().enumerate() {
+        if k < locked_count {
+            out.push(T9SyllableSpan {
+                start_digit: 0,
+                end_digit: 0,
+                syllable: syl.to_owned(),
+            });
+        } else {
+            let len = syl
+                .chars()
+                .filter(|&ch| ime_pinyin::letter_to_t9_digit(ch).is_some())
+                .count();
+            let start = cursor;
+            let end = (cursor + len).min(expected_pure_digits.max(cursor));
+            cursor = end;
+            out.push(T9SyllableSpan {
+                start_digit: u32::try_from(start).unwrap_or(u32::MAX),
+                end_digit: u32::try_from(end).unwrap_or(u32::MAX),
+                syllable: syl.to_owned(),
+            });
+        }
+    }
+    out
 }
 
 fn apply_script_display_to_candidates(
@@ -9615,6 +10188,7 @@ mod tests {
                                 on_ac_power: true,
                                 has_neural: true,
                                 clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                             };
                             let _ = write_envelope_frame_with_limit(
                                 &mut send,
@@ -9791,12 +10365,32 @@ mod tests {
         );
         assert!(session.peek_pending_lua_proposal().is_none());
 
-        // Verify prepare_remote_rank_request preserves original indices when skipping >8-char items
-        // and tail-truncates >64-char left_context without overflowing datagram cap.
+        // Verify prepare_remote_rank_request short-circuits when lead #1 exceeds effective char cap
+        // (SA-185-01), and preserves original indices when skipping a non-lead >12-char item while
+        // tail-truncating >64-char left_context without overflowing datagram cap.
         let long_ctx = "中".repeat(120);
-        let mixed_cands = vec![
-            "这是一个超过八个字的长候选词".to_owned(),
+        let overlong_lead = vec![
+            "这是一个超过十二个字的长候选词".to_owned(),
             "你好".to_owned(),
+            "泥嚎".to_owned(),
+        ];
+        assert!(
+            session
+                .prepare_remote_rank_request(
+                    InputFieldClass::Normal,
+                    1,
+                    2,
+                    "ni hao".to_owned(),
+                    long_ctx.clone(),
+                    overlong_lead,
+                )
+                .expect("prepare overlong lead")
+                .is_none(),
+            "overlong lead #1 must short-circuit locally rather than sending truncated tail"
+        );
+        let mixed_cands = vec![
+            "你好".to_owned(),
+            "这是一个超过十二个字的长候选词".to_owned(),
             "泥嚎".to_owned(),
         ];
         let req_bytes = session
@@ -9813,7 +10407,7 @@ mod tests {
         assert!(req_bytes.len() <= MAX_DATAGRAM_FRAME_BYTES);
         let decoded_req = RankRequestPayload::decode(&req_bytes[HEADER_BYTES..]).unwrap();
         assert_eq!(decoded_req.left_context.chars().count(), MAX_RANK_CONTEXT_CHARS);
-        assert_eq!(decoded_req.candidates[0].stable_id, 2); // index 1 + 1 ("你好")
+        assert_eq!(decoded_req.candidates[0].stable_id, 1); // index 0 + 1 ("你好")
         assert_eq!(decoded_req.candidates[1].stable_id, 3); // index 2 + 1 ("泥嚎")
 
         session.sleep_p2p();
@@ -9909,6 +10503,7 @@ mod tests {
                                         on_ac_power: on_ac,
                                         has_neural,
                                         clipboard_sync_enabled: false,
+                                        max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                     };
                                     let reply = SyncEnvelope {
                                         kind: PROBE_PONG_KIND.to_owned(),
@@ -10111,6 +10706,7 @@ mod tests {
                                         on_ac_power: true,
                                         has_neural: true,
                                         clipboard_sync_enabled: false,
+                                        max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                     };
                                     let reply = SyncEnvelope {
                                         kind: PROBE_PONG_KIND.to_owned(),
@@ -10305,6 +10901,7 @@ mod tests {
                                     on_ac_power: true,
                                     has_neural: true,
                                     clipboard_sync_enabled: true,
+                                    max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                 };
                                 let reply = SyncEnvelope {
                                     kind: PROBE_PONG_KIND.to_owned(),
@@ -11775,6 +12372,7 @@ mod tests {
                                         on_ac_power: true,
                                         has_neural: true,
                                         clipboard_sync_enabled: false,
+                                        max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                     };
                                     let reply = SyncEnvelope {
                                         kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -12809,6 +13407,7 @@ mod tests {
                                 on_ac_power: true,
                                 has_neural: true,
                                 clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                             };
                             let reply = SyncEnvelope {
                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -13420,6 +14019,7 @@ mod tests {
                                 on_ac_power: true,
                                 has_neural: true,
                                 clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                             };
                             let reply = SyncEnvelope {
                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -15278,6 +15878,7 @@ mod tests {
                 is_whole: false,
                 is_full_coverage: true,
                 is_personal: false,
+                is_t9: false,
                 syllables: 5,
             },
         );
@@ -15287,6 +15888,7 @@ mod tests {
                 is_whole: false,
                 is_full_coverage: false,
                 is_personal: false,
+                is_t9: true,
                 syllables: 5,
             },
         );
@@ -15296,6 +15898,7 @@ mod tests {
                 is_whole: false,
                 is_full_coverage: true,
                 is_personal: false,
+                is_t9: false,
                 syllables: 5,
             },
         );
@@ -15305,6 +15908,7 @@ mod tests {
                 is_whole: true,
                 is_full_coverage: true,
                 is_personal: false,
+                is_t9: true,
                 syllables: 3,
             },
         );
@@ -15314,6 +15918,7 @@ mod tests {
                 is_whole: false,
                 is_full_coverage: false,
                 is_personal: true,
+                is_t9: true,
                 syllables: 4,
             },
         );
@@ -15323,6 +15928,7 @@ mod tests {
                 is_whole: false,
                 is_full_coverage: false,
                 is_personal: false,
+                is_t9: true,
                 syllables: 2,
             },
         );
@@ -15332,17 +15938,19 @@ mod tests {
                 is_whole: false,
                 is_full_coverage: true,
                 is_personal: false,
+                is_t9: true,
                 syllables: 5,
             },
         );
 
         // Build scores where `local[0]` stays #1 (`nl = 0.0`), `一关深色调` has strong neural (`nl = -0.5`),
-        // and indices 1..=6 all have a severe neural cliff (`nl = -6.0`, drop `6.0 >= 4.5`).
+        // and indices 1..=6 all have a severe neural cliff (`nl = -6.0`, drop `6.0 >= 5.0`).
         let mk_score = |idx: usize, nl: f32| sent_base[&idx] + REMOTE_NEURAL_SCORE_WEIGHT * nl;
         let neural_resp = DetailedRankResponse {
             context_epoch: 1,
             generation: 1,
             model_id: "cnime-host-neural".to_owned(),
+            model_version: "1".to_owned(),
             scored_candidates: vec![
                 (0, local[0].clone(), mk_score(0, 0.0)),
                 (7, local[7].clone(), mk_score(7, -0.5)),
@@ -15358,6 +15966,7 @@ mod tests {
         let fused = MobileImeSession::fuse_remote_detailed_stable(
             &local,
             &sent_base,
+            false,
             &neural_resp,
             &meta,
             18,
@@ -15370,30 +15979,47 @@ mod tests {
         // 1) local[0] stays locked with NO `pc` badge since remote[0] == local[0].
         assert_eq!(fused.candidates[0].text, "喜欢深色调");
         assert!(!fused.candidates[0].from_remote);
+        assert!(!fused.candidates[0].is_low_confidence);
         assert!(fused.candidates[0].tag.is_empty());
         // 2) #2.. IS reordered by PC even when remote[0] == local[0]: `一关深色调` moves to #2!
         assert_eq!(fused.candidates[1].text, "一关深色调");
-        // 3) ONLY the confirmed non-whole, non-full-cov, non-personal syl>=3 fragment is cliff-pruned.
-        let texts: Vec<&str> = fused.candidates.iter().map(|c| c.text.as_str()).collect();
-        assert!(
-            !texts.contains(&"喜欢神色调"),
-            "severe neural-cliff fragment must be pruned under cnime-host-neural: {texts:?}"
+        assert!(!fused.candidates[1].is_low_confidence);
+        // 3) ONLY the confirmed non-whole, non-full-cov, non-personal syl>=3 fragment is
+        //    losslessly soft-folded to the tail with `is_low_confidence == true`.
+        let high_texts: Vec<&str> = fused
+            .candidates
+            .iter()
+            .filter(|c| !c.is_low_confidence)
+            .map(|c| c.text.as_str())
+            .collect();
+        let low_texts: Vec<&str> = fused
+            .candidates
+            .iter()
+            .filter(|c| c.is_low_confidence)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(fused.candidates.len(), local.len(), "soft-folding must be 100% lossless");
+        assert_eq!(
+            low_texts,
+            vec!["喜欢神色调"],
+            "severe neural-cliff fragment must be soft-folded under cnime-host-neural: high={high_texts:?} low={low_texts:?}"
         );
-        // 4) ALL protected categories MUST survive even with -6.0 neural drop!
+        // 4) ALL protected categories MUST remain high-confidence even with -6.0 neural drop!
         for protected in ["习惯深色调", "深色调", "自造词组", "你好", "未知结构词"] {
             assert!(
-                texts.contains(&protected),
-                "protected candidate '{protected}' was wrongly cliff-pruned: {texts:?}"
+                high_texts.contains(&protected),
+                "protected candidate '{protected}' was wrongly soft-folded: high={high_texts:?}"
             );
         }
 
-        // 5) Under `cnime-host-lm` or `cnime-host-base`, NO cliff pruning may ever happen.
+        // 5) Under `cnime-host-lm` or `cnime-host-base`, NO cliff soft-folding may ever happen.
         for non_neural_id in ["cnime-host-lm", "cnime-host-base"] {
             let mut non_neural_resp = neural_resp.clone();
             non_neural_resp.model_id = non_neural_id.to_owned();
             let non_neural_fused = MobileImeSession::fuse_remote_detailed_stable(
                 &local,
                 &sent_base,
+                false,
                 &non_neural_resp,
                 &meta,
                 18,
@@ -15401,30 +16027,28 @@ mod tests {
                 1,
                 false,
             );
-            let nn_texts: Vec<&str> = non_neural_fused
-                .candidates
-                .iter()
-                .map(|c| c.text.as_str())
-                .collect();
             assert!(
-                nn_texts.contains(&"喜欢神色调"),
-                "model_id '{non_neural_id}' must NEVER trigger neural cliff pruning: {nn_texts:?}"
+                non_neural_fused
+                    .candidates
+                    .iter()
+                    .all(|c| !c.is_low_confidence),
+                "model_id '{non_neural_id}' must NEVER trigger neural cliff soft-folding"
             );
             assert_eq!(
-                nn_texts[1], "一关深色调",
+                non_neural_fused.candidates[1].text, "一关深色调",
                 "model_id '{non_neural_id}' must still reorder #2.. by PC score"
             );
         }
 
         // 6) Cross-length T9 pool: a shorter 3-char candidate (`nl = -10.0`) must NEVER falsely
-        //    cliff-prune a valid 5-char non-full-coverage candidate (`nl = -16.0`), while a true
+        //    soft-fold a valid 5-char non-full-coverage candidate (`nl = -16.0`), while a true
         //    same-length cliff (`nl = -22.5`, drop `6.5 >= 5.0`) and a lone overlong garbage
-        //    fragment (`len=6`, `nl = -28.0`, per-char scaled drop `8.0 >= 5.0`) ARE pruned.
+        //    fragment (`len=6`, `nl = -28.0`, per-char scaled drop `8.0 >= 5.0`) ARE soft-folded.
         let cross_local = vec![
             "短三字".to_owned(),       // 0: len=3, nl=-10.0 (-3.33/char)
             "合法五字句".to_owned(),   // 1: len=5, nl=-16.0 (-3.20/char) -> MUST survive!
-            "碎拼五字错".to_owned(),   // 2: len=5, nl=-22.5 (same-len drop=6.5) -> MUST prune!
-            "离谱六字碎拼".to_owned(), // 3: len=6, nl=-28.0 (lone len=6, norm drop=8.8) -> MUST prune!
+            "碎拼五字错".to_owned(),   // 2: len=5, nl=-22.5 (same-len drop=6.5) -> MUST soft-fold!
+            "离谱六字碎拼".to_owned(), // 3: len=6, nl=-28.0 (lone len=6, norm drop=8.8) -> MUST soft-fold!
         ];
         let mut cross_sent = HashMap::new();
         let mut cross_meta = HashMap::new();
@@ -15436,6 +16060,7 @@ mod tests {
                     is_whole: false,
                     is_full_coverage: false,
                     is_personal: false,
+                    is_t9: true,
                     syllables: t.chars().count(),
                 },
             );
@@ -15445,6 +16070,7 @@ mod tests {
             context_epoch: 2,
             generation: 2,
             model_id: "cnime-host-neural".to_owned(),
+            model_version: "1".to_owned(),
             scored_candidates: vec![
                 (0, cross_local[0].clone(), mk_cross(0, -10.0)),
                 (1, cross_local[1].clone(), mk_cross(1, -16.0)),
@@ -15455,6 +16081,7 @@ mod tests {
         let cross_fused = MobileImeSession::fuse_remote_detailed_stable(
             &cross_local,
             &cross_sent,
+            false,
             &cross_resp,
             &cross_meta,
             15,
@@ -15462,8 +16089,20 @@ mod tests {
             2,
             false,
         );
-        let cross_texts: Vec<&str> = cross_fused.candidates.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(cross_texts, vec!["短三字", "合法五字句"]);
+        let cross_high: Vec<&str> = cross_fused
+            .candidates
+            .iter()
+            .filter(|c| !c.is_low_confidence)
+            .map(|c| c.text.as_str())
+            .collect();
+        let cross_low: Vec<&str> = cross_fused
+            .candidates
+            .iter()
+            .filter(|c| c.is_low_confidence)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(cross_high, vec!["短三字", "合法五字句"]);
+        assert_eq!(cross_low, vec!["碎拼五字错", "离谱六字碎拼"]);
 
         // 7) Locked personal `#1` outlier (`scores = [35.0, -6.7, -7.5, -8.9]`) must NOT crush
         //    `#2..` base scores to flat `-8.0` when `allow_top1_replace == false`.
@@ -15475,7 +16114,7 @@ mod tests {
             "薄雾之间".to_owned(),
         ];
         let outlier_scores = [35.0_f32, -6.7, -7.5, -8.9];
-        let (_, sent) = session
+        let prepared = session
             .prepare_remote_rank_request_detailed(
                 InputFieldClass::Normal,
                 1,
@@ -15488,6 +16127,7 @@ mod tests {
             )
             .expect("prepare")
             .expect("req");
+        let sent = &prepared.sent_base_scores;
         assert!((sent[&0] - 0.0).abs() < 1e-5, "locked #1 stays 0.0: {sent:?}");
         assert!((sent[&1] - 0.0).abs() < 1e-5, "#2 anchored at 0.0: {sent:?}");
         assert!((sent[&2] - -0.8).abs() < 1e-4, "#3 preserves -0.8 margin: {sent:?}");
@@ -15502,6 +16142,7 @@ mod tests {
                 is_whole: true,
                 is_full_coverage: true,
                 is_personal: false,
+                is_t9: true,
                 syllables: 2,
             },
         );
@@ -15512,11 +16153,12 @@ mod tests {
                 is_whole: false,
                 is_full_coverage: false,
                 is_personal: false,
+                is_t9: false,
                 syllables: 4,
             },
         );
         let kept = s2t_meta["後來"];
-        assert!(kept.is_whole && kept.is_full_coverage && kept.syllables == 2);
+        assert!(kept.is_whole && kept.is_full_coverage && !kept.is_t9 && kept.syllables == 2);
     }
 
     #[test]
@@ -15572,6 +16214,7 @@ mod tests {
                                 on_ac_power: true,
                                 has_neural: true,
                                 clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                             };
                             let reply = SyncEnvelope {
                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -15867,6 +16510,7 @@ mod tests {
                                 on_ac_power: true,
                                 has_neural: true,
                                 clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                             };
                             let reply = SyncEnvelope {
                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -16342,6 +16986,7 @@ mod tests {
                                                 on_ac_power: true,
                                                 has_neural: true,
                                                 clipboard_sync_enabled: false,
+                                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                             };
                                             let reply = SyncEnvelope {
                                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -16623,6 +17268,7 @@ mod tests {
                                                 on_ac_power: true,
                                                 has_neural: true,
                                                 clipboard_sync_enabled: false,
+                                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                             };
                                             let reply = SyncEnvelope {
                                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -17069,6 +17715,7 @@ mod tests {
                                                 on_ac_power: true,
                                                 has_neural: true,
                                                 clipboard_sync_enabled: false,
+                                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                             };
                                             let reply = SyncEnvelope {
                                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -17412,6 +18059,7 @@ mod tests {
                                                 on_ac_power: true,
                                                 has_neural: true,
                                                 clipboard_sync_enabled: false,
+                                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                             };
                                             let reply = SyncEnvelope {
                                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -17864,6 +18512,7 @@ mod tests {
                                                 on_ac_power: true,
                                                 has_neural: true,
                                                 clipboard_sync_enabled: false,
+                                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                             };
                                             let reply = SyncEnvelope {
                                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -17916,6 +18565,7 @@ mod tests {
                                                 on_ac_power: true,
                                                 has_neural: true,
                                                 clipboard_sync_enabled: false,
+                                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                             };
                                             let reply = SyncEnvelope {
                                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -18354,6 +19004,7 @@ mod tests {
                                 on_ac_power: true,
                                 has_neural: true,
                                 clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                             };
                             let reply = SyncEnvelope {
                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -18655,6 +19306,7 @@ mod tests {
                                                 on_ac_power: true,
                                                 has_neural: true,
                                                 clipboard_sync_enabled: false,
+                                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                                             };
                                             let reply = SyncEnvelope {
                                                 kind: ime_p2p_quic::PROBE_PONG_KIND.to_owned(),
@@ -19099,6 +19751,7 @@ mod tests {
                                 on_ac_power: true,
                                 has_neural: true,
                                 clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                             };
                             let _ = write_envelope_frame(
                                 &mut send,
@@ -19383,6 +20036,7 @@ mod tests {
                                 on_ac_power: true,
                                 has_neural: true,
                                 clipboard_sync_enabled: false,
+                                max_rank_candidate_chars: Some(MAX_RANK_CANDIDATE_CHARS as u8),
                             };
                             let _ = write_envelope_frame(
                                 &mut send,
@@ -19515,5 +20169,650 @@ mod tests {
         srv_task.abort();
         pc_relay_accept_task.abort();
         hub_task.abort();
+    }
+
+    #[test]
+    fn track_a_v2_weight_soft_folding_26key_isolation_and_bos_safe_lone_3char() {
+        assert_eq!(neural_rank_weight_for_model("cnime-host-neural", "1"), Some(1.15));
+        assert_eq!(
+            neural_rank_weight_for_model("cnime-host-neural-v2", "2-w1.85"),
+            Some(1.85)
+        );
+        assert_eq!(
+            neural_rank_weight_for_model("cnime-host-neural-v2", "2-w2.10"),
+            Some(2.10)
+        );
+        assert_eq!(
+            neural_rank_weight_for_model("cnime-host-neural-v2", "unknown"),
+            Some(1.85)
+        );
+        assert_eq!(neural_rank_weight_for_model("cnime-host-neural-v99", "9"), None);
+        assert_eq!(neural_rank_weight_for_model("cnime-host-lm", "1"), None);
+
+        // 4-syllable T9 pool testing:
+        // - v2 weight 1.85 exact NL recovery;
+        // - T9 multi-word full-coverage threshold 6.0 nats (`drop = 5.5` survives, `drop = 6.2` soft-folds);
+        // - 26-key physical isolation (`is_t9: false, is_full_coverage: true`) 100% exempt even at drop = 9.0;
+        // - BOS-safe lone 3-char cross-length soft-folding in 4-syllable T9 pool (`syllables = 3 < 4`);
+        // - Zero hard deletion (every candidate preserved).
+        let local = vec![
+            "基础此举".to_owned(), // 0: locked #1 (syl=4)
+            "基础词库".to_owned(), // 1: PC #1 (syl=4, nl=-8.0 -> -2.0/char)
+            "满覆存活".to_owned(), // 2: T9 full_cov, drop=5.5 < 6.0 -> MUST stay high-conf
+            "满覆软折".to_owned(), // 3: T9 full_cov, drop=6.2 >= 6.0 -> MUST soft-fold
+            "全拼豁免".to_owned(), // 4: 26-key full_cov, drop=9.0 -> MUST stay high-conf
+            "加坏疽".to_owned(),   // 5: lone 3-char T9 non-full-cov (syl=3 < dom=4), nl=-13.0 (drop = -2*3 - (-13) = 7.0 >= 5.0) -> MUST soft-fold
+        ];
+        let mut sent = HashMap::new();
+        for i in 0..local.len() {
+            sent.insert(i, -(i as f32) * 0.1);
+        }
+        let mut meta = HashMap::new();
+        meta.insert(
+            "基础此举".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: true,
+                is_personal: false,
+                is_t9: true,
+                syllables: 4,
+            },
+        );
+        meta.insert(
+            "基础词库".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: true,
+                is_personal: false,
+                is_t9: true,
+                syllables: 4,
+            },
+        );
+        meta.insert(
+            "满覆存活".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: true,
+                is_personal: false,
+                is_t9: true,
+                syllables: 4,
+            },
+        );
+        meta.insert(
+            "满覆软折".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: true,
+                is_personal: false,
+                is_t9: true,
+                syllables: 4,
+            },
+        );
+        meta.insert(
+            "全拼豁免".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: true,
+                is_personal: false,
+                is_t9: false,
+                syllables: 4,
+            },
+        );
+        meta.insert(
+            "加坏疽".to_owned(),
+            CandidateStructMeta {
+                is_whole: false,
+                is_full_coverage: false,
+                is_personal: false,
+                is_t9: true,
+                syllables: 3,
+            },
+        );
+
+        let mk_v2 = |idx: usize, nl: f32| sent[&idx] + 1.85 * nl;
+        let resp_v2 = DetailedRankResponse {
+            context_epoch: 3,
+            generation: 7,
+            model_id: "cnime-host-neural-v2".to_owned(),
+            model_version: "2-w1.85".to_owned(),
+            scored_candidates: vec![
+                (1, local[1].clone(), mk_v2(1, -8.0)),
+                (0, local[0].clone(), mk_v2(0, -10.5)),
+                (5, local[5].clone(), mk_v2(5, -13.0)),
+                (2, local[2].clone(), mk_v2(2, -13.5)),
+                (3, local[3].clone(), mk_v2(3, -14.2)),
+                (4, local[4].clone(), mk_v2(4, -17.0)),
+            ],
+        };
+        let fused = MobileImeSession::fuse_remote_detailed_stable(
+            &local, &sent, false, &resp_v2, &meta, 16, 3, 7, false,
+        );
+        assert_eq!(fused.candidates.len(), local.len(), "lossless soft-folding");
+        let high: Vec<&str> = fused
+            .candidates
+            .iter()
+            .filter(|c| !c.is_low_confidence)
+            .map(|c| c.text.as_str())
+            .collect();
+        let low: Vec<&str> = fused
+            .candidates
+            .iter()
+            .filter(|c| c.is_low_confidence)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(high, vec!["基础此举", "基础词库", "满覆存活", "全拼豁免"]);
+        assert_eq!(low, vec!["加坏疽", "满覆软折"]);
+
+        // Unknown model_id must fail-closed: reorder still works, zero soft-folding.
+        let mut unknown_resp = resp_v2.clone();
+        unknown_resp.model_id = "cnime-host-neural-v99".to_owned();
+        let unknown_fused = MobileImeSession::fuse_remote_detailed_stable(
+            &local,
+            &sent,
+            false,
+            &unknown_resp,
+            &meta,
+            16,
+            3,
+            7,
+            false,
+        );
+        assert!(unknown_fused.candidates.iter().all(|c| !c.is_low_confidence));
+        assert_eq!(unknown_fused.candidates[1].text, "基础词库");
+
+        // Normal 3-syllable T9 pool (`dominant_syllables == 3`): lone 3-char candidate MUST NOT
+        // be falsely soft-folded by cross-length BOS scaling even if a 4-char peer has better per-char NL.
+        let local3 = vec!["三字主".to_owned(), "四字高分".to_owned(), "孤立三".to_owned()];
+        let sent3 = HashMap::from([(0, 0.0_f32), (1, -0.5_f32), (2, -1.0_f32)]);
+        let meta3 = HashMap::from([
+            (
+                "三字主".to_owned(),
+                CandidateStructMeta {
+                    is_whole: true,
+                    is_full_coverage: true,
+                    is_personal: false,
+                    is_t9: true,
+                    syllables: 3,
+                },
+            ),
+            (
+                "四字高分".to_owned(),
+                CandidateStructMeta {
+                    is_whole: false,
+                    is_full_coverage: true,
+                    is_personal: false,
+                    is_t9: true,
+                    syllables: 4,
+                },
+            ),
+            (
+                "孤立三".to_owned(),
+                CandidateStructMeta {
+                    is_whole: false,
+                    is_full_coverage: false,
+                    is_personal: false,
+                    is_t9: true,
+                    syllables: 3,
+                },
+            ),
+        ]);
+        // Only "孤立三" (len 3) and "四字高分" (len 4) are scored (`count_by_len[3] == 1`).
+        let resp3 = DetailedRankResponse {
+            context_epoch: 4,
+            generation: 1,
+            model_id: "cnime-host-neural-v2".to_owned(),
+            model_version: "2-w1.85".to_owned(),
+            scored_candidates: vec![
+                (1, "四字高分".to_owned(), sent3[&1] + 1.85 * -4.0), // -1.0/char
+                (2, "孤立三".to_owned(), sent3[&2] + 1.85 * -10.0), // cross-len drop would be 7.0 if mis-enabled
+            ],
+        };
+        let fused3 = MobileImeSession::fuse_remote_detailed_stable(
+            &local3, &sent3, false, &resp3, &meta3, 12, 4, 1, false,
+        );
+        assert!(
+            fused3.candidates.iter().all(|c| !c.is_low_confidence),
+            "normal 3-syllable pool must not trigger lone 3-char cross-length folding: {:?}",
+            fused3.candidates
+        );
+    }
+
+    #[test]
+    fn track_a_peer_max_chars_negotiation_overlong_lead_short_circuit_and_safe001_password() {
+        let session = MobileImeSession::new(RunMode::SmartCollaborative).expect("session");
+        assert_eq!(
+            session.effective_peer_max_rank_candidate_chars(),
+            MAX_RANK_CANDIDATE_CHARS
+        );
+
+        // Modern 12-char candidates encode cleanly when peer supports 12 chars.
+        let cands_10 = vec![
+            "一二三四五六七八九十".to_owned(),
+            "甲乙丙丁戊己庚辛壬癸".to_owned(),
+        ];
+        let prep_modern = session
+            .prepare_remote_rank_request_detailed(
+                InputFieldClass::Normal,
+                1,
+                1,
+                "yi er san si wu liu qi ba jiu shi".to_owned(),
+                String::new(),
+                cands_10.clone(),
+                None,
+                false,
+            )
+            .expect("prepare modern");
+        assert!(
+            prep_modern.is_some(),
+            "10-char candidates must encode when MAX_RANK_CANDIDATE_CHARS == {MAX_RANK_CANDIDATE_CHARS}"
+        );
+
+        // Simulate legacy peer negotiated via ProbePongV1 (`max_rank_candidate_chars == None` -> 8).
+        let mob_id = MlDsa87Identity::generate().unwrap();
+        let peer_id = MlDsa87Identity::generate().unwrap();
+        let mut blob = DeviceCredentialsBlob::new_unlinked([0x51; 16], &mob_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: [0x52; 16],
+            device_name: "LegacyPC".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: sha384_bytes(peer_id.public_key_bytes()).to_vec(),
+            mldsa87_pubkey: peer_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+        });
+        let creds = blob.to_json_bytes().unwrap();
+        session
+            .configure_p2p_peer(creds, "127.0.0.1:4433".to_owned())
+            .unwrap();
+        {
+            let mut slot = session.p2p.lock().unwrap();
+            slot.as_mut().unwrap().peer_max_rank_candidate_chars =
+                Some(LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS);
+        }
+        assert_eq!(session.effective_peer_max_rank_candidate_chars(), 8);
+
+        // Lead #1 has 10 chars (> legacy 8) while #2/#3 are shorter 4-char noise:
+        // MUST short-circuit to Ok(None) (no timeout, no shorter noise promotion).
+        let mixed_overlong_lead = vec![
+            "一二三四五六七八九十".to_owned(),
+            "短噪一词".to_owned(),
+            "短噪二词".to_owned(),
+        ];
+        assert!(
+            session
+                .prepare_remote_rank_request_detailed(
+                    InputFieldClass::Normal,
+                    1,
+                    2,
+                    "yi er san si wu liu qi ba jiu shi".to_owned(),
+                    String::new(),
+                    mixed_overlong_lead.clone(),
+                    None,
+                    false,
+                )
+                .unwrap()
+                .is_none(),
+            "overlong #1 against legacy 8-char peer must short-circuit locally"
+        );
+        let fallback = session
+            .request_remote_rerank_stable(
+                InputFieldClass::Normal,
+                1,
+                2,
+                "yi er san si wu liu qi ba jiu shi".to_owned(),
+                String::new(),
+                mixed_overlong_lead,
+                vec![0.0, -2.0, -3.0],
+                false,
+                40,
+            )
+            .unwrap();
+        assert!(!fallback.used_remote && !fallback.timed_out);
+
+        // Non-lead overlong tail candidate (> 8 chars) is skipped and sets `skipped_overlong_candidate = true`.
+        let tail_overlong = vec![
+            "八字正常词组甲乙".to_owned(),
+            "八字正常词组丙丁".to_owned(),
+            "十字异常超长候选项甲".to_owned(),
+        ];
+        let prep_skipped = session
+            .prepare_remote_rank_request_detailed(
+                InputFieldClass::Normal,
+                1,
+                3,
+                "ba zi zheng chang ci zu jia yi".to_owned(),
+                String::new(),
+                tail_overlong.clone(),
+                None,
+                false,
+            )
+            .unwrap()
+            .expect("8-char lead still sends");
+        assert!(prep_skipped.skipped_overlong_candidate);
+        assert!(!prep_skipped.sent_base_scores.contains_key(&2));
+
+        // SAFE-001 (`InputFieldClass::Password` / SensitiveBaseOnly): physical network & learning cutoff.
+        assert!(
+            session
+                .prepare_remote_rank_request_detailed(
+                    InputFieldClass::Password,
+                    1,
+                    4,
+                    "ni hao".to_owned(),
+                    String::new(),
+                    vec!["你好".to_owned(), "拟好".to_owned()],
+                    None,
+                    false,
+                )
+                .unwrap()
+                .is_none()
+        );
+        let pw_rerank = session
+            .request_remote_rerank_stable(
+                InputFieldClass::Password,
+                1,
+                4,
+                "ni hao".to_owned(),
+                String::new(),
+                vec!["你好".to_owned(), "拟好".to_owned()],
+                vec![0.0, -1.0],
+                false,
+                40,
+            )
+            .unwrap();
+        assert!(!pw_rerank.used_remote && !pw_rerank.timed_out);
+        assert!(pw_rerank.candidates.iter().all(|c| !c.is_low_confidence));
+        assert!(!session.record_composed_term(
+            InputFieldClass::Password,
+            "敏感密码".to_owned(),
+            "min gan mi ma".to_owned(),
+        ));
+        assert!(!session.record_selection(
+            InputFieldClass::Password,
+            "mingan".to_owned(),
+            "敏感".to_owned(),
+            "min gan".to_owned(),
+            String::new(),
+            None,
+        ));
+    }
+
+    #[test]
+    fn track_b_t9_constrained_decode_user_data_filtering_separator_spans_and_slot_options() {
+        let entries = vec![
+            SourceEntry { term: "基".into(), pinyin: "ji".into(), weight: 400_000.0 },
+            SourceEntry { term: "础".into(), pinyin: "chu".into(), weight: 350_000.0 },
+            SourceEntry { term: "此".into(), pinyin: "ci".into(), weight: 500_000.0 },
+            SourceEntry { term: "举".into(), pinyin: "ju".into(), weight: 500_000.0 },
+            SourceEntry { term: "词".into(), pinyin: "ci".into(), weight: 400_000.0 },
+            SourceEntry { term: "库".into(), pinyin: "ku".into(), weight: 300_000.0 },
+            SourceEntry { term: "路".into(), pinyin: "lu".into(), weight: 450_000.0 },
+            SourceEntry { term: "基础".into(), pinyin: "ji chu".into(), weight: 9_000_000.0 },
+            SourceEntry { term: "此举".into(), pinyin: "ci ju".into(), weight: 8_000_000.0 },
+            SourceEntry { term: "词库".into(), pinyin: "ci ku".into(), weight: 2_500_000.0 },
+            SourceEntry { term: "加".into(), pinyin: "jia".into(), weight: 3_000.0 },
+            SourceEntry { term: "坏疽".into(), pinyin: "huai ju".into(), weight: 8_000.0 },
+            SourceEntry { term: "坏".into(), pinyin: "huai".into(), weight: 2_000.0 },
+            SourceEntry { term: "西".into(), pinyin: "xi".into(), weight: 400_000.0 },
+            SourceEntry { term: "安".into(), pinyin: "an".into(), weight: 400_000.0 },
+            SourceEntry { term: "哈".into(), pinyin: "ha".into(), weight: 300_000.0 },
+            SourceEntry { term: "西安".into(), pinyin: "xi an".into(), weight: 800_000.0 },
+        ];
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
+        {
+            let mut assets = session.assets.lock().unwrap();
+            assets.lexicon = lex;
+            assets.decoder.reset();
+        }
+
+        // SA-185-04: record personal term "基础此举" (`ji chu ci ju`) into user_data.
+        assert!(session.record_composed_term(
+            InputFieldClass::Normal,
+            "基础此举".to_owned(),
+            "ji chu ci ju".to_owned(),
+        ));
+        let unconstrained = session
+            .decode_t9(Vec::new(), "542482458".to_owned(), String::new(), 16)
+            .expect("unconstrained decode");
+        assert_eq!(unconstrained.candidates[0].text, "基础此举");
+
+        // Constraining [7, 9) = "ku" MUST exclude personal term "基础此举" and promote "基础词库" #1!
+        let pin_ku = vec![T9SlotConstraint {
+            start_digit: 7,
+            end_digit: 9,
+            syllable: "ku".to_owned(),
+        }];
+        let constrained = session
+            .decode_t9_constrained(
+                Vec::new(),
+                "542482458".to_owned(),
+                pin_ku.clone(),
+                String::new(),
+                16,
+            )
+            .expect("constrained decode");
+        assert_eq!(constrained.candidates[0].text, "基础词库");
+        assert!(
+            !constrained.candidates.iter().any(|c| c.text == "基础此举"),
+            "personal term violating T9SlotConstraint must not hijack results: {:?}",
+            constrained.candidates
+        );
+        assert_eq!(
+            constrained.candidates[0].syllable_spans,
+            vec![
+                T9SyllableSpan { start_digit: 0, end_digit: 2, syllable: "ji".to_owned() },
+                T9SyllableSpan { start_digit: 2, end_digit: 5, syllable: "chu".to_owned() },
+                T9SyllableSpan { start_digit: 5, end_digit: 7, syllable: "ci".to_owned() },
+                T9SyllableSpan { start_digit: 7, end_digit: 9, syllable: "ku".to_owned() },
+            ]
+        );
+
+        // SA-185-03: query_t9_slot_options on constrained [7, 9) still shows sibling options (ju/ku/lu)
+        // with attested `ku` ordered first.
+        let slot3 = session
+            .query_t9_slot_options(Vec::new(), "542482458".to_owned(), pin_ku, 7, 9)
+            .expect("query slot3");
+        assert_eq!(slot3.first().map(|o| o.syllable.as_str()), Some("ku"));
+        assert!(slot3.iter().any(|o| o.syllable == "ju" && !o.is_cross_boundary));
+        assert!(slot3.iter().any(|o| o.syllable == "lu" && !o.is_cross_boundary));
+
+        // Two-tier query on [0, 2): same-interval `ji` ahead of cross-boundary `jia` [0, 3).
+        let slot0 = session
+            .query_t9_slot_options(Vec::new(), "542482458".to_owned(), Vec::new(), 0, 2)
+            .expect("query slot0");
+        let ji_idx = slot0
+            .iter()
+            .position(|o| o.syllable == "ji" && !o.is_cross_boundary)
+            .expect("ji");
+        let jia_idx = slot0
+            .iter()
+            .position(|o| o.syllable == "jia" && o.is_cross_boundary && o.end_digit == 3)
+            .expect("jia");
+        assert!(ji_idx < jia_idx, "same-span must precede cross-boundary: {slot0:?}");
+
+        // SA-185-02: Separator `'` keeps pure `'2'..'9'` digit spans `[0,2), [2,4), [4,6)`.
+        let sep = session
+            .decode_t9_constrained(
+                Vec::new(),
+                "94'2642".to_owned(),
+                Vec::new(),
+                String::new(),
+                16,
+            )
+            .expect("sep decode");
+        let xianha = sep
+            .candidates
+            .iter()
+            .find(|c| c.pinyin == "xi an ha")
+            .expect("xi an ha candidate");
+        assert_eq!(
+            xianha.syllable_spans,
+            vec![
+                T9SyllableSpan { start_digit: 0, end_digit: 2, syllable: "xi".to_owned() },
+                T9SyllableSpan { start_digit: 2, end_digit: 4, syllable: "an".to_owned() },
+                T9SyllableSpan { start_digit: 4, end_digit: 6, syllable: "ha".to_owned() },
+            ]
+        );
+
+        // 26-key decode_local keeps `is_low_confidence == false`, `syllable_spans` empty, and `is_t9 == false`.
+        let qwerty = session
+            .decode_local("xian".to_owned(), String::new(), 8)
+            .expect("decode_local");
+        assert!(qwerty.candidates.iter().all(|c| !c.is_low_confidence && c.syllable_spans.is_empty()));
+        let meta_guard = session.last_decode_meta.lock().unwrap();
+        assert!(
+            meta_guard.values().all(|m| !m.is_t9),
+            "26-key decode_local must mark all CandidateStructMeta.is_t9 == false"
+        );
+    }
+
+    #[test]
+    fn reading_syllable_spans_disambiguates_mixed_lane_a_c_prefixes_and_jianpin_user_terms() {
+        // 1) Mixed Lane-A / Lane-C map on n <= 6: lexicographically earlier Lane-C path
+        //    `"ji an chu"` (SingleInitial `j` consuming 1 digit `[0, 1)`) must NOT hijack a
+        //    2-digit full-syllable prefix `"ji"` (`expected_pure_digits == 2`) ahead of Lane-A
+        //    `"ji chu"` (`digit_ends = [2, 5]`), and zero-penalty non-tail paths win priority.
+        let path_digit_ends = BTreeMap::from([
+            ("ji an chu".to_owned(), vec![1, 3, 6]),
+            ("ji ba".to_owned(), vec![2, 4]),
+            ("ji chu".to_owned(), vec![2, 5]),
+        ]);
+        let path_penalties = BTreeMap::from([
+            ("ji an chu".to_owned(), 2.0_f32),
+            ("ji ba".to_owned(), 0.0_f32),
+            ("ji chu".to_owned(), 0.0_f32),
+        ]);
+        let path_is_tail = BTreeMap::from([
+            ("ji an chu".to_owned(), false),
+            ("ji ba".to_owned(), true),
+            ("ji chu".to_owned(), false),
+        ]);
+        let prefix_2_digits = reading_syllable_spans(
+            "ji",
+            0,
+            2,
+            &path_digit_ends,
+            &path_penalties,
+            &path_is_tail,
+        );
+        assert_eq!(
+            prefix_2_digits,
+            vec![T9SyllableSpan {
+                start_digit: 0,
+                end_digit: 2,
+                syllable: "ji".to_owned(),
+            }]
+        );
+        // 1-digit initial prefix matches the 1-digit Lane-C span cleanly.
+        let prefix_1_digit = reading_syllable_spans(
+            "ji",
+            0,
+            1,
+            &path_digit_ends,
+            &path_penalties,
+            &path_is_tail,
+        );
+        assert_eq!(
+            prefix_1_digit,
+            vec![T9SyllableSpan {
+                start_digit: 0,
+                end_digit: 1,
+                syllable: "ji".to_owned(),
+            }]
+        );
+
+        // 2) Jianpin personal term fallback (`5225` -> `"ji chu ci ku"`, 4 digits, 4 unlocked
+        //    syllables, total_letters = 9 != 4) MUST align 1-digit-per-syllable `[0,1)..[3,4)`
+        //    instead of clamping to malformed `[0,2), [2,4), [4,4), [4,4)`.
+        let empty_ends = BTreeMap::new();
+        let empty_pen = BTreeMap::new();
+        let empty_tail = BTreeMap::new();
+        let jianpin_spans = reading_syllable_spans(
+            "ji chu ci ku",
+            0,
+            4,
+            &empty_ends,
+            &empty_pen,
+            &empty_tail,
+        );
+        assert_eq!(
+            jianpin_spans,
+            vec![
+                T9SyllableSpan { start_digit: 0, end_digit: 1, syllable: "ji".to_owned() },
+                T9SyllableSpan { start_digit: 1, end_digit: 2, syllable: "chu".to_owned() },
+                T9SyllableSpan { start_digit: 2, end_digit: 3, syllable: "ci".to_owned() },
+                T9SyllableSpan { start_digit: 3, end_digit: 4, syllable: "ku".to_owned() },
+            ]
+        );
+
+        // 3) End-to-end n <= 6 decode (`54248` -> `ji chu`) with a 2-digit prefix `"基"` (`consumed_bytes == 2`)
+        //    and a 4-digit jianpin user term (`5225` -> `"基础词库"` `"ji chu ci ku"`).
+        let entries = vec![
+            SourceEntry { term: "基".into(), pinyin: "ji".into(), weight: 500_000.0 },
+            SourceEntry { term: "础".into(), pinyin: "chu".into(), weight: 400_000.0 },
+            SourceEntry { term: "基础".into(), pinyin: "ji chu".into(), weight: 900_000.0 },
+            SourceEntry { term: "安".into(), pinyin: "an".into(), weight: 400_000.0 },
+            SourceEntry { term: "基安".into(), pinyin: "ji an".into(), weight: 300_000.0 },
+        ];
+        let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
+        {
+            let mut assets = session.assets.lock().unwrap();
+            assets.lexicon = lex;
+            assets.decoder.reset();
+        }
+        let n5 = session
+            .decode_t9_constrained(
+                Vec::new(),
+                "54248".to_owned(),
+                Vec::new(),
+                String::new(),
+                16,
+            )
+            .expect("decode 54248");
+        let ji_prefix = n5
+            .candidates
+            .iter()
+            .find(|c| c.text == "基" && c.consumed_bytes == 2)
+            .expect("2-digit prefix 基");
+        assert_eq!(
+            ji_prefix.syllable_spans,
+            vec![T9SyllableSpan {
+                start_digit: 0,
+                end_digit: 2,
+                syllable: "ji".to_owned(),
+            }]
+        );
+
+        assert!(session.record_composed_term(
+            InputFieldClass::Normal,
+            "基础词库".to_owned(),
+            "ji chu ci ku".to_owned(),
+        ));
+        let jianpin_res = session
+            .decode_t9_constrained(
+                Vec::new(),
+                "5225".to_owned(),
+                Vec::new(),
+                String::new(),
+                16,
+            )
+            .expect("decode jianpin 5225");
+        let user_jp = jianpin_res
+            .candidates
+            .iter()
+            .find(|c| c.text == "基础词库")
+            .expect("jianpin personal term 基础词库");
+        assert_eq!(
+            user_jp.syllable_spans,
+            vec![
+                T9SyllableSpan { start_digit: 0, end_digit: 1, syllable: "ji".to_owned() },
+                T9SyllableSpan { start_digit: 1, end_digit: 2, syllable: "chu".to_owned() },
+                T9SyllableSpan { start_digit: 2, end_digit: 3, syllable: "ci".to_owned() },
+                T9SyllableSpan { start_digit: 3, end_digit: 4, syllable: "ku".to_owned() },
+            ]
+        );
     }
 }

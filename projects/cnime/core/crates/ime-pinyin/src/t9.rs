@@ -66,6 +66,26 @@ pub struct T9Edge {
     pub prior: f32,
 }
 
+/// Pure `'2'..'9'` digit-interval constraint pinning `[start_digit, end_digit)` to `syllable`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct T9SlotConstraint {
+    pub start_digit: usize,
+    pub end_digit: usize,
+    pub syllable: String,
+}
+
+#[inline]
+#[must_use]
+pub fn t9_edge_allowed(edge: &T9Edge, constraints: &[T9SlotConstraint]) -> bool {
+    constraints.iter().all(|c| {
+        edge.end_digit <= c.start_digit
+            || edge.start_digit >= c.end_digit
+            || (edge.start_digit == c.start_digit
+                && edge.end_digit == c.end_digit
+                && edge.syllable == c.syllable)
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct T9Graph {
     digits: String,
@@ -499,8 +519,36 @@ impl T9Trie {
     }
 
     pub fn build_graph(&self, raw_digits: &str, weights: T9Weights) -> Result<T9Graph, PinyinError> {
+        self.build_graph_constrained(raw_digits, weights, &[])
+    }
+
+    pub fn build_graph_constrained(
+        &self,
+        raw_digits: &str,
+        weights: T9Weights,
+        constraints: &[T9SlotConstraint],
+    ) -> Result<T9Graph, PinyinError> {
         let parsed = parse_t9_input(raw_digits)?;
         let n = parsed.digits.len();
+        let valid_constraints: Vec<T9SlotConstraint> = constraints
+            .iter()
+            .filter_map(|c| {
+                let clean = c.syllable.trim().to_ascii_lowercase();
+                if c.start_digit < c.end_digit
+                    && c.end_digit <= n
+                    && !clean.is_empty()
+                    && clean.bytes().all(|b| b.is_ascii_lowercase())
+                {
+                    Some(T9SlotConstraint {
+                        start_digit: c.start_digit,
+                        end_digit: c.end_digit,
+                        syllable: clean,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect();
         let bytes = parsed.digits.as_bytes();
         let mut edges_from = vec![Vec::<T9Edge>::new(); n];
 
@@ -528,7 +576,7 @@ impl T9Trie {
                 let f_end = f_start + usize::from(self.nodes[node].full_len);
                 for &sid in &self.full_pool[f_start..f_end] {
                     let syl = self.syllable(sid).to_owned();
-                    edges_from[start].push(T9Edge {
+                    let edge = T9Edge {
                         start_digit: start,
                         end_digit: end,
                         start_raw_byte,
@@ -538,7 +586,10 @@ impl T9Trie {
                         kind: T9EdgeKind::FullSyllable,
                         penalty: weights.w_full,
                         prior: self.syllable_prior(sid),
-                    });
+                    };
+                    if valid_constraints.is_empty() || t9_edge_allowed(&edge, &valid_constraints) {
+                        edges_from[start].push(edge);
+                    }
                 }
 
                 // Digraph or single-letter initial edges (expanded to valid table syllables).
@@ -559,7 +610,7 @@ impl T9Trie {
                         T9EdgeKind::SingleInitial => weights.w_single_init,
                         _ => weights.w_single_init,
                     };
-                    edges_from[start].push(T9Edge {
+                    let edge = T9Edge {
                         start_digit: start,
                         end_digit: end,
                         start_raw_byte,
@@ -569,7 +620,10 @@ impl T9Trie {
                         kind,
                         penalty,
                         prior: self.syllable_prior(init_ref.syllable_id),
-                    });
+                    };
+                    if valid_constraints.is_empty() || t9_edge_allowed(&edge, &valid_constraints) {
+                        edges_from[start].push(edge);
+                    }
                 }
 
                 // Active unfinished tail completion at the final digit offset when not closed by `'`.
@@ -578,7 +632,7 @@ impl T9Trie {
                     let t_end = t_start + usize::from(self.nodes[node].tail_len);
                     for tail_ref in &self.tail_pool[t_start..t_end] {
                         let syl = self.syllable(tail_ref.syllable_id).to_owned();
-                        edges_from[start].push(T9Edge {
+                        let edge = T9Edge {
                             start_digit: start,
                             end_digit: end,
                             start_raw_byte,
@@ -590,7 +644,12 @@ impl T9Trie {
                             },
                             penalty: weights.w_tail_prefix * f32::from(tail_ref.added_digits),
                             prior: self.syllable_prior(tail_ref.syllable_id),
-                        });
+                        };
+                        if valid_constraints.is_empty()
+                            || t9_edge_allowed(&edge, &valid_constraints)
+                        {
+                            edges_from[start].push(edge);
+                        }
                     }
                 }
             }
@@ -1122,5 +1181,137 @@ mod tests {
                 .any(|e| e.kind == T9EdgeKind::SingleInitial && e.matched_token == "x" && e.syllable == "xu"),
             "digit 9 must expand initial 'x' -> 'xu' for 2995 按需直连"
         );
+    }
+
+    #[test]
+    fn t9_slot_constraint_filters_overlapping_edges_handles_separators_and_ignores_invalid() {
+        let table = full_sample_table();
+        let trie = table.t9();
+        let w = T9Weights::default();
+
+        // Direct predicate checks for non-overlapping, exact match, partial overlap, and mismatch.
+        let mk_edge = |start_digit, end_digit, syllable: &str| T9Edge {
+            start_digit,
+            end_digit,
+            start_raw_byte: start_digit,
+            end_raw_byte: end_digit,
+            syllable: syllable.to_owned(),
+            matched_token: syllable.to_owned(),
+            kind: T9EdgeKind::FullSyllable,
+            penalty: 0.0,
+            prior: -2.0,
+        };
+        let pin = [T9SlotConstraint {
+            start_digit: 7,
+            end_digit: 9,
+            syllable: "ku".to_owned(),
+        }];
+        assert!(t9_edge_allowed(&mk_edge(5, 7, "ci"), &pin));
+        assert!(t9_edge_allowed(&mk_edge(9, 11, "ji"), &pin));
+        assert!(t9_edge_allowed(&mk_edge(7, 9, "ku"), &pin));
+        assert!(!t9_edge_allowed(&mk_edge(7, 9, "ju"), &pin));
+        assert!(!t9_edge_allowed(&mk_edge(6, 8, "hu"), &pin));
+        assert!(!t9_edge_allowed(&mk_edge(7, 8, "k"), &pin));
+        assert!(!t9_edge_allowed(&mk_edge(6, 9, "hui"), &pin));
+
+        // 9-digit sequence with constraint on [7, 9) = " KU " (trimmed + lowercased).
+        let g = trie
+            .build_graph_constrained(
+                "542482458",
+                w,
+                &[T9SlotConstraint {
+                    start_digit: 7,
+                    end_digit: 9,
+                    syllable: " KU ".to_owned(),
+                }],
+            )
+            .unwrap();
+        let edges_at_7 = g.edges_at(7);
+        assert!(
+            edges_at_7
+                .iter()
+                .all(|e| e.start_digit == 7 && e.end_digit == 9 && e.syllable == "ku"),
+            "all edges overlapping [7,9) must match ku: {edges_at_7:?}"
+        );
+        assert!(
+            edges_at_7
+                .iter()
+                .any(|e| e.kind == T9EdgeKind::FullSyllable && e.syllable == "ku")
+        );
+        // No earlier edge may cross into digit 7..9.
+        for pos in 0..7 {
+            assert!(
+                g.edges_at(pos).iter().all(|e| e.end_digit <= 7),
+                "pos {pos} had edge crossing [7,9): {:?}",
+                g.edges_at(pos)
+            );
+        }
+        // Unconstrained prefix positions stay intact.
+        assert!(
+            g.edges_at(0)
+                .iter()
+                .any(|e| e.end_digit == 2 && e.syllable == "ji")
+        );
+
+        // Separator `'` decouples raw byte offset from pure digit coordinates:
+        // "94'2642" has pure digits "942642" (len 6); [2, 4) is "26" (raw bytes 3..5).
+        let g_sep = trie
+            .build_graph_constrained(
+                "94'2642",
+                w,
+                &[T9SlotConstraint {
+                    start_digit: 2,
+                    end_digit: 4,
+                    syllable: "an".to_owned(),
+                }],
+            )
+            .unwrap();
+        let sep_at_2 = g_sep.edges_at(2);
+        assert!(
+            sep_at_2
+                .iter()
+                .any(|e| e.start_digit == 2 && e.end_digit == 4 && e.syllable == "an" && e.start_raw_byte == 3 && e.end_raw_byte == 5),
+            "separator pure digit constraint mismatch: {sep_at_2:?}"
+        );
+        assert!(
+            sep_at_2
+                .iter()
+                .all(|e| e.end_digit == 4 && e.syllable == "an"),
+            "conflicting edges at [2,4) must be filtered out: {sep_at_2:?}"
+        );
+
+        // Out-of-bounds, reversed, empty, and non-ASCII constraints are safely ignored.
+        let g_unconstrained = trie.build_graph("64426", w).unwrap();
+        let g_invalid = trie
+            .build_graph_constrained(
+                "64426",
+                w,
+                &[
+                    T9SlotConstraint {
+                        start_digit: 2,
+                        end_digit: 9, // out of bounds (n = 5)
+                        syllable: "hao".to_owned(),
+                    },
+                    T9SlotConstraint {
+                        start_digit: 3,
+                        end_digit: 3, // empty span
+                        syllable: "ha".to_owned(),
+                    },
+                    T9SlotConstraint {
+                        start_digit: 4,
+                        end_digit: 2, // reversed
+                        syllable: "ha".to_owned(),
+                    },
+                    T9SlotConstraint {
+                        start_digit: 0,
+                        end_digit: 2,
+                        syllable: "12!".to_owned(), // non-ASCII letters
+                    },
+                ],
+            )
+            .unwrap();
+        for pos in 0..g_unconstrained.digit_len() {
+            assert_eq!(g_invalid.edges_at(pos), g_unconstrained.edges_at(pos));
+        }
     }
 }

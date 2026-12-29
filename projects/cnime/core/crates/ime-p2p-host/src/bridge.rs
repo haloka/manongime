@@ -3628,6 +3628,9 @@ async fn handle_peer_bi_stream(
                 clipboard_sync_enabled: ctx
                     .as_ref()
                     .is_some_and(|c| c.clipboard_state.is_enabled()),
+                max_rank_candidate_chars: Some(
+                    u8::try_from(ime_ipc_protocol::MAX_RANK_CANDIDATE_CHARS).unwrap_or(12),
+                ),
             };
             let Ok(body) = serde_json::to_string(&pong) else {
                 return;
@@ -5528,38 +5531,55 @@ async fn run_signal_ws_supervisor(
     drop(active);
 }
 
+pub const HOST_MODEL_ID_NEURAL_V1: &str = "cnime-host-neural";
+pub const HOST_MODEL_VERSION_NEURAL_V1: &str = "1";
+pub const HOST_COMPACT_NEURAL_RANK_WEIGHT: f32 = 1.15;
+
+pub const HOST_MODEL_ID_NEURAL_V2: &str = "cnime-host-neural-v2";
+pub const HOST_MODEL_VERSION_NEURAL_V2: &str = "2-w1.85";
+pub const HOST_LARGE_NEURAL_RANK_WEIGHT: f32 = 1.85;
+
 pub fn score_rank_request(req: &RankRequestPayload) -> RankResponsePayload {
     let started = Instant::now();
     let mut neural_scores_opt = None;
+    let mut is_large_neural = false;
     if HOST_COMPUTE_TELEMETRY.has_neural_active()
         && let Some(neural_mtx) = PRIMARY_NEURAL.get()
     {
         let refs: Vec<&str> = req.candidates.iter().map(|c| c.text.as_str()).collect();
         if refs.len() <= ime_model_ort::MAX_NEURAL_CANDIDATES {
             let neural_started = Instant::now();
-            if let Ok(mut model) = neural_mtx.lock()
-                && let Ok(neural_scores) = model.score(
+            if let Ok(mut model) = neural_mtx.lock() {
+                is_large_neural = model.is_large_tier();
+                if let Ok(neural_scores) = model.score(
                     &req.left_context,
                     &refs,
                     ime_model_ort::MAX_NEURAL_CONTEXT_TOKENS,
-                )
-                && neural_scores.len() == req.candidates.len()
-                && neural_scores.iter().all(|s| s.is_finite())
-            {
-                let neural_us =
-                    u64::try_from(neural_started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                HOST_COMPUTE_TELEMETRY.record_inference_sample(neural_us);
-                neural_scores_opt = Some(neural_scores);
+                ) && neural_scores.len() == req.candidates.len()
+                    && neural_scores.iter().all(|s| s.is_finite())
+                {
+                    let neural_us =
+                        u64::try_from(neural_started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    HOST_COMPUTE_TELEMETRY.record_inference_sample(neural_us);
+                    neural_scores_opt = Some(neural_scores);
+                }
             }
         }
     }
     let has_lm = LATTICE_LM.get().is_some();
-    score_rank_request_with(req, neural_scores_opt.as_deref(), has_lm, started)
+    score_rank_request_with(
+        req,
+        neural_scores_opt.as_deref(),
+        is_large_neural,
+        has_lm,
+        started,
+    )
 }
 
 fn score_rank_request_with(
     req: &RankRequestPayload,
     neural_scores: Option<&[f32]>,
+    is_large_neural: bool,
     has_lm: bool,
     started: Instant,
 ) -> RankResponsePayload {
@@ -5571,13 +5591,27 @@ fn score_rank_request_with(
         .unwrap_or(0);
     let mut scores: Vec<f32> = req.candidates.iter().map(|c| c.base_score).collect();
 
-    // Only emit `"cnime-host-neural"` when `model.score(...)` actually returned valid finite
-    // scores. On LM fallback (`"cnime-host-lm"`), do NOT re-add `0.70 * cont_lp` because the
-    // mobile client already folded local `0.70 * char_lp` into `base_score`. Plain echo emits
-    // `"cnime-host-base"`.
-    let model_id = if let Some(nl_scores) = neural_scores
+    // Only emit `"cnime-host-neural"` / `"cnime-host-neural-v2"` when `model.score(...)` actually
+    // returned valid finite scores. Large tier (29.5M) uses weight 1.85 with explicit v2 model
+    // identity so legacy clients fail-closed on cliff pruning without weight-inversion distortion.
+    // On LM fallback (`"cnime-host-lm"`), do NOT re-add `0.70 * cont_lp` because the mobile client
+    // already folded local `0.70 * char_lp` into `base_score`. Plain echo emits `"cnime-host-base"`.
+    let (model_id, model_version) = if let Some(nl_scores) = neural_scores
         .filter(|s| s.len() == req.candidates.len() && s.iter().all(|v| v.is_finite()))
     {
+        let (id, version, weight) = if is_large_neural {
+            (
+                HOST_MODEL_ID_NEURAL_V2,
+                HOST_MODEL_VERSION_NEURAL_V2,
+                HOST_LARGE_NEURAL_RANK_WEIGHT,
+            )
+        } else {
+            (
+                HOST_MODEL_ID_NEURAL_V1,
+                HOST_MODEL_VERSION_NEURAL_V1,
+                HOST_COMPACT_NEURAL_RANK_WEIGHT,
+            )
+        };
         for ((cand, slot), &nl) in req
             .candidates
             .iter()
@@ -5585,14 +5619,14 @@ fn score_rank_request_with(
             .zip(nl_scores.iter())
         {
             if cand.consumed_input_bytes == max_consumed {
-                *slot += 1.15 * nl;
+                *slot += weight * nl;
             }
         }
-        "cnime-host-neural"
+        (id, version)
     } else if has_lm {
-        "cnime-host-lm"
+        ("cnime-host-lm", "1")
     } else {
-        "cnime-host-base"
+        ("cnime-host-base", "1")
     };
 
     if let Some(min_full_score) = req
@@ -5624,7 +5658,7 @@ fn score_rank_request_with(
         context_epoch: req.context_epoch,
         pool_revision: req.pool_revision,
         model_id: model_id.to_owned(),
-        model_version: "1".to_owned(),
+        model_version: model_version.to_owned(),
         inference_us,
         scores: payload_scores,
     }
@@ -8642,28 +8676,50 @@ mod tests {
             ],
         };
 
-        // 1) Genuine neural scores -> "cnime-host-neural" with exact +1.15 * nl.
-        let neural_resp =
-            score_rank_request_with(&req, Some(&[-12.0, -20.0]), true, Instant::now());
-        assert_eq!(neural_resp.model_id, "cnime-host-neural");
-        assert!((neural_resp.scores[0].score - (0.0 + 1.15 * -12.0)).abs() < 1e-4);
-        assert!((neural_resp.scores[1].score - (-1.0 + 1.15 * -20.0)).abs() < 1e-4);
+        // 1) Compact neural tier -> "cnime-host-neural" / "1" with exact +1.15 * nl.
+        let compact_resp =
+            score_rank_request_with(&req, Some(&[-12.0, -20.0]), false, true, Instant::now());
+        assert_eq!(compact_resp.model_id, HOST_MODEL_ID_NEURAL_V1);
+        assert_eq!(compact_resp.model_version, HOST_MODEL_VERSION_NEURAL_V1);
+        assert!((compact_resp.scores[0].score - (0.0 + 1.15 * -12.0)).abs() < 1e-4);
+        assert!((compact_resp.scores[1].score - (-1.0 + 1.15 * -20.0)).abs() < 1e-4);
+
+        // 1b) Large 29.5M neural tier -> "cnime-host-neural-v2" / "2-w1.85" with exact +1.85 * nl.
+        let large_resp =
+            score_rank_request_with(&req, Some(&[-12.0, -20.0]), true, true, Instant::now());
+        assert_eq!(large_resp.model_id, HOST_MODEL_ID_NEURAL_V2);
+        assert_eq!(large_resp.model_version, HOST_MODEL_VERSION_NEURAL_V2);
+        assert!((large_resp.scores[0].score - (0.0 + 1.85 * -12.0)).abs() < 1e-4);
+        assert!((large_resp.scores[1].score - (-1.0 + 1.85 * -20.0)).abs() < 1e-4);
+        // SAFE-001: wire-encoded RankResponsePayload contains only opaque stable_id/score/model labels
+        // and never echoes user plaintext from left_context or candidate strings.
+        let encoded_large = large_resp.encode().expect("v2 response must encode cleanly");
+        let decoded_large = RankResponsePayload::decode(&encoded_large).expect("decode v2");
+        assert_eq!(decoded_large.model_id, HOST_MODEL_ID_NEURAL_V2);
+        assert_eq!(decoded_large.model_version, HOST_MODEL_VERSION_NEURAL_V2);
+        let wire_lossy = String::from_utf8_lossy(&encoded_large);
+        assert!(!wire_lossy.contains("喜欢深色调"));
+        assert!(!wire_lossy.contains("xi huan"));
 
         // 2) Non-finite or mismatched neural output falls back cleanly without claiming neural.
-        let bad_nl = score_rank_request_with(&req, Some(&[f32::NAN, -10.0]), true, Instant::now());
+        let bad_nl =
+            score_rank_request_with(&req, Some(&[f32::NAN, -10.0]), true, true, Instant::now());
         assert_eq!(bad_nl.model_id, "cnime-host-lm");
+        assert_eq!(bad_nl.model_version, "1");
         assert!((bad_nl.scores[0].score - 0.0).abs() < 1e-6);
         assert!((bad_nl.scores[1].score - -1.0).abs() < 1e-6);
 
         // 3) LM fallback preserves base_score without double-counting 0.70 * cont_lp.
-        let lm_resp = score_rank_request_with(&req, None, true, Instant::now());
+        let lm_resp = score_rank_request_with(&req, None, true, true, Instant::now());
         assert_eq!(lm_resp.model_id, "cnime-host-lm");
+        assert_eq!(lm_resp.model_version, "1");
         assert!((lm_resp.scores[0].score - 0.0).abs() < 1e-6);
         assert!((lm_resp.scores[1].score - -1.0).abs() < 1e-6);
 
         // 4) No neural & no LM -> "cnime-host-base".
-        let base_resp = score_rank_request_with(&req, None, false, Instant::now());
+        let base_resp = score_rank_request_with(&req, None, false, false, Instant::now());
         assert_eq!(base_resp.model_id, "cnime-host-base");
+        assert_eq!(base_resp.model_version, "1");
         assert!((base_resp.scores[0].score - 0.0).abs() < 1e-6);
         assert!((base_resp.scores[1].score - -1.0).abs() < 1e-6);
     }

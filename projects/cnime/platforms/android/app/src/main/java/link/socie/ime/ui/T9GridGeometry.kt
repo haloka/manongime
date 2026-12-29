@@ -1,8 +1,121 @@
 package link.socie.ime.ui
 
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+
+/**
+ * Pure-Kotlin minimum readable text size enforcer (`>= 9dp` AND `>= 9px` actual screen pixels)
+ * shared across [KeyboardView], [TopBar], and [CandidatePanel] so every viewport density and
+ * landscape compact preset respects the 9px readability floor.
+ */
+object ReadableTextMetrics {
+    const val MIN_READABLE_DP = 9f
+    const val MIN_READABLE_PX = 9f
+
+    fun minReadableTextPx(density: Float): Float =
+        max(MIN_READABLE_DP * density, MIN_READABLE_PX)
+
+    fun clampTextPx(rawPx: Float, density: Float): Float =
+        max(rawPx, minReadableTextPx(density))
+
+    /** Exact pixel size for superscript `⁺` PC markers (never shrinks below `max(9dp, 9px)`). */
+    fun pcTagTextPx(baseTextSizePx: Float, density: Float): Int =
+        max((baseTextSizePx * 0.62f).toInt(), ceil(minReadableTextPx(density)).toInt())
+
+    /** Clamped top-hint text size inside [KeyboardView.drawTopHintAndLabel]. */
+    fun topHintTextPx(isFullWidthHint: Boolean, keyHeightPx: Float, density: Float): Float =
+        clampTextPx(min((if (isFullWidthHint) 11f else 9.5f) * density, keyHeightPx * 0.24f), density)
+
+    /** Clamped top caption size inside [KeyboardView.drawCaptionedLabel] (centered-top-hints skin). */
+    fun t9CenteredTopTextPx(keyHeightPx: Float, density: Float): Float =
+        clampTextPx(min(10f * density, keyHeightPx * 0.24f), density)
+
+    /** Clamped bottom caption size inside [KeyboardView.drawCaptionedLabel] (classic skins). */
+    fun classicCaptionTextPx(captionDp: Float, keyHeightPx: Float, density: Float): Float =
+        clampTextPx(min(captionDp * density, keyHeightPx * 0.25f), density)
+}
+
+/**
+ * Authoritative candidate index resolver (`SA-185-08`): partitioned views (collapsed strip hiding
+ * low-confidence items, expanded grid, soft-fold drawer, prefix bar, single-char tab) must always
+ * route picks and long-press menus back to [TopBar.Candidate.sourceIndex] when provided.
+ */
+fun resolveCandidateSourceIndex(candidate: TopBar.Candidate, visualIndex: Int): Int =
+    if (candidate.sourceIndex >= 0) candidate.sourceIndex else visualIndex
+
+/**
+ * Pure-Kotlin candidate input and partitioning engine for the expanded T9 3-pane panel.
+ */
+data class ExpandedT9CandidateInput(
+    val candidate: TopBar.Candidate,
+    val consumed: Int,
+    val pinyin: String,
+    val extra: Boolean,
+    val ruby: String? = null,
+)
+
+data class ExpandedT9Partitions(
+    val primarySentences: List<ExpandedT9CandidateInput>,
+    val foldedSentences: List<ExpandedT9CandidateInput>,
+    val multiCharPrefixes: List<ExpandedT9CandidateInput>,
+    val singleChars: List<ExpandedT9CandidateInput>,
+    val singleCharPinyins: List<String>,
+)
+
+object ExpandedT9Partitioner {
+    fun partition(all: List<ExpandedT9CandidateInput>): ExpandedT9Partitions {
+        val primary = ArrayList<ExpandedT9CandidateInput>()
+        val folded = ArrayList<ExpandedT9CandidateInput>()
+        val prefixes = ArrayList<ExpandedT9CandidateInput>()
+        val singles = ArrayList<ExpandedT9CandidateInput>()
+        val singlePinyins = LinkedHashSet<String>()
+
+        for (item in all) {
+            if (item.consumed == 0) {
+                if (item.candidate.isLowConfidence) {
+                    folded += item
+                } else {
+                    primary += item
+                }
+            } else {
+                val cpCount = item.candidate.text.codePointCount(0, item.candidate.text.length)
+                if (cpCount == 1) {
+                    singles += item
+                    val firstSyl = item.pinyin.trim().substringBefore(' ').substringBefore('\'').lowercase()
+                    if (firstSyl.isNotEmpty()) singlePinyins += firstSyl
+                } else if (cpCount >= 2) {
+                    prefixes += item
+                }
+            }
+        }
+        // Never leave the main grid blank if every sentence happened to carry isLowConfidence.
+        if (primary.isEmpty() && folded.isNotEmpty()) {
+            primary.addAll(folded)
+            folded.clear()
+        }
+        return ExpandedT9Partitions(
+            primarySentences = primary,
+            foldedSentences = folded,
+            multiCharPrefixes = prefixes,
+            singleChars = singles,
+            singleCharPinyins = singlePinyins.toList(),
+        )
+    }
+
+    fun filterSingleCharsByPinyin(
+        singleChars: List<ExpandedT9CandidateInput>,
+        selectedPinyin: String?,
+    ): List<ExpandedT9CandidateInput> {
+        if (selectedPinyin.isNullOrBlank()) return singleChars
+        val target = selectedPinyin.trim().lowercase()
+        return singleChars.filter { item ->
+            val firstSyl = item.pinyin.trim().substringBefore(' ').substringBefore('\'').lowercase()
+            firstSyl == target
+        }
+    }
+}
 
 /**
  * Pure-Kotlin preview-bubble text selector for key press feedback:

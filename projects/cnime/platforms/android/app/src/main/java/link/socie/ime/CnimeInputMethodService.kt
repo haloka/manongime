@@ -55,6 +55,8 @@ import link.socie.ime.ui.CandidatePanel
 import link.socie.ime.ui.ClipboardPanel
 import link.socie.ime.ui.EditOp
 import link.socie.ime.ui.EnterSpec
+import link.socie.ime.ui.ExpandedT9CandidateInput
+import link.socie.ime.ui.ExpandedT9Partitioner
 import link.socie.ime.ui.KeyAction
 import link.socie.ime.ui.KeyIcon
 import link.socie.ime.ui.KeySpec
@@ -77,6 +79,7 @@ import uniffi.ime_ffi.MobileImeSession
 import uniffi.ime_ffi.PendingLuaProposalFfi
 import uniffi.ime_ffi.RunMode
 import uniffi.ime_ffi.T9SidebarKind
+import uniffi.ime_ffi.T9SlotConstraint as FfiT9SlotConstraint
 import uniffi.ime_ffi.convertScriptToSimplified
 import uniffi.ime_ffi.evaluateDevicePerformance
 import uniffi.ime_ffi.isHubAccountLinked
@@ -112,12 +115,15 @@ class CnimeInputMethodService :
         val custom: Boolean = false,
         val isTailCompletion: Boolean = false,
         val baseScore: Float? = null,
+        val isLowConfidence: Boolean = false,
+        val syllableSpans: List<T9Span> = emptyList(),
     )
     private data class LocalMeta(
         val pinyin: String,
         val consumed: Int,
         val isTailCompletion: Boolean = false,
         val baseScore: Float? = null,
+        val syllableSpans: List<T9Span> = emptyList(),
     )
     private data class DecodeOutput(
         val epoch: ULong,
@@ -132,6 +138,8 @@ class CnimeInputMethodService :
         val t9Sidebar: List<String>,
         val t9SidebarConsumed: List<Int>,
         val t9SidebarKinds: List<T9SidebarKind>,
+        val t9SlotOptionsSlot: Pair<Int, Int>? = null,
+        val t9SlotOptions: List<Layouts.T9CollapsedSlotOption> = emptyList(),
         val customMatches: List<CustomPhrase>,
         val extras: List<Cand>,
         val candidates: List<Cand>,
@@ -394,6 +402,15 @@ class CnimeInputMethodService :
     private val t9LockedDigits = ArrayList<String>()
     private val t9Digits = StringBuilder()
     private var t9JustLocked = false
+    private val t9ConstraintController = T9ConstraintController()
+    private var collapsedRailTarget: CollapsedRailTarget = CollapsedRailTarget.Slot0Prefix
+    private var expandedFocusSlot: Pair<Int, Int>? = null
+    private var expandedSingleCharTab: Boolean = false
+    private var expandedSingleCharPinyin: String? = null
+    private var cachedSlotOptionsSlot: Pair<Int, Int>? = null
+    private var cachedSlotOptions: List<Layouts.T9CollapsedSlotOption> = emptyList()
+    private var inFlightSlotOptionsSlot: Pair<Int, Int>? = null
+    private val slotOptionsSeq = AtomicLong(0L)
     private var t9Sidebar: List<String> = emptyList()
     private var t9SidebarConsumed: List<Int> = emptyList()
     private var t9SidebarKinds: List<T9SidebarKind> = emptyList()
@@ -672,7 +689,11 @@ class CnimeInputMethodService :
                                 usedRemote = fused.usedRemote,
                                 lockedFirst = fused.lockedFirst,
                                 candidates = fused.candidates.map { c ->
-                                    RemoteRerankCoordinator.RerankCandidateResult(c.text, c.fromRemote)
+                                    RemoteRerankCoordinator.RerankCandidateResult(
+                                        text = c.text,
+                                        fromRemote = c.fromRemote,
+                                        isLowConfidence = c.isLowConfidence,
+                                    )
                                 },
                                 elapsedMs = elapsed,
                                 timedOut = fused.timedOut,
@@ -788,6 +809,10 @@ class CnimeInputMethodService :
         mainHandler.removeCallbacks(pollIncomingClipboardRunnable)
         mainHandler.removeCallbacks(retryCountdownRunnable)
         dismissClipboardPill()
+        t9ConstraintController.clear()
+        collapsedRailTarget = CollapsedRailTarget.Slot0Prefix
+        expandedFocusSlot = null
+        invalidateSlotOptionsCache()
         remoteRerankCoordinator.cancelPendingAndInFlight()
         networkReconnectCoordinator.onSensitiveCutoff()
         updateActivePeer(null)
@@ -1373,7 +1398,11 @@ class CnimeInputMethodService :
             expanded = false
             r.showClipboardPanel(clipboardEntries)
         } else if (expanded && hasComposition()) {
-            r.showPanel(candidateItems(), candidateRuby(), resetScroll = resetCandidateScroll)
+            if (isT9Active) {
+                r.showT9Panel(buildExpandedT9State(), resetScroll = resetCandidateScroll)
+            } else {
+                r.showPanel(candidateItems(includeLowConfidence = true), candidateRuby(), resetScroll = resetCandidateScroll)
+            }
         } else {
             expanded = false
             r.showKeys(currentLayout())
@@ -1398,6 +1427,7 @@ class CnimeInputMethodService :
                     t9Sidebar,
                     t9SidebarConsumed,
                     t9SidebarKinds,
+                    slotRail = collapsedT9SlotRail(),
                 )
                 lang == Lang.ZH || emojiSearch -> Layouts.chinese(enter, halfPunct)
                 else -> Layouts.english(shift, enter, SymbolData.ACCENTS)
@@ -1408,25 +1438,318 @@ class CnimeInputMethodService :
     private fun lockedT9ForTopBar(): List<String> =
         if (isT9Active && t9LockedSyllables.isNotEmpty()) t9LockedSyllables.toList() else emptyList()
 
+    private fun currentT9PillSlots(): List<T9PillSlot> {
+        if (!isT9Active || !hasComposition()) return emptyList()
+        val exactSpans = candidates
+            .asSequence()
+            .filter { !it.extra && !it.isTailCompletion && it.consumed == 0 && it.syllableSpans.any { s -> s.isUnlockedSpan } }
+            .map { it.syllableSpans }
+            .toList()
+            .ifEmpty {
+                candidates
+                    .asSequence()
+                    .filter { !it.extra && it.consumed == 0 && it.syllableSpans.any { s -> s.isUnlockedSpan } }
+                    .map { it.syllableSpans }
+                    .take(1)
+                    .toList()
+            }
+        return T9ConstraintController.buildPillSlots(
+            lockedCount = t9LockedSyllables.size,
+            exactSentenceSpansList = exactSpans,
+            activeConstraints = t9ConstraintController.activeConstraints,
+        )
+    }
+
+    private fun invalidateSlotOptionsCache() {
+        cachedSlotOptionsSlot = null
+        cachedSlotOptions = emptyList()
+        inFlightSlotOptionsSlot = null
+        slotOptionsSeq.incrementAndGet()
+    }
+
+    private fun currentFocusSlotPair(): Pair<Int, Int>? = when {
+        !isT9Active || !hasComposition() -> null
+        expanded -> expandedFocusSlot
+        else -> (collapsedRailTarget as? CollapsedRailTarget.SlotInterval)?.let { it.startDigit to it.endDigit }
+    }
+
+    private fun activeFocusSlotPair(pills: List<T9PillSlot>): Pair<Int, Int>? {
+        if (pills.isEmpty()) return null
+        if (expanded) {
+            val reconciled = T9ConstraintController.reconcileFocusSlot(
+                previous = expandedFocusSlot,
+                pills = pills,
+                fallbackToDefault = true,
+            ) ?: return null
+            val pair = reconciled.startDigit to reconciled.endDigit
+            expandedFocusSlot = pair
+            if (cachedSlotOptionsSlot != pair && inFlightSlotOptionsSlot != pair) {
+                querySlotOptionsAsync(pair.first, pair.second)
+            }
+            return pair
+        }
+        val reconciledRail = T9ConstraintController.reconcileCollapsedRailTarget(collapsedRailTarget, pills)
+        collapsedRailTarget = reconciledRail
+        val target = reconciledRail as? CollapsedRailTarget.SlotInterval ?: return null
+        val pair = target.startDigit to target.endDigit
+        if (cachedSlotOptionsSlot != pair && inFlightSlotOptionsSlot != pair) {
+            querySlotOptionsAsync(pair.first, pair.second)
+        }
+        return pair
+    }
+
+    private fun topBarT9Pills(): Pair<List<TopBar.T9SyllablePill>, String> {
+        val slots = currentT9PillSlots()
+        if (slots.isEmpty()) return emptyList<TopBar.T9SyllablePill>() to ""
+        val focus = activeFocusSlotPair(slots)
+        val uiPills = slots.map { s ->
+            TopBar.T9SyllablePill(
+                startDigit = s.startDigit,
+                endDigit = s.endDigit,
+                syllable = s.syllable,
+                slotOrdinal = s.slotOrdinal,
+                isLocked = s.isLocked,
+                isAmbiguous = s.isAmbiguous,
+                isFocused = focus != null && focus.first == s.startDigit && focus.second == s.endDigit,
+            )
+        }
+        val coveredPureDigits = slots.maxOf { it.endDigit }
+        val pureTotal = T9ConstraintController.countPureT9Digits(t9Digits)
+        val trailing = if (pureTotal > coveredPureDigits) {
+            val sb = StringBuilder(pureTotal - coveredPureDigits)
+            var seen = 0
+            for (i in 0 until t9Digits.length) {
+                val ch = t9Digits[i]
+                if (ch in '2'..'9') {
+                    if (seen >= coveredPureDigits) sb.append(ch)
+                    seen++
+                }
+            }
+            sb.toString()
+        } else {
+            ""
+        }
+        return uiPills to trailing
+    }
+
+    private fun buildSlotOptionsFallback(startDigit: Int, endDigit: Int): List<Layouts.T9CollapsedSlotOption> {
+        val same = LinkedHashMap<String, Layouts.T9CollapsedSlotOption>()
+        val cross = LinkedHashMap<String, Layouts.T9CollapsedSlotOption>()
+        for (c in candidates) {
+            if (c.extra || c.consumed != 0) continue
+            for (sp in c.syllableSpans) {
+                if (!sp.isUnlockedSpan || sp.startDigit != startDigit) continue
+                val key = "${sp.startDigit}:${sp.endDigit}:${sp.syllable.lowercase()}"
+                if (sp.endDigit == endDigit) {
+                    same.putIfAbsent(
+                        key,
+                        Layouts.T9CollapsedSlotOption(sp.startDigit, sp.endDigit, sp.syllable, isCrossBoundary = false),
+                    )
+                } else {
+                    cross.putIfAbsent(
+                        key,
+                        Layouts.T9CollapsedSlotOption(sp.startDigit, sp.endDigit, sp.syllable, isCrossBoundary = true),
+                    )
+                }
+            }
+        }
+        // Ensure any active constraint at this interval stays visible in the fallback list.
+        t9ConstraintController.constraintForInterval(startDigit, endDigit)?.let { c ->
+            val key = "${c.startDigit}:${c.endDigit}:${c.syllable.lowercase()}"
+            val isCross = c.endDigit != endDigit
+            val targetMap = if (isCross) cross else same
+            targetMap.putIfAbsent(
+                key,
+                Layouts.T9CollapsedSlotOption(c.startDigit, c.endDigit, c.syllable, isCrossBoundary = isCross),
+            )
+        }
+        return same.values.toList() + cross.values.toList()
+    }
+
+    private fun currentSlotOptionsFor(startDigit: Int, endDigit: Int): List<Layouts.T9CollapsedSlotOption> {
+        val cachedSlot = cachedSlotOptionsSlot
+        if (cachedSlot != null && cachedSlot.first == startDigit && cachedSlot.second == endDigit && cachedSlotOptions.isNotEmpty()) {
+            return cachedSlotOptions
+        }
+        return buildSlotOptionsFallback(startDigit, endDigit)
+    }
+
+    private fun querySlotOptionsAsync(startDigit: Int, endDigit: Int) {
+        val s = session ?: return
+        if (!isT9Active || !hasComposition() || endDigit <= startDigit) return
+        val seq = slotOptionsSeq.incrementAndGet()
+        val curEpoch = epoch
+        val targetSlot = startDigit to endDigit
+        inFlightSlotOptionsSlot = targetSlot
+        val lockedCopy = t9LockedSyllables.toList()
+        val digitsCopy = t9Digits.toString()
+        val ffiConstraints = t9ConstraintController.activeConstraints.map {
+            FfiT9SlotConstraint(it.startDigit.toUInt(), it.endDigit.toUInt(), it.syllable)
+        }
+        submitSafe(decodeExecutor) {
+            if (seq != slotOptionsSeq.get() || curEpoch != epoch) {
+                mainHandler.post { if (inFlightSlotOptionsSlot == targetSlot) inFlightSlotOptionsSlot = null }
+                return@submitSafe
+            }
+            val opts = runCatching {
+                s.queryT9SlotOptions(lockedCopy, digitsCopy, ffiConstraints, startDigit.toUInt(), endDigit.toUInt())
+            }.getOrNull()
+            if (opts == null) {
+                mainHandler.post { if (inFlightSlotOptionsSlot == targetSlot) inFlightSlotOptionsSlot = null }
+                return@submitSafe
+            }
+            val mapped = opts.map {
+                Layouts.T9CollapsedSlotOption(
+                    startDigit = it.startDigit.toInt(),
+                    endDigit = it.endDigit.toInt(),
+                    syllable = it.syllable,
+                    isCrossBoundary = it.isCrossBoundary,
+                )
+            }
+            mainHandler.post {
+                if (inFlightSlotOptionsSlot == targetSlot) inFlightSlotOptionsSlot = null
+                if (seq != slotOptionsSeq.get() || curEpoch != epoch || !hasComposition() || !isT9Active) return@post
+                cachedSlotOptionsSlot = targetSlot
+                cachedSlotOptions = mapped
+                if (expanded) {
+                    if (root?.panel?.isInteracting != true) {
+                        root?.panel?.setT9ExpandedState(buildExpandedT9State(), resetScroll = false)
+                    }
+                } else if (collapsedRailTarget is CollapsedRailTarget.SlotInterval) {
+                    root?.showKeys(currentLayout())
+                }
+            }
+        }
+    }
+
+    private fun collapsedT9SlotRail(): Layouts.T9CollapsedSlotRail? {
+        if (!isT9Active || !hasComposition()) return null
+        val slots = currentT9PillSlots()
+        if (slots.isNotEmpty()) {
+            collapsedRailTarget = T9ConstraintController.reconcileCollapsedRailTarget(collapsedRailTarget, slots)
+        }
+        val target = collapsedRailTarget as? CollapsedRailTarget.SlotInterval ?: return null
+        val pureCount = T9ConstraintController.countPureT9Digits(t9Digits)
+        if (target.startDigit < 0 || target.endDigit > pureCount || target.endDigit <= target.startDigit) {
+            collapsedRailTarget = CollapsedRailTarget.Slot0Prefix
+            return null
+        }
+        val matchingSlot = slots.firstOrNull { it.startDigit == target.startDigit && it.endDigit == target.endDigit }
+        val activeConstraint = t9ConstraintController.constraintForInterval(target.startDigit, target.endDigit)
+        val targetPair = target.startDigit to target.endDigit
+        if (cachedSlotOptionsSlot != targetPair && inFlightSlotOptionsSlot != targetPair) {
+            querySlotOptionsAsync(target.startDigit, target.endDigit)
+        }
+        val options = currentSlotOptionsFor(target.startDigit, target.endDigit)
+        return Layouts.T9CollapsedSlotRail(
+            startDigit = target.startDigit,
+            endDigit = target.endDigit,
+            slotOrdinal = matchingSlot?.slotOrdinal ?: target.slotOrdinal,
+            options = options,
+            activeSyllable = activeConstraint?.syllable,
+            leadSyllable = matchingSlot?.syllable,
+        )
+    }
+
+    private fun buildExpandedT9State(): CandidatePanel.T9ExpandedState {
+        val slots = currentT9PillSlots()
+        val focusPair = activeFocusSlotPair(slots)
+        val focusSlot = focusPair?.let { (s, e) ->
+            slots.firstOrNull { it.startDigit == s && it.endDigit == e }
+        } ?: slots.firstOrNull()
+        val slotStart = focusSlot?.startDigit ?: 0
+        val slotEnd = focusSlot?.endDigit ?: T9ConstraintController.countPureT9Digits(t9Digits).coerceAtLeast(0)
+        val slotOrdinal = focusSlot?.slotOrdinal ?: (t9LockedSyllables.size + 1)
+        val activeConstraint = if (slotEnd > slotStart) {
+            t9ConstraintController.constraintForInterval(slotStart, slotEnd)
+        } else {
+            null
+        }
+        val slotOptions = if (slotEnd > slotStart) {
+            currentSlotOptionsFor(slotStart, slotEnd)
+        } else {
+            emptyList()
+        }
+        val activeConstraints = t9ConstraintController.activeConstraints
+        val rubyList = candidateRuby()
+        val inputs = ArrayList<ExpandedT9CandidateInput>(candidates.size)
+        for ((idx, c) in candidates.withIndex()) {
+            // Filter prefixes that conflict with active slot constraints.
+            if (activeConstraints.isNotEmpty() && c.consumed > 0 && !c.extra && c.syllableSpans.isNotEmpty()) {
+                val ok = T9ConstraintController.spansCompatibleWithConstraints(
+                    spans = c.syllableSpans,
+                    constraints = activeConstraints,
+                    requireCoverAll = false,
+                )
+                if (!ok) continue
+            }
+            inputs += ExpandedT9CandidateInput(
+                candidate = TopBar.Candidate(
+                    text = c.text,
+                    fromPc = c.fromPc,
+                    emoji = c.extra && !c.custom && EmojiData.itemOf(c.text) != null,
+                    isTailCompletion = c.isTailCompletion,
+                    isLowConfidence = c.isLowConfidence,
+                    sourceIndex = idx,
+                ),
+                consumed = c.consumed,
+                pinyin = c.pinyin,
+                extra = c.extra,
+                ruby = rubyList?.getOrNull(idx),
+            )
+        }
+        val partitions = ExpandedT9Partitioner.partition(inputs)
+        if (expandedSingleCharTab && partitions.singleChars.isEmpty()) {
+            expandedSingleCharTab = false
+            expandedSingleCharPinyin = null
+        }
+        if (expandedSingleCharPinyin != null &&
+            partitions.singleCharPinyins.none { it.equals(expandedSingleCharPinyin, ignoreCase = true) }
+        ) {
+            expandedSingleCharPinyin = null
+        }
+        return CandidatePanel.T9ExpandedState(
+            slotStartDigit = slotStart,
+            slotEndDigit = slotEnd,
+            slotOrdinal = slotOrdinal,
+            slotOptions = slotOptions,
+            activeSlotSyllable = activeConstraint?.syllable,
+            leadSlotSyllable = focusSlot?.syllable,
+            singleCharTab = expandedSingleCharTab,
+            selectedSingleCharPinyin = expandedSingleCharPinyin,
+            partitions = partitions,
+        )
+    }
+
     private fun renderTopBar(resetCandidateScroll: Boolean = true) {
         val bar = root?.topBar ?: return
+        val (pills, trailingDigits) = if (isT9Active && hasComposition()) topBarT9Pills() else emptyList<TopBar.T9SyllablePill>() to ""
         when {
             isPassword -> bar.showPrivacy()
             panel == Panel.SYMBOLS -> renderSymbolBar(bar)
             emojiSearch && expanded && hasComposition() -> bar.showExpandedHead(pinyinDisplay(), searchStatus(), ruby = false)
             emojiSearch -> bar.showComposing(
                 if (!hasComposition()) "打拼音找表情，按「符号」回表情" else pinyinDisplay(),
-                candidateItems(),
+                candidateItems(includeLowConfidence = true),
                 searchStatus(),
                 resetScroll = resetCandidateScroll,
             )
-            hasComposition() && expanded -> bar.showExpandedHead(pinyinDisplay(), link, ruby)
+            hasComposition() && expanded -> bar.showExpandedHead(
+                pinyinDisplay(),
+                link,
+                ruby,
+                lockedSyllables = lockedT9ForTopBar(),
+                syllablePills = pills,
+                trailingDigitsText = trailingDigits,
+            )
             hasComposition() -> bar.showComposing(
                 pinyinDisplay(),
-                candidateItems(),
+                candidateItems(includeLowConfidence = false),
                 link,
                 resetScroll = resetCandidateScroll,
                 lockedSyllables = lockedT9ForTopBar(),
+                syllablePills = pills,
+                trailingDigitsText = trailingDigits,
             )
             clipboardPillEntry != null && panel != Panel.CLIPBOARD ->
                 bar.showClipboardPill(formatClipboardPill(clipboardPillEntry!!))
@@ -1453,6 +1776,7 @@ class CnimeInputMethodService :
      */
     private fun renderTopBarPreeditOnly() {
         val bar = root?.topBar ?: return
+        val (pills, trailingDigits) = if (isT9Active && hasComposition()) topBarT9Pills() else emptyList<TopBar.T9SyllablePill>() to ""
         when {
             isPassword -> bar.showPrivacy()
             panel == Panel.SYMBOLS -> renderSymbolBar(bar)
@@ -1461,23 +1785,39 @@ class CnimeInputMethodService :
                 if (!hasComposition()) "打拼音找表情，按「符号」回表情" else pinyinDisplay(),
                 searchStatus(),
             )
-            hasComposition() && expanded -> bar.showExpandedHead(pinyinDisplay(), link, ruby)
+            hasComposition() && expanded -> bar.showExpandedHead(
+                pinyinDisplay(),
+                link,
+                ruby,
+                lockedSyllables = lockedT9ForTopBar(),
+                syllablePills = pills,
+                trailingDigitsText = trailingDigits,
+            )
             hasComposition() -> bar.updateComposingPreedit(
                 pinyinDisplay(),
                 link,
                 lockedSyllables = lockedT9ForTopBar(),
+                syllablePills = pills,
+                trailingDigitsText = trailingDigits,
             )
             else -> renderTopBar()
         }
     }
 
-    private fun candidateItems() = candidates.map {
-        TopBar.Candidate(
-            text = it.text,
-            fromPc = it.fromPc,
-            emoji = it.extra && !it.custom && EmojiData.itemOf(it.text) != null,
-            isTailCompletion = it.isTailCompletion,
-        )
+    private fun candidateItems(includeLowConfidence: Boolean = true): List<TopBar.Candidate> {
+        val out = ArrayList<TopBar.Candidate>(candidates.size)
+        for ((idx, c) in candidates.withIndex()) {
+            if (!includeLowConfidence && idx > 0 && c.isLowConfidence) continue
+            out += TopBar.Candidate(
+                text = c.text,
+                fromPc = c.fromPc,
+                emoji = c.extra && !c.custom && EmojiData.itemOf(c.text) != null,
+                isTailCompletion = c.isTailCompletion,
+                isLowConfidence = c.isLowConfidence,
+                sourceIndex = idx,
+            )
+        }
+        return out
     }
 
     /** Tone-marked pinyin under each expanded candidate while 注音 is on (中国 → zhōng guó). */
@@ -1576,6 +1916,12 @@ class CnimeInputMethodService :
         t9LockedDigits.clear()
         t9Digits.clear()
         t9JustLocked = false
+        t9ConstraintController.clear()
+        collapsedRailTarget = CollapsedRailTarget.Slot0Prefix
+        expandedFocusSlot = null
+        expandedSingleCharTab = false
+        expandedSingleCharPinyin = null
+        invalidateSlotOptionsCache()
         t9Sidebar = emptyList()
         t9SidebarConsumed = emptyList()
         t9SidebarKinds = emptyList()
@@ -1654,6 +2000,8 @@ class CnimeInputMethodService :
         val raw26 = composing.toString()
         val lockedCopy = t9LockedSyllables.toList()
         val digitsCopy = t9Digits.toString()
+        val constraintsCopy = if (useT9) t9ConstraintController.activeConstraints.toList() else emptyList()
+        val focusSlotCopy = if (useT9) currentFocusSlotPair() else null
         val left = textBeforeCursor()
         // Keep T9DisplayState intact for optimistic preedit display until fresh engine result lands.
         submitSafe(decodeExecutor) {
@@ -1670,6 +2018,8 @@ class CnimeInputMethodService :
                 raw26,
                 lockedCopy,
                 digitsCopy,
+                constraintsCopy,
+                focusSlotCopy,
                 left,
             )
             mainHandler.post { applyDecodeOutput(seq, out) }
@@ -1681,13 +2031,16 @@ class CnimeInputMethodService :
         if (decodeDoneSeq.get() >= decodeInputSeq.get()) return
         val seq = decodeInputSeq.incrementAndGet()
         val curEpoch = epoch
+        val useT9 = isT9Active
         val isEmoji = emojiSearch
         val nextGen = allocateNextGeneration()
         remoteRerankCoordinator.cancelPendingAndInFlight()
+        val constraintsCopy = if (useT9) t9ConstraintController.activeConstraints.toList() else emptyList()
+        val focusSlotCopy = if (useT9 && !forCommit) currentFocusSlotPair() else null
         val out = computeDecodeOutput(
             curEpoch,
             nextGen,
-            isT9Active,
+            useT9,
             isEmoji,
             isPassword,
             ImePrefs.pinyinSymbols(this),
@@ -1696,6 +2049,8 @@ class CnimeInputMethodService :
             composing.toString(),
             t9LockedSyllables.toList(),
             t9Digits.toString(),
+            constraintsCopy,
+            focusSlotCopy,
             textBeforeCursor(),
         )
         applyDecodeOutput(seq, out, forCommit = forCommit)
@@ -1713,19 +2068,33 @@ class CnimeInputMethodService :
         raw26: String,
         lockedCopy: List<String>,
         digitsCopy: String,
+        t9Constraints: List<T9Constraint>,
+        focusSlotCopy: Pair<Int, Int>?,
         left: String,
     ): DecodeOutput {
         val s = session
         val started = SystemClock.elapsedRealtimeNanos()
         if (useT9) {
+            val ffiConstraints = t9Constraints.map {
+                FfiT9SlotConstraint(it.startDigit.toUInt(), it.endDigit.toUInt(), it.syllable)
+            }
             val result = s?.let { engine ->
-                runCatching { engine.decodeT9(lockedCopy, digitsCopy, left, 32u) }
+                runCatching { engine.decodeT9Constrained(lockedCopy, digitsCopy, ffiConstraints, left, 32u) }
                     .onFailure { Log.w(TAG, "t9 decode failed", it) }
                     .getOrNull()
             }
             if (Log.isLoggable(TAG, Log.DEBUG)) {
                 val ms = (SystemClock.elapsedRealtimeNanos() - started) / 1_000_000.0
-                Log.d(TAG, "t9 decode %.1f ms, %d locked, %d digits, %d candidates".format(ms, lockedCopy.size, digitsCopy.length, result?.candidates?.size ?: 0))
+                Log.d(
+                    TAG,
+                    "t9 decode %.1f ms, %d locked, %d digits, %d constraints, %d candidates".format(
+                        ms,
+                        lockedCopy.size,
+                        digitsCopy.length,
+                        ffiConstraints.size,
+                        result?.candidates?.size ?: 0,
+                    ),
+                )
             }
             val normPy = result?.normalizedPinyin.orEmpty()
             val dispPy = result?.pinyinDisplay.orEmpty()
@@ -1739,6 +2108,10 @@ class CnimeInputMethodService :
                         fromPc = false,
                         isTailCompletion = it.isTailCompletion,
                         baseScore = it.scoreMilli?.let { m -> m / 1000f },
+                        isLowConfidence = it.isLowConfidence,
+                        syllableSpans = it.syllableSpans.map { sp ->
+                            T9Span(sp.startDigit.toInt(), sp.endDigit.toInt(), sp.syllable)
+                        },
                     )
                 }
             val fallbackText = lockedCopy.joinToString("") + digitsCopy.replace("'", "")
@@ -1758,7 +2131,7 @@ class CnimeInputMethodService :
             val matchedCustom = if (!isPwd && phraseSnapshot.list.isNotEmpty()) {
                 val seenTexts = LinkedHashSet<String>()
                 val matched = ArrayList<CustomPhrase>()
-                for (phrase in CustomPhraseStore.matchT9(phraseSnapshot.list, lockedCopy, digitsCopy, phraseSnapshot.t9Index)) {
+                for (phrase in CustomPhraseStore.matchT9(phraseSnapshot.list, lockedCopy, digitsCopy, phraseSnapshot.t9Index, t9Constraints)) {
                     if (seenTexts.add(phrase.text)) matched.add(phrase)
                 }
                 for (reading in exactReadings) {
@@ -1776,7 +2149,9 @@ class CnimeInputMethodService :
                 emptyList()
             }
             val finalCands = mergeCustomAndExtras(words, matchedCustom, nextExtras)
-            val meta = words.associate { it.text to LocalMeta(it.pinyin, it.consumed, it.isTailCompletion, it.baseScore) }
+            val meta = words.associate {
+                it.text to LocalMeta(it.pinyin, it.consumed, it.isTailCompletion, it.baseScore, it.syllableSpans)
+            }
             val sidebarItems = result?.sidebar.orEmpty()
             val sidebar = sidebarItems.map { it.syllable }
             val sidebarCons = sidebarItems.map { it.consumedDigits.toInt() }
@@ -1784,6 +2159,45 @@ class CnimeInputMethodService :
             val hasValidDecode = (result?.exactCandidateCount ?: 0u) > 0u ||
                 normPy.any { it in 'a'..'z' } ||
                 dispPy.any { it in 'a'..'z' }
+            val exactSpanLists = words
+                .asSequence()
+                .filter { !it.isTailCompletion && it.consumed == 0 && it.syllableSpans.any { sp -> sp.isUnlockedSpan } }
+                .map { it.syllableSpans }
+                .toList()
+                .ifEmpty {
+                    words
+                        .asSequence()
+                        .filter { it.consumed == 0 && it.syllableSpans.any { sp -> sp.isUnlockedSpan } }
+                        .map { it.syllableSpans }
+                        .take(1)
+                        .toList()
+                }
+            val freshPills = T9ConstraintController.buildPillSlots(lockedCopy.size, exactSpanLists, t9Constraints)
+            val resolvedSlotForQuery = T9ConstraintController.reconcileFocusSlot(
+                previous = focusSlotCopy,
+                pills = freshPills,
+                fallbackToDefault = true,
+            )?.let { it.startDigit to it.endDigit }
+            val slotOptions = if (s != null && resolvedSlotForQuery != null && resolvedSlotForQuery.second > resolvedSlotForQuery.first) {
+                runCatching {
+                    s.queryT9SlotOptions(
+                        lockedCopy,
+                        digitsCopy,
+                        ffiConstraints,
+                        resolvedSlotForQuery.first.toUInt(),
+                        resolvedSlotForQuery.second.toUInt(),
+                    )
+                }.getOrDefault(emptyList()).map {
+                    Layouts.T9CollapsedSlotOption(
+                        startDigit = it.startDigit.toInt(),
+                        endDigit = it.endDigit.toInt(),
+                        syllable = it.syllable,
+                        isCrossBoundary = it.isCrossBoundary,
+                    )
+                }
+            } else {
+                emptyList()
+            }
             return DecodeOutput(
                 epoch = curEpoch,
                 generation = nextGen,
@@ -1797,6 +2211,8 @@ class CnimeInputMethodService :
                 t9Sidebar = sidebar,
                 t9SidebarConsumed = sidebarCons,
                 t9SidebarKinds = sidebarKinds,
+                t9SlotOptionsSlot = resolvedSlotForQuery,
+                t9SlotOptions = slotOptions,
                 customMatches = matchedCustom,
                 extras = nextExtras,
                 candidates = finalCands,
@@ -1884,11 +2300,29 @@ class CnimeInputMethodService :
             t9SidebarKinds = out.t9SidebarKinds
             t9SidebarStale = false
             t9HasValidDecode = out.t9HasValidDecode
+            if (out.t9SlotOptionsSlot != null) {
+                cachedSlotOptionsSlot = out.t9SlotOptionsSlot
+                cachedSlotOptions = out.t9SlotOptions
+                inFlightSlotOptionsSlot = null
+            } else {
+                invalidateSlotOptionsCache()
+            }
         }
         customMatches = out.customMatches
         extras = out.extras
         candidates = out.candidates
         localMeta = out.localMeta
+        if (out.isT9) {
+            val freshPills = currentT9PillSlots()
+            collapsedRailTarget = T9ConstraintController.reconcileCollapsedRailTarget(collapsedRailTarget, freshPills)
+            if (expandedFocusSlot != null || expanded) {
+                expandedFocusSlot = T9ConstraintController.reconcileFocusSlot(
+                    previous = expandedFocusSlot,
+                    pills = freshPills,
+                    fallbackToDefault = expanded,
+                )?.let { it.startDigit to it.endDigit }
+            }
+        }
         if (forCommit) return
         syncInlineComposing()
         render(resetCandidateScroll = true)
@@ -2020,6 +2454,7 @@ class CnimeInputMethodService :
             val prevLockedDigits = t9LockedDigits.toList()
             val prevDigits = t9Digits.toString()
             val prevDisplay = pinyinDisplay()
+            val prevConstraints = t9ConstraintController.activeConstraints.toList()
             val lCount = t9LockedSyllables.size
             // Bijection with Rust `decode_t9` (SA-01): preserve trailing `'` so totalUnits matches 1:1.
             val engineDigits = t9Digits.toString()
@@ -2054,6 +2489,7 @@ class CnimeInputMethodService :
                         restoreT9LockedDigits = prevLockedDigits,
                         restoreT9Digits = prevDigits,
                         restoreT9PinyinDisplay = prevDisplay,
+                        restoreT9Constraints = prevConstraints,
                         recordedAtMs = nowMs,
                     ),
                     enabled = undoPinyinEnabled,
@@ -2066,17 +2502,40 @@ class CnimeInputMethodService :
                 t9LockedSyllables.clear()
                 t9LockedDigits.clear()
                 t9Digits.clear()
+                t9ConstraintController.clear()
             } else if (c.consumed <= lCount) {
                 repeat(c.consumed) {
                     if (t9LockedSyllables.isNotEmpty()) t9LockedSyllables.removeAt(0)
                     if (t9LockedDigits.isNotEmpty()) t9LockedDigits.removeAt(0)
                 }
+                t9ConstraintController.clearJustConstrained()
             } else {
                 val digitDrop = (c.consumed - lCount).coerceAtMost(t9Digits.length)
+                val consumedPureDigits = T9ConstraintController.countPureT9Digits(t9Digits.substring(0, digitDrop))
                 t9LockedSyllables.clear()
                 t9LockedDigits.clear()
                 t9Digits.delete(0, digitDrop)
                 while (t9Digits.isNotEmpty() && t9Digits[0] == '\'') t9Digits.deleteCharAt(0)
+                t9ConstraintController.onLeadingDigitsConsumed(consumedPureDigits)
+                // Shift active rail/expanded focus coordinates left by -d_drop or reset if consumed.
+                collapsedRailTarget = when (val cur = collapsedRailTarget) {
+                    CollapsedRailTarget.Slot0Prefix -> CollapsedRailTarget.Slot0Prefix
+                    is CollapsedRailTarget.SlotInterval -> {
+                        if (cur.startDigit >= consumedPureDigits) {
+                            CollapsedRailTarget.SlotInterval(
+                                startDigit = cur.startDigit - consumedPureDigits,
+                                endDigit = cur.endDigit - consumedPureDigits,
+                                slotOrdinal = cur.slotOrdinal,
+                            )
+                        } else {
+                            CollapsedRailTarget.Slot0Prefix
+                        }
+                    }
+                }
+                expandedFocusSlot = expandedFocusSlot?.let { (s, e) ->
+                    if (s >= consumedPureDigits) (s - consumedPureDigits) to (e - consumedPureDigits) else null
+                }
+                invalidateSlotOptionsCache()
             }
             t9JustLocked = false
 
@@ -2210,8 +2669,14 @@ class CnimeInputMethodService :
     }
 
     private fun pickCandidate(index: Int) {
+        val visibleCandidate = if (index > 0) candidates.getOrNull(index) else null
         if (!emojiSearch) ensureLatestDecodedSync()
-        val c = candidates.getOrNull(index) ?: return
+        val c = if (visibleCandidate != null) {
+            candidates.firstOrNull { it.text == visibleCandidate.text && it.consumed == visibleCandidate.consumed }
+                ?: candidates.getOrNull(index)
+        } else {
+            candidates.getOrNull(index)
+        } ?: return
         if (emojiSearch) {
             // A found emoji: typed and remembered; the search stays open for the next one.
             commitText(c.text)
@@ -2359,11 +2824,12 @@ class CnimeInputMethodService :
             if (candidates.isEmpty()) {
                 val seq = decodeInputSeq.incrementAndGet()
                 val curEpoch = epoch
+                val useT9 = isT9Active
                 val nextGen = allocateNextGeneration()
                 val out = computeDecodeOutput(
                     curEpoch,
                     nextGen,
-                    isT9Active,
+                    useT9,
                     false,
                     isPassword,
                     ImePrefs.pinyinSymbols(this),
@@ -2372,6 +2838,8 @@ class CnimeInputMethodService :
                     composing.toString(),
                     t9LockedSyllables.toList(),
                     t9Digits.toString(),
+                    if (useT9) t9ConstraintController.activeConstraints.toList() else emptyList(),
+                    null,
                     textBeforeCursor(),
                 )
                 applyDecodeOutput(seq, out, forCommit = true)
@@ -2451,6 +2919,7 @@ class CnimeInputMethodService :
                 TopBar.LinkStatus(
                     text = "$prefix · ${rtt}ms",
                     tone = tone,
+                    compactText = "PC·${rtt}ms",
                     clickable = true,
                     contentDescription = "已连接电脑，点按查看通道，长按进入协同设置",
                 )
@@ -2804,6 +3273,7 @@ class CnimeInputMethodService :
         link = TopBar.LinkStatus(
             text = "$prefix · ${medMs}ms",
             tone = if (medMs > SLOW_LINK_WARN_MS) TopBar.Tone.WARN else TopBar.Tone.OK,
+            compactText = "PC·${medMs}ms",
             clickable = true,
             contentDescription = "已连接电脑，点按查看当前通道",
         )
@@ -2817,12 +3287,15 @@ class CnimeInputMethodService :
                 fromPc = item.fromRemote,
                 isTailCompletion = meta?.isTailCompletion ?: false,
                 baseScore = meta?.baseScore,
+                isLowConfidence = item.isLowConfidence,
+                syllableSpans = meta?.syllableSpans.orEmpty(),
             )
         }
         val mergedWords = RemoteRerankCoordinator.mergeRerankedIntoStratified(
             currentWords = currentWords,
             reranked = reranked,
             isSameSpan = { !it.isTailCompletion && it.consumed == request.targetConsumed },
+            isLowConfidence = { it.isLowConfidence },
         )
         val merged = mergeCustomAndExtras(mergedWords, customMatches, extras)
         val interacting = (expanded && root?.panel?.isInteracting == true) ||
@@ -2838,7 +3311,11 @@ class CnimeInputMethodService :
         pendingRemoteCandidates = null
         candidates = merged
         if (expanded) {
-            root?.panel?.setCandidates(candidateItems(), candidateRuby(), resetScroll = false)
+            if (isT9Active) {
+                root?.panel?.setT9ExpandedState(buildExpandedT9State(), resetScroll = false)
+            } else {
+                root?.panel?.setCandidates(candidateItems(includeLowConfidence = true), candidateRuby(), resetScroll = false)
+            }
         }
         renderTopBar(resetCandidateScroll = false)
     }
@@ -2917,6 +3394,9 @@ class CnimeInputMethodService :
             is KeyAction.T9Digit -> onT9Digit(action.digit)
             KeyAction.T9One -> onT9One()
             is KeyAction.T9LockSyllable -> onT9LockSyllable(action.syllable, action.consumedDigits)
+            is KeyAction.T9ConstrainSlot -> applyT9SlotConstraint(action.startDigit, action.endDigit, action.syllable)
+            is KeyAction.T9ClearSlotConstraint -> clearT9SlotConstraint(action.startDigit, action.endDigit)
+            KeyAction.T9ResetRailToSlot0 -> resetCollapsedT9RailToSlot0()
             KeyAction.ClearComposition -> onClearComposition()
             is KeyAction.Text -> commitSymbol(action.text)
             is KeyAction.Pair -> commitPair(action.open, action.close)
@@ -3079,8 +3559,11 @@ class CnimeInputMethodService :
         clearPrediction(clearChain = false)
         val enteringComposing = !hasComposition()
         t9JustLocked = false
+        t9ConstraintController.clearJustConstrained()
+        invalidateSlotOptionsCache()
         t9Digits.append(digit)
         if (enteringComposing) {
+            collapsedRailTarget = CollapsedRailTarget.Slot0Prefix
             root?.keyboard?.scrollSideToTop()
         }
         updateComposition()
@@ -3093,6 +3576,8 @@ class CnimeInputMethodService :
         }
         if (t9Digits.isNotEmpty() && t9Digits.last() != '\'') {
             t9JustLocked = false
+            t9ConstraintController.clearJustConstrained()
+            invalidateSlotOptionsCache()
             t9Digits.append('\'')
             updateComposition()
         }
@@ -3103,10 +3588,16 @@ class CnimeInputMethodService :
         var take = consumedDigits.coerceIn(0, t9Digits.length)
         while (take < t9Digits.length && t9Digits[take] == '\'') take++
         if (take <= 0) return
+        val consumedChunk = t9Digits.substring(0, take)
+        val dDrop = T9ConstraintController.countPureT9Digits(consumedChunk)
         t9LockedSyllables.add(syllable)
-        t9LockedDigits.add(t9Digits.substring(0, take))
+        t9LockedDigits.add(consumedChunk)
         t9Digits.delete(0, take)
         t9JustLocked = true
+        t9ConstraintController.onLeadingDigitsConsumed(dDrop)
+        collapsedRailTarget = CollapsedRailTarget.Slot0Prefix
+        expandedFocusSlot = null
+        invalidateSlotOptionsCache()
         // Mark sidebar stale instead of clearing it so rapid double-taps cannot re-lock stale spans
         // while keeping the rail visually stable until fresh decode lands.
         t9SidebarStale = true
@@ -3125,13 +3616,128 @@ class CnimeInputMethodService :
                 restored.append(t9LockedDigits.removeAt(index))
             }
         }
+        val dAdd = T9ConstraintController.countPureT9Digits(restored)
         t9Digits.insert(0, restored)
         t9JustLocked = false
+        t9ConstraintController.onLeadingDigitsPrepended(dAdd)
+        collapsedRailTarget = CollapsedRailTarget.Slot0Prefix
+        expandedFocusSlot = null
+        invalidateSlotOptionsCache()
         t9SidebarStale = true
         t9DisplayState.onSyllableLocked(t9LockedSyllables, t9Digits.toString())
         root?.keyboard?.scrollSideToTop()
         clearPartialComposition()
         updateComposition()
+    }
+
+    private fun applyT9SlotConstraint(startDigit: Int, endDigit: Int, syllable: String) {
+        if (!isT9Active || !hasComposition()) return
+        val changed = t9ConstraintController.applyConstraint(startDigit, endDigit, syllable)
+        if (!changed) return
+        t9JustLocked = false
+        if (expanded) {
+            expandedSingleCharTab = false
+            expandedFocusSlot = startDigit to endDigit
+        } else {
+            val ordinal = (collapsedRailTarget as? CollapsedRailTarget.SlotInterval)?.slotOrdinal
+                ?: currentT9PillSlots().firstOrNull { it.startDigit == startDigit }?.slotOrdinal
+                ?: (t9LockedSyllables.size + 1)
+            collapsedRailTarget = CollapsedRailTarget.SlotInterval(startDigit, endDigit, ordinal)
+        }
+        // 0ms optimistic full-pool filter (including soft-folded exact sentences, strictly excluding
+        // Tier-1 tail completions from hijacking #1 during out-of-pool rescue).
+        val active = t9ConstraintController.activeConstraints
+        val optimistic = T9ConstraintController.filterOptimisticPool(
+            candidates = candidates,
+            constraints = active,
+            isExtra = { it.extra },
+            isTailCompletion = { it.isTailCompletion },
+            consumedOf = { it.consumed },
+            spansOf = { it.syllableSpans },
+            clearLowConfidence = { it.copy(isLowConfidence = false) },
+        )
+        if (optimistic != null) {
+            candidates = optimistic
+            val leadPy = optimistic
+                .firstOrNull { !it.isTailCompletion && it.consumed == 0 }
+                ?.pinyin
+                .orEmpty()
+                .trim()
+            if (leadPy.isNotEmpty()) {
+                t9DisplayState.onDecodeResult(t9LockedSyllables, t9Digits.toString(), leadPy.replace(' ', '\''))
+            }
+        }
+        syncInlineComposing()
+        scheduleDecode()
+        render(resetCandidateScroll = true)
+    }
+
+    private fun clearT9SlotConstraint(startDigit: Int, endDigit: Int) {
+        if (!isT9Active || !hasComposition()) return
+        if (!t9ConstraintController.removeConstraintOverlapping(startDigit, endDigit)) return
+        t9JustLocked = false
+        invalidateSlotOptionsCache()
+        scheduleDecode()
+        render(resetCandidateScroll = false)
+    }
+
+    private fun resetCollapsedT9RailToSlot0() {
+        if (collapsedRailTarget == CollapsedRailTarget.Slot0Prefix) return
+        collapsedRailTarget = CollapsedRailTarget.Slot0Prefix
+        if (!expanded) {
+            root?.showKeys(currentLayout())
+            renderTopBar(resetCandidateScroll = false)
+        }
+    }
+
+    override fun onT9SyllablePillClick(pill: TopBar.T9SyllablePill) {
+        if (!isT9Active || !hasComposition()) return
+        if (pill.isLocked) {
+            clearT9SlotConstraint(pill.startDigit, pill.endDigit)
+            return
+        }
+        if (expanded) {
+            expandedSingleCharTab = false
+            expandedFocusSlot = pill.startDigit to pill.endDigit
+            querySlotOptionsAsync(pill.startDigit, pill.endDigit)
+            root?.panel?.setT9ExpandedState(buildExpandedT9State(), resetScroll = false)
+            renderTopBar(resetCandidateScroll = false)
+            return
+        }
+        val cur = collapsedRailTarget
+        if (cur is CollapsedRailTarget.SlotInterval &&
+            cur.startDigit == pill.startDigit &&
+            cur.endDigit == pill.endDigit
+        ) {
+            resetCollapsedT9RailToSlot0()
+            return
+        }
+        collapsedRailTarget = CollapsedRailTarget.SlotInterval(pill.startDigit, pill.endDigit, pill.slotOrdinal)
+        querySlotOptionsAsync(pill.startDigit, pill.endDigit)
+        root?.showKeys(currentLayout())
+        renderTopBar(resetCandidateScroll = false)
+    }
+
+    override fun onExpandedT9SelectOption(startDigit: Int, endDigit: Int, syllable: String) {
+        applyT9SlotConstraint(startDigit, endDigit, syllable)
+    }
+
+    override fun onExpandedT9ClearSlotConstraint(startDigit: Int, endDigit: Int) {
+        clearT9SlotConstraint(startDigit, endDigit)
+    }
+
+    override fun onExpandedT9ToggleSingleCharTab(enabled: Boolean) {
+        if (!isT9Active || !expanded) return
+        if (expandedSingleCharTab == enabled) return
+        expandedSingleCharTab = enabled
+        if (!enabled) expandedSingleCharPinyin = null
+        root?.panel?.setT9ExpandedState(buildExpandedT9State(), resetScroll = false)
+    }
+
+    override fun onExpandedT9SelectSingleCharPinyin(pinyin: String?) {
+        if (!isT9Active || !expanded || !expandedSingleCharTab) return
+        expandedSingleCharPinyin = pinyin
+        root?.panel?.setT9ExpandedState(buildExpandedT9State(), resetScroll = false)
     }
 
     private fun commitSymbol(text: String) {
@@ -3175,23 +3781,50 @@ class CnimeInputMethodService :
         }
         if (t9LockedSyllables.isNotEmpty() || t9Digits.isNotEmpty()) {
             clearPartialComposition()
+            // Single-tap Backspace immediately after applying a T9 slot constraint atomically undoes
+            // that constraint without deleting any typed digit (Iron Rule #6).
+            if (t9ConstraintController.undoLastConstraintIfJustConstrained(isRepeat = isRepeat)) {
+                t9JustLocked = false
+                invalidateSlotOptionsCache()
+                scheduleDecode()
+                render(resetCandidateScroll = false)
+                return
+            }
             val prevLockedCount = t9LockedSyllables.size
             if (t9JustLocked && t9LockedSyllables.isNotEmpty()) {
                 t9LockedSyllables.removeAt(t9LockedSyllables.size - 1)
                 val restored = if (t9LockedDigits.isNotEmpty()) t9LockedDigits.removeAt(t9LockedDigits.size - 1) else ""
+                val dAdd = T9ConstraintController.countPureT9Digits(restored)
                 t9Digits.insert(0, restored)
+                t9ConstraintController.onLeadingDigitsPrepended(dAdd)
                 t9JustLocked = false
             } else if (t9Digits.isNotEmpty()) {
                 t9Digits.deleteCharAt(t9Digits.length - 1)
+                val remPure = T9ConstraintController.countPureT9Digits(t9Digits)
+                t9ConstraintController.onDigitsTrimmedTo(remPure)
+                val curRail = collapsedRailTarget
+                if (curRail is CollapsedRailTarget.SlotInterval && curRail.endDigit > remPure) {
+                    collapsedRailTarget = CollapsedRailTarget.Slot0Prefix
+                }
+                val curExp = expandedFocusSlot
+                if (curExp != null && curExp.second > remPure) {
+                    expandedFocusSlot = null
+                }
+                invalidateSlotOptionsCache()
                 t9JustLocked = false
             } else if (t9LockedSyllables.isNotEmpty()) {
                 t9LockedSyllables.removeAt(t9LockedSyllables.size - 1)
                 val restored = if (t9LockedDigits.isNotEmpty()) t9LockedDigits.removeAt(t9LockedDigits.size - 1) else ""
+                val dAdd = T9ConstraintController.countPureT9Digits(restored)
                 t9Digits.insert(0, restored)
+                t9ConstraintController.onLeadingDigitsPrepended(dAdd)
                 t9JustLocked = false
             }
             if (t9LockedSyllables.size != prevLockedCount) {
                 t9SidebarStale = true
+                collapsedRailTarget = CollapsedRailTarget.Slot0Prefix
+                expandedFocusSlot = null
+                invalidateSlotOptionsCache()
                 t9DisplayState.onSyllableLocked(t9LockedSyllables, t9Digits.toString())
                 root?.keyboard?.scrollSideToTop()
             }
@@ -3256,6 +3889,7 @@ class CnimeInputMethodService :
                     t9LockedSyllables.addAll(undone.restoreT9LockedSyllables)
                     t9LockedDigits.addAll(undone.restoreT9LockedDigits)
                     t9Digits.append(undone.restoreT9Digits)
+                    t9ConstraintController.restore(undone.restoreT9Constraints)
                     t9JustLocked = false
                     if (undone.restoreT9PinyinDisplay.isNotEmpty()) {
                         t9DisplayState.onDecodeResult(
@@ -4031,6 +4665,21 @@ class CnimeInputMethodService :
             candidates = pending.third
         }
         expanded = true
+        expandedSingleCharTab = false
+        expandedSingleCharPinyin = null
+        if (isT9Active) {
+            val pills = currentT9PillSlots()
+            val carried = (collapsedRailTarget as? CollapsedRailTarget.SlotInterval)?.let { it.startDigit to it.endDigit }
+            val chosen = if (carried != null && pills.any { it.startDigit == carried.first && it.endDigit == carried.second }) {
+                carried
+            } else {
+                T9ConstraintController.selectDefaultFocusSlot(pills)?.let { it.startDigit to it.endDigit }
+            }
+            expandedFocusSlot = chosen
+            if (chosen != null) {
+                querySlotOptionsAsync(chosen.first, chosen.second)
+            }
+        }
         render()
     }
 
@@ -4041,6 +4690,8 @@ class CnimeInputMethodService :
             candidates = pending.third
         }
         expanded = false
+        expandedSingleCharTab = false
+        expandedSingleCharPinyin = null
         render(resetCandidateScroll = false)
     }
 
@@ -4059,7 +4710,11 @@ class CnimeInputMethodService :
         pendingRemoteCandidates = null
         if (pending.first != epoch || pending.second != generation) return
         candidates = pending.third
-        root?.panel?.setCandidates(candidateItems(), candidateRuby(), resetScroll = false)
+        if (isT9Active) {
+            root?.panel?.setT9ExpandedState(buildExpandedT9State(), resetScroll = false)
+        } else {
+            root?.panel?.setCandidates(candidateItems(includeLowConfidence = true), candidateRuby(), resetScroll = false)
+        }
         renderTopBar(resetCandidateScroll = false)
     }
 

@@ -1,9 +1,12 @@
 package link.socie.ime
 
+import kotlin.math.ln
+
 /**
  * Pure-Kotlin editing state helpers extracted from [CnimeInputMethodService] so core IME
  * ergonomics (atomic single-backspace undo commit, English double-space period, keyboard height
- * presets) can be exhaustively verified with fast JVM unit tests.
+ * presets, and T9 arbitrary-slot disambiguation constraints) can be exhaustively verified with
+ * fast JVM unit tests.
  */
 object KeyHeightPreset {
     const val COMPACT = 0
@@ -189,6 +192,426 @@ class AutoReplaceUndoBuffer(
 }
 
 /**
+ * Pure `'2'..'9'` half-open digit interval `[startDigit, endDigit)` of one unlocked T9 syllable.
+ * Leading locked prefix syllables carry `startDigit == 0 && endDigit == 0`.
+ */
+data class T9Span(
+    val startDigit: Int,
+    val endDigit: Int,
+    val syllable: String,
+) {
+    val isUnlockedSpan: Boolean get() = endDigit > startDigit
+}
+
+/**
+ * Pure `'2'..'9'` half-open digit interval constraint orthogonal to `t9LockedSyllables`.
+ */
+data class T9Constraint(
+    val startDigit: Int,
+    val endDigit: Int,
+    val syllable: String,
+)
+
+/**
+ * Computed top-bar T9 syllable pill metadata for one unlocked syllable slot.
+ */
+data class T9PillSlot(
+    val startDigit: Int,
+    val endDigit: Int,
+    val syllable: String,
+    val slotOrdinal: Int,
+    val isLocked: Boolean,
+    val isAmbiguous: Boolean,
+    val entropyBits: Double,
+)
+
+/**
+ * Target of the collapsed T9 left rail: default `slot 0` prefix locking, or a temporary
+ * arbitrary-interval disambiguation view opened by tapping a top-bar syllable pill.
+ */
+sealed class CollapsedRailTarget {
+    data object Slot0Prefix : CollapsedRailTarget()
+    data class SlotInterval(
+        val startDigit: Int,
+        val endDigit: Int,
+        val slotOrdinal: Int,
+    ) : CollapsedRailTarget()
+}
+
+/**
+ * Pure-Kotlin controller managing arbitrary-interval T9 syllable constraints (`activeConstraints`)
+ * orthogonally to `t9LockedSyllables`, including:
+ * - non-overlapping interval merging and removal,
+ * - single-tap Backspace atomic constraint undo (`justConstrained`, disabled on key repeat),
+ * - exact pure-digit coordinate shifts on prefix lock (`-d_drop`), prefix unlock (`+d_add`),
+ *   partial prefix commit (`-d_drop`), and trailing backspace trimming,
+ * - 0ms optimistic full-pool filtering and oracle-free max Shannon entropy slot selection.
+ */
+class T9ConstraintController {
+    private var constraints: List<T9Constraint> = emptyList()
+    private val undoStack = ArrayDeque<List<T9Constraint>>()
+
+    /** True immediately after applying a constraint; cleared on any other mutation or key repeat. */
+    var justConstrained: Boolean = false
+        private set
+
+    val activeConstraints: List<T9Constraint>
+        get() = constraints
+
+    val isEmpty: Boolean
+        get() = constraints.isEmpty()
+
+    fun clear() {
+        constraints = emptyList()
+        undoStack.clear()
+        justConstrained = false
+    }
+
+    fun clearJustConstrained() {
+        justConstrained = false
+    }
+
+    /**
+     * Applies `[startDigit, endDigit) = syllable`, replacing any overlapping constraint.
+     * Pushes the previous state onto the single-step Backspace undo stack and sets [justConstrained].
+     * Returns `true` if the constraint set changed.
+     */
+    fun applyConstraint(startDigit: Int, endDigit: Int, syllable: String): Boolean {
+        val cleanSyl = syllable.trim().lowercase()
+        if (startDigit < 0 || endDigit <= startDigit || cleanSyl.isEmpty()) return false
+        if (constraints.any { it.startDigit == startDigit && it.endDigit == endDigit && it.syllable == cleanSyl }) {
+            return false
+        }
+        if (undoStack.size >= MAX_UNDO_DEPTH) {
+            undoStack.removeFirst()
+        }
+        undoStack.addLast(constraints)
+        val filtered = constraints.filterNot { overlaps(it.startDigit, it.endDigit, startDigit, endDigit) }
+        constraints = (filtered + T9Constraint(startDigit, endDigit, cleanSyl)).sortedBy { it.startDigit }
+        justConstrained = true
+        return true
+    }
+
+    /**
+     * Removes any active constraint overlapping `[startDigit, endDigit)` and clears single-step
+     * Backspace undo history. Returns `true` if at least one constraint was removed.
+     */
+    fun removeConstraintOverlapping(startDigit: Int, endDigit: Int): Boolean {
+        val next = constraints.filterNot { overlaps(it.startDigit, it.endDigit, startDigit, endDigit) }
+        if (next.size == constraints.size) {
+            justConstrained = false
+            return false
+        }
+        constraints = next
+        undoStack.clear()
+        justConstrained = false
+        return true
+    }
+
+    /**
+     * Atomically undoes the most recently applied constraint on a single Backspace tap
+     * (`!isRepeat && justConstrained`). Key repeats clear the undo guard and return `false`.
+     */
+    fun undoLastConstraintIfJustConstrained(isRepeat: Boolean): Boolean {
+        if (isRepeat || !justConstrained) {
+            justConstrained = false
+            if (isRepeat) undoStack.clear()
+            return false
+        }
+        justConstrained = false
+        val previous = undoStack.removeLastOrNull() ?: return false
+        constraints = previous
+        return true
+    }
+
+    /** Drops any constraint whose `endDigit` exceeds [remainingPureDigitCount] after Backspace. */
+    fun onDigitsTrimmedTo(remainingPureDigitCount: Int) {
+        val cap = remainingPureDigitCount.coerceAtLeast(0)
+        constraints = constraints.filter { it.startDigit >= 0 && it.endDigit > it.startDigit && it.endDigit <= cap }
+        undoStack.clear()
+        justConstrained = false
+    }
+
+    /**
+     * Shifts surviving constraints left by `-consumedPureDigits` after locking a leading prefix
+     * syllable or committing a partial prefix candidate, dropping any constraint intersecting
+     * `[0, consumedPureDigits)`.
+     */
+    fun onLeadingDigitsConsumed(consumedPureDigits: Int) {
+        undoStack.clear()
+        justConstrained = false
+        if (consumedPureDigits <= 0) return
+        constraints = constraints
+            .asSequence()
+            .filter { it.startDigit >= consumedPureDigits }
+            .map {
+                T9Constraint(
+                    startDigit = it.startDigit - consumedPureDigits,
+                    endDigit = it.endDigit - consumedPureDigits,
+                    syllable = it.syllable,
+                )
+            }
+            .toList()
+    }
+
+    /**
+     * Shifts all constraints right by `+prependedPureDigits` after unlocking a leading prefix
+     * syllable back into `t9Digits`.
+     */
+    fun onLeadingDigitsPrepended(prependedPureDigits: Int) {
+        undoStack.clear()
+        justConstrained = false
+        if (prependedPureDigits <= 0) return
+        constraints = constraints.map {
+            T9Constraint(
+                startDigit = it.startDigit + prependedPureDigits,
+                endDigit = it.endDigit + prependedPureDigits,
+                syllable = it.syllable,
+            )
+        }
+    }
+
+    /** Restores a previously snapshotted constraint set (e.g. opt-in Backspace restore). */
+    fun restore(snapshot: List<T9Constraint>) {
+        constraints = snapshot
+            .filter { it.startDigit >= 0 && it.endDigit > it.startDigit && it.syllable.isNotBlank() }
+            .map { it.copy(syllable = it.syllable.trim().lowercase()) }
+            .sortedBy { it.startDigit }
+        undoStack.clear()
+        justConstrained = false
+    }
+
+    /** Returns the active constraint overlapping `[startDigit, endDigit)`, or `null` if none. */
+    fun constraintForInterval(startDigit: Int, endDigit: Int): T9Constraint? =
+        constraints.firstOrNull { overlaps(it.startDigit, it.endDigit, startDigit, endDigit) }
+
+    companion object {
+        private const val MAX_UNDO_DEPTH = 16
+        private val LN2 = ln(2.0)
+
+        fun countPureT9Digits(raw: CharSequence): Int {
+            var count = 0
+            for (i in 0 until raw.length) {
+                if (raw[i] in '2'..'9') count++
+            }
+            return count
+        }
+
+        fun overlaps(aStart: Int, aEnd: Int, bStart: Int, bEnd: Int): Boolean =
+            aEnd > bStart && aStart < bEnd
+
+        /**
+         * Checks whether a candidate's unlocked [spans] are compatible with [constraints]:
+         * - Every unlocked span overlapping any constraint must match that constraint's exact
+         *   interval `[startDigit, endDigit)` and lowercase syllable.
+         * - When [requireCoverAll] is `true` (full-sentence candidates), every constraint must be
+         *   explicitly realized by a matching unlocked span.
+         * - When [requireCoverAll] is `false` (partial prefix candidates), constraints lying
+         *   strictly past the prefix's covered digit end remain unaffected and compatible, while
+         *   prefixes that cross or contradict any constraint are rejected.
+         */
+        fun spansCompatibleWithConstraints(
+            spans: List<T9Span>,
+            constraints: List<T9Constraint>,
+            requireCoverAll: Boolean = true,
+        ): Boolean {
+            if (constraints.isEmpty()) return true
+            val unlocked = spans.filter { it.isUnlockedSpan }
+            if (unlocked.isEmpty()) {
+                return !requireCoverAll
+            }
+            for (span in unlocked) {
+                for (c in constraints) {
+                    if (overlaps(span.startDigit, span.endDigit, c.startDigit, c.endDigit)) {
+                        if (span.startDigit != c.startDigit ||
+                            span.endDigit != c.endDigit ||
+                            !span.syllable.equals(c.syllable, ignoreCase = true)
+                        ) {
+                            return false
+                        }
+                    }
+                }
+            }
+            if (requireCoverAll) {
+                for (c in constraints) {
+                    val matched = unlocked.any {
+                        it.startDigit == c.startDigit &&
+                            it.endDigit == c.endDigit &&
+                            it.syllable.equals(c.syllable, ignoreCase = true)
+                    }
+                    if (!matched) return false
+                }
+            } else {
+                val maxEnd = unlocked.maxOf { it.endDigit }
+                for (c in constraints) {
+                    if (c.endDigit <= maxEnd) {
+                        val matched = unlocked.any {
+                            it.startDigit == c.startDigit &&
+                                it.endDigit == c.endDigit &&
+                                it.syllable.equals(c.syllable, ignoreCase = true)
+                        }
+                        if (!matched) return false
+                    }
+                }
+            }
+            return true
+        }
+
+        /**
+         * Builds top-bar T9 syllable pills from the exact full-sentence pool's unlocked spans
+         * (`exactSentenceSpansList`, with `#1` at index 0) and computes Shannon entropy per slot.
+         */
+        fun buildPillSlots(
+            lockedCount: Int,
+            exactSentenceSpansList: List<List<T9Span>>,
+            activeConstraints: List<T9Constraint>,
+        ): List<T9PillSlot> {
+            val leadSpans = exactSentenceSpansList.firstOrNull()?.filter { it.isUnlockedSpan }.orEmpty()
+            if (leadSpans.isEmpty()) return emptyList()
+            val pills = ArrayList<T9PillSlot>(leadSpans.size)
+            for ((idx, lead) in leadSpans.withIndex()) {
+                val locked = activeConstraints.firstOrNull {
+                    it.startDigit == lead.startDigit && it.endDigit == lead.endDigit
+                }
+                val counts = LinkedHashMap<String, Int>()
+                for (candSpans in exactSentenceSpansList) {
+                    val hit = candSpans.firstOrNull {
+                        it.isUnlockedSpan && it.startDigit == lead.startDigit && it.endDigit == lead.endDigit
+                    } ?: candSpans.firstOrNull {
+                        it.isUnlockedSpan && it.startDigit == lead.startDigit
+                    }
+                    if (hit != null && hit.syllable.isNotEmpty()) {
+                        val key = hit.syllable.lowercase()
+                        counts[key] = (counts[key] ?: 0) + 1
+                    }
+                }
+                val total = counts.values.sum()
+                var entropy = 0.0
+                if (total > 0 && counts.size >= 2) {
+                    for (cnt in counts.values) {
+                        val p = cnt.toDouble() / total.toDouble()
+                        if (p > 0.0) {
+                            entropy -= p * (ln(p) / LN2)
+                        }
+                    }
+                }
+                pills += T9PillSlot(
+                    startDigit = lead.startDigit,
+                    endDigit = lead.endDigit,
+                    syllable = locked?.syllable ?: lead.syllable,
+                    slotOrdinal = lockedCount + idx + 1,
+                    isLocked = locked != null,
+                    isAmbiguous = locked == null && counts.size >= 2,
+                    entropyBits = entropy,
+                )
+            }
+            return pills
+        }
+
+        /**
+         * Oracle-free default focus selector for entering the expanded T9 panel: picks the
+         * unconstrained slot with maximum Shannon entropy `H_i`; falls back to `slot 0` when all
+         * slots have `0 bits` entropy.
+         */
+        fun selectDefaultFocusSlot(pills: List<T9PillSlot>): T9PillSlot? {
+            if (pills.isEmpty()) return null
+            val bestUnconstrained = pills
+                .asSequence()
+                .filter { !it.isLocked && it.entropyBits > 1e-6 }
+                .maxByOrNull { it.entropyBits }
+            return bestUnconstrained ?: pills.first()
+        }
+
+        /**
+         * Reconciles a previously focused slot `(startDigit, endDigit)` against freshly decoded
+         * [pills]: prefers an exact interval match, then snaps to a pill sharing the same
+         * `startDigit` (e.g. after undoing a cross-boundary constraint `[0, 3)` back to `[0, 2)`),
+         * and otherwise falls back to [selectDefaultFocusSlot] when [fallbackToDefault] is `true`.
+         */
+        fun reconcileFocusSlot(
+            previous: Pair<Int, Int>?,
+            pills: List<T9PillSlot>,
+            fallbackToDefault: Boolean = true,
+        ): T9PillSlot? {
+            if (pills.isEmpty()) return null
+            if (previous != null) {
+                pills.firstOrNull { it.startDigit == previous.first && it.endDigit == previous.second }
+                    ?.let { return it }
+                pills.firstOrNull { it.startDigit == previous.first }
+                    ?.let { return it }
+            }
+            return if (fallbackToDefault) selectDefaultFocusSlot(pills) else null
+        }
+
+        /**
+         * Reconciles [CollapsedRailTarget] against freshly decoded [pills], snapping stale
+         * cross-boundary intervals and refreshing `slotOrdinal` (e.g. after partial prefix commit)
+         * or returning [CollapsedRailTarget.Slot0Prefix] if the slot no longer exists.
+         */
+        fun reconcileCollapsedRailTarget(
+            previous: CollapsedRailTarget,
+            pills: List<T9PillSlot>,
+        ): CollapsedRailTarget {
+            val slot = previous as? CollapsedRailTarget.SlotInterval ?: return CollapsedRailTarget.Slot0Prefix
+            val matched = reconcileFocusSlot(
+                previous = slot.startDigit to slot.endDigit,
+                pills = pills,
+                fallbackToDefault = false,
+            ) ?: return CollapsedRailTarget.Slot0Prefix
+            return CollapsedRailTarget.SlotInterval(
+                startDigit = matched.startDigit,
+                endDigit = matched.endDigit,
+                slotOrdinal = matched.slotOrdinal,
+            )
+        }
+
+        /**
+         * Pure 0ms optimistic full-pool filter for applying a T9 slot constraint:
+         * - Requires at least one surviving exact full-sentence candidate (`!isExtra && !isTailCompletion && consumed == 0`)
+         *   so Tier-1 tail completions NEVER hijack `#1` or blank out the screen during out-of-pool rescue.
+         * - Returns `null` when zero exact sentences survive (caller keeps previous frame until async
+         *   `decodeT9Constrained` lands).
+         */
+        fun <T> filterOptimisticPool(
+            candidates: List<T>,
+            constraints: List<T9Constraint>,
+            isExtra: (T) -> Boolean,
+            isTailCompletion: (T) -> Boolean,
+            consumedOf: (T) -> Int,
+            spansOf: (T) -> List<T9Span>,
+            clearLowConfidence: (T) -> T,
+        ): List<T>? {
+            if (constraints.isEmpty()) return null
+            val exactSentences = ArrayList<T>()
+            val tailSentences = ArrayList<T>()
+            val prefixes = ArrayList<T>()
+            for (c in candidates) {
+                if (isExtra(c)) continue
+                val consumed = consumedOf(c)
+                val spans = spansOf(c)
+                if (consumed == 0) {
+                    if (spansCompatibleWithConstraints(spans, constraints, requireCoverAll = true)) {
+                        if (isTailCompletion(c)) {
+                            tailSentences += clearLowConfidence(c)
+                        } else {
+                            exactSentences += clearLowConfidence(c)
+                        }
+                    }
+                } else if (spans.isEmpty() || spansCompatibleWithConstraints(spans, constraints, requireCoverAll = false)) {
+                    prefixes += c
+                }
+            }
+            if (exactSentences.isEmpty()) return null
+            val out = ArrayList<T>(exactSentences.size + tailSentences.size + prefixes.size)
+            out.addAll(exactSentences)
+            out.addAll(tailSentences)
+            out.addAll(prefixes)
+            return out
+        }
+    }
+}
+
+/**
  * Snapshot of an explicitly committed Chinese candidate when the optional short-window
  * "Backspace restores pinyin" preference is enabled.
  */
@@ -199,6 +622,7 @@ data class ComposedUndoSnapshot(
     val restoreT9LockedDigits: List<String> = emptyList(),
     val restoreT9Digits: String = "",
     val restoreT9PinyinDisplay: String = "",
+    val restoreT9Constraints: List<T9Constraint> = emptyList(),
     val recordedAtMs: Long = 0L,
 ) {
     val restoresComposition: Boolean

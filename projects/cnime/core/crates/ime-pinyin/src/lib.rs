@@ -8,8 +8,8 @@ use std::error::Error;
 use std::fmt;
 
 pub use t9::{
-    T9Edge, T9EdgeKind, T9Graph, T9SidebarItem, T9SidebarKind, T9Trie, T9Weights,
-    letter_to_t9_digit, pinyin_to_t9_continuous, pinyin_to_t9_digits,
+    T9Edge, T9EdgeKind, T9Graph, T9SidebarItem, T9SidebarKind, T9SlotConstraint, T9Trie,
+    T9Weights, letter_to_t9_digit, pinyin_to_t9_continuous, pinyin_to_t9_digits, t9_edge_allowed,
 };
 
 pub const MAX_INPUT_BYTES: usize = 64;

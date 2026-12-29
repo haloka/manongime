@@ -1348,6 +1348,8 @@ pub struct ProbePongV1 {
     pub has_neural: bool,
     #[serde(default)]
     pub clipboard_sync_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rank_candidate_chars: Option<u8>,
 }
 
 const fn default_true() -> bool {
@@ -1714,5 +1716,27 @@ mod tests {
         assert!(!should_record_verified_ip(&PeerAuth::Pinned, relay_v4));
         assert!(!should_record_verified_ip(&PeerAuth::Pinned, relay_v6_mapped));
         assert!(should_record_verified_ip(&PeerAuth::Pinned, lan_v4));
+    }
+
+    #[test]
+    fn probe_pong_v1_max_rank_candidate_chars_backward_compatible_json() {
+        let legacy_json = r#"{"client_ts_us":42,"device_name":"OldPC","infer_benchmark_ms":6,"on_ac_power":true,"has_neural":true,"clipboard_sync_enabled":false}"#;
+        let legacy: ProbePongV1 = serde_json::from_str(legacy_json).expect("legacy json");
+        assert_eq!(legacy.max_rank_candidate_chars, None);
+
+        let serialized_none = serde_json::to_string(&legacy).expect("serialize none");
+        assert!(
+            !serialized_none.contains("max_rank_candidate_chars"),
+            "None must be omitted for legacy wire compatibility: {serialized_none}"
+        );
+
+        let modern = ProbePongV1 {
+            max_rank_candidate_chars: Some(12),
+            ..legacy
+        };
+        let serialized_modern = serde_json::to_string(&modern).expect("serialize modern");
+        assert!(serialized_modern.contains(r#""max_rank_candidate_chars":12"#));
+        let roundtrip: ProbePongV1 = serde_json::from_str(&serialized_modern).expect("roundtrip");
+        assert_eq!(roundtrip.max_rank_candidate_chars, Some(12));
     }
 }

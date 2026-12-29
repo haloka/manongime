@@ -110,7 +110,8 @@ pub const MAX_RANK_CONTEXT_UTF8_BYTES: usize = MAX_RANK_CONTEXT_CHARS * 4;
 pub const MAX_RANK_PINYIN_BYTES: usize = 64;
 pub const MAX_RANK_SYLLABLES: usize = 16;
 pub const MAX_RANK_CANDIDATES: usize = 16;
-pub const MAX_RANK_CANDIDATE_CHARS: usize = 8;
+pub const LEGACY_MAX_RANK_CANDIDATE_CHARS: usize = 8;
+pub const MAX_RANK_CANDIDATE_CHARS: usize = 12;
 pub const MAX_RANK_CANDIDATE_UTF8_BYTES: usize = MAX_RANK_CANDIDATE_CHARS * 4;
 pub const MAX_MODEL_ID_BYTES: usize = 64;
 pub const MAX_MODEL_VERSION_BYTES: usize = 32;
@@ -3198,6 +3199,150 @@ mod tests {
             RankRequestPayload::decode(&reserved),
             Err(ProtocolError::InvalidRankRequest("reserved bits"))
         );
+    }
+
+    #[test]
+    fn rank_request_accepts_9_to_12_char_candidates_and_rejects_13_chars() {
+        assert_eq!(LEGACY_MAX_RANK_CANDIDATE_CHARS, 8);
+        assert_eq!(MAX_RANK_CANDIDATE_CHARS, 12);
+        assert_eq!(MAX_RANK_CANDIDATE_UTF8_BYTES, 48);
+
+        let normalized_pinyin = "wo men yi qi lai ce shi jiu dao shi er zi".to_owned();
+        let letter_count = normalized_pinyin
+            .bytes()
+            .filter(u8::is_ascii_lowercase)
+            .count() as u16;
+        assert_eq!(normalized_pinyin.split_ascii_whitespace().count(), 12);
+
+        let valid_9_to_12 = RankRequestPayload {
+            context_epoch: 5,
+            pool_revision: 9,
+            deadline_ms: 45,
+            syllable_count: 12,
+            normalized_pinyin: normalized_pinyin.clone(),
+            left_context: "测试长句".to_owned(),
+            candidates: vec![
+                RankCandidatePayload {
+                    stable_id: 101,
+                    text: "我们一起来测试九字".to_owned(), // 9 chars
+                    base_score: -4.0,
+                    base_rank: 0,
+                    consumed_input_bytes: letter_count - 4,
+                },
+                RankCandidatePayload {
+                    stable_id: 102,
+                    text: "我们一起来测试十字词".to_owned(), // 10 chars
+                    base_score: -3.5,
+                    base_rank: 1,
+                    consumed_input_bytes: letter_count - 2,
+                },
+                RankCandidatePayload {
+                    stable_id: 103,
+                    text: "我们一起来测试十一字词".to_owned(), // 11 chars
+                    base_score: -3.0,
+                    base_rank: 2,
+                    consumed_input_bytes: letter_count - 1,
+                },
+                RankCandidatePayload {
+                    stable_id: 104,
+                    text: "我们一起来测试九到十二字".to_owned(), // 12 chars (36 UTF-8 bytes)
+                    base_score: -2.0,
+                    base_rank: 3,
+                    consumed_input_bytes: letter_count,
+                },
+                RankCandidatePayload {
+                    stable_id: 105,
+                    text: "😀".repeat(MAX_RANK_CANDIDATE_CHARS), // 12 chars (48 UTF-8 bytes)
+                    base_score: -5.0,
+                    base_rank: 4,
+                    consumed_input_bytes: letter_count,
+                },
+            ],
+        };
+        assert_eq!(valid_9_to_12.candidates[0].text.chars().count(), 9);
+        assert_eq!(valid_9_to_12.candidates[1].text.chars().count(), 10);
+        assert_eq!(valid_9_to_12.candidates[2].text.chars().count(), 11);
+        assert_eq!(valid_9_to_12.candidates[3].text.chars().count(), 12);
+        assert_eq!(valid_9_to_12.candidates[4].text.chars().count(), 12);
+        assert_eq!(
+            valid_9_to_12.candidates[4].text.len(),
+            MAX_RANK_CANDIDATE_UTF8_BYTES
+        );
+
+        let encoded = valid_9_to_12
+            .encode()
+            .expect("9..=12 char candidates must encode");
+        assert_eq!(
+            RankRequestPayload::decode(&encoded).expect("9..=12 char candidates must decode"),
+            valid_9_to_12
+        );
+        let frame = Frame::new(MessageKind::RankRequest, encoded, 7, 1, 5, 9).expect("frame");
+        assert!(frame.encode().expect("frame encodes").len() <= MAX_FRAME_BYTES);
+
+        // 13-char candidate must be rejected on encode even when UTF-8 byte length <= 48.
+        let overlong_text = "一二三四五六七八九十甲乙丙".to_owned();
+        assert_eq!(overlong_text.chars().count(), 13);
+        assert!(overlong_text.len() <= MAX_RANK_CANDIDATE_UTF8_BYTES);
+        let mut overlong_req = valid_9_to_12.clone();
+        overlong_req.candidates = vec![RankCandidatePayload {
+            stable_id: 201,
+            text: overlong_text.clone(),
+            base_score: -1.0,
+            base_rank: 0,
+            consumed_input_bytes: letter_count,
+        }];
+        assert_eq!(
+            overlong_req.encode(),
+            Err(ProtocolError::InvalidRankRequest("candidate"))
+        );
+
+        // Wire-level decode must also reject a 13-char candidate.
+        let pinyin_bytes = normalized_pinyin.as_bytes();
+        let mut crafted = vec![0_u8; RANK_REQUEST_FIXED_BYTES];
+        put_u16(&mut crafted, 0, RANK_SCHEMA_VERSION);
+        put_u16(&mut crafted, 2, 45);
+        put_u64(&mut crafted, 4, 5);
+        put_u64(&mut crafted, 12, 9);
+        put_u16(&mut crafted, 20, pinyin_bytes.len() as u16);
+        put_u16(&mut crafted, 22, 0);
+        crafted[24] = 1;
+        crafted[25] = 12;
+        crafted.extend_from_slice(pinyin_bytes);
+        let cand_start = crafted.len();
+        crafted.resize(cand_start + RANK_CANDIDATE_FIXED_BYTES, 0);
+        put_u64(&mut crafted, cand_start, 201);
+        put_u32(&mut crafted, cand_start + 8, (-1.0_f32).to_bits());
+        crafted[cand_start + 12] = 0;
+        put_u16(&mut crafted, cand_start + 14, letter_count);
+        put_u16(&mut crafted, cand_start + 16, overlong_text.len() as u16);
+        crafted.extend_from_slice(overlong_text.as_bytes());
+        assert_eq!(
+            RankRequestPayload::decode(&crafted),
+            Err(ProtocolError::InvalidRankRequest("candidate"))
+        );
+
+        // Verify v1 and v2 neural host model labels round-trip through RankResponsePayload.
+        for (model_id, model_version) in [
+            ("cnime-host-neural", "1"),
+            ("cnime-host-neural-v2", "2-w1.85"),
+        ] {
+            let resp = RankResponsePayload {
+                context_epoch: 5,
+                pool_revision: 9,
+                model_id: model_id.to_owned(),
+                model_version: model_version.to_owned(),
+                inference_us: 320,
+                scores: vec![RankScorePayload {
+                    stable_id: 104,
+                    score: -1.5,
+                }],
+            };
+            let wire = resp.encode().expect("model label encodes");
+            assert_eq!(
+                RankResponsePayload::decode(&wire).expect("model label decodes"),
+                resp
+            );
+        }
     }
 
     #[test]

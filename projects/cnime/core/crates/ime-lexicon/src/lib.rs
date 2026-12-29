@@ -16,11 +16,11 @@ use std::sync::Arc;
 use ime_pinyin::{PinyinTable, TolerantSegmentation, normalize_reading};
 
 pub use ime_pinyin::{
-    CorrectionKind, PinyinCorrection, T9SidebarItem, T9SidebarKind, T9Weights, TolerancePolicy,
-    pinyin_is_raw_prefix, pinyin_matches_raw_input, pinyin_to_t9_continuous, pinyin_to_t9_digits,
-    raw_consumed_bytes_for_letters,
+    CorrectionKind, PinyinCorrection, T9SidebarItem, T9SidebarKind, T9SlotConstraint, T9Weights,
+    TolerancePolicy, pinyin_is_raw_prefix, pinyin_matches_raw_input, pinyin_to_t9_continuous,
+    pinyin_to_t9_digits, raw_consumed_bytes_for_letters,
 };
-pub use t9::{T9PathChoice, T9Resolution};
+pub use t9::{T9PathChoice, T9Resolution, T9SlotOption};
 
 pub use format_v5::{
     COMPACT_V5_FORMAT_VERSION, FORMAT_VERSION, MAX_ENTRIES, MAX_FILE_BYTES, MAX_KEY_BYTES,

@@ -13,8 +13,8 @@ import android.os.Looper
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.AbsoluteSizeSpan
 import android.text.style.ForegroundColorSpan
-import android.text.style.RelativeSizeSpan
 import android.text.style.SuperscriptSpan
 import android.util.TypedValue
 import android.view.Gravity
@@ -57,6 +57,8 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         fun onClipboardPillDismiss()
         /** Tapping a locked T9 syllable chip (e.g. `pu ×`) unlocks from [index] onward. */
         fun onUnlockT9Syllable(index: Int) {}
+        /** Tapping an unlocked or constrained T9 syllable pill in the top bar. */
+        fun onT9SyllablePillClick(pill: T9SyllablePill) {}
         /** Tapping the toolbar's link status chip (e.g. reconnect PC or inspect active channel). */
         fun onLinkStatusClick() {}
         /** Long-pressing the toolbar's link status chip opens the collaboration settings tab. */
@@ -71,12 +73,27 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
     /**
      * [emoji]: drawn with [EmojiFont].
      * [isTailCompletion]: Tier 1 T9 prediction assuming extra unpressed digits (drawn with muted secondary style).
+     * [isLowConfidence]: PC neural-cliff soft-folded candidate (hidden from collapsed strip, collapsible in expanded panel).
+     * [sourceIndex]: authoritative index in the service's full `candidates` list (`-1` falls back to visual index).
      */
     data class Candidate(
         val text: String,
         val fromPc: Boolean,
         val emoji: Boolean = false,
         val isTailCompletion: Boolean = false,
+        val isLowConfidence: Boolean = false,
+        val sourceIndex: Int = -1,
+    )
+
+    /** One clickable T9 syllable pill rendered in the composing or expanded top bar. */
+    data class T9SyllablePill(
+        val startDigit: Int,
+        val endDigit: Int,
+        val syllable: String,
+        val slotOrdinal: Int,
+        val isLocked: Boolean,
+        val isAmbiguous: Boolean,
+        val isFocused: Boolean,
     )
     data class LinkStatus(
         val text: String,
@@ -97,13 +114,22 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
     private var link = LinkStatus("本机", Tone.OFF)
     private var pinyin = ""
     private var lockedT9Syllables: List<String> = emptyList()
+    private var t9Pills: List<T9SyllablePill> = emptyList()
+    private var t9TrailingText: String = ""
     private var candidates: List<Candidate> = emptyList()
     private var lastRenderedCandidates: List<Candidate> = emptyList()
     private var lastRenderedCandTheme: KeyboardTheme? = null
     private var lastRenderedLocked: List<String> = emptyList()
     private var lastRenderedLockedTheme: KeyboardTheme? = null
+    private var lastRenderedPills: List<T9SyllablePill> = emptyList()
+    private var lastRenderedTrailing: String = ""
+    private var lastRenderedPillsTheme: KeyboardTheme? = null
+    private var lastRenderedPillsMode: Mode? = null
     private val candChips = ArrayList<TextView>()
     private val lockedChips = ArrayList<TextView>()
+    private val headLockedChips = ArrayList<TextView>()
+    private val composingPillChips = ArrayList<TextView>()
+    private val headPillChips = ArrayList<TextView>()
     private data class StatusCache(
         val text: String,
         val tone: Tone,
@@ -151,6 +177,9 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
     private val composingLine = LinearLayout(context)
     private val lockedScroll = MaxWidthHorizontalScrollView(context)
     private val lockedRow = LinearLayout(context)
+    private val t9PillScroll = MaxWidthHorizontalScrollView(context)
+    private val t9PillRow = LinearLayout(context)
+    private val t9TrailingView = TextView(context)
     private val pinyinView = TextView(context)
     private val pill = TextView(context)
     private val candScroll = TrackingHorizontalScrollView(context)
@@ -173,6 +202,12 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
     }
 
     private val head = LinearLayout(context)
+    private val headLeftBox = LinearLayout(context)
+    private val headLockedScroll = MaxWidthHorizontalScrollView(context)
+    private val headLockedRow = LinearLayout(context)
+    private val headPillScroll = HorizontalScrollView(context)
+    private val headPillRow = LinearLayout(context)
+    private val headTrailingView = TextView(context)
     private val headPinyin = TextView(context)
     private val rubyPill = TextView(context)
     private val headPill = TextView(context)
@@ -306,12 +341,26 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
             lockedRow,
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
+        t9PillScroll.isHorizontalScrollBarEnabled = false
+        t9PillScroll.overScrollMode = OVER_SCROLL_NEVER
+        t9PillScroll.visibility = GONE
+        t9PillRow.orientation = HORIZONTAL
+        t9PillRow.gravity = Gravity.CENTER_VERTICAL
+        t9TrailingView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+        t9TrailingView.isSingleLine = true
+        t9TrailingView.includeFontPadding = false
+        t9TrailingView.visibility = GONE
+        t9PillRow.addView(t9TrailingView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        t9PillScroll.addView(
+            t9PillRow,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
         pinyinView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
         pinyinView.isSingleLine = true
         pinyinView.ellipsize = TextUtils.TruncateAt.START
-        stylePill(pill, 11f, 7f)
-        pill.minWidth = dpi(62f)
-        pill.maxWidth = dpi(120f)
+        stylePill(pill, 10.5f, 7f)
+        pill.minWidth = dpi(54f)
+        pill.maxWidth = dpi(116f)
         pill.ellipsize = TextUtils.TruncateAt.END
         candScroll.isHorizontalScrollBarEnabled = false
         candScroll.overScrollMode = OVER_SCROLL_NEVER
@@ -324,31 +373,60 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         arrangeComposing()
         content.addView(composing, matchFrame())
 
-        // Expanded-candidates header: pinyin, 注音 switch, link status, collapse.
+        // Expanded-candidates header: pinyin/T9 pills, 注音 switch, compact PC status pill, collapse.
         head.orientation = HORIZONTAL
         head.gravity = Gravity.CENTER_VERTICAL
-        head.setPadding(dpi(12f), 0, 0, 0)
+        head.setPadding(dpi(8f), 0, 0, 0)
+        headLeftBox.orientation = HORIZONTAL
+        headLeftBox.gravity = Gravity.CENTER_VERTICAL
+        headLockedScroll.isHorizontalScrollBarEnabled = false
+        headLockedScroll.overScrollMode = OVER_SCROLL_NEVER
+        headLockedScroll.maxWidthFraction = 0.35f
+        headLockedScroll.visibility = GONE
+        headLockedRow.orientation = HORIZONTAL
+        headLockedRow.gravity = Gravity.CENTER_VERTICAL
+        headLockedScroll.addView(
+            headLockedRow,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
+        headPillScroll.isHorizontalScrollBarEnabled = false
+        headPillScroll.overScrollMode = OVER_SCROLL_NEVER
+        headPillScroll.visibility = GONE
+        headPillRow.orientation = HORIZONTAL
+        headPillRow.gravity = Gravity.CENTER_VERTICAL
+        headTrailingView.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+        headTrailingView.isSingleLine = true
+        headTrailingView.includeFontPadding = false
+        headTrailingView.visibility = GONE
+        headPillRow.addView(headTrailingView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        headPillScroll.addView(
+            headPillRow,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.MATCH_PARENT),
+        )
         headPinyin.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
         headPinyin.isSingleLine = true
         headPinyin.ellipsize = TextUtils.TruncateAt.START
-        head.addView(headPinyin, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        rubyPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+        headLeftBox.addView(headLockedScroll, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        headLeftBox.addView(headPillScroll, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        headLeftBox.addView(headPinyin, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(headLeftBox, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        rubyPill.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
         rubyPill.gravity = Gravity.CENTER
         rubyPill.isSingleLine = true
         rubyPill.includeFontPadding = false
-        rubyPill.setPadding(dpi(10f), 0, dpi(10f), 0)
+        rubyPill.setPadding(dpi(8f), 0, dpi(8f), 0)
         rubyPill.contentDescription = "候选注音"
         rubyPill.setOnClickListener { listener.onToggleRuby() }
-        head.addView(rubyPill, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(24f)).apply { marginStart = dpi(8f) })
-        stylePill(headPill, 11f, 8f)
-        headPill.minWidth = dpi(56f)
-        headPill.maxWidth = dpi(120f)
+        head.addView(rubyPill, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(24f)).apply { marginStart = dpi(5f) })
+        stylePill(headPill, 10.5f, 7f)
+        headPill.minWidth = dpi(52f)
+        headPill.maxWidth = dpi(108f)
         headPill.ellipsize = TextUtils.TruncateAt.END
-        head.addView(headPill, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(20f)).apply { marginStart = dpi(8f); marginEnd = dpi(8f) })
+        head.addView(headPill, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(22f)).apply { marginStart = dpi(5f); marginEnd = dpi(6f) })
         head.addView(headDivider, LayoutParams(dpi(1f), LayoutParams.MATCH_PARENT))
         styleIconButton(collapseButton, "收起候选")
         collapseButton.setOnClickListener { listener.onCollapseCandidates() }
-        head.addView(collapseButton, LayoutParams(dpi(44f), LayoutParams.MATCH_PARENT))
+        head.addView(collapseButton, LayoutParams(dpi(42f), LayoutParams.MATCH_PARENT))
         content.addView(head, matchFrame())
 
         // Next-word predictions: ✕ dismiss on left, horizontally scrollable plain chips (no highlight pill).
@@ -486,25 +564,31 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
     private fun arrangeComposing() {
         for (group in listOf<ViewGroup>(composing, composingColumn, composingLine)) group.removeAllViews()
         if (compact) {
-            lockedScroll.maxWidthFraction = 0.25f
-            lockedRow.setPadding(dpi(8f), 0, 0, 0)
+            lockedScroll.maxWidthFraction = 0.22f
+            t9PillScroll.maxWidthFraction = COMPACT_T9_PILL_MAX_WIDTH_FRACTION
+            lockedRow.setPadding(dpi(6f), 0, 0, 0)
+            t9PillRow.setPadding(dpi(4f), 0, dpi(2f), 0)
             pinyinView.setPadding(dpi(8f), 0, dpi(4f), 0)
             pinyinView.maxWidth = dpi(240f)
-            composing.addView(lockedScroll, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            composing.addView(lockedScroll, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            composing.addView(t9PillScroll, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
             composing.addView(pinyinView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
             composing.addView(candScroll, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
             composing.addView(pill, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(20f)).apply { marginStart = dpi(4f); marginEnd = dpi(8f) })
         } else {
-            lockedScroll.maxWidthFraction = 0.45f
+            lockedScroll.maxWidthFraction = 0.42f
+            t9PillScroll.maxWidthFraction = 1f
             lockedRow.setPadding(0, 0, 0, 0)
+            t9PillRow.setPadding(0, 0, dpi(4f), 0)
             pinyinView.setPadding(0, 0, 0, 0)
             pinyinView.maxWidth = Int.MAX_VALUE
             // Same left edge as the first candidate's text: 6 dp row padding + 10 dp chip padding.
-            composingLine.setPadding(dpi(16f), dpi(3f), dpi(8f), 0)
+            composingLine.setPadding(dpi(10f), dpi(2f), dpi(6f), 0)
             composingLine.addView(lockedScroll, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            composingLine.addView(t9PillScroll, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
             composingLine.addView(pinyinView, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            composingLine.addView(pill, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(17f)).apply { marginStart = dpi(8f) })
-            composingColumn.addView(composingLine, LayoutParams(LayoutParams.MATCH_PARENT, dpi(20f)))
+            composingLine.addView(pill, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(18f)).apply { marginStart = dpi(6f) })
+            composingColumn.addView(composingLine, LayoutParams(LayoutParams.MATCH_PARENT, dpi(22f)))
             composingColumn.addView(candScroll, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
             composing.addView(composingColumn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         }
@@ -539,7 +623,9 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         codeAll.setImageDrawable(tinted(R.drawable.ic_grid, t.icon))
         codeAll.background = subtleRipple(0f)
         pinyinView.setTextColor(t.preedit)
+        t9TrailingView.setTextColor(t.muted)
         headPinyin.setTextColor(t.preedit)
+        headTrailingView.setTextColor(t.muted)
         privacyPill.setTextColor(t.icon)
         privacyPill.background = pillDrawable(if (t.borderAllKeys) t.key else t.fn, 15f)
         val shield = tinted(R.drawable.ic_shield_lock, t.icon).apply { setBounds(0, 0, dpi(16f), dpi(16f)) }
@@ -558,6 +644,7 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         statusCaches.clear()
         lastRenderedCandTheme = null
         lastRenderedLockedTheme = null
+        lastRenderedPillsTheme = null
         tabViews.clear()
         render()
     }
@@ -596,11 +683,15 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         status: LinkStatus,
         resetScroll: Boolean = true,
         lockedSyllables: List<String> = emptyList(),
+        syllablePills: List<T9SyllablePill> = emptyList(),
+        trailingDigitsText: String = "",
     ) {
         val modeChanged = mode != Mode.COMPOSING
         mode = Mode.COMPOSING
         pinyin = pinyinText
         lockedT9Syllables = lockedSyllables
+        t9Pills = syllablePills
+        t9TrailingText = trailingDigitsText
         link = status
         candidates = items
         render()
@@ -617,9 +708,13 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         pinyinText: String,
         status: LinkStatus,
         lockedSyllables: List<String> = emptyList(),
+        syllablePills: List<T9SyllablePill> = emptyList(),
+        trailingDigitsText: String = "",
     ) {
         pinyin = pinyinText
         lockedT9Syllables = lockedSyllables
+        t9Pills = syllablePills
+        t9TrailingText = trailingDigitsText
         link = status
         if (mode != Mode.COMPOSING) {
             mode = Mode.COMPOSING
@@ -628,15 +723,33 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
             candScroll.scrollToStartProgrammatically()
             return
         }
-        renderLockedT9Chips()
+        renderLockedT9Chips(lockedScroll, lockedRow, lockedChips, checkCache = true)
+        renderT9SyllablePills(
+            isExpandedHead = false,
+            pillScroll = t9PillScroll,
+            pillRow = t9PillRow,
+            trailingView = t9TrailingView,
+            fallbackPinyinView = pinyinView,
+            cache = composingPillChips,
+        )
         val displayText = stripLockedPrefix(pinyin, lockedT9Syllables)
         if (pinyinView.text != displayText) pinyinView.text = displayText
         setStatus(pill, 9f)
     }
 
-    fun showExpandedHead(pinyinText: String, status: LinkStatus, ruby: Boolean) {
+    fun showExpandedHead(
+        pinyinText: String,
+        status: LinkStatus,
+        ruby: Boolean,
+        lockedSyllables: List<String> = emptyList(),
+        syllablePills: List<T9SyllablePill> = emptyList(),
+        trailingDigitsText: String = "",
+    ) {
         mode = Mode.HEAD
         pinyin = pinyinText
+        lockedT9Syllables = lockedSyllables
+        t9Pills = syllablePills
+        t9TrailingText = trailingDigitsText
         link = status
         rubyOn = ruby
         render()
@@ -783,17 +896,36 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
                 }
             }
             Mode.COMPOSING -> {
-                renderLockedT9Chips()
+                renderLockedT9Chips(lockedScroll, lockedRow, lockedChips, checkCache = true)
+                renderT9SyllablePills(
+                    isExpandedHead = false,
+                    pillScroll = t9PillScroll,
+                    pillRow = t9PillRow,
+                    trailingView = t9TrailingView,
+                    fallbackPinyinView = pinyinView,
+                    cache = composingPillChips,
+                )
                 val displayText = stripLockedPrefix(pinyin, lockedT9Syllables)
                 if (pinyinView.text != displayText) pinyinView.text = displayText
                 setStatus(pill, 9f)
                 renderCandidates()
             }
             Mode.HEAD -> {
-                headPinyin.text = pinyin
+                renderLockedT9Chips(headLockedScroll, headLockedRow, headLockedChips, checkCache = false)
+                renderT9SyllablePills(
+                    isExpandedHead = true,
+                    pillScroll = headPillScroll,
+                    pillRow = headPillRow,
+                    trailingView = headTrailingView,
+                    fallbackPinyinView = headPinyin,
+                    cache = headPillChips,
+                )
+                val headDisplay = stripLockedPrefix(pinyin, lockedT9Syllables)
+                if (headPinyin.text != headDisplay) headPinyin.text = headDisplay
                 setStatus(headPill, 10f)
-                headPill.visibility = if (rubyOn) GONE else VISIBLE
-                rubyPill.text = if (rubyOn) "注音 · 开" else "注音"
+                // Always keep compact PC status visible alongside the 注音 toggle even on 320dp screens.
+                headPill.visibility = VISIBLE
+                rubyPill.text = "注音"
                 val pastel = theme.pastel
                 if (pastel != null) {
                     rubyPill.setTextColor(if (rubyOn) pastel.skyFg else theme.text)
@@ -881,26 +1013,34 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         }
     }
 
-    private fun renderLockedT9Chips() {
-        if (lockedT9Syllables == lastRenderedLocked && theme === lastRenderedLockedTheme) return
-        lastRenderedLocked = lockedT9Syllables
-        lastRenderedLockedTheme = theme
+    private fun renderLockedT9Chips(
+        scrollView: HorizontalScrollView,
+        row: LinearLayout,
+        chips: ArrayList<TextView>,
+        checkCache: Boolean,
+    ) {
+        if (checkCache && lockedT9Syllables == lastRenderedLocked && theme === lastRenderedLockedTheme) return
+        if (checkCache) {
+            lastRenderedLocked = lockedT9Syllables
+            lastRenderedLockedTheme = theme
+        }
         if (lockedT9Syllables.isEmpty()) {
-            lockedScroll.visibility = GONE
-            for (tv in lockedChips) {
+            scrollView.visibility = GONE
+            for (tv in chips) {
                 tv.visibility = GONE
                 tv.setOnClickListener(null)
             }
             return
         }
-        lockedScroll.visibility = VISIBLE
+        scrollView.visibility = VISIBLE
         val pastel = theme.pastel
         val chipBg = pastel?.skyBg ?: theme.pillBg
         val chipFg = pastel?.skyFg ?: theme.pillText
+        val chipHeight = if (scrollView === headLockedScroll) dpi(22f) else dpi(18f)
         val count = minOf(lockedT9Syllables.size, MAX_LOCKED_CHIPS)
         for (i in 0 until count) {
-            val tv = if (i < lockedChips.size) {
-                lockedChips[i]
+            val tv = if (i < chips.size) {
+                chips[i]
             } else {
                 TextView(context).apply {
                     gravity = Gravity.CENTER
@@ -908,10 +1048,10 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
                     includeFontPadding = false
                     setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    lockedChips += this
-                    lockedRow.addView(
+                    chips += this
+                    row.addView(
                         this,
-                        LayoutParams(LayoutParams.WRAP_CONTENT, dpi(17f)).apply { marginEnd = dpi(4f) },
+                        LayoutParams(LayoutParams.WRAP_CONTENT, chipHeight).apply { marginEnd = dpi(4f) },
                     )
                 }
             }
@@ -924,11 +1064,150 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
             tv.contentDescription = "取消锁定 $syl"
             tv.setOnClickListener { listener.onUnlockT9Syllable(i) }
         }
-        for (i in count until lockedChips.size) {
-            lockedChips[i].visibility = GONE
-            lockedChips[i].setOnClickListener(null)
+        for (i in count until chips.size) {
+            chips[i].visibility = GONE
+            chips[i].setOnClickListener(null)
         }
-        lockedScroll.post { lockedScroll.fullScroll(View.FOCUS_RIGHT) }
+        scrollView.post { scrollView.fullScroll(View.FOCUS_RIGHT) }
+    }
+
+    private fun renderT9SyllablePills(
+        isExpandedHead: Boolean,
+        pillScroll: HorizontalScrollView,
+        pillRow: LinearLayout,
+        trailingView: TextView,
+        fallbackPinyinView: TextView,
+        cache: ArrayList<TextView>,
+    ) {
+        if (t9Pills.isEmpty()) {
+            lastRenderedPills = emptyList()
+            lastRenderedTrailing = ""
+            lastRenderedPillsMode = null
+            pillScroll.visibility = GONE
+            fallbackPinyinView.visibility = VISIBLE
+            for (tv in cache) {
+                tv.visibility = GONE
+                tv.setOnClickListener(null)
+            }
+            trailingView.visibility = GONE
+            return
+        }
+        pillScroll.visibility = VISIBLE
+        fallbackPinyinView.visibility = GONE
+        if (t9Pills == lastRenderedPills &&
+            t9TrailingText == lastRenderedTrailing &&
+            theme === lastRenderedPillsTheme &&
+            mode == lastRenderedPillsMode
+        ) {
+            return
+        }
+        lastRenderedPills = t9Pills
+        lastRenderedTrailing = t9TrailingText
+        lastRenderedPillsTheme = theme
+        lastRenderedPillsMode = mode
+
+        val t = theme
+        val pastel = t.pastel
+        val chipH = dpi(if (isExpandedHead) 24f else 19f)
+        val textDp = if (isExpandedHead) 12f else 11.5f
+        val radiusDp = 7f
+        val count = minOf(t9Pills.size, MAX_T9_PILLS)
+        for (i in 0 until count) {
+            val pillData = t9Pills[i]
+            val tv = if (i < cache.size) {
+                cache[i]
+            } else {
+                TextView(context).apply {
+                    gravity = Gravity.CENTER
+                    isSingleLine = true
+                    includeFontPadding = false
+                    cache += this
+                    // Insert before trailingView (last child of pillRow).
+                    val insertAt = (pillRow.childCount - 1).coerceAtLeast(0)
+                    pillRow.addView(
+                        this,
+                        insertAt,
+                        LayoutParams(LayoutParams.WRAP_CONTENT, chipH).apply { marginEnd = dpi(4f) },
+                    )
+                }
+            }
+            tv.visibility = VISIBLE
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_DIP, textDp)
+            tv.setPadding(dpi(6f), 0, dpi(6f), 0)
+            val lp = tv.layoutParams
+            if (lp.height != chipH) {
+                lp.height = chipH
+                tv.layoutParams = lp
+            }
+            when {
+                pillData.isLocked -> {
+                    val bg = pastel?.sageBg ?: if (t.dark) 0xFF485E3B.toInt() else 0xFFD8EBD0.toInt()
+                    val stroke = if (pastel != null && !t.dark) (t.keyBorder ?: 0xFF4D8A3E.toInt()) else if (t.dark) 0xFF86B36E.toInt() else 0xFF4D8A3E.toInt()
+                    val fg = pastel?.sageFg ?: if (t.dark) 0xFFE8F7DC.toInt() else 0xFF1E3D16.toInt()
+                    tv.text = "${pillData.syllable} ×"
+                    tv.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    tv.setTextColor(fg)
+                    tv.background = GradientDrawable().apply {
+                        setColor(bg)
+                        cornerRadius = dp(radiusDp)
+                        setStroke(dpi(1.4f), stroke)
+                    }
+                    tv.contentDescription = "解除第${pillData.slotOrdinal}音 ${pillData.syllable} 锁定"
+                }
+                pillData.isFocused -> {
+                    val bg = pastel?.skyBg ?: if (t.dark) 0xFF3A5E7A.toInt() else t.pillBg
+                    val stroke = if (pastel != null && !t.dark) (t.keyBorder ?: 0xFF3D7EA6.toInt()) else if (t.dark) 0xFF7BB5DF.toInt() else t.accent
+                    val fg = pastel?.skyFg ?: if (t.dark) 0xFFECF7FF.toInt() else t.pillText
+                    tv.text = if (pillData.isAmbiguous) "${pillData.syllable}▾" else pillData.syllable
+                    tv.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    tv.setTextColor(fg)
+                    tv.background = GradientDrawable().apply {
+                        setColor(bg)
+                        cornerRadius = dp(radiusDp)
+                        setStroke(dpi(1.2f), stroke)
+                    }
+                    tv.contentDescription = "第${pillData.slotOrdinal}音 ${pillData.syllable}，正在筛选"
+                }
+                pillData.isAmbiguous -> {
+                    val bg = if (t.dark) 0xFF253342.toInt() else 0xFFE4EFF9.toInt()
+                    val stroke = if (t.dark) 0xFF3A5E7A.toInt() else 0xFF7FAAD0.toInt()
+                    val fg = if (t.dark) 0xFFB8DCF7.toInt() else 0xFF1E466E.toInt()
+                    tv.text = "${pillData.syllable}▾"
+                    tv.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+                    tv.setTextColor(fg)
+                    tv.background = GradientDrawable().apply {
+                        setColor(bg)
+                        cornerRadius = dp(radiusDp)
+                        setStroke(dpi(1f), stroke)
+                    }
+                    tv.contentDescription = "点击筛选第${pillData.slotOrdinal}音 ${pillData.syllable}"
+                }
+                else -> {
+                    tv.text = pillData.syllable
+                    tv.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    tv.setTextColor(t.muted)
+                    tv.background = GradientDrawable().apply {
+                        setColor(if (t.borderAllKeys) t.key else t.fn)
+                        cornerRadius = dp(radiusDp)
+                        if (t.borderAllKeys && t.keyBorder != null) {
+                            setStroke(dpi(1f), t.sep)
+                        }
+                    }
+                    tv.contentDescription = "第${pillData.slotOrdinal}音 ${pillData.syllable}"
+                }
+            }
+            tv.setOnClickListener { listener.onT9SyllablePillClick(pillData) }
+        }
+        for (i in count until cache.size) {
+            cache[i].visibility = GONE
+            cache[i].setOnClickListener(null)
+        }
+        if (t9TrailingText.isNotEmpty()) {
+            trailingView.text = t9TrailingText
+            trailingView.visibility = VISIBLE
+        } else {
+            trailingView.visibility = GONE
+        }
     }
 
     private fun renderCandidates() {
@@ -987,8 +1266,9 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
             outlined -> pillDrawable(t.key, t.pillRadiusDp)
             else -> null
         }
-        tv.text = withPcTag(item, if (isFirst) t.pillText else t.preedit)
-        tv.setOnClickListener { listener.onCandidatePicked(index) }
+        tv.text = withPcTag(item, if (isFirst) t.pillText else t.preedit, tv.textSize)
+        val pickIndex = resolveCandidateSourceIndex(item, index)
+        tv.setOnClickListener { listener.onCandidatePicked(pickIndex) }
         val targetH = dpi(if (outlined) 26f else 28f)
         val targetMarginEnd = dpi(if (outlined) 5f else 2f)
         val lp = (tv.layoutParams as? LayoutParams) ?: LayoutParams(LayoutParams.WRAP_CONTENT, targetH)
@@ -1009,7 +1289,7 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
             tv.setPadding(dpi(11f), 0, dpi(11f), 0)
             // Deliberately NO highlight pill on item 0: Space inserts a literal space instead of committing.
             tv.setTextColor(theme.text)
-            tv.text = withPcTag(c, theme.preedit)
+            tv.text = withPcTag(c, theme.preedit, tv.textSize)
             tv.setOnClickListener { listener.onPredictionPicked(i) }
             predRow.addView(tv, LayoutParams(LayoutParams.WRAP_CONTENT, dpi(32f)).apply { marginEnd = dpi(2f) })
         }
@@ -1125,12 +1405,17 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         }
     }
 
-    private fun withPcTag(c: Candidate, tagColor: Int): CharSequence {
+    private fun withPcTag(c: Candidate, tagColor: Int, baseTextSizePx: Float): CharSequence {
         if (!c.fromPc) return c.text
         val sb = SpannableStringBuilder(c.text)
         val start = sb.length
         sb.append('⁺')
-        sb.setSpan(RelativeSizeSpan(0.6f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(
+            AbsoluteSizeSpan(ReadableTextMetrics.pcTagTextPx(baseTextSizePx, density), false),
+            start,
+            sb.length,
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
         sb.setSpan(SuperscriptSpan(), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         sb.setSpan(ForegroundColorSpan(tagColor), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         return sb
@@ -1236,6 +1521,10 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
         var maxWidthFraction: Float = 0.45f
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            if (maxWidthFraction >= 1f) {
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                return
+            }
             val barW = this@TopBar.measuredWidth.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
             val capPx = (barW * maxWidthFraction).toInt().coerceAtLeast(dpi(96f))
             val mode = MeasureSpec.getMode(widthMeasureSpec)
@@ -1250,6 +1539,8 @@ class TopBar(context: Context, private val listener: Listener) : LinearLayout(co
 
     companion object {
         const val MAX_CACHED_CHIPS = 32
+        const val COMPACT_T9_PILL_MAX_WIDTH_FRACTION = 0.36f
         private const val MAX_LOCKED_CHIPS = 8
+        private const val MAX_T9_PILLS = 16
     }
 }

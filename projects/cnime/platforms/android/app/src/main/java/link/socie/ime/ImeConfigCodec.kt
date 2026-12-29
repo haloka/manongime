@@ -112,13 +112,15 @@ object CustomPhraseStore {
     /**
      * Direct T9 digit lookup for custom phrases (independent of Stage-0 T9 path recall), supporting
      * both full-pinyin abbreviations (`26989445426` -> `anxuzhilian`) and jianpin abbreviations
-     * (`2995` -> `axzl`) as well as locked leading syllables (`["an"]` + `"989445426"`).
+     * (`2995` -> `axzl`) as well as locked leading syllables (`["an"]` + `"989445426"`) and
+     * arbitrary-interval [constraints] on the unlocked digit segment.
      */
     fun matchT9(
         phrases: List<CustomPhrase>,
         lockedSyllables: List<String>,
         rawDigits: String,
         t9Index: Map<String, List<CustomPhrase>>? = null,
+        constraints: List<T9Constraint> = emptyList(),
     ): List<CustomPhrase> {
         if (phrases.isEmpty()) return emptyList()
         val lockedPrefixBuilder = StringBuilder()
@@ -140,6 +142,7 @@ object CustomPhraseStore {
         val key = keyBuilder.toString()
         if (key.isEmpty()) return emptyList()
         val lockedPrefix = lockedPrefixBuilder.toString()
+        val lockedOffset = lockedPrefix.length
         val bucket = if (t9Index != null) {
             t9Index[key] ?: return emptyList()
         } else {
@@ -149,6 +152,16 @@ object CustomPhraseStore {
         return bucket
             .asSequence()
             .filter { lockedPrefix.isEmpty() || it.abbr.startsWith(lockedPrefix, ignoreCase = true) }
+            .filter { phrase ->
+                if (constraints.isEmpty()) return@filter true
+                val unlockedAbbr = phrase.abbr.substring(lockedOffset)
+                constraints.all { c ->
+                    c.startDigit >= 0 &&
+                        c.endDigit > c.startDigit &&
+                        c.endDigit <= unlockedAbbr.length &&
+                        unlockedAbbr.substring(c.startDigit, c.endDigit).equals(c.syllable, ignoreCase = true)
+                }
+            }
             .sortedBy { it.rank }
             .take(MAX_MATCHES)
             .toList()

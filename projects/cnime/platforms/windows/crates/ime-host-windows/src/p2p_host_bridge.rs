@@ -188,6 +188,23 @@ mod tests {
         P2pClient, compute_pair_request_proof, verify_pair_ack_proof,
     };
 
+    fn is_valid_host_rank_model_identity(model_id: &str, model_version: &str) -> bool {
+        match model_id {
+            "cnime-host-base" | "cnime-host-lm" | "cnime-host-neural" => model_version == "1",
+            "cnime-host-neural-v2" => model_version == "2-w1.85",
+            _ => false,
+        }
+    }
+
+    fn assert_valid_host_rank_model_identity(resp: &RankResponsePayload) {
+        assert!(
+            is_valid_host_rank_model_identity(&resp.model_id, &resp.model_version),
+            "unexpected host rank model identity: model_id={}, model_version={}",
+            resp.model_id,
+            resp.model_version
+        );
+    }
+
     #[test]
     fn host_lua_extension_injects_and_preserves_decode_candidates() {
         let ext = HostLuaExtension::from_script(ime_lua::DEFAULT_LUA_RULES).expect("lua ext");
@@ -313,6 +330,15 @@ mod tests {
             .expect("client");
             let conn = client.connect(addr).await.expect("connect bridge");
 
+            let (_, pong) = ime_p2p_quic::probe_peer_rtt(&conn, Duration::from_secs(2))
+                .await
+                .expect("probe peer rtt");
+            assert_eq!(
+                pong.max_rank_candidate_chars,
+                Some(ime_ipc_protocol::MAX_RANK_CANDIDATE_CHARS as u8),
+                "Windows host must advertise 12-char rank limit in ProbePongV1"
+            );
+
             let req = RankRequestPayload {
                 context_epoch: 7,
                 pool_revision: 11,
@@ -353,15 +379,143 @@ mod tests {
             let resp = RankResponsePayload::decode(&reply.payload).expect("decode resp");
             assert_eq!(resp.context_epoch, 7);
             assert_eq!(resp.pool_revision, 11);
-            assert!(
-                matches!(
-                    resp.model_id.as_str(),
-                    "cnime-host-base" | "cnime-host-lm" | "cnime-host-neural"
-                ),
-                "unexpected model_id: {}",
-                resp.model_id
-            );
+            assert_valid_host_rank_model_identity(&resp);
             assert_eq!(resp.scores.len(), 2);
+            conn.close(0u32.into(), b"done");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            client.close();
+        });
+        bridge.stop();
+    }
+
+    #[test]
+    fn p2p_host_bridge_reranks_9_to_12_char_candidates_and_validates_model_identity() {
+        assert!(is_valid_host_rank_model_identity("cnime-host-base", "1"));
+        assert!(is_valid_host_rank_model_identity("cnime-host-lm", "1"));
+        assert!(is_valid_host_rank_model_identity("cnime-host-neural", "1"));
+        assert!(is_valid_host_rank_model_identity(
+            "cnime-host-neural-v2",
+            "2-w1.85"
+        ));
+        assert!(!is_valid_host_rank_model_identity(
+            "cnime-host-neural-v2",
+            "1"
+        ));
+        assert!(!is_valid_host_rank_model_identity(
+            "cnime-host-neural",
+            "2-w1.85"
+        ));
+        assert!(!is_valid_host_rank_model_identity("cnime-host-unknown", "1"));
+
+        let host_id = MlDsa87Identity::generate().expect("host id");
+        let mobile_id = MlDsa87Identity::generate().expect("mobile id");
+        let host_pk = host_id.public_key_array();
+        let mobile_pk = mobile_id.public_key_array();
+
+        let mut bridge = P2pHostBridge::start_with_identity(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            host_id,
+            TrustPolicy::PinnedPubkeys(vec![mobile_pk]),
+        )
+        .expect("start bridge");
+        let addr = bridge.listen_addr();
+
+        let normalized_pinyin = "wo men yi qi lai ce shi jiu dao shi er zi".to_owned();
+        let full_consumed = normalized_pinyin
+            .bytes()
+            .filter(u8::is_ascii_lowercase)
+            .count() as u16;
+        let nine_char_consumed = "wo men yi qi lai ce shi jiu zi"
+            .bytes()
+            .filter(u8::is_ascii_lowercase)
+            .count() as u16;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async move {
+            let client = P2pClient::new(
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                &mobile_id,
+                TrustPolicy::PinnedPubkeys(vec![host_pk]),
+            )
+            .expect("client");
+            let conn = client.connect(addr).await.expect("connect bridge");
+
+            let (_, pong) = ime_p2p_quic::probe_peer_rtt(&conn, Duration::from_secs(2))
+                .await
+                .expect("probe peer rtt");
+            assert_eq!(
+                pong.max_rank_candidate_chars,
+                Some(ime_ipc_protocol::MAX_RANK_CANDIDATE_CHARS as u8),
+                "Windows host must advertise 12-char rank limit in ProbePongV1"
+            );
+
+            let req = RankRequestPayload {
+                context_epoch: 19,
+                pool_revision: 23,
+                deadline_ms: 45,
+                syllable_count: 12,
+                normalized_pinyin: normalized_pinyin.clone(),
+                left_context: "今天".to_owned(),
+                candidates: vec![
+                    RankCandidatePayload {
+                        stable_id: 1,
+                        text: "我们一起来测试九到十二字".to_owned(), // 12 chars
+                        base_score: -3.5,
+                        base_rank: 0,
+                        consumed_input_bytes: full_consumed,
+                    },
+                    RankCandidatePayload {
+                        stable_id: 2,
+                        text: "我们一起来测试九到十儿字".to_owned(), // 12 chars
+                        base_score: -4.5,
+                        base_rank: 1,
+                        consumed_input_bytes: full_consumed,
+                    },
+                    RankCandidatePayload {
+                        stable_id: 3,
+                        text: "我们一起来测试九字".to_owned(), // 9 chars (prefix)
+                        base_score: -0.5,
+                        base_rank: 2,
+                        consumed_input_bytes: nine_char_consumed,
+                    },
+                ],
+            };
+            assert_eq!(req.candidates[0].text.chars().count(), 12);
+            assert_eq!(req.candidates[2].text.chars().count(), 9);
+
+            let frame = Frame::new(
+                MessageKind::RankRequest,
+                req.encode().expect("encode 9..=12 char req"),
+                1,
+                23,
+                19,
+                23,
+            )
+            .expect("frame");
+            send_cnip_datagram(&conn, &frame).expect("send");
+
+            let reply = recv_cnip_datagram(&conn).await.expect("recv");
+            assert_eq!(reply.header.kind, MessageKind::RankResponse);
+            let resp = RankResponsePayload::decode(&reply.payload).expect("decode resp");
+            assert_eq!(resp.context_epoch, 19);
+            assert_eq!(resp.pool_revision, 23);
+            assert_valid_host_rank_model_identity(&resp);
+            assert_eq!(resp.scores.len(), 3);
+            assert_eq!(resp.scores[0].stable_id, 1);
+            assert_eq!(resp.scores[1].stable_id, 2);
+            assert_eq!(resp.scores[2].stable_id, 3);
+            assert!(resp.scores.iter().all(|s| s.score.is_finite()));
+            // Shorter 9-char prefix must remain ranked below full-span 12-char candidates.
+            assert!(
+                resp.scores[0].score > resp.scores[2].score
+                    && resp.scores[1].score > resp.scores[2].score,
+                "9-char prefix outranked 12-char full-span candidates: {:?}",
+                resp.scores
+            );
+
             conn.close(0u32.into(), b"done");
             tokio::time::sleep(std::time::Duration::from_millis(2)).await;
             client.close();

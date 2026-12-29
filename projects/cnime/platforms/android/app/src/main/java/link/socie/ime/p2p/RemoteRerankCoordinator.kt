@@ -66,6 +66,7 @@ class RemoteRerankCoordinator(
     data class RerankCandidateResult(
         val text: String,
         val fromRemote: Boolean,
+        val isLowConfidence: Boolean = false,
     )
 
     data class RerankResponse(
@@ -333,14 +334,18 @@ class RemoteRerankCoordinator(
         }
 
         /**
-         * Merges PC-reranked (and possibly neural-cliff-pruned) same-span candidates back into
+         * Merges PC-reranked (and possibly soft-folded) same-span candidates back into
          * [currentWords] while preserving any stratified early prefixes (`#4/#5`) interleaved
          * between leading and trailing full-span candidates.
+         *
+         * Caps `splitAt` by the number of leading high-confidence candidates (`!isLowConfidence`)
+         * so early prefixes are NEVER pushed behind soft-folded low-confidence items.
          */
         fun <T> mergeRerankedIntoStratified(
             currentWords: List<T>,
             reranked: List<T>,
             isSameSpan: (T) -> Boolean,
+            isLowConfidence: (T) -> Boolean = { false },
         ): List<T> {
             val headCount = currentWords.takeWhile(isSameSpan).size
             val firstNonSameIdx = headCount
@@ -366,7 +371,12 @@ class RemoteRerankCoordinator(
             if (earlyPrefixes.isEmpty()) {
                 return reranked + trailingOther
             }
-            val splitAt = minOf(headCount, reranked.size)
+            val highConfidenceCount = if (reranked.isEmpty()) {
+                0
+            } else {
+                reranked.takeWhile { !isLowConfidence(it) }.size.coerceAtLeast(1)
+            }
+            val splitAt = minOf(headCount, highConfidenceCount, reranked.size)
             val out = ArrayList<T>(reranked.size + earlyPrefixes.size + trailingOther.size)
             for (i in 0 until splitAt) out.add(reranked[i])
             out.addAll(earlyPrefixes)

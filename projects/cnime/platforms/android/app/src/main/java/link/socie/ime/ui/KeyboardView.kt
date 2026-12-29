@@ -613,7 +613,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         val boostRadius = t.cornerBoostRadiusDp?.let { min(dp(it), minDim * 0.56f) }
         val pressed = k === pressedKey
         when (spec.kind) {
-            KeyKind.HEADER -> return drawHeader(canvas, spec, r)
+            KeyKind.HEADER -> return drawHeader(canvas, spec, r, inSideRail = k.pane == SIDE)
             KeyKind.SEGMENTED -> return drawSegmented(canvas, spec, r)
             KeyKind.LIST, KeyKind.LIST_ON -> return drawListItem(canvas, spec, r, pressed)
             KeyKind.BARE -> {
@@ -746,14 +746,17 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
 
     private fun drawTopHintAndLabel(canvas: Canvas, spec: KeySpec, label: String, hint: String, r: RectF, fg: Int) {
         val t = theme
-        val hintSize = min(dp(if (isFullWidthPunctuation(hint)) 11f else 9.5f), r.height() * 0.24f)
-        var bigSize = min(dp(if (spec.labelDp > 19f) 18.5f else spec.labelDp), r.height() * 0.44f)
+        val hintSize = ReadableTextMetrics.topHintTextPx(isFullWidthPunctuation(hint), r.height(), density)
+        var bigSize = ReadableTextMetrics.clampTextPx(
+            min(dp(if (spec.labelDp > 19f) 18.5f else spec.labelDp), r.height() * 0.44f),
+            density,
+        )
         textPaint.typeface = if (spec.mono) Typeface.MONOSPACE else Typeface.DEFAULT
         textPaint.textSize = bigSize
         var labelW = textPaint.measureText(label)
         val room = r.width() - dp(6f)
         if (labelW > room && labelW > 0f) {
-            bigSize *= room / labelW
+            bigSize = ReadableTextMetrics.clampTextPx(bigSize * (room / labelW), density)
             textPaint.textSize = bigSize
             labelW = textPaint.measureText(label)
         }
@@ -814,16 +817,28 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         d.draw(canvas)
     }
 
-    private fun drawHeader(canvas: Canvas, spec: KeySpec, r: RectF) {
+    private fun drawHeader(canvas: Canvas, spec: KeySpec, r: RectF, inSideRail: Boolean = false) {
         val label = spec.label ?: return
         val t = theme
+        textPaint.typeface = hintTypeface
+        textPaint.textSize = ReadableTextMetrics.clampTextPx(dp(spec.labelDp), density)
+        if (inSideRail) {
+            val room = r.width() - dp(4f)
+            val w = textPaint.measureText(label)
+            if (w > room && w > 0f) {
+                textPaint.textSize = ReadableTextMetrics.clampTextPx(textPaint.textSize * (room / w), density)
+            }
+            textPaint.color = t.preedit
+            val fm = textPaint.fontMetrics
+            val tw = textPaint.measureText(label)
+            canvas.drawText(label, r.centerX() - tw / 2f, r.centerY() - (fm.ascent + fm.descent) / 2f, textPaint)
+            return
+        }
         val barW = dp(3f)
         val barH = dp(10f)
         fillPaint.color = t.pastel?.coralBg ?: t.accent
         tmp.set(r.left + dp(4f), r.centerY() - barH / 2f, r.left + dp(4f) + barW, r.centerY() + barH / 2f)
         canvas.drawRoundRect(tmp, barW / 2f, barW / 2f, fillPaint)
-        textPaint.typeface = hintTypeface
-        textPaint.textSize = dp(spec.labelDp)
         textPaint.color = t.muted
         val fm = textPaint.fontMetrics
         canvas.drawText(label, r.left + dp(11f), r.centerY() - (fm.ascent + fm.descent) / 2f, textPaint)
@@ -917,10 +932,12 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         }
         val label = spec.label ?: return
         textPaint.typeface = if ((on || spec.subtleHighlight) && isT9Rail) hintTypeface else Typeface.DEFAULT
-        textPaint.textSize = dp(spec.labelDp)
+        textPaint.textSize = ReadableTextMetrics.clampTextPx(dp(spec.labelDp), density)
         val room = r.width() - dp(if (isT9Rail) ColumnGridGeometry.T9_RAIL_TEXT_MARGIN_DP else 12f)
         val w = textPaint.measureText(label)
-        if (w > room && w > 0f) textPaint.textSize *= room / w
+        if (w > room && w > 0f) {
+            textPaint.textSize = ReadableTextMetrics.clampTextPx(textPaint.textSize * (room / w), density)
+        }
         textPaint.color = when {
             on && inPastelRail && t.pastel != null -> t.pastel.skyFg
             on -> t.pillText
@@ -938,7 +955,11 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                 r.centerX() - textPaint.measureText(label) / 2f
             }
             canvas.drawText(label, x, baseline, textPaint)
-            if (inPastelRail && !on && spec.action !is KeyAction.T9LockSyllable) {
+            val isT9SyllableAction = spec.action is KeyAction.T9LockSyllable ||
+                spec.action is KeyAction.T9ConstrainSlot ||
+                spec.action is KeyAction.T9ClearSlotConstraint ||
+                spec.action == KeyAction.T9ResetRailToSlot0
+            if (inPastelRail && !on && !isT9SyllableAction) {
                 fillPaint.color = t.sep
                 canvas.drawRect(r.left + dp(6f), r.bottom - dp(0.75f), r.right - dp(6f), r.bottom, fillPaint)
             }
@@ -954,13 +975,13 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             drawCaptionedLabel(canvas, spec, label, caption, r, fg)
             return
         }
-        var small = dp(spec.subDp)
-        var big = dp(spec.labelDp)
+        var small = ReadableTextMetrics.clampTextPx(dp(spec.subDp), density)
+        var big = ReadableTextMetrics.clampTextPx(dp(spec.labelDp), density)
         // Landscape's shorter grid rows: an emoji sized for a 40 dp row would not fit a 30 dp one.
         val tallest = r.height() * 0.75f
         if (big > tallest) {
-            small *= tallest / big
-            big = tallest
+            small = ReadableTextMetrics.clampTextPx(small * (tallest / big), density)
+            big = ReadableTextMetrics.clampTextPx(tallest, density)
         }
         textPaint.typeface = when {
             spec.kind == KeyKind.BARE -> EmojiFont.typeface
@@ -978,12 +999,13 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         val total = preW + labelW + subW
         if (total > room && total > 0f) {
             val scale = room / total
-            small *= scale
-            big *= scale
-            preW *= scale
-            subW *= scale
-            labelW *= scale
+            small = ReadableTextMetrics.clampTextPx(small * scale, density)
+            big = ReadableTextMetrics.clampTextPx(big * scale, density)
+            textPaint.textSize = small
+            preW = spec.pre?.let { textPaint.measureText(it) } ?: 0f
+            subW = spec.sub?.let { textPaint.measureText(it) } ?: 0f
             textPaint.textSize = big
+            labelW = textPaint.measureText(label)
         }
         val fm = textPaint.fontMetrics
         val baseline = r.centerY() - (fm.ascent + fm.descent) / 2f
@@ -1043,14 +1065,17 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                 topColor = if (composing) t.preedit else t.muted
                 mainColor = if (composing && pastel != null) pastel.skyFg else fg
             }
-            val topSize = min(dp(10f), r.height() * 0.24f)
-            var mainSize = min(dp(if (mainText.length >= 4) 14f else 15.5f), r.height() * 0.36f)
+            val topSize = ReadableTextMetrics.t9CenteredTopTextPx(r.height(), density)
+            var mainSize = ReadableTextMetrics.clampTextPx(
+                min(dp(if (mainText.length >= 4) 14f else 15.5f), r.height() * 0.36f),
+                density,
+            )
             textPaint.typeface = hintTypeface
             textPaint.textSize = mainSize
             var mainW = textPaint.measureText(mainText)
             val room = r.width() - dp(8f)
             if (mainW > room && mainW > 0f) {
-                mainSize *= room / mainW
+                mainSize = ReadableTextMetrics.clampTextPx(mainSize * (room / mainW), density)
                 textPaint.textSize = mainSize
                 mainW = textPaint.measureText(mainText)
             }
@@ -1080,8 +1105,8 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
             canvas.drawText(mainText, mainX, topY + topH + gap - mainFm.ascent, textPaint)
             return
         }
-        var big = min(dp(spec.labelDp), r.height() * 0.46f)
-        var cap = min(dp(spec.captionDp), r.height() * 0.25f)
+        var big = ReadableTextMetrics.clampTextPx(min(dp(spec.labelDp), r.height() * 0.46f), density)
+        var cap = ReadableTextMetrics.classicCaptionTextPx(spec.captionDp, r.height(), density)
         textPaint.typeface = Typeface.DEFAULT
         textPaint.textSize = big
         var labelW = textPaint.measureText(label)
@@ -1092,10 +1117,14 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         val maxW = max(labelW, capW)
         if (maxW > room && maxW > 0f) {
             val scale = room / maxW
-            big *= scale
-            cap *= scale
-            labelW *= scale
-            capW *= scale
+            big = ReadableTextMetrics.clampTextPx(big * scale, density)
+            cap = ReadableTextMetrics.clampTextPx(cap * scale, density)
+            textPaint.typeface = Typeface.DEFAULT
+            textPaint.textSize = big
+            labelW = textPaint.measureText(label)
+            textPaint.typeface = hintTypeface
+            textPaint.textSize = cap
+            capW = textPaint.measureText(caption)
         }
 
         textPaint.typeface = Typeface.DEFAULT

@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
-use ime_pinyin::{T9EdgeKind, T9Graph, T9SidebarItem, T9SidebarKind, T9Weights};
+use ime_pinyin::{
+    T9EdgeKind, T9Graph, T9SidebarItem, T9SidebarKind, T9SlotConstraint, T9Weights,
+    t9_edge_allowed,
+};
 
 #[cfg(not(feature = "calibration"))]
 use crate::MULTI_SYLLABLE_REWARD;
@@ -32,8 +35,18 @@ pub struct T9PathChoice {
     pub penalty: f32,
     pub score: f32,
     pub syllable_raw_ends: Vec<usize>,
+    pub syllable_digit_ends: Vec<usize>,
     pub is_tail_completion: bool,
     pub prior_sum: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct T9SlotOption {
+    pub start_digit: usize,
+    pub end_digit: usize,
+    pub syllable: String,
+    pub is_cross_boundary: bool,
+    pub prior: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +58,7 @@ pub struct T9Resolution {
     pub path_is_tail: BTreeMap<String, bool>,
     pub path_priors: BTreeMap<String, f32>,
     pub path_raw_ends: BTreeMap<String, Vec<usize>>,
+    pub path_digit_ends: BTreeMap<String, Vec<usize>>,
     pub has_exact_paths: bool,
     pub sidebar: Vec<T9SidebarItem>,
     pub consumed_digits_bytes: usize,
@@ -55,6 +69,7 @@ struct T9DpState {
     syl_ids: Vec<u16>,
     syllables: Vec<String>,
     raw_ends: Vec<usize>,
+    digit_ends: Vec<usize>,
     cum_scores: [f32; 4],
     penalty: f32,
     prior_sum: f32,
@@ -116,6 +131,7 @@ impl Lexicon {
         syllable: String,
         syl_id: u16,
         raw_end: usize,
+        digit_end: usize,
         edge_penalty: f32,
         edge_prior: f32,
         weights: T9Weights,
@@ -185,6 +201,8 @@ impl Lexicon {
         next_syllables.push(syllable);
         let mut next_raw_ends = prev.raw_ends.clone();
         next_raw_ends.push(raw_end);
+        let mut next_digit_ends = prev.digit_ends.clone();
+        next_digit_ends.push(digit_end);
         let prior_scale = if is_init {
             weights.w_prior_scale * 0.35
         } else {
@@ -194,6 +212,7 @@ impl Lexicon {
             syl_ids: next_syl_ids,
             syllables: next_syllables,
             raw_ends: next_raw_ends,
+            digit_ends: next_digit_ends,
             cum_scores: [
                 best_lex,
                 prev.cum_scores[0],
@@ -219,6 +238,7 @@ impl Lexicon {
             syl_ids: Vec::new(),
             syllables: Vec::new(),
             raw_ends: Vec::new(),
+            digit_ends: Vec::new(),
             cum_scores: [0.0; 4],
             penalty: 0.0,
             prior_sum: 0.0,
@@ -282,6 +302,7 @@ impl Lexicon {
                         state,
                         syl.clone(),
                         *sid,
+                        0,
                         0,
                         *pen,
                         *prior,
@@ -400,6 +421,7 @@ impl Lexicon {
                         edge.syllable.clone(),
                         sid,
                         edge.end_raw_byte,
+                        edge.end_digit,
                         edge.penalty,
                         edge.prior,
                         weights,
@@ -437,6 +459,7 @@ impl Lexicon {
                         edge.syllable.clone(),
                         sid,
                         edge.end_raw_byte,
+                        edge.end_digit,
                         edge.penalty,
                         edge.prior,
                         weights,
@@ -502,6 +525,7 @@ impl Lexicon {
                             edge.syllable.clone(),
                             sid,
                             edge.end_raw_byte,
+                            edge.end_digit,
                             edge.penalty,
                             edge.prior,
                             weights,
@@ -606,6 +630,158 @@ impl Lexicon {
             return Ok((out, graph.raw_end_for_digit(best_end), false));
         }
         Ok((Vec::new(), 0, false))
+    }
+
+    /// Queries reachable full-syllable options starting at `pill_start` in two tiers:
+    /// 1. Same-interval options (`end_digit == pill_end`, `is_cross_boundary == false`), ordered by
+    ///    `attested_syllables_in_rank_order`, then descending `prior`, then alphabetical;
+    /// 2. Cross-boundary options (`end_digit != pill_end`, `is_cross_boundary == true`), ordered by
+    ///    descending `prior`, ascending `end_digit`, then alphabetical.
+    ///
+    /// Constraints overlapping `[pill_start, pill_end)` are temporarily relaxed (`SA-185-03`) so
+    /// locking a slot never hides sibling syllables at that slot, while non-overlapping constraints
+    /// elsewhere remain enforced and reverse `can_reach_end` reachability eliminates dead-ends.
+    pub fn query_t9_slot_options(
+        &self,
+        raw_digits: &str,
+        constraints: &[T9SlotConstraint],
+        pill_start: usize,
+        pill_end: usize,
+        attested_syllables_in_rank_order: &[String],
+        weights: T9Weights,
+    ) -> io::Result<Vec<T9SlotOption>> {
+        let trimmed_digits = raw_digits.trim();
+        if !trimmed_digits.bytes().any(|b| (b'2'..=b'9').contains(&b)) || pill_start >= pill_end {
+            return Ok(Vec::new());
+        }
+        let other_constraints: Vec<T9SlotConstraint> = constraints
+            .iter()
+            .filter(|c| c.end_digit <= pill_start || c.start_digit >= pill_end)
+            .cloned()
+            .collect();
+        let graph = self
+            .pinyin
+            .t9()
+            .build_graph_constrained(trimmed_digits, weights, &other_constraints)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let n = graph.digit_len();
+        if pill_start >= n || pill_end > n {
+            return Ok(Vec::new());
+        }
+
+        // Forward reachability from digit 0 -> pill_start (FullSyllable first, initial fallback).
+        let mut can_reach_from_zero = vec![false; n + 1];
+        can_reach_from_zero[0] = true;
+        for pos in 0..pill_start {
+            if !can_reach_from_zero[pos] {
+                continue;
+            }
+            for edge in graph.edges_at(pos) {
+                if edge.kind == T9EdgeKind::FullSyllable
+                    && self.v5.syllable_id(&edge.syllable).is_some()
+                {
+                    can_reach_from_zero[edge.end_digit] = true;
+                }
+            }
+        }
+        if !can_reach_from_zero[pill_start] {
+            for pos in 0..pill_start {
+                if !can_reach_from_zero[pos] {
+                    continue;
+                }
+                for edge in graph.edges_at(pos) {
+                    if !matches!(edge.kind, T9EdgeKind::TailCompletion { .. })
+                        && self.v5.syllable_id(&edge.syllable).is_some()
+                    {
+                        can_reach_from_zero[edge.end_digit] = true;
+                    }
+                }
+            }
+            if !can_reach_from_zero[pill_start] {
+                return Ok(Vec::new());
+            }
+        }
+
+        // Reverse reachability to digit `n`: prefer pure FullSyllable paths; fall back to allowing
+        // trailing TailCompletion edges only when no FullSyllable path from `pill_start` reaches `n`.
+        let compute_reach_end = |allow_tail: bool| -> Vec<bool> {
+            let mut reach = vec![false; n + 1];
+            reach[n] = true;
+            for pos in (0..n).rev() {
+                if graph.edges_at(pos).iter().any(|edge| {
+                    let kind_ok = edge.kind == T9EdgeKind::FullSyllable
+                        || (allow_tail && matches!(edge.kind, T9EdgeKind::TailCompletion { .. }));
+                    kind_ok
+                        && self.v5.syllable_id(&edge.syllable).is_some()
+                        && reach[edge.end_digit]
+                }) {
+                    reach[pos] = true;
+                }
+            }
+            reach
+        };
+        let mut can_reach_end = compute_reach_end(false);
+        let has_full_reachable_at_pill = graph.edges_at(pill_start).iter().any(|edge| {
+            edge.kind == T9EdgeKind::FullSyllable
+                && self.v5.syllable_id(&edge.syllable).is_some()
+                && t9_edge_allowed(edge, &other_constraints)
+                && can_reach_end[edge.end_digit]
+        });
+        if !has_full_reachable_at_pill {
+            can_reach_end = compute_reach_end(true);
+        }
+
+        let mut dedup = BTreeMap::<(usize, String), T9SlotOption>::new();
+        for edge in graph.edges_at(pill_start) {
+            if edge.kind != T9EdgeKind::FullSyllable
+                || self.v5.syllable_id(&edge.syllable).is_none()
+                || !t9_edge_allowed(edge, &other_constraints)
+                || !can_reach_end[edge.end_digit]
+            {
+                continue;
+            }
+            let key = (edge.end_digit, edge.syllable.clone());
+            dedup
+                .entry(key)
+                .and_modify(|existing| existing.prior = existing.prior.max(edge.prior))
+                .or_insert_with(|| T9SlotOption {
+                    start_digit: edge.start_digit,
+                    end_digit: edge.end_digit,
+                    syllable: edge.syllable.clone(),
+                    is_cross_boundary: edge.end_digit != pill_end,
+                    prior: edge.prior,
+                });
+        }
+
+        let mut same_span = Vec::<T9SlotOption>::new();
+        let mut cross_span = Vec::<T9SlotOption>::new();
+        for opt in dedup.into_values() {
+            if opt.is_cross_boundary {
+                cross_span.push(opt);
+            } else {
+                same_span.push(opt);
+            }
+        }
+        let attested_rank = |syl: &str| -> usize {
+            attested_syllables_in_rank_order
+                .iter()
+                .position(|s| s == syl)
+                .unwrap_or(usize::MAX)
+        };
+        same_span.sort_by(|a, b| {
+            attested_rank(&a.syllable)
+                .cmp(&attested_rank(&b.syllable))
+                .then_with(|| b.prior.total_cmp(&a.prior))
+                .then_with(|| a.syllable.cmp(&b.syllable))
+        });
+        cross_span.sort_by(|a, b| {
+            b.prior
+                .total_cmp(&a.prior)
+                .then_with(|| a.end_digit.cmp(&b.end_digit))
+                .then_with(|| a.syllable.cmp(&b.syllable))
+        });
+        same_span.extend(cross_span);
+        Ok(same_span)
     }
 }
 
@@ -738,6 +914,7 @@ fn states_to_choices(states: Vec<T9DpState>, min_syls: usize) -> Vec<T9PathChoic
                 penalty: s.penalty,
                 score,
                 syllable_raw_ends: s.raw_ends,
+                syllable_digit_ends: s.digit_ends,
                 is_tail_completion: s.is_tail_completion,
                 prior_sum: s.prior_sum,
             }
@@ -940,6 +1117,30 @@ impl IncrementalDecoder {
         beam_width: usize,
         weights: T9Weights,
     ) -> io::Result<T9Resolution> {
+        self.resolve_t9_constrained(
+            lexicon,
+            locked_syllables,
+            raw_digits,
+            &[],
+            top_k,
+            beam_width,
+            weights,
+        )
+    }
+
+    /// Decodes a T9 composition `(locked_syllables, raw_digits)` subject to pure digit-interval
+    /// slot constraints (`T9SlotConstraint`), reusing the shared-frontier incremental cache lanes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_t9_constrained(
+        &mut self,
+        lexicon: &Lexicon,
+        locked_syllables: &[String],
+        raw_digits: &str,
+        constraints: &[T9SlotConstraint],
+        top_k: usize,
+        beam_width: usize,
+        weights: T9Weights,
+    ) -> io::Result<T9Resolution> {
         let trimmed_digits = raw_digits.trim();
         let has_digits = trimmed_digits.bytes().any(|b| (b'2'..=b'9').contains(&b));
         let graph = if has_digits {
@@ -947,7 +1148,7 @@ impl IncrementalDecoder {
                 lexicon
                     .pinyin
                     .t9()
-                    .build_graph(trimmed_digits, weights)
+                    .build_graph_constrained(trimmed_digits, weights, constraints)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             )
         } else {
@@ -975,6 +1176,7 @@ impl IncrementalDecoder {
                 path_is_tail: BTreeMap::new(),
                 path_priors: BTreeMap::new(),
                 path_raw_ends: BTreeMap::new(),
+                path_digit_ends: BTreeMap::new(),
                 has_exact_paths: false,
                 sidebar: base_sidebar,
                 consumed_digits_bytes: 0,
@@ -985,6 +1187,7 @@ impl IncrementalDecoder {
         let mut path_is_tail = BTreeMap::<String, bool>::new();
         let mut path_priors = BTreeMap::<String, f32>::new();
         let mut path_raw_ends = BTreeMap::<String, Vec<usize>>::new();
+        let mut path_digit_ends = BTreeMap::<String, Vec<usize>>::new();
         let mut exact_raw_paths = Vec::<Vec<String>>::new();
         let mut exact_scored = Vec::<(usize, &T9PathChoice)>::new();
         let mut tail_raw_paths = Vec::<Vec<String>>::new();
@@ -1008,7 +1211,8 @@ impl IncrementalDecoder {
                 .and_modify(|pr| *pr = pr.max(choice.prior_sum))
                 .or_insert(choice.prior_sum);
             if prev_is_tail.is_none() || (prev_is_tail == Some(true) && !choice.is_tail_completion) {
-                path_raw_ends.insert(key, choice.syllable_raw_ends.clone());
+                path_raw_ends.insert(key.clone(), choice.syllable_raw_ends.clone());
+                path_digit_ends.insert(key, choice.syllable_digit_ends.clone());
             }
             min_any_syls = min_any_syls.min(choice.syllables.len());
             if !choice.is_tail_completion {
@@ -1275,6 +1479,7 @@ impl IncrementalDecoder {
             path_is_tail,
             path_priors,
             path_raw_ends,
+            path_digit_ends,
             has_exact_paths,
             sidebar,
             consumed_digits_bytes,
@@ -1621,14 +1826,14 @@ mod tests {
         // 1. Score-bounded diversity in `finalize_path_choices`: a close-score 6th reading sharing
         //    the first syllable (`xi huan shen se diao`) must NOT be evicted by distant-score paths.
         let mut choices = vec![
-            T9PathChoice { syllables: vec!["yi".into(), "huan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 14.3, syllable_raw_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -7.9 },
-            T9PathChoice { syllables: vec!["xi".into(), "guan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 14.2, syllable_raw_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -8.3 },
-            T9PathChoice { syllables: vec!["xi".into(), "huan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 14.1, syllable_raw_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -8.5 },
-            T9PathChoice { syllables: vec!["xi".into(), "guan".into(), "shen".into(), "se".into(), "diao".into()], penalty: 0.0, score: 13.8, syllable_raw_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -9.0 },
-            T9PathChoice { syllables: vec!["yi".into(), "guan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 13.7, syllable_raw_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -7.8 },
-            T9PathChoice { syllables: vec!["xi".into(), "huan".into(), "shen".into(), "se".into(), "diao".into()], penalty: 0.0, score: 13.65, syllable_raw_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -9.2 },
-            T9PathChoice { syllables: vec!["zi".into(), "huan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 10.5, syllable_raw_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -8.5 },
-            T9PathChoice { syllables: vec!["zhi".into(), "tan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 9.8, syllable_raw_ends: vec![3,6,10,12,16], is_tail_completion: false, prior_sum: -8.5 },
+            T9PathChoice { syllables: vec!["yi".into(), "huan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 14.3, syllable_raw_ends: vec![2,6,10,12,16], syllable_digit_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -7.9 },
+            T9PathChoice { syllables: vec!["xi".into(), "guan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 14.2, syllable_raw_ends: vec![2,6,10,12,16], syllable_digit_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -8.3 },
+            T9PathChoice { syllables: vec!["xi".into(), "huan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 14.1, syllable_raw_ends: vec![2,6,10,12,16], syllable_digit_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -8.5 },
+            T9PathChoice { syllables: vec!["xi".into(), "guan".into(), "shen".into(), "se".into(), "diao".into()], penalty: 0.0, score: 13.8, syllable_raw_ends: vec![2,6,10,12,16], syllable_digit_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -9.0 },
+            T9PathChoice { syllables: vec!["yi".into(), "guan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 13.7, syllable_raw_ends: vec![2,6,10,12,16], syllable_digit_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -7.8 },
+            T9PathChoice { syllables: vec!["xi".into(), "huan".into(), "shen".into(), "se".into(), "diao".into()], penalty: 0.0, score: 13.65, syllable_raw_ends: vec![2,6,10,12,16], syllable_digit_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -9.2 },
+            T9PathChoice { syllables: vec!["zi".into(), "huan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 10.5, syllable_raw_ends: vec![2,6,10,12,16], syllable_digit_ends: vec![2,6,10,12,16], is_tail_completion: false, prior_sum: -8.5 },
+            T9PathChoice { syllables: vec!["zhi".into(), "tan".into(), "shen".into(), "re".into(), "dian".into()], penalty: 0.0, score: 9.8, syllable_raw_ends: vec![3,6,10,12,16], syllable_digit_ends: vec![3,6,10,12,16], is_tail_completion: false, prior_sum: -8.5 },
         ];
         finalize_path_choices(&mut choices, 7);
         assert!(
@@ -1901,6 +2106,106 @@ mod tests {
                 .iter()
                 .map(|c| (&c.term, &c.pinyin))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn t9_constrained_resolve_digit_ends_and_slot_options_two_tier_without_self_lock() {
+        let entries = vec![
+            SourceEntry { term: "基".into(), pinyin: "ji".into(), weight: 400_000.0 },
+            SourceEntry { term: "础".into(), pinyin: "chu".into(), weight: 350_000.0 },
+            SourceEntry { term: "此".into(), pinyin: "ci".into(), weight: 500_000.0 },
+            SourceEntry { term: "举".into(), pinyin: "ju".into(), weight: 500_000.0 },
+            SourceEntry { term: "词".into(), pinyin: "ci".into(), weight: 400_000.0 },
+            SourceEntry { term: "库".into(), pinyin: "ku".into(), weight: 300_000.0 },
+            SourceEntry { term: "路".into(), pinyin: "lu".into(), weight: 450_000.0 },
+            SourceEntry { term: "基础".into(), pinyin: "ji chu".into(), weight: 900_000.0 },
+            SourceEntry { term: "此举".into(), pinyin: "ci ju".into(), weight: 800_000.0 },
+            SourceEntry { term: "词库".into(), pinyin: "ci ku".into(), weight: 200_000.0 },
+            // Cross-boundary 3-syllable reading at slot 0: `jia` [0,3) + `huai` [3,7) + `ju` [7,9)
+            SourceEntry { term: "加".into(), pinyin: "jia".into(), weight: 300_000.0 },
+            SourceEntry { term: "坏".into(), pinyin: "huai".into(), weight: 200_000.0 },
+            SourceEntry { term: "坏疽".into(), pinyin: "huai ju".into(), weight: 100_000.0 },
+            // Dead-end syllable starting at digit 0 whose remainder cannot reach end: `li` [0,2)
+            // shares remainder [2,9), so add an unreachable 4-digit prefix on a separate test below.
+            SourceEntry { term: "西".into(), pinyin: "xi".into(), weight: 400_000.0 },
+            SourceEntry { term: "安".into(), pinyin: "an".into(), weight: 400_000.0 },
+            SourceEntry { term: "安好".into(), pinyin: "an hao".into(), weight: 500_000.0 },
+            SourceEntry { term: "好".into(), pinyin: "hao".into(), weight: 500_000.0 },
+            SourceEntry { term: "哈".into(), pinyin: "ha".into(), weight: 300_000.0 },
+        ];
+        let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
+        let mut decoder = IncrementalDecoder::default();
+
+        // 1) Unconstrained "542482458" produces both `ji chu ci ju` and `ji chu ci ku`;
+        //    constraining [7, 9) = "ku" eliminates `ju` and promotes `基础词库`.
+        let pin_ku = [T9SlotConstraint {
+            start_digit: 7,
+            end_digit: 9,
+            syllable: "ku".to_owned(),
+        }];
+        let constrained = decoder
+            .resolve_t9_constrained(&lexicon, &[], "542482458", &pin_ku, 16, 16, T9Weights::default())
+            .unwrap();
+        assert_eq!(
+            constrained.path_digit_ends.get("ji chu ci ku"),
+            Some(&vec![2, 5, 7, 9])
+        );
+        let cands = &constrained.resolution.as_ref().expect("constrained res").candidates;
+        assert!(
+            cands.iter().all(|c| c.pinyin.ends_with(" ku")),
+            "every constrained candidate must end with ku: {cands:?}"
+        );
+        assert_eq!(cands[0].term, "基础词库");
+
+        // 2) SA-185-02: Separator `'` decouples `path_raw_ends` from pure `path_digit_ends`.
+        let sep_res = decoder
+            .resolve_t9_constrained(&lexicon, &[], "94'2642", &[], 16, 16, T9Weights::default())
+            .unwrap();
+        assert_eq!(sep_res.path_raw_ends.get("xi an ha"), Some(&vec![3, 5, 7]));
+        assert_eq!(sep_res.path_digit_ends.get("xi an ha"), Some(&vec![2, 4, 6]));
+
+        // 3) SA-185-03: Querying slot [7, 9) while [7, 9) = "ku" is active relaxes self-constraint
+        //    so sibling options (`ju`, `ku`, `lu`) remain selectable, with attested rank first!
+        let slot3_opts = lexicon
+            .query_t9_slot_options(
+                "542482458",
+                &pin_ku,
+                7,
+                9,
+                &["ku".to_owned(), "ju".to_owned()],
+                T9Weights::default(),
+            )
+            .unwrap();
+        let slot3_syls: Vec<&str> = slot3_opts.iter().map(|o| o.syllable.as_str()).collect();
+        assert_eq!(slot3_syls.first().copied(), Some("ku"));
+        assert_eq!(slot3_syls.get(1).copied(), Some("ju"));
+        assert!(slot3_syls.contains(&"lu"), "siblings must stay available: {slot3_opts:?}");
+        assert!(slot3_opts.iter().all(|o| !o.is_cross_boundary));
+
+        // 4) Two-tier ordering at slot 0 [0, 2): same-interval (`ji`) precedes cross-boundary (`jia` [0,3)),
+        //    and downstream constraint [7, 9) = "ku" keeps `jia` only if `huai` + `ku` is reachable.
+        let slot0_unconstrained = lexicon
+            .query_t9_slot_options("542482458", &[], 0, 2, &["ji".to_owned()], T9Weights::default())
+            .unwrap();
+        let ji_pos = slot0_unconstrained
+            .iter()
+            .position(|o| o.syllable == "ji" && !o.is_cross_boundary)
+            .expect("ji same-span");
+        let jia_pos = slot0_unconstrained
+            .iter()
+            .position(|o| o.syllable == "jia" && o.is_cross_boundary && o.end_digit == 3)
+            .expect("jia cross-boundary");
+        assert!(ji_pos < jia_pos, "same-span must precede cross-boundary: {slot0_unconstrained:?}");
+
+        // 5) Unfinished tail fallback: "942642" -> querying [0, 2) on "94264" (unfinished `hao`)
+        //    still returns reachable `xi` via TailCompletion fallback.
+        let tail_opts = lexicon
+            .query_t9_slot_options("94264", &[], 0, 2, &[], T9Weights::default())
+            .unwrap();
+        assert!(
+            tail_opts.iter().any(|o| o.syllable == "xi" && o.end_digit == 2),
+            "unfinished tail fallback should keep reachable prefix options: {tail_opts:?}"
         );
     }
 }

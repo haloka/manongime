@@ -1811,6 +1811,7 @@ mod tests {
                 on_ac_power: true,
                 has_neural: true,
                 clipboard_sync_enabled: false,
+                max_rank_candidate_chars: Some(12),
             };
             write_envelope_frame(
                 &mut send,
@@ -1838,6 +1839,7 @@ mod tests {
 
         let (_rtt, pong) = probe_peer_rtt(&conn, Duration::from_secs(3)).await.unwrap();
         assert_eq!(pong.device_name, "Test-PC");
+        assert_eq!(pong.max_rank_candidate_chars, Some(12));
 
         conn.close(0u32.into(), b"done");
         client.close();

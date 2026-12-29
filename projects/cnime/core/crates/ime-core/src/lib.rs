@@ -3325,7 +3325,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_jinru_ai_shidai_case_commits_without_a_phrase_lexicon_entry() {
+    fn mixed_ai_case_commits_without_a_phrase_lexicon_entry() {
         let mut core = ImeCore::new();
         core.activate(ContextId(1));
         type_raw(&mut core, "jinru");
@@ -3472,7 +3472,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_jishi_gb_digit_selects_the_pinyin_candidate_and_keeps_the_ascii() {
+    fn ascii_suffix_digit_selects_the_pinyin_candidate_and_keeps_the_ascii() {
         let mut core = ImeCore::new();
         type_jishi_gb(&mut core);
         let digit = key(Key::Digit(4), 0x34);
@@ -3504,7 +3504,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_p2_enter_commits_the_digit_inside_the_composition() {
+    fn alphanumeric_token_enter_commits_the_digit_inside_the_composition() {
         let mut core = ImeCore::new();
         type_settled_raw(&mut core, "p");
         let digit = key(Key::Digit(2), 0x32);
@@ -4333,7 +4333,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_buyizhangka_plus_paging_selects_bu_and_preserves_the_tail() {
+    fn late_leading_homophone_plus_paging_selects_char_and_preserves_the_tail() {
         let mut entries = ["不", "部", "步", "布", "补", "捕", "卜", "簿"]
             .iter()
             .enumerate()
@@ -4344,15 +4344,15 @@ mod tests {
             })
             .collect::<Vec<_>>();
         entries.push(ime_lexicon::SourceEntry {
-            term: "一张卡".to_owned(),
-            pinyin: "yi zhang ka".to_owned(),
+            term: "一个词".to_owned(),
+            pinyin: "yi ge ci".to_owned(),
             weight: 50_000.0,
         });
         let lexicon = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
         let mut core = ImeCore::new();
         assert!(core.set_system_lexicon(lexicon.into()));
         core.activate(ContextId(72));
-        type_raw(&mut core, "buyizhangka");
+        type_raw(&mut core, "buyigeci");
         let initial = core.candidate_snapshot().unwrap().clone();
         let index = initial
             .entries()
@@ -4370,7 +4370,7 @@ mod tests {
                 .expect("plus retains the candidate list");
             assert_eq!(page.entries(), initial.entries());
             assert!(!page.page_entries().is_empty());
-            assert_eq!(core.raw(), "buyizhangka");
+            assert_eq!(core.raw(), "buyigeci");
         }
         let page = core.candidate_snapshot().unwrap();
         let slot = index - page.page_start() + 1;
@@ -4378,17 +4378,17 @@ mod tests {
         assert_eq!(
             update.kind,
             DocumentActionKind::Update {
-                preedit: "补yizhangka".to_owned()
+                preedit: "补yigeci".to_owned()
             }
         );
         assert_eq!(core.converted_prefix(), "补");
-        assert_eq!(core.raw(), "yizhangka");
+        assert_eq!(core.raw(), "yigeci");
         assert_eq!(core.candidate_snapshot().unwrap().page_start(), 0);
         let committed = action(core.handle_key_down(key(Key::Space, 0x20)));
         assert_eq!(
             committed.kind,
             DocumentActionKind::Commit {
-                text: "补一张卡".to_owned()
+                text: "补一个词".to_owned()
             }
         );
     }

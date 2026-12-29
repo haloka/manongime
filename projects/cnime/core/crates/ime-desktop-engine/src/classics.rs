@@ -1918,17 +1918,10 @@ mod tests {
             "春满乾坤福满门"
         );
 
-        let eval_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("..")
-            .join("..")
-            .join("cnime-research")
-            .join("experiments")
-            .join("classics-layer-20261217")
-            .join("cases")
-            .join("classics-eval-v1.jsonl");
-        if eval_path.is_file() {
+        if let Some(eval_path) = std::env::var_os("CNIME_CLASSICS_EVAL_JSONL")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+        {
             let text = std::fs::read_to_string(&eval_path).unwrap();
             let mut total = 0_usize;
             let mut top1 = 0_usize;

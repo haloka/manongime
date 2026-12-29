@@ -1042,7 +1042,7 @@ mod tests {
             Duration::from_millis(180),
         );
         let mut bridge = scoped_bridge(&scope);
-        let inputs = ["bing", "binggeng", "binggengxin", "binggengxinwangyeshuju"];
+        let inputs = ["ce", "ceshi", "ceshishuru", "ceshishurupinyinxulie"];
         for (i, raw) in inputs.iter().enumerate() {
             let request = EngineDecodeRequest::product_foreground(
                 ContextId(1),
@@ -1139,7 +1139,7 @@ mod tests {
             ContextId(1),
             ime_types::ContextEpoch(2),
             Generation(3),
-            "binggengxinwangyeshuju",
+            "ceshishurupinyinxulie",
             "今日周五 完整采集指标",
             "",
             None,
@@ -1156,7 +1156,7 @@ mod tests {
             ContextId(1),
             ime_types::ContextEpoch(2),
             Generation(3),
-            "binggengxinwangyeshuju",
+            "ceshishurupinyinxulie",
             "今日周五 完整采集指标",
             "",
             None,
@@ -1180,7 +1180,7 @@ mod tests {
             1,
             "current candidate was discarded solely because storage was slow"
         );
-        assert_eq!(decoded[0].request.raw_pinyin(), "binggengxinwangyeshuju");
+        assert_eq!(decoded[0].request.raw_pinyin(), "ceshishurupinyinxulie");
         assert_eq!(decoded[0].response.candidates[0].text, "并更新网页数据");
         assert!(
             decoded[0].response.elapsed_us > 45_000,
@@ -1188,7 +1188,7 @@ mod tests {
         );
         assert_eq!(
             received.lock().unwrap().as_slice(),
-            ["binggengxinwangyeshuju"]
+            ["ceshishurupinyinxulie"]
         );
     }
 
@@ -1245,7 +1245,7 @@ mod tests {
             ContextId(1),
             ime_types::ContextEpoch(2),
             Generation(3),
-            "binggengxinwangyeshuju",
+            "ceshishurupinyinxulie",
             "",
             "",
             None,
@@ -1263,7 +1263,7 @@ mod tests {
         bridge.stop();
         server.join().unwrap();
         assert_eq!(decoded.len(), 1, "the late reply is the current answer");
-        assert_eq!(decoded[0].request.raw_pinyin(), "binggengxinwangyeshuju");
+        assert_eq!(decoded[0].request.raw_pinyin(), "ceshishurupinyinxulie");
         assert!(!bridge.decode_in_flight());
     }
 
@@ -1370,7 +1370,7 @@ mod tests {
             ContextId(1),
             ime_types::ContextEpoch(2),
             Generation(3),
-            "zaijieshixia",
+            "ceshishuoming",
             "",
             "",
             None,
@@ -1387,7 +1387,7 @@ mod tests {
                 WorkerFailure::DeadlineExpired
             ));
             let retry = bridge.pending_decode_retry.as_ref().unwrap();
-            assert_eq!(retry.request.raw_pinyin(), "zaijieshixia");
+            assert_eq!(retry.request.raw_pinyin(), "ceshishuoming");
             assert_eq!(retry.request.composition_generation(), Generation(3));
             assert_eq!(retry.request.deadline_ms(), 45);
             assert!(!bridge.drain_completed().decode_finished);
@@ -1454,7 +1454,7 @@ mod tests {
             ContextId(1),
             ime_types::ContextEpoch(2),
             Generation(3),
-            "zaijieshixia",
+            "ceshishuoming",
             "",
             "",
             None,
@@ -1560,12 +1560,12 @@ mod tests {
         assert_eq!(bridge.delivered_notifications(), 0);
         Ok(())
     }
-    fn reported_preview_request() -> EngineDecodeRequest {
+    fn sample_preview_request() -> EngineDecodeRequest {
         EngineDecodeRequest::product_default(
             ContextId(1),
             ime_types::ContextEpoch(2),
             Generation(3),
-            "qinglimeiyongdewenjian",
+            "ceshishuruchangpinyinchuan",
             "",
             "",
             None,
@@ -1577,7 +1577,7 @@ mod tests {
     fn foreground_completion_keeps_preview_and_a_missing_reply_eventually_finishes() -> Result<()> {
         let _counter_guard = counter::test_counter_guard();
         let mut bridge = IpcBridge::start_headless()?;
-        let request = reported_preview_request();
+        let request = sample_preview_request();
         bridge.pending_decode = Some(PendingDecode {
             token: 10,
             request: request.clone(),
@@ -1618,7 +1618,7 @@ mod tests {
         let mut bridge = IpcBridge::start_headless()?;
         bridge.pending_preview = Some(PendingPreview {
             token: 11,
-            request: reported_preview_request(),
+            request: sample_preview_request(),
             deadline: Instant::now() - Duration::from_millis(1),
             unavailable: ime_ipc_protocol::ContextRankResponsePayload::unavailable(7, 2, [1; 32]),
         });

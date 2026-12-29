@@ -176,7 +176,7 @@
 
 ## 仓库结构
 
-- `projects/cnime/` — Rust 输入法共享核心引擎、Windows 11 TSF 文本服务、进程外宿主、单文件安装包与测试脚本（内部研发文档见 [`projects/cnime/README.md`](projects/cnime/README.md)）。
+- `projects/cnime/` — Rust 输入法共享核心引擎、Windows 11 TSF 文本服务、进程外宿主、单文件安装包与构建脚本（工程构建说明见 [`projects/cnime/README.md`](projects/cnime/README.md)）。
 - `projects/cnime/platforms/android/` — 一级支持的 Android 软键盘客户端（26 键 / 九宫格 T9、Kotlin UI、UniFFI 与后量子多端协同）。
 - `projects/cnime/platforms/macos/` — 次级支持的 macOS 原生 `InputMethodKit` 宿主、SwiftUI 设置窗口与打包脚本。
 - `projects/cnime-website/` — 托管于 <https://ime.socie.link> 的纯静态官网（零脚本、无第三方依赖）。

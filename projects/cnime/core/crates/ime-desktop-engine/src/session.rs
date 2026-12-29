@@ -2961,23 +2961,23 @@ mod tests {
     fn redecode_assigns_unique_generations_and_learns_selected_candidates() {
         let entries = vec![
             ime_lexicon::SourceEntry {
-                term: "割".to_owned(),
-                pinyin: "ge".to_owned(),
+                term: "试".to_owned(),
+                pinyin: "shi".to_owned(),
                 weight: 90.0,
             },
             ime_lexicon::SourceEntry {
-                term: "歌".to_owned(),
-                pinyin: "ge".to_owned(),
+                term: "实".to_owned(),
+                pinyin: "shi".to_owned(),
                 weight: 100.0,
             },
             ime_lexicon::SourceEntry {
-                term: "引".to_owned(),
-                pinyin: "yin".to_owned(),
+                term: "册".to_owned(),
+                pinyin: "ce".to_owned(),
                 weight: 100.0,
             },
             ime_lexicon::SourceEntry {
-                term: "音".to_owned(),
-                pinyin: "yin".to_owned(),
+                term: "测".to_owned(),
+                pinyin: "ce".to_owned(),
                 weight: 90.0,
             },
         ];
@@ -2991,8 +2991,8 @@ mod tests {
             DesktopRuntimeEngine::new_for_tests(Some(lex), None, Some(Arc::clone(&personalization)));
         let mut session = DesktopInputSession::new(engine, Configuration::default());
 
-        // Type "ge", select rank-2 "割" -> updates choice counts against its unique decode generation.
-        for ch in ['g', 'e'] {
+        // Type "shi", select rank-2 "试" -> updates choice counts against its unique decode generation.
+        for ch in ['s', 'h', 'i'] {
             let out = session.handle_key(DesktopKeyEvent {
                 key: DesktopKey::Char(ch),
                 shift: false,
@@ -3002,8 +3002,8 @@ mod tests {
             });
             assert!(out.handled);
         }
-        let gen_after_ge = session.composition_generation;
-        assert!(gen_after_ge >= 3);
+        let gen_after_shi = session.composition_generation;
+        assert!(gen_after_shi >= 3);
         let pick = session.handle_key(DesktopKeyEvent {
             key: DesktopKey::Char('2'),
             shift: false,
@@ -3011,11 +3011,11 @@ mod tests {
             option: false,
             command: false,
         });
-        assert_eq!(pick.commit_text.as_deref(), Some("割"));
+        assert_eq!(pick.commit_text.as_deref(), Some("试"));
         assert!(personalization.full_snapshot().learned_candidate_count() >= 1);
 
-        // Two-part partial selection ("geyin": pick partial "割", then "引") learns composed word "割引".
-        for ch in ['g', 'e', 'y', 'i', 'n'] {
+        // Two-part partial selection ("shice": pick partial "试", then "册") learns composed word "试册".
+        for ch in ['s', 'h', 'i', 'c', 'e'] {
             let _ = session.handle_key(DesktopKeyEvent {
                 key: DesktopKey::Char(ch),
                 shift: false,
@@ -3024,28 +3024,28 @@ mod tests {
                 command: false,
             });
         }
-        let ge_idx = session
+        let shi_idx = session
             .candidates
             .iter()
-            .position(|c| c.text == "割")
-            .expect("partial candidate 割 present");
-        let step1 = session.commit_candidate_at(ge_idx);
+            .position(|c| c.text == "试")
+            .expect("partial candidate 试 present");
+        let step1 = session.commit_candidate_at(shi_idx);
         assert!(step1.commit_text.is_none());
         assert!(session.is_composing());
-        let yin_idx = session
+        let ce_idx = session
             .candidates
             .iter()
-            .position(|c| c.text == "引")
-            .expect("remaining candidate 引 present");
-        let step2 = session.commit_candidate_at(yin_idx);
-        assert_eq!(step2.commit_text.as_deref(), Some("割引"));
+            .position(|c| c.text == "册")
+            .expect("remaining candidate 册 present");
+        let step2 = session.commit_candidate_at(ce_idx);
+        assert_eq!(step2.commit_text.as_deref(), Some("试册"));
         let learned = personalization
             .full_snapshot()
-            .query("ge yin", 8, false)
-            .expect("query learned ge yin");
+            .query("shi ce", 8, false)
+            .expect("query learned shi ce");
         assert!(
-            learned.iter().any(|term| term.entry.text == "割引"),
-            "expected multi-step DesktopInputSession selection to learn 割引, got {learned:?}"
+            learned.iter().any(|term| term.entry.text == "试册"),
+            "expected multi-step DesktopInputSession selection to learn 试册, got {learned:?}"
         );
     }
 

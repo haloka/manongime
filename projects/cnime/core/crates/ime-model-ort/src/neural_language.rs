@@ -1,6 +1,6 @@
 //! Character Transformer language model for primary-column rescoring in one prefix-tree pass.
 //!
-//! The package comes from `scripts/export-neural-language-model.py`: one ONNX graph with inputs
+//! The package is produced by the offline ONNX exporter: one ONNX graph with inputs
 //! `tokens`, `positions` (int64 [1, nodes]), `allowed` (bool [1, 1, nodes, nodes]),
 //! `edge_parent`, `edge_token` (int64 [edges]) and output `edge_log_prob` (float [edges]), plus a
 //! JSON array vocabulary whose first five entries are the special tokens. The editor context is a

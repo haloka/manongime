@@ -133,14 +133,14 @@ class CustomPhraseAndBackupTest {
     @Test
     fun customPhraseStoreT9DirectIndexMatchesFullDigitsJianpinAndLockedSyllables() {
         var list = emptyList<CustomPhrase>()
-        list = CustomPhraseStore.upsert(list, "anxuzhilian", "按需直连", rank = 1)
-        list = CustomPhraseStore.upsert(list, "axzl", "按需直连（简拼）", rank = 1)
-        list = CustomPhraseStore.upsert(list, "anxuzhilian", "按需直连备选", rank = 3)
+        list = CustomPhraseStore.upsert(list, "anquantiaoshi", "安全调试", rank = 1)
+        list = CustomPhraseStore.upsert(list, "aqts", "安全调试（简拼）", rank = 1)
+        list = CustomPhraseStore.upsert(list, "anquantiaoshi", "安全调试备选", rank = 3)
         list = CustomPhraseStore.upsert(list, "p1", "non-alpha-excluded", rank = 1)
         list = CustomPhraseStore.upsert(list, "a_b", "underscore-excluded", rank = 1)
 
-        assertEquals("26989445426", CustomPhraseStore.abbrToT9Digits("anxuzhilian"))
-        assertEquals("2995", CustomPhraseStore.abbrToT9Digits("axzl"))
+        assertEquals("2678268426744", CustomPhraseStore.abbrToT9Digits("anquantiaoshi"))
+        assertEquals("2787", CustomPhraseStore.abbrToT9Digits("aqts"))
         assertEquals(null, CustomPhraseStore.abbrToT9Digits("p1"))
         assertEquals(null, CustomPhraseStore.abbrToT9Digits("a_b"))
         assertEquals(null, CustomPhraseStore.abbrToT9Digits(""))
@@ -148,23 +148,23 @@ class CustomPhraseAndBackupTest {
         val index = CustomPhraseStore.buildT9Index(list)
         assertEquals(2, index.size)
 
-        // 1) Continuous full T9 digits (`26989445426`) hit both entries in ascending rank order.
-        val full = CustomPhraseStore.matchT9(list, emptyList(), "26989445426", index)
-        assertEquals(listOf("按需直连", "按需直连备选"), full.map { it.text })
+        // 1) Continuous full T9 digits (`2678268426744`) hit both entries in ascending rank order.
+        val full = CustomPhraseStore.matchT9(list, emptyList(), "2678268426744", index)
+        assertEquals(listOf("安全调试", "安全调试备选"), full.map { it.text })
 
         // 2) Forced separators (`'`, `-`, `1`) are stripped cleanly.
-        val separated = CustomPhraseStore.matchT9(list, emptyList(), "26'98-94415426", index)
-        assertEquals(listOf("按需直连", "按需直连备选"), separated.map { it.text })
+        val separated = CustomPhraseStore.matchT9(list, emptyList(), "26'7826-84261744", index)
+        assertEquals(listOf("安全调试", "安全调试备选"), separated.map { it.text })
 
-        // 3) Jianpin digits (`2995`) hit `axzl` directly.
-        val jianpin = CustomPhraseStore.matchT9(list, emptyList(), "2995", index)
-        assertEquals(listOf("按需直连（简拼）"), jianpin.map { it.text })
+        // 3) Jianpin digits (`2787`) hit `aqts` directly.
+        val jianpin = CustomPhraseStore.matchT9(list, emptyList(), "2787", index)
+        assertEquals(listOf("安全调试（简拼）"), jianpin.map { it.text })
 
-        // 4) Locked leading syllable (`["an"]` + `"989445426"`) matches `anxuzhilian`, while a
-        //    same-digit conflicting locked syllable (`["bo"]` + `"989445426"`) does NOT falsely hit.
-        val lockedMatch = CustomPhraseStore.matchT9(list, listOf("an"), "989445426", index)
-        assertEquals(listOf("按需直连", "按需直连备选"), lockedMatch.map { it.text })
-        val lockedConflict = CustomPhraseStore.matchT9(list, listOf("bo"), "989445426", index)
+        // 4) Locked leading syllable (`["an"]` + `"78268426744"`) matches `anquantiaoshi`, while a
+        //    same-digit conflicting locked syllable (`["bo"]` + `"78268426744"`) does NOT falsely hit.
+        val lockedMatch = CustomPhraseStore.matchT9(list, listOf("an"), "78268426744", index)
+        assertEquals(listOf("安全调试", "安全调试备选"), lockedMatch.map { it.text })
+        val lockedConflict = CustomPhraseStore.matchT9(list, listOf("bo"), "78268426744", index)
         assertTrue(lockedConflict.isEmpty())
 
         // 5) Invalid non-T9 digits or empty query return empty.
@@ -172,8 +172,8 @@ class CustomPhraseAndBackupTest {
         assertTrue(CustomPhraseStore.matchT9(list, emptyList(), "", index).isEmpty())
 
         // 6) Direct CustomPhrase with mixed-case abbr matches case-insensitively with locked syllable.
-        val mixed = listOf(CustomPhrase("AnXu", "按需", rank = 1))
+        val mixed = listOf(CustomPhrase("AnQuan", "安全", rank = 1))
         val mixedIdx = CustomPhraseStore.buildT9Index(mixed)
-        assertEquals(listOf("按需"), CustomPhraseStore.matchT9(mixed, listOf("an"), "98", mixedIdx).map { it.text })
+        assertEquals(listOf("安全"), CustomPhraseStore.matchT9(mixed, listOf("an"), "7826", mixedIdx).map { it.text })
     }
 }

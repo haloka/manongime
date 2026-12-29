@@ -200,7 +200,7 @@ fn completion_language_is_independent_of_trust_and_preserves_compatible_tail_wor
             true
         }
         fn completion_bonus(&self, previous: &str, next: &str) -> f32 {
-            if previous == "输入法" && next == "拼音" {
+            if previous == "示例词" && next == "拼音" {
                 2.0
             } else {
                 0.0
@@ -208,7 +208,7 @@ fn completion_language_is_independent_of_trust_and_preserves_compatible_tail_wor
         }
     }
     let source = [
-        ("输入法", "shu ru fa", 121505.0),
+        ("示例词", "shi li ci", 121505.0),
         ("聘用", "pin yong", 172420.0),
         ("拼音", "pin yin", 108230.0),
         ("品", "pin", 1000000.0),
@@ -227,18 +227,18 @@ fn completion_language_is_independent_of_trust_and_preserves_compatible_tail_wor
     });
     let mut lexicon = Lexicon::from_bytes(encode(&source).unwrap()).unwrap();
     let legacy = IncrementalDecoder::default()
-        .resolve(&lexicon, "shurufapinyi", 64, 32)
+        .resolve(&lexicon, "shilicipinyi", 64, 32)
         .unwrap()
         .unwrap();
-    assert!(!legacy.candidates.iter().any(|c| c.term == "输入法拼音"));
+    assert!(!legacy.candidates.iter().any(|c| c.term == "示例词拼音"));
     lexicon.set_word_transition_model(Arc::new(CompletionModel));
     let mut decoder = IncrementalDecoder::default();
     for raw in [
-        "shurufapiny",
-        "shurufapinyi",
-        "shurufapinyin",
-        "shurufapinyi",
-        "shurufapiny",
+        "shilicipiny",
+        "shilicipinyi",
+        "shilicipinyin",
+        "shilicipinyi",
+        "shilicipiny",
     ] {
         let result = decoder.resolve(&lexicon, raw, 64, 32).unwrap().unwrap();
         assert!(
@@ -246,14 +246,14 @@ fn completion_language_is_independent_of_trust_and_preserves_compatible_tail_wor
                 .candidates
                 .iter()
                 .chain(decoder.compatible_tail_predictions())
-                .any(|c| c.term == "输入法拼音"),
+                .any(|c| c.term == "示例词拼音"),
             "{raw}: {result:?}"
         );
         assert_eq!(result.consumed_input_bytes, raw.len());
         assert_eq!(result.correction_count, 0);
-        if raw == "shurufapinyin" {
+        if raw == "shilicipinyin" {
             assert_eq!(result.kind, CandidateResolutionKind::Decoded);
-            let fresh = lexicon.decode("shu ru fa pin yin", 64, 32).unwrap();
+            let fresh = lexicon.decode("shi li ci pin yin", 64, 32).unwrap();
             assert_eq!(
                 result.candidates[0].weight, fresh[0].score,
                 "prediction score must not leak into exact cache"
@@ -276,35 +276,35 @@ fn completion_language_is_independent_of_trust_and_preserves_compatible_tail_wor
                 decoder
                     .compatible_tail_predictions()
                     .iter()
-                    .any(|c| c.term == "输入法拼音")
+                    .any(|c| c.term == "示例词拼音")
             );
         } else {
             assert_eq!(result.kind, CandidateResolutionKind::Completion);
         }
     }
     let protected = decoder
-        .resolve(&lexicon, "shurufafenxi", 64, 32)
+        .resolve(&lexicon, "shilicifenxi", 64, 32)
         .unwrap()
         .unwrap();
     assert_eq!(
-        protected.candidates[0].term, "输入法分析",
+        protected.candidates[0].term, "示例词分析",
         "a complete trusted final word remains intentional input"
     );
     let extended = decoder
-        .resolve(&lexicon, "shurufafenxiang", 64, 32)
+        .resolve(&lexicon, "shilicifenxiang", 64, 32)
         .unwrap()
         .unwrap();
-    assert_eq!(extended.candidates[0].term, "输入法分享");
+    assert_eq!(extended.candidates[0].term, "示例词分享");
     assert!(
         decoder.compatible_tail_predictions().is_empty(),
         "the previous input's predictions must be cleared"
     );
     let protected = decoder
-        .resolve(&lexicon, "shurufabuyi", 64, 32)
+        .resolve(&lexicon, "shilicibuyi", 64, 32)
         .unwrap()
         .unwrap();
     assert_eq!(
-        protected.candidates[0].term, "输入法不一",
+        protected.candidates[0].term, "示例词不一",
         "an intact same-surface tail must not be lost behind its fragmented representation"
     );
 }
@@ -490,13 +490,13 @@ fn composition_transition_model_is_bounded_and_cannot_invent_candidates() {
 #[test]
 fn repeated_progressive_frame_recalls_dictionary_supported_verbs_without_a_phrase_entry() {
     let source = [
-        ("书", "shu", 1_000_000.0),
-        ("数", "shu", 900_000.0),
-        ("输", "shu", 100_000.0),
+        ("刊", "kan", 1_000_000.0),
+        ("砍", "kan", 900_000.0),
+        ("看", "kan", 100_000.0),
         ("这", "zhe", 1_000_000.0),
         ("着", "zhe", 1_000_000.0),
-        ("数没数", "shu mei shu", 100.0),
-        ("输没输", "shu mei shu", 1_000.0),
+        ("砍没砍", "kan mei kan", 100.0),
+        ("看没看", "kan mei kan", 1_000.0),
     ]
     .into_iter()
     .map(|(term, pinyin, weight)| SourceEntry {
@@ -511,7 +511,7 @@ fn repeated_progressive_frame_recalls_dictionary_supported_verbs_without_a_phras
     let resolution = decoder
         .resolve_with_policy(
             &lexicon,
-            "shuzheshuzhe",
+            "kanzhekanzhe",
             16,
             DEFAULT_BEAM_WIDTH,
             TolerancePolicy::disabled(),
@@ -519,24 +519,24 @@ fn repeated_progressive_frame_recalls_dictionary_supported_verbs_without_a_phras
         .unwrap()
         .expect("repeated progressive resolution");
 
-    assert_eq!(resolution.candidates[0].term, "输着输着");
+    assert_eq!(resolution.candidates[0].term, "看着看着");
     assert!(
         resolution
             .candidates
             .iter()
-            .any(|candidate| candidate.term == "数着数着")
+            .any(|candidate| candidate.term == "砍着砍着")
     );
 }
 
 #[test]
 fn weighted_missing_letter_fast_path_recalls_a_strong_composed_query() {
     let source = [
-        ("候选词", "hou xuan ci", 100_000.0),
-        ("候选", "hou xuan", 80_000.0),
+        ("后勤部", "hou qin bu", 100_000.0),
+        ("后勤", "hou qin", 80_000.0),
         ("的", "de", 100_000.0),
         ("好", "hao", 200_000.0),
-        ("选", "xuan", 100_000.0),
-        ("词", "ci", 100_000.0),
+        ("勤", "qin", 100_000.0),
+        ("部", "bu", 100_000.0),
     ]
     .into_iter()
     .map(|(term, pinyin, weight)| SourceEntry {
@@ -551,7 +551,7 @@ fn weighted_missing_letter_fast_path_recalls_a_strong_composed_query() {
     let resolution = decoder
         .resolve_with_policy(
             &lexicon,
-            "hoxuancide",
+            "hoqinbude",
             16,
             DEFAULT_BEAM_WIDTH,
             TolerancePolicy::joint_v1(),
@@ -559,7 +559,7 @@ fn weighted_missing_letter_fast_path_recalls_a_strong_composed_query() {
         .unwrap()
         .expect("weighted missing-letter query");
 
-    assert_eq!(resolution.candidates[0].term, "候选词的");
+    assert_eq!(resolution.candidates[0].term, "后勤部的");
     assert_eq!(resolution.correction_count, 1);
     assert_eq!(resolution.correction_cost, 110);
     let correction = resolution.correction.expect("missing-letter metadata");
@@ -2390,9 +2390,9 @@ fn zero_edit_final_single_character_tail_blocks_missing_letter_override() {
 fn exact_trusted_final_word_precedes_direct_extension_across_input_edits() {
     for completion_role in [LexiconLayerRole::Trusted, LexiconLayerRole::RecallOnly] {
         let source = [
-            ("来", "lai", 100_000.0, LexiconLayerRole::Trusted),
+            ("去", "qu", 100_000.0, LexiconLayerRole::Trusted),
             ("分析", "fen xi", 80_000.0, LexiconLayerRole::Trusted),
-            ("来分享", "lai fen xiang", 1_000_000.0, completion_role),
+            ("去分享", "qu fen xiang", 1_000_000.0, completion_role),
             ("记录", "ji lu", 20_000.0, LexiconLayerRole::Trusted),
             ("信息", "xin xi", 30_000.0, LexiconLayerRole::Trusted),
             ("记录信箱", "ji lu xin xiang", 1_000_000.0, completion_role),
@@ -2407,7 +2407,7 @@ fn exact_trusted_final_word_precedes_direct_extension_across_input_edits() {
         });
         let lexicon = Lexicon::from_bytes(encode_layered(&source).unwrap()).unwrap();
         for (raw, target, extension) in [
-            ("laifenxi", "来分析", "laifenxiang"),
+            ("qufenxi", "去分析", "qufenxiang"),
             ("jiluxinxi", "记录信息", "jiluxinxiang"),
         ] {
             let mut decoder = IncrementalDecoder::default();
@@ -2724,8 +2724,8 @@ fn tolerant_decode_uses_the_corrected_path_without_exposing_other_readings() {
 #[test]
 fn repeated_key_active_tail_completes_without_editing_following_letters() {
     let source = [
-        ("我", "wo", 1000.0),
-        ("导出", "dao chu", 2000.0),
+        ("他", "ta", 1000.0),
+        ("写出", "xie chu", 2000.0),
         ("一", "yi", 10_000.0),
         ("一份", "yi fen", 2000.0),
         ("一个", "yi ge", 100_000.0),
@@ -2739,11 +2739,11 @@ fn repeated_key_active_tail_completes_without_editing_following_letters() {
     let lexicon = Lexicon::from_bytes(encode(&source).unwrap()).unwrap();
     let mut decoder = IncrementalDecoder::default();
     for raw in [
-        "wodaochuyy",
-        "wodaochuyyife",
-        "wodaochuyyifen",
-        "wodaochuyyife",
-        "wodaochuyyifen",
+        "taxiechuyy",
+        "taxiechuyyife",
+        "taxiechuyyifen",
+        "taxiechuyyife",
+        "taxiechuyyifen",
     ] {
         let result = decoder
             .resolve_with_policy(&lexicon, raw, 64, 32, TolerancePolicy::joint_v1())
@@ -2777,7 +2777,7 @@ fn repeated_key_active_tail_completes_without_editing_following_letters() {
                 result
                     .candidates
                     .iter()
-                    .any(|candidate| candidate.term == "我导出一份"),
+                    .any(|candidate| candidate.term == "他写出一份"),
                 "{raw}"
             );
             assert!(
@@ -2805,7 +2805,7 @@ fn repeated_key_active_tail_completes_without_editing_following_letters() {
             decoder
                 .resolve_repeated_letter_active_completion(
                     &lexicon,
-                    "wodaochuyyife",
+                    "taxiechuyyife",
                     64,
                     32,
                     policy
@@ -2818,7 +2818,7 @@ fn repeated_key_active_tail_completes_without_editing_following_letters() {
         decoder
             .resolve_repeated_letter_active_completion(
                 &lexicon,
-                "wodaochuyyifx",
+                "taxiechuyyifx",
                 64,
                 32,
                 TolerancePolicy::joint_v1()
@@ -3109,7 +3109,7 @@ fn language_guided_recall_keeps_lexical_scores_and_follows_continuations() {
         ("散", "san", 400_000.0),
         ("散列", "san lie", 5_000.0),
         ("列", "lie", 200_000.0),
-        ("合并", "he bing", 800.0),
+        ("汇总", "hui zong", 800.0),
     ]
     .map(|(term, pinyin, weight)| SourceEntry {
         term: term.into(),
@@ -3117,9 +3117,9 @@ fn language_guided_recall_keeps_lexical_scores_and_follows_continuations() {
         weight,
     });
     let lexicon = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
-    let plain = lexicon.decode("sanliehebing", 64, 64).unwrap();
-    assert_eq!(plain[0].text, "散列合并");
-    let syllables = ["san", "lie", "he", "bing"].map(str::to_owned);
+    let plain = lexicon.decode("sanliehuizong", 64, 64).unwrap();
+    assert_eq!(plain[0].text, "散列汇总");
+    let syllables = ["san", "lie", "hui", "zong"].map(str::to_owned);
     let scorer = Columns {
         histories: std::cell::RefCell::new(Vec::new()),
     };
@@ -3130,9 +3130,9 @@ fn language_guided_recall_keeps_lexical_scores_and_follows_continuations() {
         top_k: 8,
     };
     let guided = lexicon
-        .decode_language_guided(&syllables, "把表格的", &scorer, options)
+        .decode_language_guided(&syllables, "把数据的", &scorer, options)
         .unwrap();
-    assert_eq!(guided[0].text, "三列合并");
+    assert_eq!(guided[0].text, "三列汇总");
     let texts = guided
         .iter()
         .map(|r| r.text.clone())
@@ -3154,8 +3154,8 @@ fn language_guided_recall_keeps_lexical_scores_and_follows_continuations() {
     {
         let histories = scorer.histories.borrow();
         assert!(histories.iter().all(|h| h.chars().count() <= 3));
-        assert!(histories.iter().any(|h| h == "表格的"));
-        assert!(histories.iter().any(|h| h == "格的三"));
+        assert!(histories.iter().any(|h| h == "数据的"));
+        assert!(histories.iter().any(|h| h == "据的三"));
     }
     // A zero language weight is the lexical order of the same bounded search.
     let lexical_only = lexicon
@@ -3169,7 +3169,7 @@ fn language_guided_recall_keeps_lexical_scores_and_follows_continuations() {
             },
         )
         .unwrap();
-    assert_eq!(lexical_only[0].text, "散列合并");
+    assert_eq!(lexical_only[0].text, "散列汇总");
     assert!(
         lexicon
             .path_lexical_score(&["未知".into()], &["wei zhi".into()], 2)
@@ -3812,8 +3812,8 @@ fn round3_f1d_yue_lexicalized_leg_f2c_role_nouns_and_selectable_recall_only_comp
     // A5.3: F2c human role nouns (`新同事`, `老实人`) trigger +2.8 while homophone `心同时` does not
     assert!(
         (monotonic_construction_bonus(
-            &["给", "新同事", "穿小鞋"],
-            &["gei", "xin tong shi", "chuan xiao xie"],
+            &["给", "新同事", "写报告"],
+            &["gei", "xin tong shi", "xie bao gao"],
         ) - 2.8)
             .abs()
             < 1e-6
@@ -3828,8 +3828,8 @@ fn round3_f1d_yue_lexicalized_leg_f2c_role_nouns_and_selectable_recall_only_comp
     );
     assert_eq!(
         monotonic_construction_bonus(
-            &["给", "心同时", "穿小鞋"],
-            &["gei", "xin tong shi", "chuan xiao xie"],
+            &["给", "心同时", "写报告"],
+            &["gei", "xin tong shi", "xie bao gao"],
         ),
         0.0
     );

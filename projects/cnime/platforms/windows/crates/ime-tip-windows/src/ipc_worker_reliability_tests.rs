@@ -187,7 +187,7 @@ fn blocked_management_does_not_starve_decode(settings: bool) {
         ContextId(1),
         ContextEpoch(1),
         Generation(1),
-        "zaijieshixia",
+        "ceshishuoming",
         "",
         "",
         None,
@@ -221,7 +221,7 @@ pub(crate) fn start_decode_fixture(scope: &str) -> thread::JoinHandle<()> {
                 MessageKind::Health => (MessageKind::HealthAck, frame.payload.clone()),
                 MessageKind::DecodeRequest => {
                     let request = DecodeRequestPayload::decode(&frame.payload).unwrap();
-                    assert_eq!(request.raw_pinyin, "zaijieshixia");
+                    assert_eq!(request.raw_pinyin, "ceshishuoming");
                     let response = DecodeResponsePayload {
                         rerank_preview: None,
                         context_rank_ticket: 0,

@@ -4,7 +4,7 @@
 
 ```powershell
 cargo run -p cnime-replay -- run `
-  --scenarios benchmarks/fixtures/replay `
+  --scenarios <path/to/replay-scenarios> `
   --lexicon artifacts/lexicon/prototype.bin `
   --out artifacts/replay --top-k 16
 ```

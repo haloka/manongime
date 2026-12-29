@@ -1179,7 +1179,7 @@ mod tests {
                 .edges_at(1)
                 .iter()
                 .any(|e| e.kind == T9EdgeKind::SingleInitial && e.matched_token == "x" && e.syllable == "xu"),
-            "digit 9 must expand initial 'x' -> 'xu' for 2995 按需直连"
+            "digit 9 must expand initial 'x' -> 'xu' for 4-digit jianpin 2995"
         );
     }
 

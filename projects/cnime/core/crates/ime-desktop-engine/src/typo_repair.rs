@@ -1005,16 +1005,16 @@ mod tests {
         let r_reps = repairs_in_range(&lex, "rouyishang", r_first, r_last);
         assert!(r_reps.iter().any(|r| r.corrected == "routishang"));
 
-        // Cohesive demonstrative + numeral + classifier ("这三列") is not treated as fragmented.
+        // Cohesive demonstrative + numeral + classifier ("这三项") is not treated as fragmented.
         assert_eq!(
             soft_typo_window(
-                "zhesanliehebingdaoyiqi",
-                "这三列合并到一起",
+                "zhesanxiangjichengdaoyiqi",
+                "这三项集成到一起",
                 &[
                     "zhe".into(),
                     "san".into(),
-                    "lie".into(),
-                    "he bing".into(),
+                    "xiang".into(),
+                    "ji cheng".into(),
                     "dao yi qi".into(),
                 ],
                 |_, _| false,

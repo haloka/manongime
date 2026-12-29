@@ -81,8 +81,8 @@ object CustomPhraseStore {
     }
 
     /**
-     * Converts a purely alphabetic custom-phrase abbreviation (e.g. `anxuzhilian` or `axzl`)
-     * into its T9 digit key (`26989445426` or `2995`). Returns `null` if [abbr] is empty or
+     * Converts a purely alphabetic custom-phrase abbreviation (e.g. `anquantiaoshi` or `aqts`)
+     * into its T9 digit key (`2678268426744` or `2787`). Returns `null` if [abbr] is empty or
      * contains digits/underscores/non-ASCII letters.
      */
     fun abbrToT9Digits(abbr: String): String? {
@@ -111,8 +111,8 @@ object CustomPhraseStore {
 
     /**
      * Direct T9 digit lookup for custom phrases (independent of Stage-0 T9 path recall), supporting
-     * both full-pinyin abbreviations (`26989445426` -> `anxuzhilian`) and jianpin abbreviations
-     * (`2995` -> `axzl`) as well as locked leading syllables (`["an"]` + `"989445426"`) and
+     * both full-pinyin abbreviations (`2678268426744` -> `anquantiaoshi`) and jianpin abbreviations
+     * (`2787` -> `aqts`) as well as locked leading syllables (`["an"]` + `"78268426744"`) and
      * arbitrary-interval [constraints] on the unlocked digit segment.
      */
     fun matchT9(

@@ -203,9 +203,9 @@ mod tests {
         assert!(!splits_a_typed_syllable("wozhejian", "wo zhe jiang", is_syllable));
         assert!(!splits_a_typed_syllable("duoshaopi", "duo shao piao", is_syllable));
         assert!(!splits_a_typed_syllable("niha", "ni hao", is_syllable));
-        // 输入法拼音 for shurufapin and shurufapinyi: appended, or lengthened.
-        assert!(!splits_a_typed_syllable("shurufapin", "shu ru fa pin yin", is_syllable));
-        assert!(!splits_a_typed_syllable("shurufapinyi", "shu ru fa pin yin", is_syllable));
+        // 通用测试拼音 for ceshipin and ceshipinyi: appended, or lengthened.
+        assert!(!splits_a_typed_syllable("ceshipin", "ce shi pin yin", is_syllable));
+        assert!(!splits_a_typed_syllable("ceshipinyi", "ce shi pin yin", is_syllable));
         // A reading that is not a prediction of the typed input is left to the other checks.
         assert!(!splits_a_typed_syllable("shuiwenyue", "shui wen yue", is_syllable));
         // Explicit apostrophe boundaries earlier in input still catch a split at the tail,

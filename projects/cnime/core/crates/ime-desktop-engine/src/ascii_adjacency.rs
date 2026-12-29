@@ -1,16 +1,16 @@
-//! Ranks pinyin next to explicit ASCII in the same composition (docs/114).
+//! Ranks pinyin next to explicit ASCII in the same composition.
 //!
 //! The user types `jishiGB`: the pinyin `jishi` is decoded alone, but whichever candidate is
-//! chosen will be followed by `GB`. The table, built by scripts/build-ascii-adjacency.py from the
-//! simplified general training text, holds for each Latin token the pointwise mutual information
-//! between the token and the Han character just before or after it, with Arabic digits and
-//! Chinese numerals sharing one class (`16GB` teaches that 几十GB is likely). A whole-input
-//! candidate on the first page whose boundary character is positively associated with the token
-//! becomes the first when its character language model score after the editor context plus half
-//! its association advantage beats the current first by a margin (weight and margin chosen on
-//! held-out LCCC validation dialogs; docs/114). Without language scores the advantage alone must
-//! clear a margin that grows down the page. Every other row keeps its order. ASCII ending the
-//! converted prefix (`GB` then `neicun`) is used the same way with the character after the token.
+//! chosen will be followed by `GB`. The table, built offline from simplified general training
+//! text, holds for each Latin token the pointwise mutual information between the token and the
+//! Han character just before or after it, with Arabic digits and Chinese numerals sharing one
+//! class (`16GB` teaches that 几十GB is likely). A whole-input candidate on the first page whose
+//! boundary character is positively associated with the token becomes the first when its
+//! character language model score after the editor context plus half its association advantage
+//! beats the current first by a margin (calibrated on held-out validation dialogs). Without
+//! language scores the advantage alone must clear a margin that grows down the page. Every other
+//! row keeps its order. ASCII ending the converted prefix (`GB` then `neicun`) is used the same
+//! way with the character after the token.
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_jishi_gb_puts_the_numeral_first_and_keeps_the_other_rows() {
+    fn ascii_suffix_numeral_ranks_first_and_keeps_other_rows() {
         let table = fixture_table();
         for right_context in ["GB", "G", "Gb"] {
             let mut candidates = jishi();

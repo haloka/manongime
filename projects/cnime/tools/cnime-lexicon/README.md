@@ -19,7 +19,7 @@ term\tpinyin\tweight
 运行：
 
 ```powershell
-cargo run -p cnime-lexicon -- compile --source benchmarks/data/lexicon-prototype.tsv --out artifacts/lexicon/prototype.bin
+cargo run -p cnime-lexicon -- compile --source <path/to/lexicon.tsv> --out artifacts/lexicon/prototype.bin
 cargo run -p cnime-lexicon -- query --model artifacts/lexicon/prototype.bin --pinyin xianjin --top-k 5
 cargo run -p cnime-lexicon -- decode --model artifacts/lexicon/prototype.bin --pinyin shiyongxianjinmoxing --top-k 5 --beam-width 64
 ```

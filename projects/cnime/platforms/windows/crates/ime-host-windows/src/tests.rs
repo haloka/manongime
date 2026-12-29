@@ -436,7 +436,7 @@ fn decode_immediate_context_reuses_only_current_epoch_cache() {
 }
 
 #[test]
-fn reported_geyin_word_built_from_its_parts_is_learned_and_offered() {
+fn composed_two_char_word_built_from_its_parts_is_learned_and_offered() {
     let directory = std::env::temp_dir().join(format!(
         "cnime-composed-term-{}-{}",
         std::process::id(),
@@ -446,12 +446,12 @@ fn reported_geyin_word_built_from_its_parts_is_learned_and_offered() {
     let lexicon = Lexicon::from_bytes(
         ime_lexicon::encode(
             &[
-                ("隔音", "ge yin", 300.0),
-                ("歌吟", "ge yin", 200.0),
-                ("隔", "ge", 120.0),
-                ("割", "ge", 60.0),
-                ("音", "yin", 120.0),
-                ("引", "yin", 90.0),
+                ("实测", "shi ce", 300.0),
+                ("时策", "shi ce", 200.0),
+                ("实", "shi", 120.0),
+                ("试", "shi", 60.0),
+                ("测", "ce", 120.0),
+                ("册", "ce", 90.0),
             ]
             .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
                 term: term.to_owned(),
@@ -469,7 +469,7 @@ fn reported_geyin_word_built_from_its_parts_is_learned_and_offered() {
             let request = DecodeRequestPayload {
                 context_epoch: 1,
                 deadline_ms: 45,
-                // Five rows: like the product engine, the decoder does not offer 割引 by itself.
+                // Five rows: like the product engine, the decoder does not offer 试册 by itself.
                 max_candidates: 5,
                 raw_pinyin: raw.to_owned(),
                 left_context: String::new(),
@@ -520,59 +520,59 @@ fn reported_geyin_word_built_from_its_parts_is_learned_and_offered() {
         PersonalizationState::open_configured(&path, true, None).expect("open personalization");
 
     // A whole-input choice and a backspace into the prefix build nothing.
-    assert!(decode(&personalization, 11, "geyin", "").contains(&"割".to_owned()));
-    select(&personalization, 11, "歌吟", "ge yin");
-    assert!(decode(&personalization, 11, "geyin", "").contains(&"割".to_owned()));
-    select(&personalization, 11, "割", "ge");
-    decode(&personalization, 11, "yin", "隔");
-    select(&personalization, 11, "引", "yin");
+    assert!(decode(&personalization, 11, "shice", "").contains(&"试".to_owned()));
+    select(&personalization, 11, "时策", "shi ce");
+    assert!(decode(&personalization, 11, "shice", "").contains(&"试".to_owned()));
+    select(&personalization, 11, "试", "shi");
+    decode(&personalization, 11, "ce", "实");
+    select(&personalization, 11, "册", "ce");
     assert!(
         personalization
             .snapshot()
-            .query("ge yin", 8, false)
+            .query("shi ce", 8, false)
             .unwrap()
             .is_empty()
     );
 
-    // 割 then 引 in one composition: the word is learned on first use.
-    let rank = |candidates: Vec<String>| candidates.iter().position(|text| text == "割引");
-    let before = rank(decode(&personalization, 11, "geyin", ""));
+    // 试 then 册 in one composition: the word is learned on first use.
+    let rank = |candidates: Vec<String>| candidates.iter().position(|text| text == "试册");
+    let before = rank(decode(&personalization, 11, "shice", ""));
     assert_eq!(
-        select(&personalization, 11, "割", "ge"),
+        select(&personalization, 11, "试", "shi"),
         CandidateFeedbackOutcome::UnknownCandidate,
         "a part alone is not learned"
     );
-    decode(&personalization, 11, "yin", "割");
+    decode(&personalization, 11, "ce", "试");
     assert_eq!(
-        select(&personalization, 11, "引", "yin"),
+        select(&personalization, 11, "册", "ce"),
         CandidateFeedbackOutcome::Updated
     );
     let learned = personalization
         .snapshot()
-        .query("ge yin", 8, false)
+        .query("shi ce", 8, false)
         .unwrap();
     assert_eq!(learned.len(), 1);
-    assert_eq!(learned[0].entry.text, "割引");
-    let after = rank(decode(&personalization, 12, "geyin", ""));
-    eprintln!("割引 rank before {before:?} after {after:?}");
+    assert_eq!(learned[0].entry.text, "试册");
+    let after = rank(decode(&personalization, 12, "shice", ""));
+    eprintln!("试册 rank before {before:?} after {after:?}");
     assert_eq!(before, None);
     assert!(after.is_some());
 
     // Another context's composition is not joined to this one.
-    decode(&personalization, 13, "geyin", "");
-    select(&personalization, 13, "隔", "ge");
-    decode(&personalization, 14, "yin", "隔");
-    select(&personalization, 14, "音", "yin");
+    decode(&personalization, 13, "shice", "");
+    select(&personalization, 13, "实", "shi");
+    decode(&personalization, 14, "ce", "实");
+    select(&personalization, 14, "测", "ce");
     assert_eq!(personalization.snapshot().term_count(), 1);
 
     personalization.clear_learning().expect("clear learning");
-    assert_eq!(rank(decode(&personalization, 15, "geyin", "")), before);
+    assert_eq!(rank(decode(&personalization, 15, "shice", "")), before);
     drop(personalization);
     let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[test]
-fn reported_pian_ge_ren_xiang_is_built_from_a_prefix_word_after_an_exact_phrase() {
+fn composed_phrase_is_built_from_a_prefix_word_after_an_exact_phrase() {
     let directory = std::env::temp_dir().join(format!(
         "cnime-prefix-word-{}-{}",
         std::process::id(),
@@ -585,12 +585,12 @@ fn reported_pian_ge_ren_xiang_is_built_from_a_prefix_word_after_an_exact_phrase(
                 ("片", "pian", 900_000.0),
                 ("偏", "pian", 600_000.0),
                 ("骗", "pian", 500_000.0),
-                ("个人想", "ge ren xiang", 300_000.0),
-                ("个人", "ge ren", 2_000_000.0),
-                ("各人", "ge ren", 100_000.0),
-                ("个", "ge", 1_000_000.0),
-                ("各", "ge", 500_000.0),
-                ("人", "ren", 900_000.0),
+                ("系统想", "xi tong xiang", 300_000.0),
+                ("系统", "xi tong", 2_000_000.0),
+                ("细通", "xi tong", 100_000.0),
+                ("系", "xi", 1_000_000.0),
+                ("细", "xi", 500_000.0),
+                ("统", "tong", 900_000.0),
                 ("想", "xiang", 800_000.0),
                 ("向", "xiang", 700_000.0),
             ]
@@ -663,17 +663,17 @@ fn reported_pian_ge_ren_xiang_is_built_from_a_prefix_word_after_an_exact_phrase(
     let personalization =
         PersonalizationState::open_configured(&path, true, None).expect("open personalization");
 
-    let first = decode(&personalization, 21, "piangerenxiang", "");
+    let first = decode(&personalization, 21, "pianxitongxiang", "");
     assert!(position(&first, "偏", "pian".len()).is_some());
     select(&personalization, 21, "偏", "pian");
-    // After 偏 the rest is the exact phrase 个人想; its prefix word 个人 comes before the characters.
-    let rest = decode(&personalization, 21, "gerenxiang", "偏");
-    assert_eq!(rest[0], ("个人想".to_owned(), "gerenxiang".len()));
-    let word = position(&rest, "个人", "geren".len()).expect("prefix word 个人");
-    let character = position(&rest, "个", "ge".len()).expect("single character 个");
+    // After 偏 the rest is the exact phrase 系统想; its prefix word 系统 comes before the characters.
+    let rest = decode(&personalization, 21, "xitongxiang", "偏");
+    assert_eq!(rest[0], ("系统想".to_owned(), "xitongxiang".len()));
+    let word = position(&rest, "系统", "xitong".len()).expect("prefix word 系统");
+    let character = position(&rest, "系", "xi".len()).expect("single character 系");
     assert!(word < character && word < CANDIDATE_PAGE_SIZE, "{rest:?}");
-    select(&personalization, 21, "个人", "ge ren");
-    let last = decode(&personalization, 21, "xiang", "偏个人");
+    select(&personalization, 21, "系统", "xi tong");
+    let last = decode(&personalization, 21, "xiang", "偏系统");
     assert!(position(&last, "向", "xiang".len()).is_some());
     assert_eq!(
         select(&personalization, 21, "向", "xiang"),
@@ -683,20 +683,20 @@ fn reported_pian_ge_ren_xiang_is_built_from_a_prefix_word_after_an_exact_phrase(
     // The three parts make one learned word, offered for the whole input the next time.
     let learned = personalization
         .snapshot()
-        .query("pian ge ren xiang", 8, false)
+        .query("pian xi tong xiang", 8, false)
         .unwrap();
     assert_eq!(learned.len(), 1);
-    assert_eq!(learned[0].entry.text, "偏个人向");
-    // The decoder has its own 偏|个人|向 path; the learned word keeps that path and comes first.
-    let again = decode(&personalization, 22, "piangerenxiang", "");
+    assert_eq!(learned[0].entry.text, "偏系统向");
+    // The decoder has its own 偏|系统|向 path; the learned word keeps that path and comes first.
+    let again = decode(&personalization, 22, "pianxitongxiang", "");
     assert_eq!(
-        position(&again, "偏个人向", "piangerenxiang".len()),
+        position(&again, "偏系统向", "pianxitongxiang".len()),
         Some(0),
         "{again:?}"
     );
     personalization.clear_learning().expect("clear learning");
-    let cleared = decode(&personalization, 23, "piangerenxiang", "");
-    assert_ne!(cleared[0].0, "偏个人向", "{cleared:?}");
+    let cleared = decode(&personalization, 23, "pianxitongxiang", "");
+    assert_ne!(cleared[0].0, "偏系统向", "{cleared:?}");
     drop(personalization);
     let _ = std::fs::remove_dir_all(&directory);
 }
@@ -2290,13 +2290,13 @@ fn a_short_exact_winner_still_needs_independent_decoder_support() {
 fn product_exact_tier_prefers_trusted_composition_over_recall_only_decoder_whole() {
     let entries = [
         (
-            "但选的",
-            "dan xuan de",
+            "被选的",
+            "bei xuan de",
             5_202.0,
             LexiconLayerRole::RecallOnly,
         ),
-        ("单选", "dan xuan", 31_870.0, LexiconLayerRole::Trusted),
-        ("但", "dan", 100_000.0, LexiconLayerRole::Trusted),
+        ("备选", "bei xuan", 31_870.0, LexiconLayerRole::Trusted),
+        ("被", "bei", 100_000.0, LexiconLayerRole::Trusted),
         ("的", "de", 100_000.0, LexiconLayerRole::Trusted),
     ]
     .into_iter()
@@ -2316,16 +2316,16 @@ fn product_exact_tier_prefers_trusted_composition_over_recall_only_decoder_whole
     )
     .expect("open layered exact lexicon");
     let direct = lexicon
-        .query("danxuande", 1)
+        .query("beixuande", 1)
         .expect("query recall-only exact")
         .remove(0);
     let direct_stable_id = direct.stable_id;
-    let mut composed = product_candidate("单选的", "dan xuan de", 12.528, 2);
+    let mut composed = product_candidate("备选的", "bei xuan de", 12.528, 2);
     composed.lexical_coverage.total_syllables = 3;
-    composed.terms = ["单选", "的"].into_iter().map(str::to_owned).collect();
-    composed.term_pinyin = ["dan xuan", "de"].into_iter().map(str::to_owned).collect();
+    composed.terms = ["备选", "的"].into_iter().map(str::to_owned).collect();
+    composed.term_pinyin = ["bei xuan", "de"].into_iter().map(str::to_owned).collect();
     let exact = CandidateResolution {
-        consumed_input_bytes: "danxuande".len(),
+        consumed_input_bytes: "beixuande".len(),
         candidates: vec![direct, composed],
         kind: CandidateResolutionKind::Exact,
         correction: None,
@@ -2335,18 +2335,18 @@ fn product_exact_tier_prefers_trusted_composition_over_recall_only_decoder_whole
 
     let selected = product_decode_candidates_with_semantic_winner(
         &lexicon,
-        "danxuande",
+        "beixuande",
         &exact,
         16,
         None,
         Some(direct_stable_id),
     )
     .expect("recall-only exact tiers");
-    assert_eq!(selected[0].candidate.term, "单选的");
+    assert_eq!(selected[0].candidate.term, "备选的");
     assert!(
         selected
             .iter()
-            .any(|choice| choice.candidate.term == "但选的")
+            .any(|choice| choice.candidate.term == "被选的")
     );
 }
 
@@ -3495,10 +3495,10 @@ fn attributive_recall_keeps_attested_boundaries_and_their_own_scores() {
 }
 
 #[test]
-fn reported_judgment_baseline_keeps_the_best_surface_score_above_a_remote_particle_path() {
+fn decoded_baseline_keeps_the_best_surface_score_above_a_remote_particle_path() {
     let entries = [
-        ("来", "lai"),
-        ("判断", "pan duan"),
+        ("去", "qu"),
+        ("核对", "he dui"),
         ("下", "xia"),
         ("啊", "a"),
     ]
@@ -3519,18 +3519,18 @@ fn reported_judgment_baseline_keeps_the_best_surface_score_above_a_remote_partic
     };
     let resolution = CandidateResolution {
         kind: CandidateResolutionKind::Decoded,
-        consumed_input_bytes: 13,
+        consumed_input_bytes: 10,
         candidates: vec![
             path(
-                &["来", "判断", "下"],
-                &["lai", "pan duan", "xia"],
+                &["去", "核对", "下"],
+                &["qu", "he dui", "xia"],
                 17.597359,
                 2,
             ),
-            path(&["来判断", "下"], &["lai pan duan", "xia"], 11.458053, 3),
+            path(&["去核对", "下"], &["qu he dui", "xia"], 11.458053, 3),
             path(
-                &["来", "盘", "段曦", "啊"],
-                &["lai", "pan", "duan xi", "a"],
+                &["去", "合", "兑西", "啊"],
+                &["qu", "he", "dui xi", "a"],
                 8.43812,
                 2,
             ),
@@ -3540,13 +3540,13 @@ fn reported_judgment_baseline_keeps_the_best_surface_score_above_a_remote_partic
         correction_cost: 0,
     };
     let selected =
-        baseline_product_candidates(&lexicon, "laipanduanxia", &resolution, 64, false).unwrap();
-    assert_eq!(selected[0].candidate.term, "来判断下");
+        baseline_product_candidates(&lexicon, "quheduixia", &resolution, 64, false).unwrap();
+    assert_eq!(selected[0].candidate.term, "去核对下");
     assert!((selected[0].candidate.base_log_score() - 17.597359).abs() < 0.00001);
-    assert_eq!(selected[0].consumed_input_bytes, 13);
+    assert_eq!(selected[0].consumed_input_bytes, 10);
     let unique = selected
         .iter()
-        .filter(|choice| choice.candidate.term == "来判断下")
+        .filter(|choice| choice.candidate.term == "去核对下")
         .count();
     assert_eq!(unique, 1);
 }
@@ -3611,10 +3611,10 @@ fn exact_single_syllable_cannot_import_the_previous_compositions_cached_paths() 
 #[test]
 fn interior_recall_preserves_word_anchors_and_rejects_embedded_particles() {
     let entries = [
-        ("候选字", "hou xuan zi"),
+        ("备选字", "bei xuan zi"),
         ("选自", "xuan zi"),
         ("三列", "san lie"),
-        ("推延", "tui yan"),
+        ("延链", "yan lian"),
         ("选吧", "xuan ba"),
     ]
     .into_iter()
@@ -3654,46 +3654,46 @@ fn interior_recall_preserves_word_anchors_and_rejects_embedded_particles() {
     };
     assert_eq!(
         check(
-            "houxuanziyediushi",
+            "beixuanziyediushi",
             path(
-                &["候选", "子", "也丢失"],
-                &["hou xuan", "zi", "ye diu shi"],
+                &["备选", "子", "也丢失"],
+                &["bei xuan", "zi", "ye diu shi"],
                 5
             ),
             vec![
                 path(
-                    &["候选", "自", "也丢失"],
-                    &["hou xuan", "zi", "ye diu shi"],
+                    &["备选", "自", "也丢失"],
+                    &["bei xuan", "zi", "ye diu shi"],
                     5
                 ),
-                path(&["候选字", "也丢失"], &["hou xuan zi", "ye diu shi"], 6)
+                path(&["备选字", "也丢失"], &["bei xuan zi", "ye diu shi"], 6)
             ]
         ),
-        ["候选子也丢失", "候选字也丢失"]
+        ["备选子也丢失", "备选字也丢失"]
     );
     assert_eq!(
         check(
-            "zhesanliehebingdaoyiqi",
+            "basanliehuizongqilai",
             path(
-                &["这", "散列", "合并", "到一起"],
-                &["zhe", "san lie", "he bing", "dao yi qi"],
+                &["把", "散列", "汇总", "起来"],
+                &["ba", "san lie", "hui zong", "qi lai"],
                 7
             ),
             vec![path(
-                &["这", "三", "列", "合并", "到一起"],
-                &["zhe", "san", "lie", "he bing", "dao yi qi"],
+                &["把", "三", "列", "汇总", "起来"],
+                &["ba", "san", "lie", "hui zong", "qi lai"],
                 5
             )]
         ),
-        ["这散列合并到一起", "这三列合并到一起"]
+        ["把散列汇总起来", "把三列汇总起来"]
     );
     assert_eq!(
         check(
-            "tuiyanguocheng",
-            path(&["推演", "过程"], &["tui yan", "guo cheng"], 4),
-            vec![path(&["推延", "过程"], &["tui yan", "guo cheng"], 4)]
+            "yanlianguocheng",
+            path(&["演练", "过程"], &["yan lian", "guo cheng"], 4),
+            vec![path(&["延链", "过程"], &["yan lian", "guo cheng"], 4)]
         ),
-        ["推演过程"]
+        ["演练过程"]
     );
     assert_eq!(
         check(
@@ -3715,7 +3715,7 @@ fn decoded_homepage_keeps_three_complete_compositions_then_partial_selection() {
         candidate: Candidate {
             stable_id,
             term: text.to_owned(),
-            pinyin: "ti bu ping".to_owned(),
+            pinyin: "ci bu ping".to_owned(),
             weight: 1.0,
             score_kind: ime_lexicon::CandidateScoreKind::LexiconFrequency,
             source_role: LexiconLayerRole::Trusted,
@@ -3724,16 +3724,16 @@ fn decoded_homepage_keeps_three_complete_compositions_then_partial_selection() {
                 total_syllables: 3,
             },
             terms: [text].into_iter().map(str::to_owned).collect(),
-            term_pinyin: ["ti bu ping"].into_iter().map(str::to_owned).collect(),
+            term_pinyin: ["ci bu ping"].into_iter().map(str::to_owned).collect(),
         },
-        consumed_input_bytes: "tibuping".len(),
+        consumed_input_bytes: "cibuping".len(),
         subtitle: None,
     };
     let partial = |text: &str, stable_id: u64| ProductDecodeCandidate {
         candidate: Candidate {
             stable_id,
             term: text.to_owned(),
-            pinyin: "ti".to_owned(),
+            pinyin: "ci".to_owned(),
             weight: 1.0,
             score_kind: ime_lexicon::CandidateScoreKind::LexiconFrequency,
             source_role: LexiconLayerRole::Trusted,
@@ -3742,34 +3742,34 @@ fn decoded_homepage_keeps_three_complete_compositions_then_partial_selection() {
                 total_syllables: 1,
             },
             terms: [text].into_iter().map(str::to_owned).collect(),
-            term_pinyin: ["ti"].into_iter().map(str::to_owned).collect(),
+            term_pinyin: ["ci"].into_iter().map(str::to_owned).collect(),
         },
         consumed_input_bytes: 2,
         subtitle: None,
     };
     let mut candidates = vec![
-        complete("提不平", 1),
-        partial("提", 11),
-        complete("题不平", 2),
-        partial("题", 12),
-        complete("体不平", 3),
-        complete("替不平", 4),
-        complete("踢不平", 5),
+        complete("词不平", 1),
+        partial("词", 11),
+        complete("辞不平", 2),
+        partial("辞", 12),
+        complete("磁不平", 3),
+        complete("此不平", 4),
+        complete("次不平", 5),
     ];
 
-    organize_decoded_product_homepage(&mut candidates, "tibuping".len(), &[5]);
+    organize_decoded_product_homepage(&mut candidates, "cibuping".len(), &[5]);
 
     assert_eq!(
         candidates
             .iter()
             .map(|candidate| candidate.candidate.term.as_str())
             .collect::<Vec<_>>(),
-        ["提不平", "踢不平", "题不平", "提", "题"]
+        ["词不平", "次不平", "辞不平", "词", "辞"]
     );
     assert!(
         candidates[MAX_PRODUCT_HOMEPAGE_COMPOSITION_CANDIDATES..]
             .iter()
-            .all(|candidate| candidate.consumed_input_bytes < "tibuping".len())
+            .all(|candidate| candidate.consumed_input_bytes < "cibuping".len())
     );
 }
 
@@ -3904,7 +3904,7 @@ fn product_exact_tier_keeps_late_single_syllable_homophones_for_paging() {
 }
 
 #[test]
-fn reported_buyizhangka_keeps_late_leading_homophones_after_the_homepage() {
+fn decoded_query_keeps_late_leading_homophones_after_the_homepage() {
     let singles = ["不", "部", "步", "布", "补", "捕", "卜", "簿", "哺", "埠"];
     let mut entries = singles
         .iter()
@@ -3916,12 +3916,12 @@ fn reported_buyizhangka_keeps_late_leading_homophones_after_the_homepage() {
         })
         .collect::<Vec<_>>();
     entries.push(ime_lexicon::SourceEntry {
-        term: "一张卡".to_owned(),
-        pinyin: "yi zhang ka".to_owned(),
+        term: "一个词".to_owned(),
+        pinyin: "yi ge ci".to_owned(),
         weight: 50_000.0,
     });
     let lexicon = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
-    let raw = "buyizhangka";
+    let raw = "buyigeci";
     let resolution = lexicon
         .query_or_decode_longest_prefix(raw, 32, DEFAULT_BEAM_WIDTH)
         .unwrap()
@@ -4537,18 +4537,18 @@ fn product_decode_tiers_keep_a_full_phrase_and_partial_character_boundary() {
 }
 
 #[test]
-fn reported_gerenxiang_exact_phrase_keeps_its_real_prefix_word_selectable() {
+fn exact_phrase_keeps_its_real_prefix_word_selectable() {
     let lexicon = Lexicon::from_bytes(
         ime_lexicon::encode(
             &[
-                ("个人想", "ge ren xiang", 300_000.0),
-                ("个人", "ge ren", 2_000_000.0),
-                ("各人", "ge ren", 100_000.0),
-                ("歌人", "ge ren", 100.0),
-                ("个", "ge", 1_000_000.0),
-                ("各", "ge", 500_000.0),
-                ("哥", "ge", 400_000.0),
-                ("人", "ren", 900_000.0),
+                ("系统想", "xi tong xiang", 300_000.0),
+                ("系统", "xi tong", 2_000_000.0),
+                ("细通", "xi tong", 100_000.0),
+                ("稀通", "xi tong", 100.0),
+                ("系", "xi", 1_000_000.0),
+                ("细", "xi", 500_000.0),
+                ("稀", "xi", 400_000.0),
+                ("统", "tong", 900_000.0),
                 ("想", "xiang", 800_000.0),
                 ("向", "xiang", 700_000.0),
             ]
@@ -4583,36 +4583,36 @@ fn reported_gerenxiang_exact_phrase_keeps_its_real_prefix_word_selectable() {
     };
 
     // The whole exact phrase, the real word it starts with, then the leading characters of the
-    // first syllable fill the page; the homophone word 各人 follows it.
+    // first syllable fill the page; the homophone word 细通 follows it.
     let selected = rows(
-        "gerenxiang",
-        &exact("gerenxiang", "个人想", "ge ren xiang", 0),
+        "xitongxiang",
+        &exact("xitongxiang", "系统想", "xi tong xiang", 0),
     );
     assert_eq!(
         selected[..6],
         [
-            ("个人想".to_owned(), "gerenxiang".len()),
-            ("个人".to_owned(), "geren".len()),
-            ("个".to_owned(), "ge".len()),
-            ("各".to_owned(), "ge".len()),
-            ("哥".to_owned(), "ge".len()),
-            ("各人".to_owned(), "geren".len()),
+            ("系统想".to_owned(), "xitongxiang".len()),
+            ("系统".to_owned(), "xitong".len()),
+            ("系".to_owned(), "xi".len()),
+            ("细".to_owned(), "xi".len()),
+            ("稀".to_owned(), "xi".len()),
+            ("细通".to_owned(), "xitong".len()),
         ]
     );
-    assert!(selected.iter().all(|(term, _)| term != "歌人"));
+    assert!(selected.iter().all(|(term, _)| term != "稀通"));
 
     // A two-syllable word has no shorter real word, and a corrected reading keeps its own tiers.
-    let two = rows("geren", &exact("geren", "个人", "ge ren", 0));
+    let two = rows("xitong", &exact("xitong", "系统", "xi tong", 0));
     assert!(
         two.iter()
-            .filter(|(_, consumed)| *consumed < "geren".len())
+            .filter(|(_, consumed)| *consumed < "xitong".len())
             .all(|(term, _)| term.chars().count() == 1)
     );
     let corrected = rows(
-        "gerenxiang",
-        &exact("gerenxiang", "个人想", "ge ren xiang", 1),
+        "xitongxiang",
+        &exact("xitongxiang", "系统想", "xi tong xiang", 1),
     );
-    assert!(corrected.iter().all(|(term, _)| term != "个人"));
+    assert!(corrected.iter().all(|(term, _)| term != "系统"));
 }
 
 #[test]
@@ -4660,11 +4660,11 @@ fn exact_phrase_prefix_words_leave_the_first_page_to_leading_characters() {
     let fragment = Lexicon::from_bytes(
         ime_lexicon::encode(
             &[
-                ("来分享", "lai fen xiang", 90_000.0),
-                ("来分", "lai fen", 3_490.0),
-                ("来", "lai", 5_000_000.0),
-                ("莱", "lai", 90_000.0),
-                ("赖", "lai", 80_000.0),
+                ("去分享", "qu fen xiang", 90_000.0),
+                ("去分", "qu fen", 3_490.0),
+                ("去", "qu", 5_000_000.0),
+                ("区", "qu", 90_000.0),
+                ("曲", "qu", 80_000.0),
             ]
             .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
                 term: term.to_owned(),
@@ -4676,21 +4676,21 @@ fn exact_phrase_prefix_words_leave_the_first_page_to_leading_characters() {
     )
     .expect("open lexicon");
     let share = CandidateResolution {
-        consumed_input_bytes: "laifenxiang".len(),
-        candidates: vec![product_candidate("来分享", "lai fen xiang", 90_000.0, 3)],
+        consumed_input_bytes: "qufenxiang".len(),
+        candidates: vec![product_candidate("去分享", "qu fen xiang", 90_000.0, 3)],
         kind: CandidateResolutionKind::Exact,
         correction: None,
         correction_cost: 0,
         correction_count: 0,
     };
-    let rows = product_decode_candidates(&fragment, "laifenxiang", &share, 16)
+    let rows = product_decode_candidates(&fragment, "qufenxiang", &share, 16)
         .expect("exact tiers")
         .into_iter()
         .map(|choice| choice.candidate.term)
         .collect::<Vec<_>>();
-    // The weak fragment 来分 stays selectable after the leading characters.
-    assert_eq!(rows[..4], ["来分享", "来", "莱", "赖"]);
-    assert_eq!(rows[4], "来分", "{rows:?}");
+    // The weak fragment 去分 stays selectable after the leading characters.
+    assert_eq!(rows[..4], ["去分享", "去", "区", "曲"]);
+    assert_eq!(rows[4], "去分", "{rows:?}");
     let after = &selected[5..];
     assert!(
         after.contains(&"他回".to_owned()) && after.contains(&"他会".to_owned()),
@@ -5073,8 +5073,8 @@ fn primary_keeps_supported_leading_homophone_in_a_vacant_complete_slot() {
         ("一开", "yi kai", 22_235.0),
         ("已开", "yi kai", 66_495.0),
         ("以开", "yi kai", 100.0),
-        ("开奖", "kai jiang", 10_000.0),
-        ("开讲", "kai jiang", 8_000.0),
+        ("开始", "kai shi", 10_000.0),
+        ("开示", "kai shi", 8_000.0),
         ("一", "yi", 10_000.0),
     ]
     .into_iter()
@@ -5087,25 +5087,25 @@ fn primary_keeps_supported_leading_homophone_in_a_vacant_complete_slot() {
     let lexicon = Lexicon::from_bytes(ime_lexicon::encode(&entries).unwrap()).unwrap();
     let candidate = |head: &str, middle: &str, score: f32| {
         let mut value =
-            product_candidate(&format!("{head}{middle}的"), "yi kai jiang de", score, 2);
+            product_candidate(&format!("{head}{middle}的"), "yi kai shi de", score, 2);
         value.score_kind = ime_lexicon::CandidateScoreKind::DecoderLogScore;
         value.terms = [head, middle, "的"]
             .into_iter()
             .map(str::to_owned)
             .collect();
-        value.term_pinyin = ["yi", "kai jiang", "de"]
+        value.term_pinyin = ["yi", "kai shi", "de"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         value
     };
-    let target = candidate("已", "开奖", 16.54);
+    let target = candidate("已", "开始", 16.54);
     let decoded = CandidateResolution {
-        consumed_input_bytes: "yikaijiangde".len(),
+        consumed_input_bytes: "yikaishide".len(),
         candidates: vec![
-            candidate("一", "开奖", 18.79),
-            candidate("以", "开奖", 17.10),
-            candidate("一", "开讲", 16.73),
+            candidate("一", "开始", 18.79),
+            candidate("以", "开始", 17.10),
+            candidate("一", "开示", 16.73),
             target.clone(),
         ],
         kind: CandidateResolutionKind::Decoded,
@@ -5114,17 +5114,17 @@ fn primary_keeps_supported_leading_homophone_in_a_vacant_complete_slot() {
         correction_count: 0,
     };
     let selected =
-        baseline_product_candidates(&lexicon, "yikaijiangde", &decoded, 16, false).unwrap();
+        baseline_product_candidates(&lexicon, "yikaishide", &decoded, 16, false).unwrap();
     assert_eq!(
         selected
             .iter()
             .take(3)
             .map(|c| c.candidate.term.as_str())
             .collect::<Vec<_>>(),
-        ["一开奖的", "一开讲的", "已开奖的"]
+        ["一开始的", "一开示的", "已开始的"]
     );
     assert_eq!(selected[2].candidate, target);
-    assert_eq!(selected[2].consumed_input_bytes, 12);
+    assert_eq!(selected[2].consumed_input_bytes, 10);
     assert!(
         selected
             .iter()
@@ -5472,21 +5472,21 @@ fn product_decode_tiers_drop_low_score_same_boundary_word_salad() {
 
 #[test]
 fn nearby_middle_homophone_remains_selectable_without_changing_the_winner() {
-    let base = product_candidate("你帮我", "ni bang wo", 5593.0, 3);
-    let mut alternate = product_candidate("你绑我", "ni bang wo", 4969.0, 3);
+    let base = product_candidate("去帮他", "qu bang ta", 5593.0, 3);
+    let mut alternate = product_candidate("去绑他", "qu bang ta", 4969.0, 3);
     alternate.source_role = LexiconLayerRole::RecallOnly;
     assert!(nearby_trusted_middle_homophone(&alternate, &base));
     alternate.weight = 50.0;
     assert!(!nearby_trusted_middle_homophone(&alternate, &base));
     alternate.weight = 4969.0;
-    alternate.term = "妮帮我".into();
+    alternate.term = "曲帮他".into();
     assert!(!nearby_trusted_middle_homophone(&alternate, &base));
-    alternate.term = "你棒窝".into();
+    alternate.term = "去棒塌".into();
     assert!(!nearby_trusted_middle_homophone(&alternate, &base));
 }
 
 #[test]
-fn reported_jishi_gb_decode_ranks_with_the_trailing_ascii_and_encodes() {
+fn trailing_ascii_unit_ranks_quantifier_homophone_first_and_encodes() {
     let lexicon = Lexicon::from_bytes(
         ime_lexicon::encode(
             &[
@@ -5778,12 +5778,12 @@ fn language_experiment_cannot_open_the_production_endpoint() {
 #[test]
 fn repeated_key_preserves_selectable_sentences_and_original_prefix_spans() {
     let source = [
-        ("我", "wo", 29_569_260.0),
-        ("握", "wo", 340_839.0),
-        ("我到", "wo dao", 101_485.0),
-        ("到处", "dao chu", 10_000.0),
-        ("导出", "dao chu", 4500.0),
-        ("道出", "dao chu", 2000.0),
+        ("他", "ta", 29_569_260.0),
+        ("她", "ta", 340_839.0),
+        ("他斜", "ta xie", 101_485.0),
+        ("斜出", "xie chu", 10_000.0),
+        ("写出", "xie chu", 4500.0),
+        ("协出", "xie chu", 2000.0),
         ("一份", "yi fen", 8000.0),
     ]
     .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
@@ -5793,10 +5793,10 @@ fn repeated_key_preserves_selectable_sentences_and_original_prefix_spans() {
     });
     let lexicon = Lexicon::from_bytes(ime_lexicon::encode(&source).unwrap()).unwrap();
     for (raw, first_word_bytes, prefix_bytes) in [
-        ("wodaochuyifen", 2, 5),
-        ("wodaochuyyifen", 2, 5),
-        ("woddaochuyifen", 2, 6),
-        ("wwodaochuyifen", 3, 6),
+        ("taxiechuyifen", 2, 5),
+        ("taxiechuyyifen", 2, 5),
+        ("taxxiechuyifen", 2, 6),
+        ("ttaxiechuyifen", 3, 6),
     ] {
         let resolution = IncrementalDecoder::default()
             .resolve_with_policy(&lexicon, raw, 64, 32, TolerancePolicy::joint_v1())
@@ -5805,12 +5805,12 @@ fn repeated_key_preserves_selectable_sentences_and_original_prefix_spans() {
         let choices = baseline_product_candidates(&lexicon, raw, &resolution, 64, false).unwrap();
         assert!(
             choices.iter().take(3).any(|choice| {
-                choice.candidate.term == "我导出一份" && choice.consumed_input_bytes == raw.len()
+                choice.candidate.term == "他写出一份" && choice.consumed_input_bytes == raw.len()
             }),
             "{raw}: {choices:?}"
         );
-        assert_eq!(choices[0].candidate.term, "我到处一份", "{raw}");
-        for (text, consumed) in [("我", first_word_bytes), ("我到", prefix_bytes)] {
+        assert_eq!(choices[0].candidate.term, "他斜出一份", "{raw}");
+        for (text, consumed) in [("他", first_word_bytes), ("他斜", prefix_bytes)] {
             let choice = choices
                 .iter()
                 .find(|choice| choice.candidate.term == text)
@@ -5832,7 +5832,7 @@ fn repeated_key_preserves_selectable_sentences_and_original_prefix_spans() {
                 .all(|choice| { choice.consumed_input_bytes < raw.len() }),
             "complete sentences must remain on the bounded homepage"
         );
-        if raw == "wodaochuyyifen" {
+        if raw == "taxiechuyyifen" {
             let ranked = product_decode_candidates_with_semantic_winner(
                 &lexicon,
                 raw,
@@ -5846,7 +5846,7 @@ fn repeated_key_preserves_selectable_sentences_and_original_prefix_spans() {
                 ranked
                     .iter()
                     .take(3)
-                    .any(|choice| choice.candidate.term == "我导出一份"),
+                    .any(|choice| choice.candidate.term == "他写出一份"),
                 "{ranked:?}"
             );
             assert_eq!(resolution.correction_count, 1);
@@ -5863,7 +5863,7 @@ fn repeated_key_preserves_selectable_sentences_and_original_prefix_spans() {
                 assert!(
                     !rejected
                         .iter()
-                        .any(|choice| choice.candidate.term == "我导出一份"),
+                        .any(|choice| choice.candidate.term == "他写出一份"),
                     "unverified correction must not borrow a canonical reading"
                 );
             }
@@ -5871,14 +5871,14 @@ fn repeated_key_preserves_selectable_sentences_and_original_prefix_spans() {
             let wrong_reading = mixed
                 .candidates
                 .iter_mut()
-                .find(|candidate| candidate.term == "我导出一份")
+                .find(|candidate| candidate.term == "他写出一份")
                 .unwrap();
-            wrong_reading.pinyin = "wo dao chu yi fan".to_owned();
+            wrong_reading.pinyin = "ta xie chu yi fan".to_owned();
             let rejected = baseline_product_candidates(&lexicon, raw, &mixed, 64, false).unwrap();
             assert!(
                 !rejected
                     .iter()
-                    .any(|choice| choice.candidate.term == "我导出一份")
+                    .any(|choice| choice.candidate.term == "他写出一份")
             );
         }
     }
@@ -6759,11 +6759,11 @@ fn multichar_partial_prefix_records_choice_feedback_against_same_span_rivals() {
     let lexicon = Lexicon::from_bytes(
         ime_lexicon::encode(
             &[
-                ("个人想", "ge ren xiang", 300_000.0),
-                ("个人", "ge ren", 2_000_000.0),
-                ("各人", "ge ren", 100_000.0),
-                ("个", "ge", 1_000_000.0),
-                ("人", "ren", 900_000.0),
+                ("系统想", "xi tong xiang", 300_000.0),
+                ("系统", "xi tong", 2_000_000.0),
+                ("细通", "xi tong", 100_000.0),
+                ("系", "xi", 1_000_000.0),
+                ("统", "tong", 900_000.0),
                 ("想", "xiang", 800_000.0),
             ]
             .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
@@ -6820,8 +6820,8 @@ fn multichar_partial_prefix_records_choice_feedback_against_same_span_rivals() {
     };
     let personalization =
         PersonalizationState::open_configured(&path, true, None).expect("open personalization");
-    let partial_geren_id = ime_lexicon::stable_candidate_id("各人", "ge ren");
-    let rival_id = ime_lexicon::stable_candidate_id("个人", "ge ren");
+    let partial_xitong_id = ime_lexicon::stable_candidate_id("细通", "xi tong");
+    let rival_id = ime_lexicon::stable_candidate_id("系统", "xi tong");
     let xiang_id = ime_lexicon::stable_candidate_id("想", "xiang");
     let count = |id: u64| {
         personalization.snapshot().candidate_choice_count(
@@ -6833,46 +6833,46 @@ fn multichar_partial_prefix_records_choice_feedback_against_same_span_rivals() {
     };
 
     // A part chosen in a composition the user abandons teaches nothing.
-    let rows = decode(&personalization, 40, "gerenxiang", "");
-    assert!(rows.iter().any(|r| r.0 == "各人" && r.1 == "geren".len()), "{rows:?}");
+    let rows = decode(&personalization, 40, "xitongxiang", "");
+    assert!(rows.iter().any(|r| r.0 == "细通" && r.1 == "xitong".len()), "{rows:?}");
     assert_eq!(
-        personalization.record_candidate_selection(7, 40, generation.get(), partial_geren_id),
+        personalization.record_candidate_selection(7, 40, generation.get(), partial_xitong_id),
         CandidateFeedbackOutcome::UnknownCandidate
     );
-    assert_eq!(count(partial_geren_id), 0.0);
+    assert_eq!(count(partial_xitong_id), 0.0);
 
     // The part's choice is learned when the composition completes, with that commit.
     for (round, context_id) in [41, 43].into_iter().enumerate() {
-        let rows = decode(&personalization, context_id, "gerenxiang", "");
-        let g2 = rows.iter().position(|r| r.0 == "各人" && r.1 == "geren".len()).unwrap();
+        let rows = decode(&personalization, context_id, "xitongxiang", "");
+        let g2 = rows.iter().position(|r| r.0 == "细通" && r.1 == "xitong".len()).unwrap();
         if round == 0 {
             // Chosen against the row shown before it; afterwards its own count competes.
-            let g1 = rows.iter().position(|r| r.0 == "个人" && r.1 == "geren".len()).unwrap();
+            let g1 = rows.iter().position(|r| r.0 == "系统" && r.1 == "xitong".len()).unwrap();
             assert!(g1 < g2, "{rows:?}");
         }
-        let before = count(partial_geren_id);
+        let before = count(partial_xitong_id);
         assert_eq!(
             personalization.record_candidate_selection(
                 7,
                 context_id,
                 generation.get(),
-                partial_geren_id
+                partial_xitong_id
             ),
             CandidateFeedbackOutcome::UnknownCandidate
         );
-        assert_eq!(count(partial_geren_id), before, "learned before the composition completed");
-        decode(&personalization, context_id, "xiang", "各人");
+        assert_eq!(count(partial_xitong_id), before, "learned before the composition completed");
+        decode(&personalization, context_id, "xiang", "细通");
         assert_eq!(
             personalization.record_candidate_selection(7, context_id, generation.get(), xiang_id),
             CandidateFeedbackOutcome::Updated
         );
-        assert!(count(partial_geren_id) > before);
+        assert!(count(partial_xitong_id) > before);
     }
-    let choice_count = count(partial_geren_id);
+    let choice_count = count(partial_xitong_id);
     assert!(choice_count >= 1.75, "expected choice_count >= 1.75, got {choice_count}");
     assert_eq!(count(rival_id), 0.0);
-    let after = decode(&personalization, 42, "geren", "");
-    assert_eq!(after[0].0, "各人", "{after:?}");
+    let after = decode(&personalization, 42, "xitong", "");
+    assert_eq!(after[0].0, "细通", "{after:?}");
     drop(personalization);
     let _ = std::fs::remove_dir_all(&directory);
 }
@@ -7069,12 +7069,12 @@ fn composed_chain_records_dictionary_attested_subwords() {
     let lexicon = Lexicon::from_bytes(
         ime_lexicon::encode(
             &[
-                ("偏个人想", "pian ge ren xiang", 10_000.0),
-                ("个人想", "ge ren xiang", 50_000.0),
-                ("个人", "ge ren", 2_000_000.0),
+                ("偏系统想", "pian xi tong xiang", 10_000.0),
+                ("系统想", "xi tong xiang", 50_000.0),
+                ("系统", "xi tong", 2_000_000.0),
                 ("偏", "pian", 600_000.0),
-                ("个", "ge", 1_000_000.0),
-                ("人", "ren", 900_000.0),
+                ("系", "xi", 1_000_000.0),
+                ("统", "tong", 900_000.0),
                 ("想", "xiang", 800_000.0),
             ]
             .map(|(term, pinyin, weight)| ime_lexicon::SourceEntry {
@@ -7133,27 +7133,27 @@ fn composed_chain_records_dictionary_attested_subwords() {
     };
     let personalization =
         PersonalizationState::open_configured(&path, true, None).expect("open personalization");
-    decode(&personalization, 51, "piangerenxiang", "");
+    decode(&personalization, 51, "pianxitongxiang", "");
     select(&personalization, 51, "偏", "pian");
-    decode(&personalization, 51, "gerenxiang", "偏");
-    select(&personalization, 51, "个", "ge");
-    decode(&personalization, 51, "renxiang", "偏个");
-    select(&personalization, 51, "人", "ren");
-    decode(&personalization, 51, "xiang", "偏个人");
+    decode(&personalization, 51, "xitongxiang", "偏");
+    select(&personalization, 51, "系", "xi");
+    decode(&personalization, 51, "tongxiang", "偏系");
+    select(&personalization, 51, "统", "tong");
+    decode(&personalization, 51, "xiang", "偏系统");
     assert_eq!(
         select(&personalization, 51, "想", "xiang"),
         CandidateFeedbackOutcome::Updated
     );
     let snap = personalization.snapshot();
-    assert_eq!(snap.query("pian ge ren xiang", 8, false).unwrap().len(), 1);
-    let sub_geren = snap.query("ge ren", 8, false).unwrap();
-    assert_eq!(sub_geren.len(), 1, "{sub_geren:?}");
-    assert_eq!(sub_geren[0].entry.text, "个人");
-    let sub_gerenxiang = snap.query("ge ren xiang", 8, false).unwrap();
-    assert_eq!(sub_gerenxiang.len(), 1, "{sub_gerenxiang:?}");
-    assert_eq!(sub_gerenxiang[0].entry.text, "个人想");
-    // Non-attested cross-part spans like "偏个人" must not be learned.
-    assert!(snap.query("pian ge ren", 8, false).unwrap().is_empty());
+    assert_eq!(snap.query("pian xi tong xiang", 8, false).unwrap().len(), 1);
+    let sub_xitong = snap.query("xi tong", 8, false).unwrap();
+    assert_eq!(sub_xitong.len(), 1, "{sub_xitong:?}");
+    assert_eq!(sub_xitong[0].entry.text, "系统");
+    let sub_xitongxiang = snap.query("xi tong xiang", 8, false).unwrap();
+    assert_eq!(sub_xitongxiang.len(), 1, "{sub_xitongxiang:?}");
+    assert_eq!(sub_xitongxiang[0].entry.text, "系统想");
+    // Non-attested cross-part spans like "偏系统" must not be learned.
+    assert!(snap.query("pian xi tong", 8, false).unwrap().is_empty());
     drop(personalization);
     let _ = std::fs::remove_dir_all(&directory);
 }

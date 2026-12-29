@@ -5435,7 +5435,7 @@ fn eval_monotonic_construction_bonus<T: AsRef<str>>(
 
             // F2b: 把 + NP + explicit disposal result/aspect/directional pivot (+3.2)
             // Uses single-source-of-truth `has_f2b_ba_disposal_view` so nominal compounds
-            // (`把握核心架构`, `把控项目风险`) and bare modal/clause splits (`…帮把手把`, `…把咱再继续`)
+            // (`把握核心架构`, `把控项目风险`) and bare modal/clause splits (`…把咱再继续`)
             // never receive spurious disposal bonuses.
             if has_f2b_ba_disposal_view(&terms, &readings, i, get_prefix_syls()) {
                 f2_bonus = f2_bonus.max(3.2);

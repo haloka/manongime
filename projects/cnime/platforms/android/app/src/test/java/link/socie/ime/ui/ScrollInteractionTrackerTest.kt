@@ -77,7 +77,7 @@ class ScrollInteractionTrackerTest {
     fun touchUpDefersEndStrictlyAfterPostedPerformClick() {
         val looper = FakeLooper()
         val events = ArrayList<String>()
-        var displayed = listOf("喜欢深色调", "喜欢神色调", "习惯深色调")
+        var displayed = listOf("示例候选甲", "示例候选乙", "示例候选丙")
         var pendingRerank: List<String>? = null
 
         lateinit var tracker: ScrollInteractionTracker
@@ -103,13 +103,13 @@ class ScrollInteractionTrackerTest {
             }
         }
 
-        // User presses down on chip #2 ("习惯深色调").
+        // User presses down on chip #2 ("示例候选丙").
         tracker.onTouchDown()
         assertTrue(tracker.isActive)
 
         // PC rerank arrives mid-press and shrinks the list via cliff pruning (index 2 disappears).
-        onPcRerankArrived(listOf("喜欢深色调", "喜欢浅色调"))
-        assertEquals(listOf("喜欢深色调", "喜欢神色调", "习惯深色调"), displayed)
+        onPcRerankArrived(listOf("示例候选甲", "示例候选丁"))
+        assertEquals(listOf("示例候选甲", "示例候选乙", "示例候选丙"), displayed)
 
         // ACTION_UP: TextView.onTouchEvent posts mPerformClick inside super.dispatchTouchEvent,
         // then TrackingHorizontalScrollView.finally invokes tracker.onTouchUpOrCancel().
@@ -124,23 +124,23 @@ class ScrollInteractionTrackerTest {
 
         // Immediately after dispatchTouchEvent(ACTION_UP), lock is still active and chips unchanged.
         assertTrue(tracker.isActive)
-        assertEquals(listOf("喜欢深色调", "喜欢神色调", "习惯深色调"), displayed)
+        assertEquals(listOf("示例候选甲", "示例候选乙", "示例候选丙"), displayed)
 
         // Even a late PC rerank arriving after ACTION_UP and before mPerformClick must still defer.
-        onPcRerankArrived(listOf("喜欢深色调", "希环深色调"))
-        assertEquals(listOf("喜欢深色调", "喜欢神色调", "习惯深色调"), displayed)
+        onPcRerankArrived(listOf("示例候选甲", "示例候选戊"))
+        assertEquals(listOf("示例候选甲", "示例候选乙", "示例候选丙"), displayed)
 
         // Main Looper drains FIFO: mPerformClick runs strictly BEFORE onInteractionEnded.
         looper.drainReady()
-        assertEquals(listOf("click:习惯深色调", "ended"), events)
+        assertEquals(listOf("click:示例候选丙", "ended"), events)
         assertFalse(tracker.isActive)
-        assertEquals(listOf("喜欢深色调", "喜欢神色调", "习惯深色调"), displayed)
+        assertEquals(listOf("示例候选甲", "示例候选乙", "示例候选丙"), displayed)
     }
 
     @Test
     fun touchUpWithoutClickFlushesDeferredRerankOnNextLooperTick() {
         val looper = FakeLooper()
-        var displayed = listOf("喜欢深色调", "喜欢神色调")
+        var displayed = listOf("示例候选甲", "示例候选乙")
         var pendingRerank: List<String>? = null
         var ended = 0
 
@@ -159,7 +159,7 @@ class ScrollInteractionTrackerTest {
         )
 
         tracker.onTouchDown()
-        pendingRerank = listOf("喜欢深色调", "习惯深色调")
+        pendingRerank = listOf("示例候选甲", "示例候选丙")
         tracker.onTouchUpOrCancel()
         assertTrue(tracker.isActive)
         assertEquals(0, ended)
@@ -167,7 +167,7 @@ class ScrollInteractionTrackerTest {
         looper.drainReady()
         assertFalse(tracker.isActive)
         assertEquals(1, ended)
-        assertEquals(listOf("喜欢深色调", "习惯深色调"), displayed)
+        assertEquals(listOf("示例候选甲", "示例候选丙"), displayed)
     }
 
     @Test

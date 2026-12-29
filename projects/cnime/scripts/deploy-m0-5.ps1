@@ -10,6 +10,8 @@ param(
 
     [string]$QualityEngineCurrent,
 
+    [string]$QualityGateScript,
+
     [string]$AcceptedKnownFailureReport,
 
     [string]$KnownMeasurementExceptionPath,
@@ -167,7 +169,15 @@ if ($Mode -eq 'Update' -and -not $RestorePreviousGeneration -and -not $SkipQuali
             throw "Quality engine data differs from the install set: $($property.Name). Validate using this package's isolated engine manifest."
         }
     }
-    $quality = & (Join-Path $PSScriptRoot 'check-runtime-release-quality.ps1') `
+    $resolvedQualityGate = if (-not [string]::IsNullOrWhiteSpace($QualityGateScript)) {
+        $QualityGateScript
+    } else {
+        Join-Path $PSScriptRoot 'check-runtime-release-quality.ps1'
+    }
+    if (-not (Test-Path -LiteralPath $resolvedQualityGate -PathType Leaf)) {
+        throw "Quality gate script not found at '$resolvedQualityGate'. Pass -QualityGateScript <path> or rerun with -SkipQualityGate."
+    }
+    $quality = & $resolvedQualityGate `
         -HostPath (Join-Path $installSet.root 'model-runtime\ime-host-windows.exe') `
         -EngineCurrent $QualityEngineCurrent `
         -AcceptedKnownFailureReport $AcceptedKnownFailureReport `

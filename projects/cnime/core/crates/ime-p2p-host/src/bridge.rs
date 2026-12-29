@@ -8656,19 +8656,19 @@ mod tests {
             pool_revision: 9,
             deadline_ms: 80,
             syllable_count: 5,
-            normalized_pinyin: "xi huan shen se diao".to_owned(),
+            normalized_pinyin: "shi li hou xuan jia".to_owned(),
             left_context: String::new(),
             candidates: vec![
                 RankCandidatePayload {
                     stable_id: 1,
-                    text: "喜欢深色调".to_owned(),
+                    text: "示例候选甲".to_owned(),
                     base_score: 0.0,
                     base_rank: 0,
                     consumed_input_bytes: 16,
                 },
                 RankCandidatePayload {
                     stable_id: 2,
-                    text: "喜欢神色调".to_owned(),
+                    text: "示例候选乙".to_owned(),
                     base_score: -1.0,
                     base_rank: 1,
                     consumed_input_bytes: 16,
@@ -8698,8 +8698,8 @@ mod tests {
         assert_eq!(decoded_large.model_id, HOST_MODEL_ID_NEURAL_V2);
         assert_eq!(decoded_large.model_version, HOST_MODEL_VERSION_NEURAL_V2);
         let wire_lossy = String::from_utf8_lossy(&encoded_large);
-        assert!(!wire_lossy.contains("喜欢深色调"));
-        assert!(!wire_lossy.contains("xi huan"));
+        assert!(!wire_lossy.contains("示例候选甲"));
+        assert!(!wire_lossy.contains("shi li"));
 
         // 2) Non-finite or mismatched neural output falls back cleanly without claiming neural.
         let bad_nl =

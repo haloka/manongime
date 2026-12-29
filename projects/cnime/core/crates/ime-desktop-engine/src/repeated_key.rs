@@ -261,10 +261,10 @@ mod tests {
             consumed_input_bytes: 14,
         };
         let preview = RerankPreviewPayload {
-            candidates: vec![row(7, "我到处一份"), row(9, "我导出一份")],
+            candidates: vec![row(7, "示例候选甲"), row(9, "示例候选乙")],
             primary_ranks: vec![1, 2],
         };
-        let shown = [row(9, "我导出一份"), row(3, "我导出")];
+        let shown = [row(9, "示例候选乙"), row(3, "示例")];
         assert_eq!(rank_in(preview, &shown).primary_ranks, vec![0, 1]);
     }
 

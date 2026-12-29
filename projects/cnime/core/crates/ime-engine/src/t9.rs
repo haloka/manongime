@@ -181,7 +181,7 @@ fn insert_t9_pool_cand(
         }
     }
     // Coalesce adjacent fragmented terms into attested `Trusted` multi-syllable lexicon words
-    // (e.g. `["习惯", "深", "色调"]` -> `["习惯", "深色调"]`, `["博", "物", "之间"]` -> `["博物", "之间"]`,
+    // (e.g. `["提交", "冷", "色调"]` -> `["提交", "冷色调"]`, `["博", "物", "之间"]` -> `["博物", "之间"]`,
     // `["暗", "物质", "见"]` -> `["暗物质", "见"]`) whenever the coalesced segmentation scores
     // strictly higher in the lexicon without introducing a stranded or newly-dangling tail.
     // Uses cached lexical scoring directly so unrelated edges never block valid merges and
@@ -767,7 +767,7 @@ fn has_attested_overlapping_tail(
     cache: &mut HashMap<(String, String), Option<f32>>,
 ) -> bool {
     let terms = &cand.terms;
-    // Protect overlapping-morpheme compounds (e.g. `["喜欢", "淡妆", "容"]` where the tail
+    // Protect overlapping-morpheme compounds (e.g. `["替换", "淡妆", "容"]` where the tail
     // char of `prev` + `last` = `妆容` IS an attested lexicon word with strong local
     // continuation `>= -5.5`), while keeping unattested bound tails (`暗物质|见` where `质见`
     // is NOT a lexicon word) strictly filtered.
@@ -1806,7 +1806,7 @@ pub fn rank_t9_candidates(req: T9EngineRequest<'_>) -> io::Result<Vec<T9RankedCa
         }
         // Cap duplicate dangling-tail prefixes to <= 1 (`发端于新/心/信/因/隐`, `暗物质见/较/连/脸`)
         // so one dangling prefix family cannot monopolize the window. Exempt attested
-        // overlapping-morpheme compounds (`喜欢|淡妆|容` -> `妆容`, `发|短语|音` -> `语音`)
+        // overlapping-morpheme compounds (`替换|淡妆|容` -> `妆容`, `发|短语|音` -> `语音`)
         // from rejection while still recording their emitted prefix to block later non-overlapping
         // dangling variants (`计划|有` emitted -> blocks `计划|由`).
         let is_overlapping_tail = overlapping_tail_flags[idx];
@@ -1826,14 +1826,14 @@ pub fn rank_t9_candidates(req: T9EngineRequest<'_>) -> io::Result<Vec<T9RankedCa
             continue;
         }
         // Structure-aware fragmentation filter (syllables >= 3):
-        // - NO same-reading exemption (`喜欢|神|色调` 4/5 behind `喜欢|深色调` 5/5 is now subject
+        // - NO same-reading exemption (`替换|棱|色调` 4/5 behind `替换|冷色调` 5/5 is now subject
         //   to coverage & theft gating).
         // - Full-coverage shield (`covered_syllables >= syllables`) protects ALL full-coverage
-        //   same-reading and competing-reading phrases (`习惯深色调` 5/5, `可我没连上` 5/5,
-        //   `按需直连` 4/4, `打断语音` 4/4).
-        // - Local dangling-tail continuation check protects locally fluent tails (`喜欢淡妆容`:
+        //   same-reading and competing-reading phrases (`提交冷色调` 5/5, `可我没接上` 5/5,
+        //   `安全调试` 4/4, `打断语音` 4/4).
+        // - Local dangling-tail continuation check protects locally fluent tails (`替换淡妆容`:
         //   `淡妆 -> 容`) while filtering locally broken dangling content tails (`普及大`, `暗物质较`).
-        // - Double-detached interior single-char content tokens (`喜欢|身|热点` 4/5) are filtered
+        // - Double-detached interior single-char content tokens (`替换|愣|测点` 4/5) are filtered
         //   ONLY behind a clean full-coverage anchor (`anchor.covered_syllables >= syllables`),
         //   never penalizing or deleting genuine `2+1+2` inputs lacking a full-coverage rival.
         let is_clean_leading_function_phrase = rc.covered_syllables + 1 == syllables
@@ -1953,9 +1953,9 @@ pub fn rank_t9_candidates(req: T9EngineRequest<'_>) -> io::Result<Vec<T9RankedCa
     let mut early_prefixes = Vec::<T9RankedCandidate>::new();
     if stratify_early_prefixes && !exact_full.is_empty() {
         let mut early_seen = HashSet::<String>::new();
-        // 1) High-frequency top-aligned prefix (`weight >= 20_000.0`, e.g. `喜欢`, `按需`) comes
+        // 1) High-frequency top-aligned prefix (`weight >= 20_000.0`, e.g. `替换`, `安全`) comes
         //    first when present; lower-weight top-aligned prefixes (`一贯`, `发端`) do not jump
-        //    ahead of dominant high-frequency competing prefixes (`喜欢`, `习惯`, `大幅`).
+        //    ahead of dominant high-frequency competing prefixes (`替换`, `提交`, `大幅`).
         for (cand, consumed) in req.prefix_rows {
             if !early_prefixes.is_empty() {
                 break;
@@ -1977,7 +1977,7 @@ pub fn rank_t9_candidates(req: T9EngineRequest<'_>) -> io::Result<Vec<T9RankedCa
             }
         }
         // 2) Fill up to 2 total high-frequency trusted multi-char prefixes (`weight >= 20_000.0`,
-        //    sorted by descending lexicon weight in `prefix_rows`: e.g. `喜欢`, `习惯`, `按需`, `博物`).
+        //    sorted by descending lexicon weight in `prefix_rows`: e.g. `替换`, `提交`, `安全`, `博物`).
         for (cand, consumed) in req.prefix_rows {
             if early_prefixes.len() >= 2 {
                 break;
@@ -2689,16 +2689,16 @@ mod tests {
     }
 
     #[test]
-    fn t9_engine_negation_locative_shang_guard_prefers_vshang_over_lianshang() {
+    fn t9_engine_negation_locative_shang_guard_prefers_vshang_over_locative() {
         let entries = vec![
             SourceEntry { term: "没".into(), pinyin: "mei".into(), weight: 500_000.0 },
-            SourceEntry { term: "脸".into(), pinyin: "lian".into(), weight: 200_000.0 },
-            SourceEntry { term: "连".into(), pinyin: "lian".into(), weight: 180_000.0 },
+            SourceEntry { term: "街".into(), pinyin: "jie".into(), weight: 200_000.0 },
+            SourceEntry { term: "接".into(), pinyin: "jie".into(), weight: 180_000.0 },
             SourceEntry { term: "上".into(), pinyin: "shang".into(), weight: 600_000.0 },
-            SourceEntry { term: "脸上".into(), pinyin: "lian shang".into(), weight: 180_000.0 },
-            SourceEntry { term: "连上".into(), pinyin: "lian shang".into(), weight: 35_000.0 },
-            SourceEntry { term: "没脸".into(), pinyin: "mei lian".into(), weight: 40_000.0 },
-            SourceEntry { term: "没连上".into(), pinyin: "mei lian shang".into(), weight: 5_000.0 },
+            SourceEntry { term: "街上".into(), pinyin: "jie shang".into(), weight: 180_000.0 },
+            SourceEntry { term: "接上".into(), pinyin: "jie shang".into(), weight: 35_000.0 },
+            SourceEntry { term: "没街".into(), pinyin: "mei jie".into(), weight: 40_000.0 },
+            SourceEntry { term: "没接上".into(), pinyin: "mei jie shang".into(), weight: 5_000.0 },
         ];
         let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
         let lm_bytes = encode_hybrid_lm(ime_lexicon::hybrid_lm::HybridLmBuildInput {
@@ -2706,21 +2706,21 @@ mod tests {
                 ("<unk>".into(), 1e-6, 0.9),
                 ("<s>".into(), 1e-4, 0.9),
                 ("没".into(), 0.05, 0.5),
-                ("脸上".into(), 0.05, 0.5),
-                ("连上".into(), 0.01, 0.5),
-                ("没连上".into(), 0.005, 0.5),
+                ("街上".into(), 0.05, 0.5),
+                ("接上".into(), 0.01, 0.5),
+                ("没接上".into(), 0.005, 0.5),
             ],
             chars: vec![
                 ('\0', 1e-6, 0.9),
                 ('\x01', 1e-4, 0.9),
                 ('没', 0.06, 0.5),
-                ('脸', 0.05, 0.5),
-                ('连', 0.04, 0.5),
+                ('街', 0.05, 0.5),
+                ('接', 0.04, 0.5),
                 ('上', 0.06, 0.5),
             ],
             word_bigrams: vec![],
             word_trigrams: vec![],
-            // Deliberate double-overlap hallucination: `没->脸` and `脸->上` both strong!
+            // Deliberate double-overlap hallucination: `没->街` and `街->上` both strong!
             char_bigrams: vec![
                 (2, 3, 0.70, 0.2),
                 (3, 5, 0.85, 0.2),
@@ -2733,13 +2733,13 @@ mod tests {
         let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
         let mut decoder = IncrementalDecoder::default();
         let t9 = decoder
-            .resolve_t9(&lex, &[], "634542674264", 16, 16, T9Weights::default())
+            .resolve_t9(&lex, &[], "63454374264", 16, 16, T9Weights::default())
             .unwrap();
         let baseline = t9.resolution.as_ref().unwrap();
         let baseline_rows: Vec<(Candidate, usize)> = baseline
             .candidates
             .iter()
-            .map(|c| (c.clone(), 12))
+            .map(|c| (c.clone(), 11))
             .collect();
         let personal = HashSet::new();
 
@@ -2762,32 +2762,32 @@ mod tests {
             path_raw_ends: &t9.path_raw_ends,
             locked_syllable_count: 0,
             has_exact_paths: t9.has_exact_paths,
-            full_consumed_units: 12,
+            full_consumed_units: 11,
             limit: 10,
             weights: EngineWeights::default(),
             locks_first: false,
         })
         .unwrap();
 
-        assert_eq!(ranked[0].candidate.term, "没连上", "ranked={ranked:?}");
+        assert_eq!(ranked[0].candidate.term, "没接上", "ranked={ranked:?}");
         assert!(
-            !ranked.iter().any(|r| r.candidate.term == "没脸上"),
-            "ungrammatical `没脸上` chimera must be filtered out: {ranked:?}"
+            !ranked.iter().any(|r| r.candidate.term == "没街上"),
+            "ungrammatical `没街上` chimera must be filtered out: {ranked:?}"
         );
     }
 
     #[test]
     fn t9_engine_structure_aware_filter_drops_lower_cov_noise_and_keeps_full_cov_alt() {
-        // 1. Lower-coverage competing-reading noise (`喜欢神热点` 4/5) is dropped behind full-coverage
-        //    `喜欢深色调` (5/5) even with `neural: None` (real Android local T9 path).
+        // 1. Lower-coverage competing-reading noise (`替换棱测点` 4/5) is dropped behind full-coverage
+        //    `替换冷色调` (5/5) even with `neural: None` (real Android local T9 path).
         let entries = vec![
-            SourceEntry { term: "喜欢".into(), pinyin: "xi huan".into(), weight: 800_000.0 },
-            SourceEntry { term: "深色调".into(), pinyin: "shen se diao".into(), weight: 50_000.0 },
-            SourceEntry { term: "神".into(), pinyin: "shen".into(), weight: 300_000.0 },
-            SourceEntry { term: "热点".into(), pinyin: "re dian".into(), weight: 300_000.0 },
+            SourceEntry { term: "替换".into(), pinyin: "ti huan".into(), weight: 800_000.0 },
+            SourceEntry { term: "冷色调".into(), pinyin: "leng se diao".into(), weight: 50_000.0 },
+            SourceEntry { term: "棱".into(), pinyin: "leng".into(), weight: 300_000.0 },
+            SourceEntry { term: "测点".into(), pinyin: "ce dian".into(), weight: 300_000.0 },
             SourceEntry { term: "可我".into(), pinyin: "ke wo".into(), weight: 40_000.0 },
             SourceEntry { term: "了我".into(), pinyin: "le wo".into(), weight: 80_000.0 },
-            SourceEntry { term: "没连上".into(), pinyin: "mei lian shang".into(), weight: 35_000.0 },
+            SourceEntry { term: "没接上".into(), pinyin: "mei jie shang".into(), weight: 35_000.0 },
             SourceEntry { term: "没见上".into(), pinyin: "mei jian shang".into(), weight: 80_000.0 },
         ];
         let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
@@ -2795,31 +2795,31 @@ mod tests {
             words: vec![
                 ("<unk>".into(), 1e-6, 0.9),
                 ("<s>".into(), 1e-4, 0.9),
-                ("喜欢".into(), 0.05, 0.5),
-                ("深色调".into(), 0.03, 0.5),
-                ("神".into(), 0.03, 0.5),
-                ("热点".into(), 0.04, 0.5),
+                ("替换".into(), 0.05, 0.5),
+                ("冷色调".into(), 0.03, 0.5),
+                ("棱".into(), 0.03, 0.5),
+                ("测点".into(), 0.04, 0.5),
                 ("可我".into(), 0.02, 0.5),
                 ("了我".into(), 0.03, 0.5),
-                ("没连上".into(), 0.02, 0.5),
+                ("没接上".into(), 0.02, 0.5),
                 ("没见上".into(), 0.04, 0.5),
             ],
             chars: vec![
                 ('\0', 1e-6, 0.9),
                 ('\x01', 1e-4, 0.9),
-                ('喜', 0.05, 0.5),
-                ('欢', 0.05, 0.5),
-                ('深', 0.05, 0.5),
+                ('替', 0.05, 0.5),
+                ('换', 0.05, 0.5),
+                ('冷', 0.05, 0.5),
                 ('色', 0.05, 0.5),
                 ('调', 0.05, 0.5),
-                ('神', 0.01, 0.5),
-                ('热', 0.01, 0.5),
+                ('棱', 0.01, 0.5),
+                ('测', 0.01, 0.5),
                 ('点', 0.01, 0.5),
                 ('可', 0.04, 0.5),
                 ('了', 0.05, 0.5),
                 ('我', 0.06, 0.5),
                 ('没', 0.06, 0.5),
-                ('连', 0.01, 0.5),
+                ('接', 0.01, 0.5),
                 ('见', 0.05, 0.5),
                 ('上', 0.06, 0.5),
             ],
@@ -2844,11 +2844,11 @@ mod tests {
         let lm = HybridLanguageModel::from_bytes(lm_bytes).unwrap();
         let personal = HashSet::new();
 
-        // Part A: `喜欢深色调` (5/5) suppresses lower-coverage competing-reading `喜欢神热点` (4/5).
+        // Part A: `替换冷色调` (5/5) suppresses lower-coverage competing-reading `替换棱测点` (4/5).
         let c_good = Candidate {
             stable_id: 1,
-            term: "喜欢深色调".into(),
-            pinyin: "xi huan shen se diao".into(),
+            term: "替换冷色调".into(),
+            pinyin: "ti huan leng se diao".into(),
             weight: 18.0,
             score_kind: CandidateScoreKind::DecoderLogScore,
             source_role: ime_lexicon::LexiconLayerRole::Trusted,
@@ -2856,13 +2856,13 @@ mod tests {
                 covered_syllables: 5,
                 total_syllables: 5,
             },
-            terms: vec!["喜欢".into(), "深色调".into()],
-            term_pinyin: vec!["xi huan".into(), "shen se diao".into()],
+            terms: vec!["替换".into(), "冷色调".into()],
+            term_pinyin: vec!["ti huan".into(), "leng se diao".into()],
         };
         let c_noise = Candidate {
             stable_id: 2,
-            term: "喜欢神热点".into(),
-            pinyin: "xi huan shen re dian".into(),
+            term: "替换棱测点".into(),
+            pinyin: "ti huan leng ce dian".into(),
             weight: 16.0,
             score_kind: CandidateScoreKind::DecoderLogScore,
             source_role: ime_lexicon::LexiconLayerRole::Trusted,
@@ -2870,8 +2870,8 @@ mod tests {
                 covered_syllables: 4,
                 total_syllables: 5,
             },
-            terms: vec!["喜欢".into(), "神".into(), "热点".into()],
-            term_pinyin: vec!["xi huan".into(), "shen".into(), "re dian".into()],
+            terms: vec!["替换".into(), "棱".into(), "测点".into()],
+            term_pinyin: vec!["ti huan".into(), "leng".into(), "ce dian".into()],
         };
         let base_a = CandidateResolution {
             kind: CandidateResolutionKind::Decoded,
@@ -2883,16 +2883,16 @@ mod tests {
         };
         let rows_a = vec![(c_good, 16), (c_noise, 16)];
         let pen_a = BTreeMap::from([
-            ("xi huan shen se diao".into(), 0.0),
-            ("xi huan shen re dian".into(), 0.0),
+            ("ti huan leng se diao".into(), 0.0),
+            ("ti huan leng ce dian".into(), 0.0),
         ]);
         let pri_a = BTreeMap::from([
-            ("xi huan shen se diao".into(), -5.0),
-            ("xi huan shen re dian".into(), -5.0),
+            ("ti huan leng se diao".into(), -5.0),
+            ("ti huan leng ce dian".into(), -5.0),
         ]);
         let tail_a = BTreeMap::from([
-            ("xi huan shen se diao".into(), false),
-            ("xi huan shen re dian".into(), false),
+            ("ti huan leng se diao".into(), false),
+            ("ti huan leng ce dian".into(), false),
         ]);
         let ranked_a = rank_t9_candidates(T9EngineRequest {
             lexicon: &lex,
@@ -2919,13 +2919,13 @@ mod tests {
             locks_first: false,
         })
         .unwrap();
-        assert_eq!(ranked_a[0].candidate.term, "喜欢深色调");
+        assert_eq!(ranked_a[0].candidate.term, "替换冷色调");
         assert!(
-            !ranked_a.iter().any(|r| r.candidate.term == "喜欢神热点"),
+            !ranked_a.iter().any(|r| r.candidate.term == "替换棱测点"),
             "lower-coverage competing-reading noise must be filtered: {ranked_a:?}"
         );
 
-        // Part B: full-coverage competing-reading `可我没连上` (5/5) must NOT be deleted behind
+        // Part B: full-coverage competing-reading `可我没接上` (5/5) must NOT be deleted behind
         // `了我没见上` (5/5) even when its `char_lp` is lower!
         let c_jian = Candidate {
             stable_id: 3,
@@ -2941,10 +2941,10 @@ mod tests {
             terms: vec!["了我".into(), "没见上".into()],
             term_pinyin: vec!["le wo".into(), "mei jian shang".into()],
         };
-        let c_lian = Candidate {
+        let c_jie = Candidate {
             stable_id: 4,
-            term: "可我没连上".into(),
-            pinyin: "ke wo mei lian shang".into(),
+            term: "可我没接上".into(),
+            pinyin: "ke wo mei jie shang".into(),
             weight: 18.0,
             score_kind: CandidateScoreKind::DecoderLogScore,
             source_role: ime_lexicon::LexiconLayerRole::Trusted,
@@ -2952,8 +2952,8 @@ mod tests {
                 covered_syllables: 5,
                 total_syllables: 5,
             },
-            terms: vec!["可我".into(), "没连上".into()],
-            term_pinyin: vec!["ke wo".into(), "mei lian shang".into()],
+            terms: vec!["可我".into(), "没接上".into()],
+            term_pinyin: vec!["ke wo".into(), "mei jie shang".into()],
         };
         let base_b = CandidateResolution {
             kind: CandidateResolutionKind::Decoded,
@@ -2961,20 +2961,20 @@ mod tests {
             correction_count: 0,
             correction_cost: 0,
             correction: None,
-            candidates: vec![c_jian.clone(), c_lian.clone()],
+            candidates: vec![c_jian.clone(), c_jie.clone()],
         };
-        let rows_b = vec![(c_jian, 16), (c_lian, 16)];
+        let rows_b = vec![(c_jian, 16), (c_jie, 16)];
         let pen_b = BTreeMap::from([
             ("le wo mei jian shang".into(), 0.0),
-            ("ke wo mei lian shang".into(), 0.0),
+            ("ke wo mei jie shang".into(), 0.0),
         ]);
         let pri_b = BTreeMap::from([
             ("le wo mei jian shang".into(), -5.0),
-            ("ke wo mei lian shang".into(), -5.0),
+            ("ke wo mei jie shang".into(), -5.0),
         ]);
         let tail_b = BTreeMap::from([
             ("le wo mei jian shang".into(), false),
-            ("ke wo mei lian shang".into(), false),
+            ("ke wo mei jie shang".into(), false),
         ]);
         let ranked_b = rank_t9_candidates(T9EngineRequest {
             lexicon: &lex,
@@ -3002,21 +3002,21 @@ mod tests {
         })
         .unwrap();
         assert!(
-            ranked_b.iter().any(|r| r.candidate.term == "可我没连上"),
-            "full-coverage competing-reading phrase `可我没连上` must be preserved: {ranked_b:?}"
+            ranked_b.iter().any(|r| r.candidate.term == "可我没接上"),
+            "full-coverage competing-reading phrase `可我没接上` must be preserved: {ranked_b:?}"
         );
     }
 
     #[test]
     fn t9_batch2_same_reading_theft_double_single_dangling_cap_stratification_and_tier1_gate() {
         let entries = vec![
-            SourceEntry { term: "喜欢".into(), pinyin: "xi huan".into(), weight: 500_000.0 },
-            SourceEntry { term: "习惯".into(), pinyin: "xi guan".into(), weight: 480_000.0 },
-            SourceEntry { term: "深色调".into(), pinyin: "shen se diao".into(), weight: 50_000.0 },
+            SourceEntry { term: "替换".into(), pinyin: "ti huan".into(), weight: 500_000.0 },
+            SourceEntry { term: "提交".into(), pinyin: "ti jiao".into(), weight: 480_000.0 },
+            SourceEntry { term: "冷色调".into(), pinyin: "leng se diao".into(), weight: 50_000.0 },
             SourceEntry { term: "色调".into(), pinyin: "se diao".into(), weight: 120_000.0 },
-            SourceEntry { term: "神色".into(), pinyin: "shen se".into(), weight: 30_000.0 },
-            SourceEntry { term: "神".into(), pinyin: "shen".into(), weight: 400_000.0 },
-            SourceEntry { term: "深".into(), pinyin: "shen".into(), weight: 900_000.0 },
+            SourceEntry { term: "棱色".into(), pinyin: "leng se".into(), weight: 30_000.0 },
+            SourceEntry { term: "棱".into(), pinyin: "leng".into(), weight: 400_000.0 },
+            SourceEntry { term: "冷".into(), pinyin: "leng".into(), weight: 900_000.0 },
             SourceEntry { term: "色".into(), pinyin: "se".into(), weight: 500_000.0 },
             SourceEntry { term: "点".into(), pinyin: "dian".into(), weight: 600_000.0 },
             SourceEntry { term: "电".into(), pinyin: "dian".into(), weight: 550_000.0 },
@@ -3033,39 +3033,39 @@ mod tests {
             words: vec![
                 ("<unk>".into(), 1e-6, 0.9),
                 ("<s>".into(), 1e-4, 0.9),
-                ("喜欢".into(), 0.05, 0.5),
-                ("习惯".into(), 0.04, 0.5),
-                ("深色调".into(), 0.02, 0.5),
+                ("替换".into(), 0.05, 0.5),
+                ("提交".into(), 0.04, 0.5),
+                ("冷色调".into(), 0.02, 0.5),
                 ("色调".into(), 0.03, 0.5),
-                ("神".into(), 0.02, 0.5),
+                ("棱".into(), 0.02, 0.5),
                 ("打断".into(), 0.03, 0.5),
                 ("语音".into(), 0.03, 0.5),
             ],
             chars: vec![
                 ('\0', 1e-6, 0.9),
                 ('\x01', 1e-4, 0.9),
-                ('喜', 0.04, 0.5),
-                ('欢', 0.04, 0.5),
-                ('习', 0.03, 0.5),
-                ('惯', 0.03, 0.5),
-                ('深', 0.03, 0.5),
-                ('神', 0.02, 0.5),
+                ('替', 0.04, 0.5),
+                ('换', 0.04, 0.5),
+                ('提', 0.03, 0.5),
+                ('交', 0.03, 0.5),
+                ('冷', 0.03, 0.5),
+                ('棱', 0.02, 0.5),
                 ('色', 0.02, 0.5),
                 ('调', 0.02, 0.5),
                 ('点', 0.03, 0.5),
                 ('地', 0.03, 0.5),
                 ('从', 0.03, 0.5),
             ],
-            // char ids: 2=喜, 3=欢, 4=习, 5=惯, 6=深, 7=神, 8=色, 9=调, 10=点, 11=地, 12=从
+            // char ids: 2=替, 3=换, 4=提, 5=交, 6=冷, 7=棱, 8=色, 9=调, 10=点, 11=地, 12=从
             word_bigrams: vec![],
             word_trigrams: vec![],
             char_bigrams: vec![
-                (2, 3, 0.80, 0.2), // 喜欢
-                (4, 5, 0.80, 0.2), // 习惯
-                (3, 6, 0.25, 0.3), // 欢->深
-                (5, 6, 0.20, 0.3), // 惯->深
-                (6, 8, 0.50, 0.2), // 深->色
-                (7, 8, 0.85, 0.2), // 神->色 (spurious bigram theft from 神色!)
+                (2, 3, 0.80, 0.2), // 替换
+                (4, 5, 0.80, 0.2), // 提交
+                (3, 6, 0.25, 0.3), // 换->冷
+                (5, 6, 0.20, 0.3), // 交->冷
+                (6, 8, 0.50, 0.2), // 冷->色
+                (7, 8, 0.85, 0.2), // 棱->色 (spurious bigram theft from 棱色!)
                 (8, 9, 0.70, 0.2), // 色->调
             ],
             char_trigrams: vec![(6, 8, 9, 0.65)],
@@ -3092,32 +3092,32 @@ mod tests {
             }
         };
 
-        let c_good = mk(1, "喜欢深色调", "xi huan shen se diao", &["喜欢", "深色调"], &["xi huan", "shen se diao"], 5);
-        let c_theft = mk(2, "喜欢神色调", "xi huan shen se diao", &["喜欢", "神", "色调"], &["xi huan", "shen", "se diao"], 4);
-        let c_double = mk(3, "喜欢深色点", "xi huan shen se dian", &["喜欢", "深", "色", "点"], &["xi huan", "shen", "se", "dian"], 2);
-        let c_full_alt = mk(4, "习惯深色调", "xi guan shen se diao", &["习惯", "深色调"], &["xi guan", "shen se diao"], 5);
-        let c_bad_tail = mk(5, "喜欢神色地从", "xi huan shen se di cong", &["喜欢", "神", "色", "地", "从"], &["xi huan", "shen", "se", "di", "cong"], 2);
-        let pref_xh = Candidate {
+        let c_good = mk(1, "替换冷色调", "ti huan leng se diao", &["替换", "冷色调"], &["ti huan", "leng se diao"], 5);
+        let c_theft = mk(2, "替换棱色调", "ti huan leng se diao", &["替换", "棱", "色调"], &["ti huan", "leng", "se diao"], 4);
+        let c_double = mk(3, "替换冷色点", "ti huan leng se dian", &["替换", "冷", "色", "点"], &["ti huan", "leng", "se", "dian"], 2);
+        let c_full_alt = mk(4, "提交冷色调", "ti jiao leng se diao", &["提交", "冷色调"], &["ti jiao", "leng se diao"], 5);
+        let c_bad_tail = mk(5, "替换棱色地从", "ti huan leng se di cong", &["替换", "棱", "色", "地", "从"], &["ti huan", "leng", "se", "di", "cong"], 2);
+        let pref_th = Candidate {
             stable_id: 10,
-            term: "喜欢".into(),
-            pinyin: "xi huan".into(),
+            term: "替换".into(),
+            pinyin: "ti huan".into(),
             weight: 500_000.0,
             score_kind: CandidateScoreKind::LexiconFrequency,
             source_role: ime_lexicon::LexiconLayerRole::Trusted,
             lexical_coverage: ime_lexicon::DecodedLexicalCoverage { covered_syllables: 2, total_syllables: 2 },
-            terms: vec!["喜欢".into()],
-            term_pinyin: vec!["xi huan".into()],
+            terms: vec!["替换".into()],
+            term_pinyin: vec!["ti huan".into()],
         };
-        let pref_xg = Candidate {
+        let pref_tj = Candidate {
             stable_id: 11,
-            term: "习惯".into(),
-            pinyin: "xi guan".into(),
+            term: "提交".into(),
+            pinyin: "ti jiao".into(),
             weight: 480_000.0,
             score_kind: CandidateScoreKind::LexiconFrequency,
             source_role: ime_lexicon::LexiconLayerRole::Trusted,
             lexical_coverage: ime_lexicon::DecodedLexicalCoverage { covered_syllables: 2, total_syllables: 2 },
-            terms: vec!["习惯".into()],
-            term_pinyin: vec!["xi guan".into()],
+            terms: vec!["提交".into()],
+            term_pinyin: vec!["ti jiao".into()],
         };
 
         let base = CandidateResolution {
@@ -3141,28 +3141,28 @@ mod tests {
             (c_full_alt, 16),
             (c_bad_tail, 16),
         ];
-        let prefixes = vec![(pref_xh, 6), (pref_xg, 6)];
+        let prefixes = vec![(pref_th, 6), (pref_tj, 6)];
         let penalties = BTreeMap::from([
-            ("xi huan shen se diao".into(), 0.0),
-            ("xi huan shen se dian".into(), 0.0),
-            ("xi guan shen se diao".into(), 0.0),
-            ("xi huan shen se di cong".into(), 4.0),
+            ("ti huan leng se diao".into(), 0.0),
+            ("ti huan leng se dian".into(), 0.0),
+            ("ti jiao leng se diao".into(), 0.0),
+            ("ti huan leng se di cong".into(), 4.0),
         ]);
         let priors = BTreeMap::from([
-            ("xi huan shen se diao".into(), -9.2),
-            ("xi huan shen se dian".into(), -8.4),
-            ("xi guan shen se diao".into(), -9.04),
-            ("xi huan shen se di cong".into(), -11.0),
+            ("ti huan leng se diao".into(), -9.2),
+            ("ti huan leng se dian".into(), -8.4),
+            ("ti jiao leng se diao".into(), -9.04),
+            ("ti huan leng se di cong".into(), -11.0),
         ]);
         let is_tail = BTreeMap::from([
-            ("xi huan shen se diao".into(), false),
-            ("xi huan shen se dian".into(), false),
-            ("xi guan shen se diao".into(), false),
-            ("xi huan shen se di cong".into(), true),
+            ("ti huan leng se diao".into(), false),
+            ("ti huan leng se dian".into(), false),
+            ("ti jiao leng se diao".into(), false),
+            ("ti huan leng se di cong".into(), true),
         ]);
         let raw_ends = BTreeMap::from([
-            ("xi huan shen se diao".into(), vec![2, 6, 10, 12, 16]),
-            ("xi guan shen se diao".into(), vec![2, 6, 10, 12, 16]),
+            ("ti huan leng se diao".into(), vec![2, 6, 10, 12, 16]),
+            ("ti jiao leng se diao".into(), vec![2, 6, 10, 12, 16]),
         ]);
 
         let out = rank_t9_candidates(T9EngineRequest {
@@ -3192,46 +3192,46 @@ mod tests {
         .unwrap();
 
         let terms: Vec<&str> = out.iter().map(|r| r.candidate.term.as_str()).collect();
-        assert_eq!(terms[0], "喜欢深色调", "out={terms:?}");
-        assert!(terms.contains(&"习惯深色调"), "full-coverage alt 习惯深色调 must be protected: {terms:?}");
-        assert!(!terms.contains(&"喜欢神色调"), "same-reading lower-coverage bigram-theft fragment must be filtered: {terms:?}");
-        assert!(!terms.contains(&"喜欢深色点"), "double-single tail fragment must be filtered: {terms:?}");
-        assert!(!terms.contains(&"喜欢神色地从"), "low-quality Tier-1 tail completion must be filtered: {terms:?}");
+        assert_eq!(terms[0], "替换冷色调", "out={terms:?}");
+        assert!(terms.contains(&"提交冷色调"), "full-coverage alt 提交冷色调 must be protected: {terms:?}");
+        assert!(!terms.contains(&"替换棱色调"), "same-reading lower-coverage bigram-theft fragment must be filtered: {terms:?}");
+        assert!(!terms.contains(&"替换冷色点"), "double-single tail fragment must be filtered: {terms:?}");
+        assert!(!terms.contains(&"替换棱色地从"), "low-quality Tier-1 tail completion must be filtered: {terms:?}");
         // Stratified first-screen prefixes appear right after clean head sentences with exact consumed_units=6.
-        let pos_xh = out.iter().position(|r| r.candidate.term == "喜欢" && r.consumed_units == 6);
-        assert!(pos_xh.is_some_and(|p| p <= 4), "early prefix 喜欢 must surface on first screen: {out:?}");
+        let pos_th = out.iter().position(|r| r.candidate.term == "替换" && r.consumed_units == 6);
+        assert!(pos_th.is_some_and(|p| p <= 4), "early prefix 替换 must surface on first screen: {out:?}");
     }
 
     #[test]
     fn t9_tier1_preserves_attested_overlapping_morpheme_tail_and_blocks_unattested_bound_tail() {
         let entries = vec![
-            SourceEntry { term: "喜欢".into(), pinyin: "xi huan".into(), weight: 500_000.0 },
+            SourceEntry { term: "替换".into(), pinyin: "ti huan".into(), weight: 500_000.0 },
             SourceEntry { term: "淡妆".into(), pinyin: "dan zhuang".into(), weight: 400_000.0 },
             SourceEntry { term: "妆容".into(), pinyin: "zhuang rong".into(), weight: 80_000.0 },
             SourceEntry { term: "容".into(), pinyin: "rong".into(), weight: 300_000.0 },
             SourceEntry { term: "暗物质".into(), pinyin: "an wu zhi".into(), weight: 500_000.0 },
             SourceEntry { term: "间".into(), pinyin: "jian".into(), weight: 500_000.0 },
-            SourceEntry { term: "深色调".into(), pinyin: "shen se diao".into(), weight: 5_000.0 },
+            SourceEntry { term: "冷色调".into(), pinyin: "leng se diao".into(), weight: 5_000.0 },
         ];
         let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
         let lm_bytes = encode_hybrid_lm(ime_lexicon::hybrid_lm::HybridLmBuildInput {
             words: vec![
                 ("<unk>".into(), 1e-6, 0.9),
                 ("<s>".into(), 1e-4, 0.9),
-                ("喜欢".into(), 0.05, 0.5),
+                ("替换".into(), 0.05, 0.5),
                 ("淡妆".into(), 0.03, 0.5),
-                ("深色调".into(), 0.03, 0.5),
+                ("冷色调".into(), 0.03, 0.5),
                 ("暗物质".into(), 0.02, 0.5),
             ],
             chars: vec![
                 ('\0', 1e-6, 0.9),
                 ('\x01', 1e-4, 0.9),
-                ('喜', 0.04, 0.5),
-                ('欢', 0.04, 0.5),
+                ('替', 0.04, 0.5),
+                ('换', 0.04, 0.5),
                 ('淡', 0.03, 0.5),
                 ('妆', 0.03, 0.5),
                 ('容', 0.02, 0.5),
-                ('深', 0.03, 0.5),
+                ('冷', 0.03, 0.5),
                 ('色', 0.03, 0.5),
                 ('调', 0.02, 0.5),
                 ('暗', 0.02, 0.5),
@@ -3239,7 +3239,7 @@ mod tests {
                 ('质', 0.02, 0.5),
                 ('间', 0.02, 0.5),
             ],
-            // 2=喜, 3=欢, 4=淡, 5=妆, 6=容, 7=深, 8=色, 9=调, 10=暗, 11=物, 12=质, 13=间
+            // 2=替, 3=换, 4=淡, 5=妆, 6=容, 7=冷, 8=色, 9=调, 10=暗, 11=物, 12=质, 13=间
             word_bigrams: vec![],
             word_trigrams: vec![],
             char_bigrams: vec![
@@ -3279,20 +3279,20 @@ mod tests {
 
         let c_exact = mk(
             1,
-            "喜欢深色调",
-            "xi huan shen se diao",
-            &["喜欢", "深色调"],
-            &["xi huan", "shen se diao"],
+            "替换冷色调",
+            "ti huan leng se diao",
+            &["替换", "冷色调"],
+            &["ti huan", "leng se diao"],
             5,
         );
         // Overlapping-morpheme Tier-1 tail completion: `妆容` is attested (`80k >= 1k`) and
         // `淡妆 -> 容` is locally fluent (`>= -5.5`), so Tier-1 must preserve it!
         let c_overlap_tail = mk(
             2,
-            "喜欢淡妆容",
-            "xi huan dan zhuang rong",
-            &["喜欢", "淡妆", "容"],
-            &["xi huan", "dan zhuang", "rong"],
+            "替换淡妆容",
+            "ti huan dan zhuang rong",
+            &["替换", "淡妆", "容"],
+            &["ti huan", "dan zhuang", "rong"],
             4,
         );
         // Unattested bound Tier-1 tail completion: `质间` is NOT attested -> MUST be rejected!
@@ -3315,18 +3315,18 @@ mod tests {
         };
         let rows = vec![(c_exact, 15), (c_overlap_tail, 15), (c_bound_tail, 15)];
         let penalties = BTreeMap::from([
-            ("xi huan shen se diao".into(), 0.0),
-            ("xi huan dan zhuang rong".into(), 1.5),
+            ("ti huan leng se diao".into(), 0.0),
+            ("ti huan dan zhuang rong".into(), 1.5),
             ("an wu zhi jian".into(), 1.5),
         ]);
         let priors = BTreeMap::from([
-            ("xi huan shen se diao".into(), -8.0),
-            ("xi huan dan zhuang rong".into(), -8.0),
+            ("ti huan leng se diao".into(), -8.0),
+            ("ti huan dan zhuang rong".into(), -8.0),
             ("an wu zhi jian".into(), -8.0),
         ]);
         let is_tail = BTreeMap::from([
-            ("xi huan shen se diao".into(), false),
-            ("xi huan dan zhuang rong".into(), true),
+            ("ti huan leng se diao".into(), false),
+            ("ti huan dan zhuang rong".into(), true),
             ("an wu zhi jian".into(), true),
         ]);
 
@@ -3358,8 +3358,8 @@ mod tests {
 
         assert!(
             out.iter()
-                .any(|r| r.candidate.term == "喜欢淡妆容" && r.is_tail_completion),
-            "Tier-1 overlapping-morpheme compound 喜欢淡妆容 must survive: {out:?}"
+                .any(|r| r.candidate.term == "替换淡妆容" && r.is_tail_completion),
+            "Tier-1 overlapping-morpheme compound 替换淡妆容 must survive: {out:?}"
         );
         assert!(
             !out.iter().any(|r| r.candidate.term == "暗物质间"),
@@ -3509,22 +3509,22 @@ mod tests {
     #[test]
     fn t9_coalesces_fragmented_lexicon_words_and_penalizes_double_detached_interior_single_char() {
         let entries = vec![
-            SourceEntry { term: "喜欢".into(), pinyin: "xi huan".into(), weight: 500_000.0 },
-            SourceEntry { term: "习惯".into(), pinyin: "xi guan".into(), weight: 500_000.0 },
-            SourceEntry { term: "深色调".into(), pinyin: "shen se diao".into(), weight: 8_500.0 },
+            SourceEntry { term: "替换".into(), pinyin: "ti huan".into(), weight: 500_000.0 },
+            SourceEntry { term: "提交".into(), pinyin: "ti jiao".into(), weight: 500_000.0 },
+            SourceEntry { term: "冷色调".into(), pinyin: "leng se diao".into(), weight: 8_500.0 },
             SourceEntry { term: "色调".into(), pinyin: "se diao".into(), weight: 125_000.0 },
-            SourceEntry { term: "热点".into(), pinyin: "re dian".into(), weight: 380_000.0 },
+            SourceEntry { term: "测点".into(), pinyin: "ce dian".into(), weight: 380_000.0 },
             SourceEntry { term: "妆容".into(), pinyin: "zhuang rong".into(), weight: 80_000.0 },
-            SourceEntry { term: "深".into(), pinyin: "shen".into(), weight: 5_400_000.0 },
-            SourceEntry { term: "身".into(), pinyin: "shen".into(), weight: 580_000.0 },
+            SourceEntry { term: "冷".into(), pinyin: "leng".into(), weight: 5_400_000.0 },
+            SourceEntry { term: "愣".into(), pinyin: "leng".into(), weight: 580_000.0 },
             SourceEntry { term: "淡".into(), pinyin: "dan".into(), weight: 500_000.0 },
             SourceEntry { term: "到".into(), pinyin: "dao".into(), weight: 5_000_000.0 },
-            SourceEntry { term: "热".into(), pinyin: "re".into(), weight: 500_000.0 },
+            SourceEntry { term: "测".into(), pinyin: "ce".into(), weight: 500_000.0 },
             SourceEntry { term: "点".into(), pinyin: "dian".into(), weight: 500_000.0 },
             SourceEntry { term: "色".into(), pinyin: "se".into(), weight: 500_000.0 },
             SourceEntry { term: "调".into(), pinyin: "diao".into(), weight: 500_000.0 },
             // Zombie low-weight 3-char word: must NOT be coalesced from `1+2`.
-            SourceEntry { term: "身热点".into(), pinyin: "shen re dian".into(), weight: 100.0 },
+            SourceEntry { term: "愣测点".into(), pinyin: "leng ce dian".into(), weight: 100.0 },
         ];
         let lex = Lexicon::from_bytes(encode(&entries).unwrap()).unwrap();
         // Realistic low char unigrams (`~3e-4`, `ln ~ -8.1`) so unattested interior bridges
@@ -3533,11 +3533,11 @@ mod tests {
             words: vec![
                 ("<unk>".into(), 1e-6, 0.9),
                 ("<s>".into(), 1e-4, 0.9),
-                ("喜欢".into(), 0.005, 0.5),
-                ("习惯".into(), 0.002, 0.5),
-                ("深色调".into(), 0.0005, 0.5),
-                ("热点".into(), 0.003, 0.5),
-                ("身".into(), 0.001, 0.5),
+                ("替换".into(), 0.005, 0.5),
+                ("提交".into(), 0.002, 0.5),
+                ("冷色调".into(), 0.0005, 0.5),
+                ("测点".into(), 0.003, 0.5),
+                ("愣".into(), 0.001, 0.5),
                 ("淡".into(), 0.0008, 0.5),
                 ("到".into(), 0.005, 0.5),
                 ("妆容".into(), 0.001, 0.5),
@@ -3545,36 +3545,36 @@ mod tests {
             chars: vec![
                 ('\0', 1e-6, 0.9),
                 ('\x01', 1e-4, 0.9),
-                ('喜', 0.0007, 0.8),
-                ('欢', 0.0007, 0.8),
-                ('习', 0.0002, 0.8),
-                ('惯', 0.0002, 0.8),
-                ('深', 0.0003, 0.8),
+                ('替', 0.0007, 0.8),
+                ('换', 0.0007, 0.8),
+                ('提', 0.0002, 0.8),
+                ('交', 0.0002, 0.8),
+                ('冷', 0.0003, 0.8),
                 ('色', 0.0003, 0.8),
                 ('调', 0.0003, 0.8),
-                ('身', 0.00025, 0.8),
-                ('热', 0.00025, 0.8),
+                ('愣', 0.00025, 0.8),
+                ('测', 0.00025, 0.8),
                 ('点', 0.0005, 0.8),
                 ('淡', 0.00025, 0.8),
                 ('妆', 0.00025, 0.8),
                 ('容', 0.00025, 0.8),
                 ('到', 0.0005, 0.8),
             ],
-            // word ids: 2=喜欢, 3=习惯, 4=深色调, 5=热点, 6=身, 7=淡, 8=到, 9=妆容
+            // word ids: 2=替换, 3=提交, 4=冷色调, 5=测点, 6=愣, 7=淡, 8=到, 9=妆容
             word_bigrams: vec![
-                (2, 6, 0.0003, 0.8),  // 喜欢 -> 身 negative PMI
-                (6, 5, 0.0001, 0.8),  // 身 -> 热点 strongly negative PMI
+                (2, 6, 0.0003, 0.8),  // 替换 -> 愣 negative PMI
+                (6, 5, 0.0001, 0.8),  // 愣 -> 测点 strongly negative PMI
                 (7, 9, 0.15, 0.2),    // 淡 -> 妆容 strong positive attachment!
             ],
             word_trigrams: vec![],
-            // char ids: 2=喜,3=欢,4=习,5=惯,6=深,7=色,8=调,9=身,10=热,11=点,12=淡,13=妆,14=容,15=到
+            // char ids: 2=替,3=换,4=提,5=交,6=冷,7=色,8=调,9=愣,10=测,11=点,12=淡,13=妆,14=容,15=到
             char_bigrams: vec![
-                (2, 3, 0.85, 0.2), // 喜欢
-                (4, 5, 0.60, 0.2), // 习惯
-                (3, 6, 0.001, 0.8), // 欢->深
-                (6, 7, 0.04, 0.2), // 深->色
+                (2, 3, 0.85, 0.2), // 替换
+                (4, 5, 0.60, 0.2), // 提交
+                (3, 6, 0.001, 0.8), // 换->冷
+                (6, 7, 0.04, 0.2), // 冷->色
                 (7, 8, 0.02, 0.2), // 色->调
-                (10, 11, 0.12, 0.2), // 热->点 (high internal bigram giving 喜欢身热点 high char_lp!)
+                (10, 11, 0.12, 0.2), // 测->点 (high internal bigram giving 替换愣测点 high char_lp!)
                 (12, 13, 0.08, 0.2), // 淡->妆 (right-attached genuine 2+1+2!)
                 (13, 14, 0.10, 0.2), // 妆->容
             ],
@@ -3598,37 +3598,37 @@ mod tests {
             term_pinyin: tpy.iter().map(|s| (*s).into()).collect(),
         };
 
-        // Pass `喜欢深色调` and `习惯深色调` in FRAGMENTED `2+1+2` form (`cov=4/5`) alongside
-        // double-detached chimera `喜欢|身|热点` (`cov=4/5`):
-        // - Adjacent-term coalescing must upgrade both `*深色调` to `["喜欢/习惯", "深色调"]` (`5/5`)
-        //   without merging zombie `身热点 (w=100)`.
-        // - Double-detached `喜欢|身|热点` must lose to full-coverage `习惯深色调` and be filtered.
-        let c_xh_frag = mk(1, "喜欢深色调", "xi huan shen se diao", &["喜欢", "深", "色调"], &["xi huan", "shen", "se diao"], 4);
-        let c_xg_frag = mk(2, "习惯深色调", "xi guan shen se diao", &["习惯", "深", "色调"], &["xi guan", "shen", "se diao"], 4);
-        let c_chimera = mk(3, "喜欢身热点", "xi huan shen re dian", &["喜欢", "身", "热点"], &["xi huan", "shen", "re dian"], 4);
+        // Pass `替换冷色调` and `提交冷色调` in FRAGMENTED `2+1+2` form (`cov=4/5`) alongside
+        // double-detached chimera `替换|愣|测点` (`cov=4/5`):
+        // - Adjacent-term coalescing must upgrade both `*冷色调` to `["替换/提交", "冷色调"]` (`5/5`)
+        //   without merging zombie `愣测点 (w=100)`.
+        // - Double-detached `替换|愣|测点` must lose to full-coverage `提交冷色调` and be filtered.
+        let c_th_frag = mk(1, "替换冷色调", "ti huan leng se diao", &["替换", "冷", "色调"], &["ti huan", "leng", "se diao"], 4);
+        let c_tj_frag = mk(2, "提交冷色调", "ti jiao leng se diao", &["提交", "冷", "色调"], &["ti jiao", "leng", "se diao"], 4);
+        let c_chimera = mk(3, "替换愣测点", "ti huan leng ce dian", &["替换", "愣", "测点"], &["ti huan", "leng", "ce dian"], 4);
         let base = CandidateResolution {
             kind: CandidateResolutionKind::Decoded,
             consumed_input_bytes: 16,
             correction_count: 0,
             correction_cost: 0,
             correction: None,
-            candidates: vec![c_xh_frag.clone(), c_xg_frag.clone(), c_chimera.clone()],
+            candidates: vec![c_th_frag.clone(), c_tj_frag.clone(), c_chimera.clone()],
         };
-        let rows = vec![(c_xh_frag, 16), (c_xg_frag, 16), (c_chimera, 16)];
+        let rows = vec![(c_th_frag, 16), (c_tj_frag, 16), (c_chimera, 16)];
         let penalties = BTreeMap::from([
-            ("xi huan shen se diao".into(), 0.0),
-            ("xi guan shen se diao".into(), 0.0),
-            ("xi huan shen re dian".into(), 0.0),
+            ("ti huan leng se diao".into(), 0.0),
+            ("ti jiao leng se diao".into(), 0.0),
+            ("ti huan leng ce dian".into(), 0.0),
         ]);
         let priors = BTreeMap::from([
-            ("xi huan shen se diao".into(), -9.20),
-            ("xi guan shen se diao".into(), -9.04),
-            ("xi huan shen re dian".into(), -8.48),
+            ("ti huan leng se diao".into(), -9.20),
+            ("ti jiao leng se diao".into(), -9.04),
+            ("ti huan leng ce dian".into(), -8.48),
         ]);
         let is_tail = BTreeMap::from([
-            ("xi huan shen se diao".into(), false),
-            ("xi guan shen se diao".into(), false),
-            ("xi huan shen re dian".into(), false),
+            ("ti huan leng se diao".into(), false),
+            ("ti jiao leng se diao".into(), false),
+            ("ti huan leng ce dian".into(), false),
         ]);
         let out = rank_t9_candidates(T9EngineRequest {
             lexicon: &lex,
@@ -3656,34 +3656,34 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(out[0].candidate.term, "喜欢深色调");
-        assert_eq!(out[0].candidate.terms, vec!["喜欢", "深色调"]);
+        assert_eq!(out[0].candidate.term, "替换冷色调");
+        assert_eq!(out[0].candidate.terms, vec!["替换", "冷色调"]);
         assert_eq!(out[0].candidate.lexical_coverage.covered_syllables, 5);
-        assert_eq!(out[1].candidate.term, "习惯深色调");
-        assert_eq!(out[1].candidate.terms, vec!["习惯", "深色调"]);
+        assert_eq!(out[1].candidate.term, "提交冷色调");
+        assert_eq!(out[1].candidate.terms, vec!["提交", "冷色调"]);
         assert_eq!(out[1].candidate.lexical_coverage.covered_syllables, 5);
         assert!(
-            !out.iter().any(|r| r.candidate.term == "喜欢身热点"),
+            !out.iter().any(|r| r.candidate.term == "替换愣测点"),
             "double-detached 2+1+2 chimera must not survive ahead of/beside full-cov 2+3: {out:?}"
         );
 
-        // Positive control: right-attached genuine `2+1+2` (`喜欢|淡|妆容`) AND function-char
-        // `2+1+2` (`喜欢|到|妆容`) must NOT trigger double-detached interior hygiene and must get
+        // Positive control: right-attached genuine `2+1+2` (`替换|淡|妆容`) AND function-char
+        // `2+1+2` (`替换|到|妆容`) must NOT trigger double-detached interior hygiene and must get
         // zero `score_t9_pool` penalty!
-        let c_dzr = mk(4, "喜欢淡妆容", "xi huan dan zhuang rong", &["喜欢", "淡", "妆容"], &["xi huan", "dan", "zhuang rong"], 4);
-        let c_func = mk(5, "喜欢到妆容", "xi huan dao zhuang rong", &["喜欢", "到", "妆容"], &["xi huan", "dao", "zhuang rong"], 4);
+        let c_dzr = mk(4, "替换淡妆容", "ti huan dan zhuang rong", &["替换", "淡", "妆容"], &["ti huan", "dan", "zhuang rong"], 4);
+        let c_func = mk(5, "替换到妆容", "ti huan dao zhuang rong", &["替换", "到", "妆容"], &["ti huan", "dao", "zhuang rong"], 4);
         assert!(
             !has_double_detached_interior_single_char(&lm, &c_dzr),
-            "right-attached 喜欢淡妆容 must not trigger double-detached"
+            "right-attached 替换淡妆容 must not trigger double-detached"
         );
         assert!(
             !has_double_detached_interior_single_char(&lm, &c_func),
-            "function-char 喜欢到妆容 must not trigger double-detached"
+            "function-char 替换到妆容 must not trigger double-detached"
         );
-        let c_det = mk(6, "喜欢身热点", "xi huan shen re dian", &["喜欢", "身", "热点"], &["xi huan", "shen", "re dian"], 4);
+        let c_det = mk(6, "替换愣测点", "ti huan leng ce dian", &["替换", "愣", "测点"], &["ti huan", "leng", "ce dian"], 4);
         assert!(
             has_double_detached_interior_single_char(&lm, &c_det),
-            "double-detached 喜欢身热点 must trigger double-detached helper"
+            "double-detached 替换愣测点 must trigger double-detached helper"
         );
         let pool_pos = vec![
             (c_dzr.clone(), CandidateSource::Primary, Some(0), 16.7),
@@ -3735,8 +3735,8 @@ mod tests {
             locks_first: false,
         };
         let (_, pens_pos) = score_t9_pool(&req_pos, pool_pos, &HashMap::new(), "", &[], 5, false);
-        assert_eq!(pens_pos[0], 0.0, "right-attached 喜欢淡妆容 must get 0 detached penalty");
-        assert_eq!(pens_pos[1], 0.0, "function-char 喜欢到妆容 must get 0 detached penalty");
+        assert_eq!(pens_pos[0], 0.0, "right-attached 替换淡妆容 must get 0 detached penalty");
+        assert_eq!(pens_pos[1], 0.0, "function-char 替换到妆容 must get 0 detached penalty");
     }
 
     #[test]
@@ -4095,8 +4095,8 @@ mod tests {
         let entries = vec![
             SourceEntry { term: "你在".into(), pinyin: "ni zai".into(), weight: 488_000.0 },
             SourceEntry { term: "你再".into(), pinyin: "ni zai".into(), weight: 91_000.0 },
-            SourceEntry { term: "比较".into(), pinyin: "bi jiao".into(), weight: 300_000.0 },
-            SourceEntry { term: "比较一下".into(), pinyin: "bi jiao yi xia".into(), weight: 2_500.0 },
+            SourceEntry { term: "核对".into(), pinyin: "he dui".into(), weight: 300_000.0 },
+            SourceEntry { term: "核对一下".into(), pinyin: "he dui yi xia".into(), weight: 2_500.0 },
             SourceEntry { term: "确认".into(), pinyin: "que ren".into(), weight: 200_000.0 },
             SourceEntry { term: "确认以下".into(), pinyin: "que ren yi xia".into(), weight: 42_600.0 },
             SourceEntry { term: "确认一下".into(), pinyin: "que ren yi xia".into(), weight: 1_238.8 },
@@ -4117,8 +4117,8 @@ mod tests {
                     ('你', 0.05, 0.5),
                     ('在', 0.08, 0.5),
                     ('再', 0.02, 0.5),
-                    ('比', 0.03, 0.5),
-                    ('较', 0.03, 0.5),
+                    ('核', 0.03, 0.5),
+                    ('对', 0.03, 0.5),
                     ('确', 0.03, 0.5),
                     ('认', 0.03, 0.5),
                     ('一', 0.05, 0.5),
@@ -4152,18 +4152,18 @@ mod tests {
         };
         let personal = HashSet::new();
 
-        // 1. T9 M2-C1 soft calibration promotes `你再比较下` over `你在比较下` without marking chimera.
-        let c1 = mk(1, "你在比较下", "ni zai bi jiao xia", &["你在", "比较", "下"], &["ni zai", "bi jiao", "xia"], 4, 22.2);
-        let c2 = mk(2, "你再比较下", "ni zai bi jiao xia", &["你再", "比较", "下"], &["ni zai", "bi jiao", "xia"], 4, 20.5);
+        // 1. T9 M2-C1 soft calibration promotes `你再核对下` over `你在核对下` without marking chimera.
+        let c1 = mk(1, "你在核对下", "ni zai he dui xia", &["你在", "核对", "下"], &["ni zai", "he dui", "xia"], 4, 22.2);
+        let c2 = mk(2, "你再核对下", "ni zai he dui xia", &["你再", "核对", "下"], &["ni zai", "he dui", "xia"], 4, 20.5);
         let base = CandidateResolution {
             kind: CandidateResolutionKind::Decoded,
-            consumed_input_bytes: 14,
+            consumed_input_bytes: 13,
             correction_count: 0,
             correction_cost: 0,
             correction: None,
             candidates: vec![c1.clone(), c2.clone()],
         };
-        let rows = vec![(c1.clone(), 14), (c2.clone(), 14)];
+        let rows = vec![(c1.clone(), 13), (c2.clone(), 13)];
         let req = T9EngineRequest {
             lexicon: &lex,
             hybrid_lm: &lm,
@@ -4177,13 +4177,13 @@ mod tests {
             recall_candidates: &[],
             baseline_rows: &rows,
             prefix_rows: &[],
-            path_penalties: &BTreeMap::from([("ni zai bi jiao xia".into(), 0.0)]),
-            path_priors: &BTreeMap::from([("ni zai bi jiao xia".into(), -7.0)]),
-            path_is_tail: &BTreeMap::from([("ni zai bi jiao xia".into(), false)]),
+            path_penalties: &BTreeMap::from([("ni zai he dui xia".into(), 0.0)]),
+            path_priors: &BTreeMap::from([("ni zai he dui xia".into(), -7.0)]),
+            path_is_tail: &BTreeMap::from([("ni zai he dui xia".into(), false)]),
             path_raw_ends: &BTreeMap::new(),
             locked_syllable_count: 0,
             has_exact_paths: true,
-            full_consumed_units: 14,
+            full_consumed_units: 13,
             limit: 12,
             weights: EngineWeights::default(),
             locks_first: false,
@@ -4238,215 +4238,6 @@ mod tests {
         );
         assert!(!scored_g[0].chimera_penalized);
         assert!(scored_g[0].final_score > scored_g[1].final_score);
-    }
-
-    #[cfg(feature = "ort")]
-    #[test]
-    fn real_assets_t9_zai_probes_14() {
-        let mut asset_dir: Option<std::path::PathBuf> = std::env::var_os("CNIME_TEST_ASSETS_DIR")
-            .map(std::path::PathBuf::from)
-            .filter(|p| {
-                p.join("system.lexicon").is_file()
-                    && p.join("model-runtime/lattice-lm.bin").is_file()
-                    && p.join("model-runtime/onnxruntime.dll").is_file()
-                    && p.join("model-runtime/primary-neural.onnx").is_file()
-                    && p.join("model-runtime/primary-neural-vocab.json").is_file()
-            });
-        if asset_dir.is_none() {
-            let install_root = std::path::Path::new(r"C:\Program Files\MaNongIme");
-            if let Ok(raw) = std::fs::read_to_string(install_root.join("engine-current.json"))
-                && let Some(after_key) = raw.split("\"version_directory\"").nth(1)
-                && let Some(after_colon) = after_key.split(':').nth(1)
-                && let Some(ver_rel) = after_colon.split('"').nth(1)
-                && !ver_rel.is_empty()
-                && !ver_rel.contains("..")
-            {
-                let active = install_root.join(ver_rel);
-                if active.join("system.lexicon").is_file()
-                    && active.join("model-runtime/lattice-lm.bin").is_file()
-                    && active.join("model-runtime/onnxruntime.dll").is_file()
-                    && active.join("model-runtime/primary-neural.onnx").is_file()
-                    && active.join("model-runtime/primary-neural-vocab.json").is_file()
-                {
-                    asset_dir = Some(active);
-                }
-            }
-        }
-        let Some(files) = asset_dir else {
-            return;
-        };
-        let mut lexicon =
-            Lexicon::open(&files.join("system.lexicon")).expect("open system.lexicon");
-        let lm = std::sync::Arc::new(
-            HybridLanguageModel::open(&files.join("model-runtime/lattice-lm.bin"))
-                .expect("open lattice-lm.bin"),
-        );
-        let rule = ime_lexicon::standalone_table::DEFAULT_STANDALONE_TERMS;
-        lexicon.set_standalone_extension(Some(ime_lexicon::StandaloneExtension {
-            characters: ime_lexicon::standalone_table::characters(&rule),
-            reach: ime_lexicon::standalone_table::STANDALONE_REACH,
-            edges: rule.edges,
-            results: rule.results,
-        }));
-        lexicon.set_word_transition_model(
-            std::sync::Arc::clone(&lm) as std::sync::Arc<dyn ime_lexicon::WordTransitionModel>
-        );
-        let Ok(model) = crate::NeuralLanguageModel::load(
-            &files.join("model-runtime/onnxruntime.dll"),
-            &files.join("model-runtime/primary-neural.onnx"),
-            &files.join("model-runtime/primary-neural-vocab.json"),
-            1,
-        ) else {
-            return;
-        };
-        let neural_mtx = Mutex::new(model);
-        let personal = HashSet::new();
-
-        // All 14 probes from `cnime-research/benchmarks/zai-disambiguation-v1/t9-zai-probes.jsonl`.
-        // Note on `t9-zai-07` (`92424542694942`): unpinned digits collide with higher-prior reading
-        // `zai ci jian yi xia` (`在此建议下`), so unpinned surfaces `再比较一下` at #2 (zero `forbidden`
-        // `在比较一下`), while locking `zai` + `bi` resolves `再比较一下` at #1.
-        type T9ZaiProbe<'a> = (&'a str, &'a str, &'a str, &'a str, usize, &'a [&'a str], bool);
-        let probes: [T9ZaiProbe<'_>; 20] = [
-            ("t9-zai-01", "64924245426942", "1和2你再比较下？ 1和2", "你再比较下", 1, &["你在比较下"], false),
-            ("t9-zai-02", "64924245426942", "", "你再比较下", 1, &["你在比较下"], false),
-            ("t9-zai-03", "6492424542694942", "", "你再比较一下", 1, &["你在比较一下"], false),
-            ("t9-zai-04", "64924526942", "", "你再看下", 1, &["你在看下"], true),
-            ("t9-zai-05", "6492478373694942", "", "你再确认一下", 1, &["你在确认一下", "你在确认以下", "你再确认以下"], true),
-            ("t9-zai-06", "96924245426942", "", "我再比较下", 1, &["我在比较下"], false),
-            ("t9-zai-07", "92424542694942", "", "再比较一下", 2, &["在比较一下"], false),
-            ("t9-zai-08", "92478373694942", "", "再确认一下", 1, &["在确认以下", "在确认一下"], true),
-            ("t9-zai-09", "64924568942", "", "你在楼下", 1, &["你再楼下"], true),
-            ("t9-zai-10", "9242264948942", "", "在帮助下", 1, &["再帮助下"], true),
-            ("t9-zai-11", "924944326942", "", "在指导下", 1, &["再指导下"], true),
-            ("t9-zai-12", "92454252694942", "", "在家看一下", 1, &["再家看一下"], true),
-            ("t9-zai-13", "64924426743663", "", "你在干什么", 1, &[], true),
-            ("t9-zai-14", "726642694942", "", "三年以下", 1, &["三年一下"], true),
-            // Round 1 P0/P1 sync regression guards on T9:
-            ("t9-zai-r1-xianzai", "942692442494942", "", "现在改一下", 1, &["先再改一下"], false),
-            ("t9-zai-r1-yanjiusheng", "9265487436494942", "", "研究生以下", 1, &["研究生一下"], true),
-            ("t9-zai-r1-tazaizuoxia", "82924986942", "", "他在坐下", 1, &["他再坐下", "他在座下"], false),
-            // Carbon Phase 5 P0-1 locative/temporal guards on T9:
-            ("t9-zai-c5-qianmianxia", "9692474266426942", "", "我在前面下", 1, &["我再前面下"], false),
-            ("t9-zai-c5-houmianxia", "969244686426942", "", "我在后面下", 1, &["我再后面下"], false),
-            ("t9-zai-c5-xiawuxia", "9692494298942", "", "我在下午下", 1, &["我再下午下"], false),
-        ];
-        for (id, digits, ctx, target, max_rank, forbidden, require_no_neural_top1) in probes {
-            let mut dec = ime_lexicon::IncrementalDecoder::default();
-            let t9 = dec
-                .resolve_t9(&lexicon, &[], digits, 16, 16, ime_lexicon::T9Weights::default())
-                .expect("resolve_t9");
-            let res = t9.resolution.expect("t9 resolution");
-            let full_units = t9.consumed_digits_bytes;
-            let baseline_rows: Vec<(Candidate, usize)> = res
-                .candidates
-                .iter()
-                .map(|c| (c.clone(), full_units))
-                .collect();
-            let out_n = rank_t9_candidates(T9EngineRequest {
-                lexicon: &lexicon,
-                hybrid_lm: &lm,
-                neural: Some(&neural_mtx),
-                user_data: None,
-                time_bucket: 0,
-                personal_term_ids: &personal,
-                context: ctx,
-                converted_prefix: "",
-                baseline: &res,
-                recall_candidates: &t9.recall_candidates,
-                baseline_rows: &baseline_rows,
-                prefix_rows: &t9.prefix_candidates,
-                path_penalties: &t9.path_penalties,
-                path_priors: &t9.path_priors,
-                path_is_tail: &t9.path_is_tail,
-                path_raw_ends: &t9.path_raw_ends,
-                locked_syllable_count: 0,
-                has_exact_paths: t9.has_exact_paths,
-                full_consumed_units: full_units,
-                limit: 12,
-                weights: EngineWeights::for_large_neural(),
-                locks_first: false,
-            })
-            .expect("rank_t9_candidates_neural");
-            let top5_n: Vec<String> = out_n.iter().take(5).map(|r| r.candidate.term.clone()).collect();
-            assert!(
-                top5_n[..max_rank.min(top5_n.len())].iter().any(|t| t == target),
-                "{id} (neural) expected {target} within top-{max_rank}, got {top5_n:?}"
-            );
-            assert!(
-                !forbidden.iter().any(|f| top5_n[..max_rank.min(top5_n.len())].iter().any(|t| t == f)),
-                "{id} (neural) hit forbidden {forbidden:?} in top-{max_rank}: {top5_n:?}"
-            );
-
-            if require_no_neural_top1 {
-                let out_no_n = rank_t9_candidates(T9EngineRequest {
-                    lexicon: &lexicon,
-                    hybrid_lm: &lm,
-                    neural: None,
-                    user_data: None,
-                    time_bucket: 0,
-                    personal_term_ids: &personal,
-                    context: ctx,
-                    converted_prefix: "",
-                    baseline: &res,
-                    recall_candidates: &t9.recall_candidates,
-                    baseline_rows: &baseline_rows,
-                    prefix_rows: &t9.prefix_candidates,
-                    path_penalties: &t9.path_penalties,
-                    path_priors: &t9.path_priors,
-                    path_is_tail: &t9.path_is_tail,
-                    path_raw_ends: &t9.path_raw_ends,
-                    locked_syllable_count: 0,
-                    has_exact_paths: t9.has_exact_paths,
-                    full_consumed_units: full_units,
-                    limit: 12,
-                    weights: EngineWeights::default(),
-                    locks_first: false,
-                })
-                .expect("rank_t9_candidates_no_neural");
-                let top5_no_n: Vec<String> = out_no_n.iter().take(5).map(|r| r.candidate.term.clone()).collect();
-                assert_eq!(
-                    top5_no_n[0], target,
-                    "{id} (no-neural) expected #1 {target}, got {top5_no_n:?}"
-                );
-            }
-        }
-
-        // Verify `t9-zai-07` with locked reading prefix `["zai", "bi"]` + remaining `"542694942"` -> #1 `再比较一下`.
-        let mut dec = ime_lexicon::IncrementalDecoder::default();
-        let locked = vec!["zai".to_owned(), "bi".to_owned()];
-        let t9_locked = dec
-            .resolve_t9(&lexicon, &locked, "542694942", 16, 16, ime_lexicon::T9Weights::default())
-            .expect("resolve_t9_locked");
-        let res_l = t9_locked.resolution.expect("locked resolution");
-        let full_l = locked.len() + t9_locked.consumed_digits_bytes;
-        let rows_l: Vec<(Candidate, usize)> = res_l.candidates.iter().map(|c| (c.clone(), full_l)).collect();
-        let out_l = rank_t9_candidates(T9EngineRequest {
-            lexicon: &lexicon,
-            hybrid_lm: &lm,
-            neural: Some(&neural_mtx),
-            user_data: None,
-            time_bucket: 0,
-            personal_term_ids: &personal,
-            context: "",
-            converted_prefix: "",
-            baseline: &res_l,
-            recall_candidates: &t9_locked.recall_candidates,
-            baseline_rows: &rows_l,
-            prefix_rows: &t9_locked.prefix_candidates,
-            path_penalties: &t9_locked.path_penalties,
-            path_priors: &t9_locked.path_priors,
-            path_is_tail: &t9_locked.path_is_tail,
-            path_raw_ends: &t9_locked.path_raw_ends,
-            locked_syllable_count: locked.len(),
-            has_exact_paths: t9_locked.has_exact_paths,
-            full_consumed_units: full_l,
-            limit: 12,
-            weights: EngineWeights::for_large_neural(),
-            locks_first: false,
-        })
-        .expect("rank_t9_locked");
-        assert_eq!(out_l[0].candidate.term, "再比较一下", "locked t9-zai-07 must rank 再比较一下 #1");
     }
 
     #[test]

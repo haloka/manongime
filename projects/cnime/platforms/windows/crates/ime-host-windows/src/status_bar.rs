@@ -5111,7 +5111,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_mouse_mode_switch_does_not_flash_back_on_old_heartbeats() {
+    fn mouse_mode_switch_does_not_flash_back_on_old_heartbeats() {
         let registry = FrontendRegistry::default();
         let chinese = status(
             41,

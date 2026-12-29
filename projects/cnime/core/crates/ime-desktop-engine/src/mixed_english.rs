@@ -2384,7 +2384,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_bagithubshangdedongxixiazaixialai_resolves_one_syllable_left_island() {
+    fn mixed_english_resolves_one_syllable_left_island() {
         let raw = "bagithubshangdedongxixiazaixialai";
         let mut candidates = vec![
             partial_choice("把", raw, 2),
@@ -2613,7 +2613,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_pingguoshouji_policy_token_cutting_syllables_is_not_offered() {
+    fn policy_token_cutting_syllables_is_not_offered() {
         let tokens = EnglishTokenLexicon::parse("os\tOS\tstrong\t88\tpolicy\n").unwrap();
         let lexicon = readable_lexicon(&[
             ("苹果手机", "ping guo shou ji"),

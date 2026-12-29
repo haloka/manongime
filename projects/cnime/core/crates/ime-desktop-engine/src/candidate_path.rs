@@ -526,21 +526,21 @@ mod tests {
     fn surface_paths_survive_until_model_projection_and_selection_uses_the_product_path() {
         let first = candidate(
             1,
-            "来判断下",
-            &["来", "判断", "下"],
-            &["lai", "pan duan", "xia"],
+            "去查看下",
+            &["去", "查看", "下"],
+            &["qu", "cha kan", "xia"],
         );
-        let second = candidate(1, "来判断下", &["来判断", "下"], &["lai pan duan", "xia"]);
+        let second = candidate(1, "去查看下", &["去查看", "下"], &["qu cha kan", "xia"]);
         let other = candidate(
             2,
-            "来判断夏",
-            &["来", "判断", "夏"],
-            &["lai", "pan duan", "xia"],
+            "去查看夏",
+            &["去", "查看", "夏"],
+            &["qu", "cha kan", "xia"],
         );
         let mut ledger = CandidateRecallLedger::from_decoder_candidates(
-            "laipanduanxia",
+            "quchakanxia",
             &[first, second.clone(), other],
-            13,
+            11,
             CandidateCorrectionPath {
                 kind: "none".into(),
                 cost: 0,
@@ -548,9 +548,9 @@ mod tests {
             },
         );
         assert_eq!(ledger.paths().len(), 3);
-        ledger.record_product_candidate(&second, 13, 1);
+        ledger.record_product_candidate(&second, 11, 1);
         assert_eq!(ledger.paths().len(), 3);
-        assert_eq!(ledger.selected(1).unwrap().terms, ["来判断", "下"]);
+        assert_eq!(ledger.selected(1).unwrap().terms, ["去查看", "下"]);
         assert_eq!(ledger.selected(1).unwrap().decoder_rank, Some(2));
         let request = ledger.structured_rank_request(1, "", 64, 45).unwrap();
         assert_eq!(request.candidates().len(), 2);

@@ -87,11 +87,7 @@ platforms/macos/
 
 ---
 
-## 六、相关设计文档
+## 六、相关资产清单
 
-- macOS 支持路线图：`cnime-research/docs/166-macos-support-roadmap-20261211.md`
-- macOS 架构与 UI 设计：`cnime-research/docs/167-macos-architecture-and-ui-design-20261211.md`
-- macOS 实施手册：`cnime-research/docs/168-macos-implementation-playbook-20261211.md`
-- 理科符号、Emoji 与颜文字双通道设计：`cnime-research/docs/169-stem-symbols-emoji-kaomoji-20261214.md`
 - [macOS 锁定运行时清单](../../config/macos-runtime.lock.tsv)
 - [Windows / 共享资产清单](../../config/build-assets.lock.json)

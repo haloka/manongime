@@ -7979,7 +7979,7 @@ mod tests {
                 "新方案" => -15.48,
                 "心方案" => -22.40,
                 "把事处理好" => -29.15,
-                "过去帮把手吧" => -27.00,
+                "过去搭把手吧" => -27.00,
                 _ => -40.0,
             };
             Some(HostTextScore {
@@ -8056,15 +8056,15 @@ mod tests {
         );
 
         // Normal `1+2` phrases and 5+ syllable sentences with 1 single-char term (`>= 80%` multi-char
-        // word coverage, including `basidiguanenglasi` & `tilaobanbeiheiguo`) must never be hijacked.
+        // word coverage) must never be hijacked.
         for (raw, text, tp) in [
             ("dapaixu", "大排序", &["da", "pai xu"][..]),
             ("xinfangan", "新方案", &["xin", "fang an"][..]),
             ("bashichulihao", "把事处理好", &["ba", "shi", "chu li hao"][..]),
             (
-                "guoqubangbashouba",
-                "过去帮把手吧",
-                &["guo qu", "bang", "ba shou", "ba"][..],
+                "guoqudabashouba",
+                "过去搭把手吧",
+                &["guo qu", "da", "ba shou", "ba"][..],
             ),
             (
                 "basidiguanenglasi",
@@ -8072,9 +8072,9 @@ mod tests {
                 &["ba si", "di gua", "neng", "la si"][..],
             ),
             (
-                "tilaobanbeiheiguo",
-                "替老板背黑锅",
-                &["ti", "lao ban", "bei hei guo"][..],
+                "tibierenbeiheiguo",
+                "替别人背黑锅",
+                &["ti", "bie ren", "bei hei guo"][..],
             ),
         ] {
             let p = make_payload(raw);
@@ -9114,16 +9114,16 @@ mod tests {
             },
             ime_lexicon::LayeredSourceEntry {
                 entry: ime_lexicon::SourceEntry {
-                    term: "命令行".into(),
-                    pinyin: "ming ling hang".into(),
+                    term: "客户端".into(),
+                    pinyin: "ke hu duan".into(),
                     weight: 120_000.0,
                 },
                 role: LexiconLayerRole::Trusted,
             },
             ime_lexicon::LayeredSourceEntry {
                 entry: ime_lexicon::SourceEntry {
-                    term: "版本".into(),
-                    pinyin: "ban ben".into(),
+                    term: "参数".into(),
+                    pinyin: "can shu".into(),
                     weight: 200_000.0,
                 },
                 role: LexiconLayerRole::Trusted,
@@ -9133,27 +9133,27 @@ mod tests {
         let lex = Lexicon::from_bytes(lex_bytes).expect("open lexicon");
 
         let state = PersonalizationState::open_in_memory(true).expect("open in-memory");
-        let raw = "benjiminglinghangbanben";
+        let raw = "benjikehuduancanshu";
         let full_bytes = raw.len();
         let grade_id = ime_lexicon::stable_candidate_id(
-            "本级命令行版本",
-            "ben ji ming ling hang ban ben",
+            "本级客户端参数",
+            "ben ji ke hu duan can shu",
         );
         let host_id = ime_lexicon::stable_candidate_id(
-            "本机命令行版本",
-            "ben ji ming ling hang ban ben",
+            "本机客户端参数",
+            "ben ji ke hu duan can shu",
         );
         let recall_only_sent_id = ime_lexicon::stable_candidate_id(
-            "笨鸡命令行版本",
-            "ben ji ming ling hang ban ben",
+            "笨鸡客户端参数",
+            "ben ji ke hu duan can shu",
         );
         let sub_host_id = ime_lexicon::stable_candidate_id("本机", "ben ji");
         let sub_recall_only_id = ime_lexicon::stable_candidate_id("笨鸡", "ben ji");
 
         let mk_cand = |id: u64, head: &str| Candidate {
             stable_id: id,
-            term: format!("{head}命令行版本"),
-            pinyin: "ben ji ming ling hang ban ben".into(),
+            term: format!("{head}客户端参数"),
+            pinyin: "ben ji ke hu duan can shu".into(),
             weight: 12.0,
             score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
             // Multi-word decoded paths always carry sentence-level Trusted even when a slot is RecallOnly.
@@ -9162,11 +9162,11 @@ mod tests {
                 covered_syllables: 7,
                 total_syllables: 7,
             },
-            terms: vec![head.into(), "命令行".into(), "版本".into()],
+            terms: vec![head.into(), "客户端".into(), "参数".into()],
             term_pinyin: vec![
                 "ben ji".into(),
-                "ming ling hang".into(),
-                "ban ben".into(),
+                "ke hu duan".into(),
+                "can shu".into(),
             ],
         };
 
@@ -9187,7 +9187,7 @@ mod tests {
             let candidates = vec![
                 ObservedCandidate {
                     stable_id: grade_id,
-                    text: "本级命令行版本".into(),
+                    text: "本级客户端参数".into(),
                     consumed_input_bytes: full_bytes,
                     before_nextword_rank: 1,
                     before_personalization_rank: 1,
@@ -9195,7 +9195,7 @@ mod tests {
                 },
                 ObservedCandidate {
                     stable_id: host_id,
-                    text: "本机命令行版本".into(),
+                    text: "本机客户端参数".into(),
                     consumed_input_bytes: full_bytes,
                     before_nextword_rank: 2,
                     before_personalization_rank: 2,
@@ -9203,7 +9203,7 @@ mod tests {
                 },
                 ObservedCandidate {
                     stable_id: recall_only_sent_id,
-                    text: "笨鸡命令行版本".into(),
+                    text: "笨鸡客户端参数".into(),
                     consumed_input_bytes: full_bytes,
                     before_nextword_rank: 3,
                     before_personalization_rank: 3,
@@ -9248,10 +9248,10 @@ mod tests {
                 resolution: "decoded".into(),
                 correction: "none".into(),
                 candidates,
-                decoder_top1: "本级命令行版本".into(),
-                before_nextword_top1: "本级命令行版本".into(),
-                before_personalization_top1: "本级命令行版本".into(),
-                shown_top1: "本级命令行版本".into(),
+                decoder_top1: "本级客户端参数".into(),
+                before_nextword_top1: "本级客户端参数".into(),
+                before_personalization_top1: "本级客户端参数".into(),
+                shown_top1: "本级客户端参数".into(),
                 composition_promoted: false,
                 exact_context_promoted: false,
                 nextword_promoted: false,
@@ -9277,7 +9277,7 @@ mod tests {
             "RecallOnly differing 2-char slot must NOT write CNIME|subword-choice|v1|"
         );
 
-        // 1. Observe decode with left context and manually select rank #2 (`本机命令行版本`).
+        // 1. Observe decode with left context and manually select rank #2 (`本机客户端参数`).
         state.observe_decode(mk_decode(1, "查看"));
         let outcome = state.record_candidate_selection(77, 99, 1, host_id);
         assert_eq!(outcome, CandidateFeedbackOutcome::Updated);

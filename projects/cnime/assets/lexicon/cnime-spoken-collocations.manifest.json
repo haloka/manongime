@@ -37,7 +37,7 @@
     {
       "id": "cnime-project-spoken-collocations",
       "license": "GPL-3.0-only",
-      "url_or_origin": "cnime-research/experiments/idiomatic-spoken-zh-20261218/sources/spoken_phrases_project.tsv",
+      "url_or_origin": "MaNongIme project curated spoken-collocation dataset (GPL-3.0-only)",
       "sha256": "9A0FAC3E2932999C656C318C6EB527410BCC2FAA11A7DB14487616F66237DED3",
       "record_count": 2147
     },
@@ -58,21 +58,21 @@
     {
       "id": "cnime-project-separable-vo-frames",
       "license": "GPL-3.0-only",
-      "url_or_origin": "cnime-research/experiments/idiomatic-spoken-zh-20261218/sources/separable_vo_pairs.tsv",
+      "url_or_origin": "MaNongIme project curated separable VO frames (GPL-3.0-only)",
       "sha256": "406DEFC644F729C16EA3EC74BA47DE9F95CCB07AF0DFF0A4C104A50C593EF4F0",
       "record_count": 816
     },
     {
       "id": "cnime-project-register-tier2-slang-guard",
       "license": "CC0-1.0",
-      "url_or_origin": "cnime-research/experiments/idiomatic-spoken-zh-20261218/sources/slang_tier2.tsv",
+      "url_or_origin": "MaNongIme project register-guard tier-2 list (CC0-1.0)",
       "sha256": "537D6162318AE7C97211A9B120A60AE07C12E383C48CD877C59D3408F3A36C57",
       "record_count": 76
     },
     {
       "id": "cnime-canonical-pinyin-syllables",
       "license": "GPL-3.0-only",
-      "url_or_origin": "cnime-research/experiments/idiomatic-spoken-zh-20261218/sources/syllables.txt",
+      "url_or_origin": "MaNongIme project canonical Mandarin syllable table (GPL-3.0-only)",
       "sha256": "7BED8F6C0E617E32ADC247A9E93CA15F01589EB681662AD88C5867131C08EC79",
       "record_count": 410
     }

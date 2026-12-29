@@ -4860,7 +4860,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_mouse_command_survives_empty_heartbeats_and_result_pressure() {
+    fn mouse_command_survives_empty_heartbeats_and_result_pressure() {
         let slot = ResultSlot::new(2);
         let deadline = Instant::now() + Duration::from_secs(1);
         let result = |id, kind| WorkerResult {

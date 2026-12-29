@@ -1,6 +1,6 @@
 # cnime-symbols-v1
 # License: GPL-3.0-only (project-authored STEM/kaomoji) + Unicode License v3 / MIT (CLDR 45 & pinyin-data emoji labels).
-# Generated deterministically by scripts/build-symbols-lexicon.py; do not hand-edit.
+# Generated deterministically by the offline symbol lexicon builder; do not hand-edit.
 # symbol<TAB>category<TAB>slash_codes<TAB>pinyin_codes<TAB>priority<TAB>label
 α	greek	alpha,al	*aerfa	980	希腊字母 alpha
 β	greek	beta,be	*beita	975	希腊字母 beta

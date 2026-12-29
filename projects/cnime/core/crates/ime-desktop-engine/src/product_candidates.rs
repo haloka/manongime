@@ -2829,11 +2829,10 @@ pub fn product_decode_candidates_with_semantic_winner(
         );
     }
 
-    // Real prefix words sit between the complete rows and the single characters (docs/22). An
-    // exact dictionary hit (`gerenxiang` -> 个人想) is no exception, or a different phrase could
-    // only be built one character at a time. Its prefix words use only the first-page rows left
-    // after the leading characters of the first syllable (他/她/它 for ta); the others follow
-    // that page (docs/116).
+    // Real prefix words sit between the complete rows and the single characters. An exact
+    // dictionary hit (`xitongxiang` -> 系统想) is no exception, or a different phrase could only
+    // be built one character at a time. Its prefix words use only the first-page rows left after
+    // the leading characters of the first syllable (他/她/它 for ta); the others follow that page.
     let exact_prefix_words = resolution.kind == CandidateResolutionKind::Exact
         && resolution.correction_count == 0
         && is_full_input;
@@ -2866,7 +2865,7 @@ pub fn product_decode_candidates_with_semantic_winner(
             if !is_aligned_prefix && !has_homepage_confidence {
                 continue;
             }
-            // A weak lexicon fragment (来分 of 来分享, 他的妻 of 他的妻子) is no first-page word.
+            // A weak lexicon fragment (去分 of 去分享, 他的妻 of 他的妻子) is no first-page word.
             if exact_prefix_words
                 && (!has_homepage_confidence
                     || output.len() + EXACT_PAGE_LEADING_SINGLES >= CANDIDATE_PAGE_SIZE)
@@ -3084,11 +3083,11 @@ mod tests {
         .expect("encode layered lexicon");
         let lex = Lexicon::from_bytes(lex_bytes).expect("open lexicon");
 
-        let raw = "benjiminglinghang";
+        let raw = "benjikehuduan";
         let mk = |id: u64, head: &str, score: f32| Candidate {
             stable_id: id,
-            term: format!("{head}命令行"),
-            pinyin: "ben ji ming ling hang".into(),
+            term: format!("{head}客户端"),
+            pinyin: "ben ji ke hu duan".into(),
             weight: score,
             score_kind: ime_lexicon::CandidateScoreKind::DecoderLogScore,
             source_role: LexiconLayerRole::Trusted,
@@ -3096,8 +3095,8 @@ mod tests {
                 covered_syllables: 5,
                 total_syllables: 5,
             },
-            terms: vec![head.into(), "命令行".into()],
-            term_pinyin: vec!["ben ji".into(), "ming ling hang".into()],
+            terms: vec![head.into(), "客户端".into()],
+            term_pinyin: vec!["ben ji".into(), "ke hu duan".into()],
         };
         let top = mk(1, "本级", 20.0);
         let ro_alt = mk(2, "笨鸡", 19.8);
@@ -3146,6 +3145,6 @@ mod tests {
         let texts: Vec<&str> = output.iter().map(|c| c.candidate.term.as_str()).collect();
         // Top-1 unchanged; RecallOnly `笨鸡` & low-weight `本纪` skipped; at most 2 trusted
         // alternatives appended before prefix row `本级`.
-        assert_eq!(texts, vec!["本级命令行", "本机命令行", "本季命令行", "本级"]);
+        assert_eq!(texts, vec!["本级客户端", "本机客户端", "本季客户端", "本级"]);
     }
 }

@@ -117,17 +117,19 @@ fn load_t9_eval_cases(lexicon: &Lexicon, benchmarks_dir: &Path) -> io::Result<Ve
         }
     }
 
-    for name in [
-        "primary-language-guards-20261001.jsonl",
-        "primary-path-guards-20260930.jsonl",
-        "reported-candidates-20261006.jsonl",
-        "reported-candidates-20261007.jsonl",
-        "reported-candidates-20261008.jsonl",
-    ] {
-        let path = benchmarks_dir.join(name);
-        if !path.is_file() {
-            continue;
-        }
+    let mut jsonl_files: Vec<std::path::PathBuf> = fs::read_dir(benchmarks_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    jsonl_files.sort();
+    for path in jsonl_files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cases.jsonl");
         let body = fs::read_to_string(&path)?;
         for line in body.lines() {
             let trimmed = line.trim();

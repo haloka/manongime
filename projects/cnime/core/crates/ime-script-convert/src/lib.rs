@@ -118,8 +118,8 @@ mod tests {
             "头发发展，后台！进入AI时代 123🙂"
         );
         assert_eq!(
-            display("wodaochuyyifen AI +123", true),
-            "wodaochuyyifen AI +123"
+            display("ceshishurupinyin AI +123", true),
+            "ceshishurupinyin AI +123"
         );
         assert_eq!(candidate_text("头", "发", false, true), "髮");
         assert_eq!(candidate_text("头", "发", true, true), "頭髮");

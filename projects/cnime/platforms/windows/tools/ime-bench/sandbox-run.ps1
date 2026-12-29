@@ -4,9 +4,8 @@ param(
     [string]$Results = 'C:\bench\results'
 )
 
-# Runs inside Windows Sandbox for the black-box benchmark (docs/125); the logon command that
-# scripts\run-ime-bench-sandbox.ps1 writes starts it. The sandbox has no network, so every input
-# method runs offline. It adds Microsoft Pinyin to the language list, installs the competitor and
+# Runs inside Windows Sandbox for the offline black-box benchmark; the host sandbox harness
+# launches it via the logon command. The sandbox has no network, so every input method runs
 # this project's input method from the read-only kit, chooses for each input method how its
 # candidate list can be read, runs ImeBench over every case, and leaves the results and done.json
 # in the mapped results folder for the host.

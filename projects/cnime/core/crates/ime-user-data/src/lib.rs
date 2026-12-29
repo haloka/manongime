@@ -1449,7 +1449,7 @@ impl UserData {
     }
 
     /// Queries multi-syllable (`>= 2` syllables) user terms directly by 1-digit-per-syllable
-    /// T9 jianpin digits (e.g. `"2995"` or locked `["an"]` + `"995"` for `"an xu zhi lian"` -> `"按需直连"`).
+    /// T9 jianpin digits (e.g. `"2787"` or locked `["an"]` + `"787"` for `"an quan tiao shi"` -> `"安全调试"`).
     pub fn query_t9_jianpin(
         &self,
         digits: &str,
@@ -3933,24 +3933,24 @@ mod tests {
     }
 
     #[test]
-    fn reported_geyin_composed_term_is_learned_on_first_use_and_cleared_with_learning() {
+    fn composed_term_is_learned_on_first_use_and_cleared_with_learning() {
         let mut data = UserData::default();
         assert_eq!(
-            data.record_composed_term(20, "割引", "ge yin", false),
+            data.record_composed_term(20, "试册", "shi ce", false),
             LearningOutcome::Updated
         );
-        let learned = data.query("ge yin", 8, false).unwrap();
+        let learned = data.query("shi ce", 8, false).unwrap();
         assert_eq!(learned.len(), 1);
-        assert_eq!(learned[0].entry.text, "割引");
+        assert_eq!(learned[0].entry.text, "试册");
         assert_eq!(learned[0].entry.origin, TermOrigin::Learned);
         assert_eq!(learned[0].entry.selection_count, 1);
 
         assert_eq!(
-            data.record_composed_term(21, "割引", "ge yin", false),
+            data.record_composed_term(21, "试册", "shi ce", false),
             LearningOutcome::Updated
         );
         assert_eq!(
-            data.query("ge yin", 8, false).unwrap()[0]
+            data.query("shi ce", 8, false).unwrap()[0]
                 .entry
                 .selection_count,
             2
@@ -3962,26 +3962,26 @@ mod tests {
         );
 
         let restored = UserData::decode_snapshot(&data.encode_snapshot().unwrap()).unwrap();
-        assert_eq!(restored.query("ge yin", 8, false).unwrap().len(), 1);
+        assert_eq!(restored.query("shi ce", 8, false).unwrap().len(), 1);
         assert!(
             data.manual_dictionary_snapshot()
-                .query("ge yin", 8, false)
+                .query("shi ce", 8, false)
                 .unwrap()
                 .is_empty(),
             "with learning off, a learned word is not offered"
         );
         data.clear_learned();
-        assert!(data.query("ge yin", 8, false).unwrap().is_empty());
+        assert!(data.query("shi ce", 8, false).unwrap().is_empty());
     }
 
     #[test]
     fn composed_terms_need_han_words_with_one_syllable_per_character() {
         let mut data = UserData::default();
         for (text, pinyin) in [
-            ("割", "ge"),
-            ("割引", "ge"),
-            ("割引", "ge yin la"),
-            ("割A", "ge a"),
+            ("试", "shi"),
+            ("试册", "shi"),
+            ("试册", "shi ce la"),
+            ("试A", "shi a"),
             (
                 "这是一个很长的拼出来的句子",
                 "zhe shi yi ge hen chang de pin chu lai de ju zi",
@@ -3994,12 +3994,12 @@ mod tests {
             );
         }
         assert_eq!(
-            data.record_composed_term(1, "割引", "ge yin", true),
+            data.record_composed_term(1, "试册", "shi ce", true),
             LearningOutcome::SuppressedPrivate
         );
         data.set_learning_enabled(false);
         assert_eq!(
-            data.record_composed_term(1, "割引", "ge yin", false),
+            data.record_composed_term(1, "试册", "shi ce", false),
             LearningOutcome::SuppressedDisabled
         );
         assert_eq!(data.term_count(), 0);
@@ -4442,74 +4442,74 @@ mod tests {
         let mut pc = UserData::default();
         pc.set_node_id(derive_node_id(b"pc-t9-sync"));
         assert_eq!(
-            pc.record_composed_term(100, "按需直连", "an xu zhi lian", false),
+            pc.record_composed_term(100, "安全调试", "an quan tiao shi", false),
             LearningOutcome::Updated
         );
         pc.add_explicit(TermInput::new("西安", "xi an")).unwrap();
         pc.add_explicit(TermInput::new("先", "xian")).unwrap();
 
-        // Direct full-digit T9 lookup (26989445426) and locked-syllable lookup.
-        let full_hits = pc.query_t9_digits("26989445426", &[], 8, false).unwrap();
+        // Direct full-digit T9 lookup (2678268426744) and locked-syllable lookup.
+        let full_hits = pc.query_t9_digits("2678268426744", &[], 8, false).unwrap();
         assert_eq!(full_hits.len(), 1);
-        assert_eq!(full_hits[0].entry.text, "按需直连");
+        assert_eq!(full_hits[0].entry.text, "安全调试");
         let locked_hits = pc
-            .query_t9_digits("989445426", &["an".to_owned()], 8, false)
+            .query_t9_digits("78268426744", &["an".to_owned()], 8, false)
             .unwrap();
         assert_eq!(locked_hits.len(), 1);
-        assert_eq!(locked_hits[0].entry.text, "按需直连");
+        assert_eq!(locked_hits[0].entry.text, "安全调试");
         assert!(
-            pc.query_t9_digits("989445426", &["bo".to_owned()], 8, false)
+            pc.query_t9_digits("78268426744", &["bo".to_owned()], 8, false)
                 .unwrap()
                 .is_empty()
         );
 
-        // Jianpin direct T9 lookup (2995 -> an xu zhi lian), including locked leading syllables
-        // AND locked T9 sidebar single/digraph initials (`a`, `x`, `zh`) consistent with lexicon.
-        pc.add_explicit(TermInput::new("直连", "zhi lian")).unwrap();
-        pc.add_explicit(TermInput::new("自恋", "zi lian")).unwrap();
-        pc.add_explicit(TermInput::new("昂需直连", "ang xu zhi lian"))
+        // Jianpin direct T9 lookup (2787 -> an quan tiao shi), including locked leading syllables
+        // AND locked T9 sidebar single/digraph initials (`a`, `q`, `zh`) consistent with lexicon.
+        pc.add_explicit(TermInput::new("直接", "zhi jie")).unwrap();
+        pc.add_explicit(TermInput::new("字节", "zi jie")).unwrap();
+        pc.add_explicit(TermInput::new("昂全调试", "ang quan tiao shi"))
             .unwrap();
-        let jp_hits = pc.query_t9_jianpin("2995", &[], 8, false).unwrap();
-        assert!(jp_hits.iter().any(|h| h.entry.text == "按需直连"));
+        let jp_hits = pc.query_t9_jianpin("2787", &[], 8, false).unwrap();
+        assert!(jp_hits.iter().any(|h| h.entry.text == "安全调试"));
         let locked_jp_hits = pc
-            .query_t9_jianpin("995", &["an".to_owned()], 8, false)
+            .query_t9_jianpin("787", &["an".to_owned()], 8, false)
             .unwrap();
         assert_eq!(locked_jp_hits.len(), 1);
-        assert_eq!(locked_jp_hits[0].entry.text, "按需直连");
+        assert_eq!(locked_jp_hits[0].entry.text, "安全调试");
         assert!(
-            pc.query_t9_jianpin("995", &["bo".to_owned()], 8, false)
+            pc.query_t9_jianpin("787", &["bo".to_owned()], 8, false)
                 .unwrap()
                 .is_empty()
         );
         // Single-letter sidebar initial `["a"]` matches `an`/`ang` and excludes `["b"]`.
         let init_a_hits = pc
-            .query_t9_jianpin("995", &["a".to_owned()], 8, false)
+            .query_t9_jianpin("787", &["a".to_owned()], 8, false)
             .unwrap();
-        assert!(init_a_hits.iter().any(|h| h.entry.text == "按需直连"));
+        assert!(init_a_hits.iter().any(|h| h.entry.text == "安全调试"));
         assert!(
-            pc.query_t9_jianpin("995", &["b".to_owned()], 8, false)
+            pc.query_t9_jianpin("787", &["b".to_owned()], 8, false)
                 .unwrap()
                 .is_empty()
         );
-        // Mixed locked full syllable + single initial `["an", "x"]` matches `an xu zhi lian`.
+        // Mixed locked full syllable + single initial `["an", "q"]` matches `an quan tiao shi`.
         let mixed_init_hits = pc
-            .query_t9_jianpin("95", &["an".to_owned(), "x".to_owned()], 8, false)
+            .query_t9_jianpin("87", &["an".to_owned(), "q".to_owned()], 8, false)
             .unwrap();
         assert_eq!(mixed_init_hits.len(), 1);
-        assert_eq!(mixed_init_hits[0].entry.text, "按需直连");
+        assert_eq!(mixed_init_hits[0].entry.text, "安全调试");
         assert!(
-            pc.query_t9_jianpin("95", &["an".to_owned(), "w".to_owned()], 8, false)
+            pc.query_t9_jianpin("87", &["an".to_owned(), "p".to_owned()], 8, false)
                 .unwrap()
                 .is_empty()
         );
-        // Digraph sidebar initial `["zh"]` matches `zhi lian` (直连) and excludes `zi lian` (自恋).
+        // Digraph sidebar initial `["zh"]` matches `zhi jie` (直接) and excludes `zi jie` (字节).
         let digraph_hits = pc
             .query_t9_jianpin("5", &["zh".to_owned()], 8, false)
             .unwrap();
         assert_eq!(digraph_hits.len(), 1);
-        assert_eq!(digraph_hits[0].entry.text, "直连");
+        assert_eq!(digraph_hits[0].entry.text, "直接");
         assert!(
-            pc.query_t9_jianpin("", &["an".to_owned(), "xu".to_owned()], 8, false)
+            pc.query_t9_jianpin("", &["an".to_owned(), "quan".to_owned()], 8, false)
                 .unwrap()
                 .is_empty()
         );
@@ -4530,11 +4530,11 @@ mod tests {
         assert_eq!(decoded, pc);
         assert_eq!(
             decoded
-                .query_t9_digits("26989445426", &[], 8, false)
+                .query_t9_digits("2678268426744", &[], 8, false)
                 .unwrap()[0]
                 .entry
                 .text,
-            "按需直连"
+            "安全调试"
         );
 
         // CRDT sync from PC to phone immediately populates phone's T9 indices.
@@ -4544,24 +4544,24 @@ mod tests {
         assert!(phone.apply_sync_chunks(&chunks).unwrap());
         assert_eq!(
             phone
-                .query_t9_digits("26989445426", &[], 8, false)
+                .query_t9_digits("2678268426744", &[], 8, false)
                 .unwrap()[0]
                 .entry
                 .text,
-            "按需直连"
+            "安全调试"
         );
         assert_eq!(
-            phone.query_t9_jianpin("2995", &[], 8, false).unwrap()[0]
+            phone.query_t9_jianpin("2787", &[], 8, false).unwrap()[0]
                 .entry
                 .text,
-            "按需直连"
+            "安全调试"
         );
 
         // Manual snapshot excludes learned terms (SAFE-001 / learning disabled) while keeping explicit.
         let manual = phone.manual_dictionary_snapshot();
         assert!(
             manual
-                .query_t9_digits("26989445426", &[], 8, false)
+                .query_t9_digits("2678268426744", &[], 8, false)
                 .unwrap()
                 .is_empty()
         );

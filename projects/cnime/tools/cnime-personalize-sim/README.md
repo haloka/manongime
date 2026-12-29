@@ -12,7 +12,7 @@
 
 ```powershell
 cargo run -p cnime-personalize-sim -- run `
-  --scenario benchmarks/fixtures/personalization/xianjin.tsv `
+  --scenario <path/to/personalization-scenario.tsv> `
   --out artifacts/personalization `
   --snapshot artifacts/personalization/state.bin
 ```

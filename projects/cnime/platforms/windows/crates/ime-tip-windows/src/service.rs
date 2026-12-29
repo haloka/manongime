@@ -6165,7 +6165,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_jishi_gb_rows_show_the_trailing_ascii_only_after_whole_input_rows() {
+    fn ascii_suffix_rows_show_the_trailing_ascii_only_after_whole_input_rows() {
         let snapshot = CandidateSnapshot::new(
             ContextId(904),
             ime_types::ContextEpoch(4),
@@ -6368,7 +6368,7 @@ mod tests {
         );
         let mut raw_core = ImeCore::new();
         raw_core.activate(ContextId(906));
-        type_raw(&mut raw_core, "wodaochuyyifen");
+        type_raw(&mut raw_core, "ceshishurupinyin");
         let action = match raw_core.set_input_mode_from_shift(InputMode::Direct) {
             KeyOutcome::Consumed {
                 action: Some(action),
@@ -6378,7 +6378,7 @@ mod tests {
         assert_eq!(
             crate::output_script::document_action(&action.kind, true),
             DocumentActionKind::Commit {
-                text: "wodaochuyyifen".into()
+                text: "ceshishurupinyin".into()
             }
         );
     }
@@ -6410,7 +6410,7 @@ mod tests {
         .unwrap();
         let carried = snapshot.clone().as_carried_prefix();
         let update = DocumentActionKind::Update {
-            preedit: "youfaxianlexinwenti".to_owned(),
+            preedit: "ceshishurupinyin".to_owned(),
         };
 
         assert!(candidate_ui_needs_pending_reset(&update, None, false));
@@ -6699,23 +6699,23 @@ mod tests {
     }
 
     #[test]
-    fn reported_hoxuancide_annotation_exposes_weighted_edit_route() {
+    fn missing_letter_annotation_exposes_weighted_edit_route() {
         let request = EngineDecodeRequest::product_default(
             ContextId(92),
             ime_types::ContextEpoch(3),
             ime_types::Generation(4),
-            "hoxuancide",
-            "可以，加上吧，另外",
+            "hoxuanci",
+            "示例前文",
             "",
             None,
         )
         .expect("weighted-edit request");
         let candidate = DecodeCandidatePayload {
             stable_id: 0x9201,
-            text: "候选词的".to_owned(),
+            text: "候选词".to_owned(),
             score: 18.319_035,
             base_rank: 0,
-            consumed_input_bytes: 10,
+            consumed_input_bytes: 8,
         };
         let response = DecodeResponsePayload {
             rerank_preview: None,
@@ -6731,7 +6731,7 @@ mod tests {
             engine_generation_id: [0x92; 32],
             lexicon_schema: LEXICON_SCHEMA_VERSION,
             decoder_schema: DECODER_SCHEMA_VERSION,
-            consumed_input_bytes: 10,
+            consumed_input_bytes: 8,
             candidates: vec![candidate.clone()],
             candidate_subtitles: Vec::new(),
         };

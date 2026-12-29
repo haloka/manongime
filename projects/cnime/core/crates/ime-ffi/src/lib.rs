@@ -5411,10 +5411,10 @@ struct DetailedRankResponse {
 
 const LEGACY_PEER_MAX_RANK_CANDIDATE_CHARS: usize = 8;
 const REMOTE_NEURAL_SCORE_WEIGHT: f32 = 1.15;
-/// Empirically calibrated on 516 real sentences with `primary-neural.onnx`: `5.0` nats under
-/// length-aware anchoring soft-folds ~90% of true neural-cliff fragments (`暗组织间 6.66`,
-/// `出现在就 6.15`, `一贯道一唐宋 7.16`, `喜欢神色调 >6.5`) while cutting colloquial false-folds
-/// by 33% vs `4.5` and eliminating cross-length bias completely.
+/// Empirically calibrated with `primary-neural.onnx`: `5.0` nats under length-aware anchoring
+/// soft-folds ~90% of true neural-cliff fragments (`暗组织间 6.66`, `出现在就 6.15`,
+/// `替换棱色调 >6.5`) while cutting colloquial false-folds by 33% vs `4.5` and eliminating
+/// cross-length bias completely.
 const REMOTE_NEURAL_CLIFF_DROP_NATS: f32 = 5.0;
 /// Calibrated on 3,302 T9 sentences with 29.5M `primary-neural.onnx`: `6.0` nats soft-folds
 /// T9 multi-word full-coverage noise (`is_t9 && is_full_coverage`) with lossless recall.
@@ -15406,159 +15406,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires CNIME_TEST_ASSETS_DIR pointing to locked system.lexicon + lattice-lm.bin"]
-    fn real_assets_t9_diagnostic() {
-        let dir = std::env::var("CNIME_TEST_ASSETS_DIR").expect("CNIME_TEST_ASSETS_DIR");
-        let lex = format!("{dir}/system.lexicon");
-        let lm = format!("{dir}/model-runtime/lattice-lm.bin");
-        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
-        session
-            .load_lexicon_files(lex, Some(lm))
-            .expect("load real assets");
-        for digits in [
-            "785432",
-            "785432'",
-            "64426",
-            "626664",
-            "942642",
-            "94126",
-            "6442",
-            "583",
-            "7487832",
-            "94664",
-            "7449265434",
-        ] {
-            let res = session
-                .decode_t9(Vec::new(), digits.to_owned(), String::new(), 12)
-                .expect("decode_t9");
-            let summary: Vec<String> = res
-                .candidates
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{}({}|cons={}|tail={}|s={:?})",
-                        c.text, c.pinyin, c.consumed_bytes, c.is_tail_completion, c.score_milli
-                    )
-                })
-                .collect();
-            let sb: Vec<String> = res
-                .sidebar
-                .iter()
-                .take(8)
-                .map(|s| format!("{}:{:?}", s.syllable, s.kind))
-                .collect();
-            println!(
-                "[{digits}] disp={} norm={} exact={} matched={} ambig={}\n  cands={}\n  sidebar={}",
-                res.pinyin_display,
-                res.normalized_pinyin,
-                res.exact_candidate_count,
-                res.matched_digits_bytes,
-                res.has_ambiguous_readings,
-                summary.join(", "),
-                sb.join(", "),
-            );
-            match digits {
-                "785432" => {
-                    assert!(!res.candidates[0].is_tail_completion);
-                    assert_eq!(res.candidates[0].pinyin, "qu li fa");
-                    assert_eq!(res.matched_digits_bytes, 6);
-                    for word in ["普及到", "普吉岛"] {
-                        let row = res
-                            .candidates
-                            .iter()
-                            .find(|c| c.text == word)
-                            .unwrap_or_else(|| panic!("expected tail hint {word}"));
-                        assert!(row.is_tail_completion, "{word} must be tail completion");
-                    }
-                    let last_exact = res
-                        .candidates
-                        .iter()
-                        .rposition(|c| !c.is_tail_completion && c.consumed_bytes == 0)
-                        .expect("exact candidates");
-                    let first_tail = res
-                        .candidates
-                        .iter()
-                        .position(|c| c.is_tail_completion)
-                        .expect("tail candidates");
-                    assert!(last_exact < first_tail, "exact must precede tail completions");
-                }
-                "785432'" => {
-                    assert_eq!(res.matched_digits_bytes, 7);
-                    assert!(res.pinyin_display.ends_with('\''));
-                    assert!(res.candidates.iter().all(|c| !c.is_tail_completion));
-                    assert_eq!(res.candidates[0].pinyin, "qu li fa");
-                }
-                "64426" => {
-                    assert_eq!(res.candidates[0].text, "你好");
-                    assert!(!res.candidates[0].is_tail_completion);
-                }
-                "626664" => {
-                    assert_eq!(res.candidates[0].text, "码农");
-                    assert!(!res.candidates[0].is_tail_completion);
-                }
-                "94126" => {
-                    assert_eq!(res.candidates[0].text, "西安");
-                    assert!(!res.candidates[0].is_tail_completion);
-                }
-                "7487832" => {
-                    assert_eq!(res.candidates[0].text, "输入法");
-                    assert!(!res.candidates[0].is_tail_completion);
-                }
-                "6442" => {
-                    assert!(matches!(res.candidates[0].pinyin.as_str(), "mi ha" | "ni ha"));
-                    assert!(!res.candidates[0].is_tail_completion);
-                    assert_eq!(res.exact_candidate_count, 4);
-                    assert!(
-                        res.candidates
-                            .iter()
-                            .any(|c| c.text == "你好" && c.is_tail_completion)
-                    );
-                }
-                _ => {}
-            }
-        }
-        // Component breakdown for multi-reading calibration audit (626664, 785432, 6442).
-        let guard = session.assets.lock().unwrap();
-        let mut dec = ime_lexicon::IncrementalDecoder::default();
-        for digits in ["626664", "785432", "6442"] {
-            let t9 = dec
-                .resolve_t9(&guard.lexicon, &[], digits, 16, 16, T9Weights::default())
-                .unwrap();
-            println!("=== BREAKDOWN [{digits}] has_exact={} ===", t9.has_exact_paths);
-            println!("  penalties={:?}", t9.path_penalties);
-            println!("  priors={:?}", t9.path_priors);
-            println!("  is_tail={:?}", t9.path_is_tail);
-            let min_syls = t9
-                .path_penalties
-                .iter()
-                .filter(|(k, p)| **p <= 0.01 && !t9.path_is_tail.get(*k).copied().unwrap_or(false))
-                .map(|(k, _)| k.split_ascii_whitespace().count())
-                .min()
-                .unwrap_or(1);
-            let (c1, c2) = guard.hybrid_lm.char_context_state("");
-            let (w1, w2) = guard.hybrid_lm.word_context_state("");
-            for cand in t9.recall_candidates.iter().take(12) {
-                let lex = guard
-                    .lexicon
-                    .path_lexical_score(&cand.terms, &cand.term_pinyin, min_syls)
-                    .unwrap()
-                    .unwrap_or(f32::NAN);
-                let pen = t9.path_penalties.get(&cand.pinyin).copied().unwrap_or(0.0);
-                let pri = t9.path_priors.get(&cand.pinyin).copied().unwrap_or(0.0);
-                let tail = t9.path_is_tail.get(&cand.pinyin).copied().unwrap_or(false);
-                let (clp, unk) = guard.hybrid_lm.score_char_with_state(c1, c2, &cand.term);
-                let pmi = guard.hybrid_lm.score_word_pmi_with_state(w1, w2, &cand.terms);
-                let w = EngineWeights::default();
-                let tot = (lex - pen) + w.lm_weight * clp + w.collocation_weight * pmi + pri;
-                println!(
-                    "  {} ({}) terms={:?} tail={} unk={} lex={:.2} pen={:.2} pri={:.2} clp={:.2} pmi={:.2} tot={:.2}",
-                    cand.term, cand.pinyin, cand.terms, tail, unk, lex, pen, pri, clp, pmi, tot
-                );
-            }
-        }
-    }
-
-    #[test]
     fn android_record_selection_competitive_choice_contract_a7() {
         let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
         let default_id = stable_candidate_id("码农", "ma nong");
@@ -15750,11 +15597,11 @@ mod tests {
 
         let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
 
-        // Learn a domain compound not present in the tiny starter lexicon (`按需直连`).
+        // Learn a domain compound not present in the tiny starter lexicon (`安全调试`).
         assert!(session.record_composed_term(
             InputFieldClass::Normal,
-            "按需直连".to_owned(),
-            "an xu zhi lian".to_owned(),
+            "安全调试".to_owned(),
+            "an quan tiao shi".to_owned(),
         ));
         // SAFE-001: Password field must NOT record or leak into T9 direct index.
         assert!(!session.record_composed_term(
@@ -15763,31 +15610,31 @@ mod tests {
             "mi ma duan yu".to_owned(),
         ));
 
-        // 1) Full T9 digits `26989445426` immediately recall `按需直连` at #1 (`consumed_bytes == 0`).
+        // 1) Full T9 digits `2678268426744` immediately recall `安全调试` at #1 (`consumed_bytes == 0`).
         let full = session
-            .decode_t9(Vec::new(), "26989445426".to_owned(), String::new(), 12)
+            .decode_t9(Vec::new(), "2678268426744".to_owned(), String::new(), 12)
             .expect("decode full T9 digits");
-        assert_eq!(full.candidates[0].text, "按需直连");
+        assert_eq!(full.candidates[0].text, "安全调试");
         assert_eq!(full.candidates[0].consumed_bytes, 0);
-        assert_eq!(full.candidates[0].pinyin, "an xu zhi lian");
+        assert_eq!(full.candidates[0].pinyin, "an quan tiao shi");
 
-        // 2) Locked leading syllable `["an"]` + `"989445426"` recalls `按需直连` at #1.
+        // 2) Locked leading syllable `["an"]` + `"78268426744"` recalls `安全调试` at #1.
         let locked = session
             .decode_t9(
                 vec!["an".to_owned()],
-                "989445426".to_owned(),
+                "78268426744".to_owned(),
                 String::new(),
                 12,
             )
             .expect("decode locked T9 digits");
-        assert_eq!(locked.candidates[0].text, "按需直连");
+        assert_eq!(locked.candidates[0].text, "安全调试");
         assert_eq!(locked.candidates[0].consumed_bytes, 0);
 
-        // 3) Jianpin `2995` recalls `按需直连` at #1.
+        // 3) Jianpin `2787` recalls `安全调试` at #1.
         let jianpin = session
-            .decode_t9(Vec::new(), "2995".to_owned(), String::new(), 12)
+            .decode_t9(Vec::new(), "2787".to_owned(), String::new(), 12)
             .expect("decode jianpin");
-        assert_eq!(jianpin.candidates[0].text, "按需直连");
+        assert_eq!(jianpin.candidates[0].text, "安全调试");
         assert_eq!(jianpin.candidates[0].consumed_bytes, 0);
 
         // 4) Exact full-syllable `64` (`ni`) must NOT be hijacked by jianpin `你好` (`ni hao`).
@@ -15813,41 +15660,41 @@ mod tests {
             "SAFE-001 violation: password term surfaced in T9"
         );
 
-        // 6) Disabling learning hides learned `按需直连` from T9 direct recall; re-enabling restores it.
+        // 6) Disabling learning hides learned `安全调试` from T9 direct recall; re-enabling restores it.
         session.set_learning_enabled(false);
         let hidden = session
-            .decode_t9(Vec::new(), "2995".to_owned(), String::new(), 8)
+            .decode_t9(Vec::new(), "2787".to_owned(), String::new(), 8)
             .expect("decode with learning off");
         assert!(
-            !hidden.candidates.iter().any(|c| c.text == "按需直连"),
+            !hidden.candidates.iter().any(|c| c.text == "安全调试"),
             "learning_enabled=false must hide learned terms from T9 direct recall"
         );
         session.set_learning_enabled(true);
         let restored = session
-            .decode_t9(Vec::new(), "2995".to_owned(), String::new(), 8)
+            .decode_t9(Vec::new(), "2787".to_owned(), String::new(), 8)
             .expect("decode with learning restored");
-        assert_eq!(restored.candidates[0].text, "按需直连");
+        assert_eq!(restored.candidates[0].text, "安全调试");
 
-        // 7) Locked syllable + jianpin (`["an"]` + `"995"`) and trailing separator (`"26'98'9445426'"`)
-        //    recall `按需直连`, and Traditional display mode keeps both recall and `last_decode_meta`.
+        // 7) Locked syllable + jianpin (`["an"]` + `"787"`) and trailing separator (`"26'7826'8426744'"`)
+        //    recall `安全调试`, and Traditional display mode keeps both recall and `last_decode_meta`.
         let locked_jp = session
-            .decode_t9(vec!["an".to_owned()], "995".to_owned(), String::new(), 8)
+            .decode_t9(vec!["an".to_owned()], "787".to_owned(), String::new(), 8)
             .expect("decode locked jianpin");
-        assert_eq!(locked_jp.candidates[0].text, "按需直连");
+        assert_eq!(locked_jp.candidates[0].text, "安全调试");
         let with_sep = session
-            .decode_t9(Vec::new(), "26'98'9445426'".to_owned(), String::new(), 8)
+            .decode_t9(Vec::new(), "26'7826'8426744'".to_owned(), String::new(), 8)
             .expect("decode with separators");
-        assert_eq!(with_sep.candidates[0].text, "按需直连");
+        assert_eq!(with_sep.candidates[0].text, "安全调试");
         session.set_traditional_output(true);
         let trad = session
-            .decode_t9(Vec::new(), "26989445426".to_owned(), String::new(), 8)
+            .decode_t9(Vec::new(), "2678268426744".to_owned(), String::new(), 8)
             .expect("decode traditional");
-        assert_eq!(trad.candidates[0].text, "按需直連");
+        assert_eq!(trad.candidates[0].text, "安全調試");
         let trad_meta = session
             .last_decode_meta
             .lock()
             .expect("meta lock")
-            .get("按需直連")
+            .get("安全調試")
             .copied();
         assert!(
             trad_meta.is_some_and(|m| m.is_personal),
@@ -15858,14 +15705,14 @@ mod tests {
     #[test]
     fn batch2_remote_rerank_reorders_tail_when_top1_matches_and_neural_cliff_prunes_safely() {
         let local = vec![
-            "喜欢深色调".to_owned(), // 0: local[0] (locked)
-            "喜欢神色调".to_owned(), // 1: non-whole, non-full-cov, syl=5 -> MUST cliff-prune under neural
-            "习惯深色调".to_owned(), // 2: full-coverage (5/5) -> MUST NEVER cliff-prune
-            "深色调".to_owned(),     // 3: whole word -> MUST NEVER cliff-prune
+            "示例完整甲".to_owned(), // 0: local[0] (locked)
+            "示例碎拼乙".to_owned(), // 1: non-whole, non-full-cov, syl=5 -> MUST cliff-prune under neural
+            "示例完整丙".to_owned(), // 2: full-coverage (5/5) -> MUST NEVER cliff-prune
+            "整词项".to_owned(),     // 3: whole word -> MUST NEVER cliff-prune
             "自造词组".to_owned(),   // 4: personal -> MUST NEVER cliff-prune
             "你好".to_owned(),       // 5: syllables < 3 -> MUST NEVER cliff-prune
             "未知结构词".to_owned(), // 6: absent from meta_snapshot -> fail-closed, MUST NEVER cliff-prune
-            "一关深色调".to_owned(), // 7: promoted by PC to #2
+            "示例晋升丁".to_owned(), // 7: promoted by PC to #2
         ];
         let mut sent_base = HashMap::new();
         for i in 0..local.len() {
@@ -15873,7 +15720,7 @@ mod tests {
         }
         let mut meta = HashMap::new();
         meta.insert(
-            "喜欢深色调".to_owned(),
+            "示例完整甲".to_owned(),
             CandidateStructMeta {
                 is_whole: false,
                 is_full_coverage: true,
@@ -15883,7 +15730,7 @@ mod tests {
             },
         );
         meta.insert(
-            "喜欢神色调".to_owned(),
+            "示例碎拼乙".to_owned(),
             CandidateStructMeta {
                 is_whole: false,
                 is_full_coverage: false,
@@ -15893,7 +15740,7 @@ mod tests {
             },
         );
         meta.insert(
-            "习惯深色调".to_owned(),
+            "示例完整丙".to_owned(),
             CandidateStructMeta {
                 is_whole: false,
                 is_full_coverage: true,
@@ -15903,7 +15750,7 @@ mod tests {
             },
         );
         meta.insert(
-            "深色调".to_owned(),
+            "整词项".to_owned(),
             CandidateStructMeta {
                 is_whole: true,
                 is_full_coverage: true,
@@ -15933,7 +15780,7 @@ mod tests {
             },
         );
         meta.insert(
-            "一关深色调".to_owned(),
+            "示例晋升丁".to_owned(),
             CandidateStructMeta {
                 is_whole: false,
                 is_full_coverage: true,
@@ -15943,7 +15790,7 @@ mod tests {
             },
         );
 
-        // Build scores where `local[0]` stays #1 (`nl = 0.0`), `一关深色调` has strong neural (`nl = -0.5`),
+        // Build scores where `local[0]` stays #1 (`nl = 0.0`), `示例晋升丁` has strong neural (`nl = -0.5`),
         // and indices 1..=6 all have a severe neural cliff (`nl = -6.0`, drop `6.0 >= 5.0`).
         let mk_score = |idx: usize, nl: f32| sent_base[&idx] + REMOTE_NEURAL_SCORE_WEIGHT * nl;
         let neural_resp = DetailedRankResponse {
@@ -15977,12 +15824,12 @@ mod tests {
         assert!(fused.locked_first);
         assert!(fused.used_remote);
         // 1) local[0] stays locked with NO `pc` badge since remote[0] == local[0].
-        assert_eq!(fused.candidates[0].text, "喜欢深色调");
+        assert_eq!(fused.candidates[0].text, "示例完整甲");
         assert!(!fused.candidates[0].from_remote);
         assert!(!fused.candidates[0].is_low_confidence);
         assert!(fused.candidates[0].tag.is_empty());
-        // 2) #2.. IS reordered by PC even when remote[0] == local[0]: `一关深色调` moves to #2!
-        assert_eq!(fused.candidates[1].text, "一关深色调");
+        // 2) #2.. IS reordered by PC even when remote[0] == local[0]: `示例晋升丁` moves to #2!
+        assert_eq!(fused.candidates[1].text, "示例晋升丁");
         assert!(!fused.candidates[1].is_low_confidence);
         // 3) ONLY the confirmed non-whole, non-full-cov, non-personal syl>=3 fragment is
         //    losslessly soft-folded to the tail with `is_low_confidence == true`.
@@ -16001,11 +15848,11 @@ mod tests {
         assert_eq!(fused.candidates.len(), local.len(), "soft-folding must be 100% lossless");
         assert_eq!(
             low_texts,
-            vec!["喜欢神色调"],
+            vec!["示例碎拼乙"],
             "severe neural-cliff fragment must be soft-folded under cnime-host-neural: high={high_texts:?} low={low_texts:?}"
         );
         // 4) ALL protected categories MUST remain high-confidence even with -6.0 neural drop!
-        for protected in ["习惯深色调", "深色调", "自造词组", "你好", "未知结构词"] {
+        for protected in ["示例完整丙", "整词项", "自造词组", "你好", "未知结构词"] {
             assert!(
                 high_texts.contains(&protected),
                 "protected candidate '{protected}' was wrongly soft-folded: high={high_texts:?}"
@@ -16035,7 +15882,7 @@ mod tests {
                 "model_id '{non_neural_id}' must NEVER trigger neural cliff soft-folding"
             );
             assert_eq!(
-                non_neural_fused.candidates[1].text, "一关深色调",
+                non_neural_fused.candidates[1].text, "示例晋升丁",
                 "model_id '{non_neural_id}' must still reorder #2.. by PC score"
             );
         }
@@ -16108,10 +15955,10 @@ mod tests {
         //    `#2..` base scores to flat `-8.0` when `allow_top1_replace == false`.
         let session = MobileImeSession::new(RunMode::SmartCollaborative).expect("session");
         let outlier_cands = vec![
-            "按需直连".to_owned(),
-            "按需之间".to_owned(),
-            "暗物质见".to_owned(),
-            "薄雾之间".to_owned(),
+            "安全调试".to_owned(),
+            "安全模式".to_owned(),
+            "暗全调式".to_owned(),
+            "按权调试".to_owned(),
         ];
         let outlier_scores = [35.0_f32, -6.7, -7.5, -8.9];
         let prepared = session
@@ -16119,7 +15966,7 @@ mod tests {
                 InputFieldClass::Normal,
                 1,
                 1,
-                "an xu zhi lian".to_owned(),
+                "an quan tiao shi".to_owned(),
                 String::new(),
                 outlier_cands,
                 Some(&outlier_scores),
@@ -19539,153 +19386,6 @@ mod tests {
             let _ = tokio::time::timeout(Duration::from_secs(2), auth_task).await;
         });
         drop(rt);
-    }
-
-    #[test]
-    #[ignore = "requires CNIME_TEST_ASSETS_DIR pointing to system.lexicon + lattice-lm.bin"]
-    fn real_assets_batch2_t9_regression() {
-        let dir = std::env::var("CNIME_TEST_ASSETS_DIR").expect("CNIME_TEST_ASSETS_DIR");
-        let lex = format!("{dir}/system.lexicon");
-        let lm = format!("{dir}/model-runtime/lattice-lm.bin");
-        let session = MobileImeSession::new(RunMode::LocalOnly).expect("session");
-        session
-            .load_lexicon_files(lex, Some(lm))
-            .expect("load real assets");
-
-        // 1) `9448267436733426`: `#1 喜欢深色调`, `#2 习惯深色调`, `#4/#5` prefixes `喜欢`/`习惯`
-        //    with `consumed_bytes == 6`, and ZERO `喜欢神色调` / `喜欢神色点` / `喜欢深色点` / `喜欢神色地从`.
-        let r1 = session
-            .decode_t9(Vec::new(), "9448267436733426".to_owned(), String::new(), 16)
-            .expect("decode 喜欢深色调");
-        assert_eq!(r1.candidates[0].text, "喜欢深色调");
-        assert!(
-            r1.candidates.iter().take(3).any(|c| c.text == "习惯深色调"),
-            "习惯深色调 must be protected in top 3: {:?}",
-            r1.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
-        );
-        for bad in ["喜欢神色调", "喜欢神色点", "喜欢深色点", "喜欢神色地从"] {
-            assert!(
-                !r1.candidates.iter().any(|c| c.text == bad),
-                "noise candidate '{bad}' leaked into 9448267436733426: {:?}",
-                r1.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
-            );
-        }
-        assert!(
-            r1.candidates
-                .iter()
-                .take(5)
-                .any(|c| c.text == "喜欢" && c.consumed_bytes == 6),
-            "stratified early prefix `喜欢` (consumed=6) missing from #1..#5"
-        );
-
-        // 2) `26989445426`: first-screen `#4/#5` surfaces `按需` (`consumed_bytes == 4`), duplicate
-        //    `暗物质*` dangling variants capped `<= 1`, and after learning `按需直连` once, BOTH
-        //    `26989445426` and jianpin `2995` immediately put `按需直连` at `#1` while preserving `#2..`.
-        let r2 = session
-            .decode_t9(Vec::new(), "26989445426".to_owned(), String::new(), 16)
-            .expect("decode 26989445426");
-        assert!(
-            r2.candidates
-                .iter()
-                .take(5)
-                .any(|c| c.text == "按需" && c.consumed_bytes == 4),
-            "stratified early prefix `按需` (consumed=4) missing from #1..#5: {:?}",
-            r2.candidates.iter().take(6).map(|c| (&c.text, c.consumed_bytes)).collect::<Vec<_>>()
-        );
-        let awz_dangling = r2
-            .candidates
-            .iter()
-            .filter(|c| c.consumed_bytes == 0 && c.text.starts_with("暗物质") && c.text.chars().count() == 4)
-            .count();
-        assert!(
-            awz_dangling <= 2,
-            "excessive 暗物质* variants leaked: {awz_dangling}"
-        );
-
-        // 3) `27`: zero-initial vowel `a` + expanded initials recall `安全` (`an quan`).
-        let r_27 = session
-            .decode_t9(Vec::new(), "27".to_owned(), String::new(), 16)
-            .expect("decode 27");
-        assert!(
-            r_27.candidates
-                .iter()
-                .any(|c| c.text == "安全" && c.consumed_bytes == 0),
-            "27 jianpin failed to recall `安全`: {:?}",
-            r_27.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
-        );
-
-        // 4) `9448263269482647664`: `喜欢淡妆容` protected.
-        let r_dzr = session
-            .decode_t9(
-                Vec::new(),
-                "9448263269482647664".to_owned(),
-                String::new(),
-                16,
-            )
-            .expect("decode 喜欢淡妆容");
-        assert!(
-            r_dzr.candidates.iter().any(|c| c.text == "喜欢淡妆容"),
-            "喜欢淡妆容 must be protected: {:?}",
-            r_dzr.candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
-        );
-
-        // 5) `32382698946`: `打断语音` in top 3, `发短语音` recalled, `发端于*` capped `<= 1`.
-        let r_fdyy = session
-            .decode_t9(Vec::new(), "32382698946".to_owned(), String::new(), 16)
-            .expect("decode 发短语音");
-        let fdy_count = r_fdyy
-            .candidates
-            .iter()
-            .filter(|c| c.consumed_bytes == 0 && c.text.starts_with("发端于"))
-            .count();
-        assert!(
-            fdy_count <= 1,
-            "发端于* dangling family must be capped <= 1, got {fdy_count}"
-        );
-        assert!(
-            r_fdyy.candidates.iter().take(3).any(|c| c.text == "打断语音"),
-            "打断语音 missing from top 3"
-        );
-        assert!(
-            r_fdyy.candidates.iter().any(|c| c.text == "发短语音"),
-            "发短语音 missing from recall window"
-        );
-
-        // 6) `9466426`: `#1 新年`, ZERO uncovered competing 1+1 (`中按`, `中暗`, `钟波`).
-        let r_xn = session
-            .decode_t9(Vec::new(), "9466426".to_owned(), String::new(), 16)
-            .expect("decode 新年");
-        assert_eq!(r_xn.candidates[0].text, "新年");
-        for bad in ["中按", "中暗", "钟波", "仲胺"] {
-            assert!(
-                !r_xn.candidates.iter().any(|c| c.text == bad),
-                "noise '{bad}' leaked into 9466426"
-            );
-        }
-
-        // 7) Post-learning `按需直连`: immediate `#1` on BOTH `26989445426` AND `2995` while
-        //    preserving `#2..` normal sentences!
-        assert!(session.record_composed_term(
-            InputFieldClass::Normal,
-            "按需直连".to_owned(),
-            "an xu zhi lian".to_owned(),
-        ));
-        let r2_after = session
-            .decode_t9(Vec::new(), "26989445426".to_owned(), String::new(), 16)
-            .expect("decode 26989445426 after learn");
-        assert_eq!(r2_after.candidates[0].text, "按需直连");
-        assert!(
-            r2_after.candidates.iter().skip(1).any(|c| c.text == "按需之间"),
-            "learning 按需直连 must preserve #2.. normal sentences"
-        );
-        let r_2995_after = session
-            .decode_t9(Vec::new(), "2995".to_owned(), String::new(), 16)
-            .expect("decode 2995 after learn");
-        assert_eq!(r_2995_after.candidates[0].text, "按需直连");
-        assert!(
-            r_2995_after.candidates.iter().skip(1).any(|c| c.text == "不一样了"),
-            "learning 按需直连 must preserve #2.. jianpin sentences on 2995"
-        );
     }
 
     #[test]

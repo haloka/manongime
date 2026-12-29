@@ -35,7 +35,7 @@
   - `m0-5-runtime.lock.tsv`：Microsoft ONNX Runtime NuGet 包与 DLL 哈希锁定清单
   - `windows-font.lock.json`：Windows 可选下载字体（霞鹜文楷、思源黑体）URL、许可与 SHA-256 锁定清单
 - `assets/` — 皮肤配置与英文/符号辅助词表
-- `scripts/` — 本地构建、资源校验、安装打包与回归脚本
+- `scripts/` — 本地构建、资源校验、安装与打包脚本
 - `tools/` — 离线词典构建、语料预处理与评估辅助 CLI 工具
 
 ---

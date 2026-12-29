@@ -22,8 +22,8 @@ Python、Rime 或 ONNX Runtime。
 
 ```powershell
 cargo run -p cnime-eval -- score-keystrokes `
-  --cases benchmarks\data\keystroke-quality-smoke.tsv `
-  --snapshots benchmarks\fixtures\keystroke-snapshots-smoke.tsv `
+  --cases <path\to\keystroke-cases.tsv> `
+  --snapshots <path\to\keystroke-snapshots.tsv> `
   --out artifacts\evaluation\fixture-keystrokes
 ```
 
@@ -36,8 +36,8 @@ case_id correction_kind correction_path lexicon_hit correction_path_available ge
 空 rank 表示该阶段没有目标；布尔值使用 `0/1`。`--snapshot-rounds` 接收分号
 分隔的五个快照文件，同一文件也可用于验证评测器本身的确定性。
 
-运行完整基线：
+查看所有子命令及参数：
 
 ```powershell
-pwsh -File scripts/run-evaluation.ps1 -RimeIcePath C:\tmp\cnime-rime-ice
+cargo run -p cnime-eval -- --help
 ```

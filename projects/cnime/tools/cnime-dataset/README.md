@@ -6,20 +6,20 @@ split。多音词在无法从现有数据消歧时会跳过，禁止用最高频
 
 ```powershell
 cargo run -p cnime-dataset -- build `
-  --source benchmarks/fixtures/dataset `
+  --source <path/to/dataset-dir> `
   --lexicon artifacts/lexicon/prototype.bin `
   --out artifacts/dataset/prototype-ranking.jsonl `
   --domain mixed --source-class synthetic `
   --context-chars 64 --top-k 16 --min-candidates 2 --max-cases 10000
 
 cargo run -p cnime-dataset -- measure-recall `
-  --source benchmarks/fixtures/dataset `
+  --source <path/to/dataset-dir> `
   --lexicon artifacts/lexicon/prototype.bin `
   --out artifacts/dataset/prototype-recall.json `
   --top-k 64 --max-tokens 100000
 
 cargo run -p cnime-dataset -- validate-contrast `
-  --cases benchmarks/data/homophone-contrast.tsv `
+  --cases <path/to/homophone-contrast.tsv> `
   --lexicon artifacts/lexicon/prototype.bin
 
 cargo run -p cnime-dataset -- mine-insertion-hard-negatives `

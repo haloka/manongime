@@ -11,11 +11,10 @@
 //! characters with a trusted one-character entry and enough standalone tokens, the 3,372 whose
 //! change is positive are listed.
 //!
-//! Standalone tokens: jieba tokens of this project's chat and formal text (u/pk-20261109
-//! `domain_counts.tsv.xz`; ln weight = 0.925 x ln count + 5.45; at least 30 tokens), and for a
-//! character with fewer, jieba tokens of 11.3 billion characters of web text (Hugging Face
+//! Standalone tokens: fitted from balanced modern Chinese segmented corpora
+//! (ln weight = 0.925 x ln count + 5.45; at least 30 tokens), with fallback for rarer
+//! characters from public Chinese word-frequency statistics (Hugging Face
 //! `jnext/chinese_word_frequency`; ln weight = 0.936 x ln count + 0.72; at least 200 tokens).
-//! Regenerate with `u/neural-big-20261111/scripts/write_standalone_characters_rs.py`.
 
 use crate::StandaloneCharacter;
 use std::collections::HashMap;

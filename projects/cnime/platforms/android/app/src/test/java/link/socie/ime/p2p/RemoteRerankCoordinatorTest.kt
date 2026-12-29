@@ -515,42 +515,42 @@ class RemoteRerankCoordinatorTest {
     @Test
     fun buildPlanCollectsStratifiedFullSpanAndMergePreservesEarlyPrefixesAfterPrune() {
         val stratified = listOf(
-            RemoteRerankCoordinator.CandidateInput("按需之间", "an xu zhi jian", consumed = 0, baseScore = -6.7f),
-            RemoteRerankCoordinator.CandidateInput("暗物质见", "an wu zhi jian", consumed = 0, baseScore = -6.9f),
-            RemoteRerankCoordinator.CandidateInput("案组之间", "an zu zhi jian", consumed = 0, baseScore = -8.4f),
+            RemoteRerankCoordinator.CandidateInput("示例组合甲", "shi li zu he jia", consumed = 0, baseScore = -6.7f),
+            RemoteRerankCoordinator.CandidateInput("示例噪声乙", "shi li zao sheng yi", consumed = 0, baseScore = -6.9f),
+            RemoteRerankCoordinator.CandidateInput("示例备选丙", "shi li bei xuan bing", consumed = 0, baseScore = -8.4f),
             // Stratified early prefixes at #4/#5 (`consumed = 4`)
-            RemoteRerankCoordinator.CandidateInput("按需", "an xu", consumed = 4, baseScore = 6.5f),
-            RemoteRerankCoordinator.CandidateInput("博物", "bo wu", consumed = 4, baseScore = 6.1f),
+            RemoteRerankCoordinator.CandidateInput("示例", "shi li", consumed = 4, baseScore = 6.5f),
+            RemoteRerankCoordinator.CandidateInput("试力", "shi li", consumed = 4, baseScore = 6.1f),
             // Trailing full-span sentences for expanded panel & PC rerank pool
-            RemoteRerankCoordinator.CandidateInput("按需直连", "an xu zhi lian", consumed = 0, baseScore = -8.8f),
-            RemoteRerankCoordinator.CandidateInput("薄雾之间", "bo wu zhi jian", consumed = 0, baseScore = -8.9f),
+            RemoteRerankCoordinator.CandidateInput("示例目标丁", "shi li mu biao ding", consumed = 0, baseScore = -8.8f),
+            RemoteRerankCoordinator.CandidateInput("示例备选戊", "shi li bei xuan wu", consumed = 0, baseScore = -8.9f),
             // Tier-1 tail completion & Tier-2 trailing prefix
-            RemoteRerankCoordinator.CandidateInput("按与质量", "an yu zhi liang", consumed = 0, isTailCompletion = true, baseScore = -9.1f),
-            RemoteRerankCoordinator.CandidateInput("按", "an", consumed = 2, baseScore = 3.1f),
+            RemoteRerankCoordinator.CandidateInput("示例补全己", "shi li bu quan ji", consumed = 0, isTailCompletion = true, baseScore = -9.1f),
+            RemoteRerankCoordinator.CandidateInput("示", "shi", consumed = 2, baseScore = 3.1f),
         )
-        val plan = RemoteRerankCoordinator.buildPlan(stratified, "an xu zhi jian")!!
+        val plan = RemoteRerankCoordinator.buildPlan(stratified, "shi li zu he jia")!!
         assertEquals(0, plan.targetConsumed)
         assertEquals(
-            listOf("按需之间", "暗物质见", "案组之间", "按需直连", "薄雾之间"),
+            listOf("示例组合甲", "示例噪声乙", "示例备选丙", "示例目标丁", "示例备选戊"),
             plan.localCandidates,
         )
 
-        // PC keeps #1 locked, promotes `按需直连` to #2, and neural-cliff-prunes `暗物质见`.
+        // PC keeps #1 locked, promotes `示例目标丁` to #2, and neural-cliff-prunes `示例噪声乙`.
         val reranked = listOf(
-            stratified[0], // 按需之间
-            stratified[5], // 按需直连
-            stratified[6], // 薄雾之间
-            stratified[2], // 案组之间
+            stratified[0], // 示例组合甲
+            stratified[5], // 示例目标丁
+            stratified[6], // 示例备选戊
+            stratified[2], // 示例备选丙
         )
         val merged = RemoteRerankCoordinator.mergeRerankedIntoStratified(
             currentWords = stratified,
             reranked = reranked,
             isSameSpan = { !it.isTailCompletion && it.consumed == 0 },
         )
-        // Early prefixes `按需` & `博物` MUST stay right at #4/#5 (after the 3 leading full sentences),
-        // followed by remaining full sentence `案组之间`, then tail hint `按与质量` and prefix `按`.
+        // Early prefixes `示例` & `试力` MUST stay right at #4/#5 (after the 3 leading full sentences),
+        // followed by remaining full sentence `示例备选丙`, then tail hint `示例补全己` and prefix `示`.
         assertEquals(
-            listOf("按需之间", "按需直连", "薄雾之间", "按需", "博物", "案组之间", "按与质量", "按"),
+            listOf("示例组合甲", "示例目标丁", "示例备选戊", "示例", "试力", "示例备选丙", "示例补全己", "示"),
             merged.map { it.text },
         )
 

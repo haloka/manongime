@@ -781,11 +781,8 @@ class CnimeInputMethodService :
                         }.getOrNull()
                         val elapsed = SystemClock.elapsedRealtime() - started
                         drainHubUnauthorizedIfNeeded(s)
-                        val peerAlive = if (fused != null && fused.usedRemote) {
-                            true
-                        } else {
-                            runCatching { s.activePeerInfo() != null }.getOrDefault(false)
-                        }
+                        val latestPeer = runCatching { s.activePeerInfo() }.getOrNull()
+                        val peerAlive = latestPeer != null || (fused != null && fused.usedRemote)
                         val resp = if (fused != null) {
                             RemoteRerankCoordinator.RerankResponse(
                                 usedRemote = fused.usedRemote,
@@ -813,7 +810,9 @@ class CnimeInputMethodService :
                         }
                         mainHandler.post {
                             if (netGen != networkGen || peerGen != peerSessionGen) return@post
-                            if (!peerAlive && !isSensitiveInput && activePeer != null) {
+                            if (latestPeer != null && !isSensitiveInput) {
+                                syncActivePeerChannelIfPromoted(s, latestPeer, netGen)
+                            } else if (!peerAlive && !isSensitiveInput && activePeer != null) {
                                 updateActivePeer(null)
                             }
                             onResultOnMain(resp)
@@ -3010,8 +3009,14 @@ class CnimeInputMethodService :
                             s.requestRemoteNextWordRerank(cls, curEpoch, predGen, leftCopy, prev1Copy, localTexts, REMOTE_TIMEOUT_MS)
                         }.getOrNull()
                         drainHubUnauthorizedIfNeeded(s)
+                        val latestPeer = runCatching { s.activePeerInfo() }.getOrNull()
                         if (fused != null && fused.usedRemote) {
                             mainHandler.post {
+                                if (netGen == networkGen && peerGen == peerSessionGen &&
+                                    !isSensitiveInput && latestPeer != null
+                                ) {
+                                    syncActivePeerChannelIfPromoted(s, latestPeer, netGen)
+                                }
                                 if (curEpoch != epoch || predGen != predictionGeneration || hasComposition() ||
                                     isSensitiveInput || lang != Lang.ZH || panel != Panel.LETTERS
                                 ) {
@@ -3021,15 +3026,13 @@ class CnimeInputMethodService :
                                 renderTopBar()
                             }
                         } else {
-                            val peerAlive = runCatching { s.activePeerInfo() != null }.getOrDefault(false)
-                            if (!peerAlive) {
-                                mainHandler.post {
-                                    if (netGen == networkGen && peerGen == peerSessionGen &&
-                                        !isSensitiveInput && activePeer != null
-                                    ) {
-                                        updateActivePeer(null)
-                                        remoteRerankCoordinator.markPeerOffline()
-                                    }
+                            mainHandler.post {
+                                if (netGen != networkGen || peerGen != peerSessionGen || isSensitiveInput) return@post
+                                if (latestPeer != null) {
+                                    syncActivePeerChannelIfPromoted(s, latestPeer, netGen)
+                                } else if (activePeer != null) {
+                                    updateActivePeer(null)
+                                    remoteRerankCoordinator.markPeerOffline()
                                 }
                             }
                         }
@@ -3127,6 +3130,48 @@ class CnimeInputMethodService :
         } else if (hadPeer) {
             remoteRerankCoordinator.onPeerDisconnected()
         }
+    }
+
+    /**
+     * Synchronizes UI badge, latency window, Wi-Fi lock, and `imehub` link-state beacon when
+     * `ActiveActiveDuplicate` 0 ms failover promotes a secondary leg (e.g. `LAN`/`STUN` ->
+     * `UDP_RELAY`) inside Rust while the session remains live.
+     */
+    private fun syncActivePeerChannelIfPromoted(
+        s: MobileImeSession,
+        latestPeer: uniffi.ime_ffi.ActivePeerInfoFfi,
+        observedNetGen: Long,
+    ) {
+        if (isSensitiveInput || runMode == RunMode.LOCAL_ONLY || observedNetGen != networkGen) return
+        val prev = activePeer ?: return
+        if (!PeerChannelLabels.hasActivePeerChannelOrIdentityChanged(
+                previousDeviceIdHex = prev.deviceIdHex,
+                previousChannel = prev.channel,
+                nextDeviceIdHex = latestPeer.deviceIdHex,
+                nextChannel = latestPeer.channel,
+            )
+        ) {
+            return
+        }
+        if (PeerChannelLabels.shouldClearLatenciesOnChannelChange(prev.channel, latestPeer.channel)) {
+            latencies.clear()
+        }
+        activePeer = latestPeer
+        ImePrefs.activePeerSnapshot = latestPeer
+        ImePrefs.lastPeerFailReason = ""
+        syncWifiLowLatencyLock()
+        refreshLink()
+        renderTopBar(resetCandidateScroll = false)
+        dispatchLinkStateBeacon(
+            s = s,
+            state = "connected",
+            channel = latestPeer.channel,
+            targetId = latestPeer.deviceIdHex,
+            failReason = "",
+            expectedEpoch = epoch,
+            expectedGen = observedNetGen,
+            expectedSeq = null,
+        )
     }
 
     private fun refreshLink() {
@@ -5306,6 +5351,7 @@ class CnimeInputMethodService :
             if (svc.runMode == RunMode.LOCAL_ONLY) {
                 return Result.failure(IllegalStateException("当前处于仅本机离线模式"))
             }
+            val syncNetGen = svc.networkGen
             return runCatching {
                 val changed = CrdtV3SyncCommitHelper.runWithCrashSafePersistence(
                     hasDirty = { s.hasDirtyUserData() },
@@ -5331,6 +5377,9 @@ class CnimeInputMethodService :
                 if (!svc.isSensitiveInput) {
                     runCatching { s.activePeerInfo() }.getOrNull()?.let { info ->
                         ImePrefs.activePeerSnapshot = info
+                        svc.mainHandler.post {
+                            svc.syncActivePeerChannelIfPromoted(s, info, syncNetGen)
+                        }
                     }
                 }
                 changed

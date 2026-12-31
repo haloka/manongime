@@ -2283,7 +2283,11 @@ class SettingsActivity : Activity() {
                                     if (pairingCancelled.get()) {
                                         throw IllegalStateException("用户已取消配对")
                                     }
+                                    val alreadyHubLinked: Boolean
                                     try {
+                                        alreadyHubLinked = runCatching {
+                                            isHubAccountLinked(outcome.updatedCredentialsJson)
+                                        }.getOrDefault(false)
                                         credentialsStore.updateLocked { _, save ->
                                             save(outcome.updatedCredentialsJson)
                                             MdnsPeerDiscovery.writePeerAddrAtomically(applicationContext.filesDir, outcome.peerAddr)
@@ -2294,7 +2298,7 @@ class SettingsActivity : Activity() {
                                     } finally {
                                         outcome.updatedCredentialsJson.fill(0)
                                     }
-                                    outcome.peerDeviceName
+                                    outcome.peerDeviceName to alreadyHubLinked
                                 }
                             }
                             runOnUiThread {
@@ -2304,9 +2308,23 @@ class SettingsActivity : Activity() {
                                     return@runOnUiThread
                                 }
                                 confirmResult
-                                    .onSuccess { peerDeviceName ->
+                                    .onSuccess { (peerDeviceName, alreadyHubLinked) ->
                                         refreshCollabSectionsAsync()
-                                        Toast.makeText(this, "已成功配对：$peerDeviceName", Toast.LENGTH_LONG).show()
+                                        if (alreadyHubLinked) {
+                                            Toast.makeText(this, "已成功配对：$peerDeviceName", Toast.LENGTH_LONG).show()
+                                        } else {
+                                            trackDialog(
+                                                AlertDialog.Builder(this)
+                                                    .setTitle("已配对：$peerDeviceName（局域网直连）")
+                                                    .setMessage(
+                                                        "当前为纯本地扫码配对，已可在同一局域网下加密协同，不会向云端上报此手机信息。\n\n" +
+                                                            "如需在 5G/跨网使用云端密文中继或在 imehub 网页端查看此手机状态，可选择登录同一云账号。",
+                                                    )
+                                                    .setPositiveButton("登录云账号") { _, _ -> startHubLinkFlow() }
+                                                    .setNegativeButton("仅局域网使用", null)
+                                                    .show(),
+                                            )
+                                        }
                                     }
                                     .onFailure { err ->
                                         val classified = NetProtocolV2Ui.formatHubOrRelayErrorDialog(err.message, localProtoVersion)

@@ -2400,6 +2400,26 @@ const CNUR_V3_STAGE1B_PEER_TIMEOUT_MS: u64 = 1_200;
 const CNUR_V3_BACKOFF_TTL: Duration = Duration::from_secs(10 * 60);
 const UDP_RELAY_BLOCKED_TTL: Duration = Duration::from_secs(5 * 60);
 const CRDT_BACKGROUND_GUARD_MAX_WAIT: Duration = Duration::from_secs(60);
+/// Stable low-latency `LAN` direct connections (`quic_rtt_ms <= 35 ms`, zero consecutive
+/// timeouts) skip proactive cloud `:3479` CNUR v3 hot-standby so local Wi-Fi sessions do not
+/// consume cloud relay quota or mirror keystroke bursts to the relay server unnecessarily.
+/// Cross-network direct legs (`OVERLAY`/`IPv6`/`STUN`) and degraded/jittery `LAN` legs
+/// (`quic_rtt_ms > 35 ms` or `consecutive_timeouts > 0`) still arm CNUR v3 hot-standby.
+const STABLE_LAN_CLOUD_STANDBY_RTT_MS: u32 = FAST_TIER_THRESHOLD_MS;
+
+fn should_spawn_cloud_cnur_v3_standby(
+    primary_channel: &str,
+    primary_quic_rtt_ms: u32,
+    consecutive_timeouts: u32,
+) -> bool {
+    if is_relay_channel(primary_channel) {
+        return false;
+    }
+    if primary_channel == "LAN" {
+        return consecutive_timeouts > 0 || primary_quic_rtt_ms > STABLE_LAN_CLOUD_STANDBY_RTT_MS;
+    }
+    true
+}
 
 /// Leaf-locked sensitive cutoff state (`190 §5.1`, `RT190-R2-02`):
 /// NEVER acquires `MobileImeSession::p2p`; guarantees lock-free instant teardown of every
@@ -5615,11 +5635,16 @@ fn select_probed_winner_with_secondary(
     let secondary = if winner.wire_mode == SdrWireMode::SdrNativeV1 && winner.peer_fp48.is_some()
     {
         let winner_v4 = winner.conn.remote_address().is_ipv4();
+        let winner_quic_rtt_ms = u32::try_from(winner.conn.rtt().as_millis())
+            .unwrap_or(winner.probe.quic_rtt_ms);
+        let allow_relay_standby =
+            should_spawn_cloud_cnur_v3_standby(&winner.info.channel, winner_quic_rtt_ms, 0);
         results
             .iter()
             .position(|r| {
                 r.wire_mode == SdrWireMode::SdrNativeV1
                     && r.peer_fp48 == winner.peer_fp48
+                    && (allow_relay_standby || !is_relay_channel(&r.info.channel))
                     && (r.info.channel != winner.info.channel
                         || r.conn.remote_address().is_ipv4() != winner_v4)
             })
@@ -6297,8 +6322,16 @@ impl MobileP2pState {
             .as_ref()
             .map(|p| p.channel.as_str())
             .unwrap_or("LAN");
+        let primary_quic_rtt_ms =
+            u32::try_from(primary_conn.rtt().as_millis()).unwrap_or(u32::MAX);
         let primary_is_relay =
             self.active_relay.is_some() || is_relay_channel(primary_channel);
+        let allow_cloud_standby = !primary_is_relay
+            && should_spawn_cloud_cnur_v3_standby(
+                primary_channel,
+                primary_quic_rtt_ms,
+                self.consecutive_timeouts,
+            );
         let primary_dev_id = self
             .trusted_meta
             .iter()
@@ -6410,8 +6443,8 @@ impl MobileP2pState {
             }
         }
 
-        // 2. Optional `:3479` CNUR v3 hot-standby relay plan (ONLY when primary is direct, so
-        //    we never open a second relay when primary is already on relay).
+        // 2. Optional `:3479` CNUR v3 hot-standby relay plan (ONLY for cross-network direct legs
+        //    or degraded/jittery LAN legs, never on stable low-latency LAN or when already on relay).
         struct BgCnurV3Plan {
             target_dev_id: [u8; 16],
             sig_url: String,
@@ -6434,7 +6467,7 @@ impl MobileP2pState {
             .cnur_v3_backoff_until
             .get(&primary_fp)
             .is_some_and(|u| *u > now_instant);
-        let cloud_v3_plan = if !primary_is_relay
+        let cloud_v3_plan = if allow_cloud_standby
             && primary_dev_id != [0_u8; 16]
             && self.device_token.is_some()
             && !self.udp_relay_blocked
@@ -14244,6 +14277,27 @@ impl MobileImeSession {
                             if let Some(info) = state.active_peer.as_mut() {
                                 info.rtt_ms = elapsed_ms;
                             }
+                            if state.secondary_conn.is_none()
+                                && state
+                                    .secondary_dial_task
+                                    .as_ref()
+                                    .is_none_or(|t| t.is_finished())
+                                && state
+                                    .active_peer
+                                    .as_ref()
+                                    .is_some_and(|p| p.channel == "LAN")
+                            {
+                                let live_quic_rtt_ms = state.conn.as_ref().map_or(0, |c| {
+                                    u32::try_from(c.rtt().as_millis()).unwrap_or(u32::MAX)
+                                });
+                                if should_spawn_cloud_cnur_v3_standby(
+                                    "LAN",
+                                    live_quic_rtt_ms,
+                                    state.consecutive_timeouts,
+                                ) {
+                                    state.maybe_spawn_background_secondary_leg();
+                                }
+                            }
                         }
                     }
                 }
@@ -14303,6 +14357,18 @@ impl MobileImeSession {
                                 {
                                     state.consecutive_timeouts =
                                         state.consecutive_timeouts.saturating_add(1);
+                                    if state.secondary_conn.is_none()
+                                        && state
+                                            .secondary_dial_task
+                                            .as_ref()
+                                            .is_none_or(|t| t.is_finished())
+                                        && state
+                                            .active_peer
+                                            .as_ref()
+                                            .is_some_and(|p| p.channel == "LAN")
+                                    {
+                                        state.maybe_spawn_background_secondary_leg();
+                                    }
                                 }
                             }
                         }
@@ -32489,5 +32555,34 @@ mod tests {
                 "outer_task.abort() during wait_bound MUST stop CNUR v3 UDP pump with zero subsequent packets"
             );
         });
+    }
+
+    #[test]
+    fn stable_lan_skips_proactive_cloud_cnur_v3_standby_while_degraded_lan_and_wan_enable_it() {
+        // Stable low-latency LAN with zero timeouts MUST skip cloud CNUR v3 hot-standby
+        // to avoid consuming cloud relay quota and mirroring packets on local Wi-Fi.
+        assert!(!should_spawn_cloud_cnur_v3_standby("LAN", 2, 0));
+        assert!(!should_spawn_cloud_cnur_v3_standby(
+            "LAN",
+            STABLE_LAN_CLOUD_STANDBY_RTT_MS,
+            0
+        ));
+
+        // Degraded/jittery LAN (elevated QUIC RTT or any timeout) arms CNUR v3 hot-standby on demand.
+        assert!(should_spawn_cloud_cnur_v3_standby(
+            "LAN",
+            STABLE_LAN_CLOUD_STANDBY_RTT_MS + 1,
+            0
+        ));
+        assert!(should_spawn_cloud_cnur_v3_standby("LAN", 4, 1));
+
+        // Cross-network direct legs (OVERLAY / IPv6 / STUN) always arm CNUR v3 hot-standby.
+        assert!(should_spawn_cloud_cnur_v3_standby("OVERLAY", 8, 0));
+        assert!(should_spawn_cloud_cnur_v3_standby("IPv6", 12, 0));
+        assert!(should_spawn_cloud_cnur_v3_standby("STUN", 25, 0));
+
+        // Relay primaries NEVER open a second cloud relay leg.
+        assert!(!should_spawn_cloud_cnur_v3_standby("UDP_RELAY", 80, 2));
+        assert!(!should_spawn_cloud_cnur_v3_standby("RELAY", 80, 2));
     }
 }

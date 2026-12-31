@@ -77,4 +77,17 @@ object PeerChannelLabels {
      */
     fun shouldClearLatenciesOnChannelChange(previousChannel: String?, nextChannel: String?): Boolean =
         previousChannel != nextChannel
+
+    /**
+     * Returns `true` when an in-place leg promotion (such as `ActiveActiveDuplicate` 0 ms failover
+     * from `LAN`/`STUN` to `UDP_RELAY`) changed the live peer's channel or device identity while
+     * keeping the session alive.
+     */
+    fun hasActivePeerChannelOrIdentityChanged(
+        previousDeviceIdHex: String?,
+        previousChannel: String?,
+        nextDeviceIdHex: String?,
+        nextChannel: String?,
+    ): Boolean =
+        previousDeviceIdHex != nextDeviceIdHex || previousChannel != nextChannel
 }

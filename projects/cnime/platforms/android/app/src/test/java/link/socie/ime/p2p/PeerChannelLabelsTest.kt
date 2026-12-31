@@ -75,4 +75,40 @@ class PeerChannelLabelsTest {
         assertTrue(PeerChannelLabels.shouldClearLatenciesOnChannelChange("LAN", "RELAY"))
         assertFalse(PeerChannelLabels.shouldClearLatenciesOnChannelChange("LAN", "LAN"))
     }
+
+    @Test
+    fun detectsInPlaceSecondaryPromotionChannelOrPeerChange() {
+        assertTrue(
+            PeerChannelLabels.hasActivePeerChannelOrIdentityChanged(
+                previousDeviceIdHex = "peer-1",
+                previousChannel = PeerChannelLabels.CHANNEL_LAN,
+                nextDeviceIdHex = "peer-1",
+                nextChannel = PeerChannelLabels.CHANNEL_UDP_RELAY,
+            ),
+        )
+        assertTrue(
+            PeerChannelLabels.hasActivePeerChannelOrIdentityChanged(
+                previousDeviceIdHex = "peer-1",
+                previousChannel = PeerChannelLabels.CHANNEL_STUN,
+                nextDeviceIdHex = "peer-1",
+                nextChannel = PeerChannelLabels.CHANNEL_UDP_RELAY,
+            ),
+        )
+        assertTrue(
+            PeerChannelLabels.hasActivePeerChannelOrIdentityChanged(
+                previousDeviceIdHex = "peer-1",
+                previousChannel = PeerChannelLabels.CHANNEL_LAN,
+                nextDeviceIdHex = "peer-2",
+                nextChannel = PeerChannelLabels.CHANNEL_LAN,
+            ),
+        )
+        assertFalse(
+            PeerChannelLabels.hasActivePeerChannelOrIdentityChanged(
+                previousDeviceIdHex = "peer-1",
+                previousChannel = PeerChannelLabels.CHANNEL_LAN,
+                nextDeviceIdHex = "peer-1",
+                nextChannel = PeerChannelLabels.CHANNEL_LAN,
+            ),
+        )
+    }
 }

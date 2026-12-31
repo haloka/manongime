@@ -64,12 +64,12 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 rqrr = { version = "0.11.0", default-features = false }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "prefer-post-quantum"] }
 rustls-platform-verifier = { version = "0.7.1", default-features = false }
-sdr-wire = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
-sdr-fec = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
-sdr-crypto = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
-sdr-orchestrator = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
-sdr-udp-relay = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
-sdr-quic = { git = "https://github.com/haloka/mini-sdr.git", rev = "0eecac065df9bd42b691a37d6acd9c3c51db7253" }
+sdr-wire = { git = "https://github.com/haloka/mini-sdr.git", rev = "9a75f1119b88526d8375403e77be9c64b5a96e2c" }
+sdr-fec = { git = "https://github.com/haloka/mini-sdr.git", rev = "9a75f1119b88526d8375403e77be9c64b5a96e2c" }
+sdr-crypto = { git = "https://github.com/haloka/mini-sdr.git", rev = "9a75f1119b88526d8375403e77be9c64b5a96e2c" }
+sdr-orchestrator = { git = "https://github.com/haloka/mini-sdr.git", rev = "9a75f1119b88526d8375403e77be9c64b5a96e2c" }
+sdr-udp-relay = { git = "https://github.com/haloka/mini-sdr.git", rev = "9a75f1119b88526d8375403e77be9c64b5a96e2c" }
+sdr-quic = { git = "https://github.com/haloka/mini-sdr.git", rev = "9a75f1119b88526d8375403e77be9c64b5a96e2c" }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.151" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }

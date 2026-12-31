@@ -12722,7 +12722,6 @@ mod tests {
 
     #[test]
     fn passport_refresh_426_protocol_mismatch_logs_warn_and_honors_60m_cooldown() {
-        use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::atomic::AtomicUsize;
 
@@ -12755,16 +12754,10 @@ mod tests {
                 match listener.accept() {
                     Ok((mut s, _)) => {
                         let _ = s.set_nonblocking(false);
-                        let _ = s.set_read_timeout(Some(Duration::from_secs(1)));
-                        let mut buf = [0_u8; 2048];
-                        let _ = s.read(&mut buf);
+                        let _ = read_mock_http_request(&mut s);
                         hits_srv.fetch_add(1, Ordering::AcqRel);
                         let body = r#"{"error":{"code":"protocol_version_mismatch","message":"upgrade","min_protocol_version":2}}"#;
-                        let resp = format!(
-                            "HTTP/1.1 426 Upgrade Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        );
-                        let _ = s.write_all(resp.as_bytes());
+                        write_mock_http_response(&mut s, "426 Upgrade Required", body);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -12812,8 +12805,15 @@ mod tests {
         )
         .unwrap();
 
-        for _ in 0..40 {
-            if hits.load(Ordering::Acquire) >= 1 {
+        // Wait until the worker has processed the 426 response and entered cooldown
+        // (evidenced by the Warn diag event), rather than racing ahead of client read.
+        for _ in 0..80 {
+            let logged_426 = events.lock().unwrap().iter().any(|(lvl, ev, det)| {
+                *lvl == P2pDiagLevel::Warn
+                    && ev == "passport_refresh_proto_mismatch"
+                    && det.contains("cooldown_s=3600")
+            });
+            if logged_426 {
                 break;
             }
             thread::sleep(Duration::from_millis(25));
@@ -14868,7 +14868,6 @@ mod tests {
     async fn r1_p0_02_expired_v3_relay_map_evicted_and_rollback_or_equivocation_refetch_rejected() {
         use ime_p2p_quic::{ClientPublicKey, ClientSigningKey};
         use sdr_wire::{RedactedSecretB64, SdrRelayMapNodeV3, SdrRelayMapV3};
-        use std::io::{Read, Write};
         use std::net::TcpListener;
 
         let ck_seed = [0x92_u8; 32];
@@ -14931,14 +14930,8 @@ mod tests {
         let hub_url = format!("http://{hub_addr}");
         let srv_handle = thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
-                let mut req_buf = [0_u8; 2048];
-                let _ = stream.read(&mut req_buf);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    equiv_body.len(),
-                    equiv_body
-                );
-                let _ = stream.write_all(resp.as_bytes());
+                let _ = read_mock_http_request(&mut stream);
+                write_mock_http_response(&mut stream, "200 OK", &equiv_body);
             }
         });
 

@@ -8349,3 +8349,82 @@ fn clipboard_watcher_blocks_broadcast_when_record_local_item_false_and_blocks_re
     switch.stop();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn windows_sensitive_focus_tracker_emits_redacted_edge_diag_logs() {
+    use std::sync::atomic::AtomicIsize;
+
+    const HWND_SECRET_BOX: isize = 0x4444;
+    static MOCK_FG_HWND: AtomicIsize = AtomicIsize::new(HWND_SECRET_BOX);
+    fn probe() -> isize {
+        MOCK_FG_HWND.load(Ordering::SeqCst)
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cnime-sensitive-edge-diag-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    diag_log::init(Some(&dir), true);
+
+    let tracker = WindowsSensitiveFocusTracker::with_probe_and_sink(probe, Arc::new(|_| {}));
+    let t0 = Instant::now();
+
+    // Edge 1: false -> true
+    assert!(tracker.observe_context_activity_at(10, 9876, 321, true, t0));
+    // Repeated sensitive refreshes MUST NOT emit duplicate log lines.
+    assert!(tracker.observe_context_activity_at(10, 9876, 321, true, t0 + Duration::from_millis(50)));
+    assert!(tracker.refresh_foreground_at(t0 + Duration::from_millis(100)));
+
+    // Exit sensitive box + wait sticky cooldown -> Edge 2: true -> false
+    let t1 = t0 + Duration::from_millis(200);
+    assert!(tracker.observe_context_activity_at(10, 9876, 322, false, t1));
+    assert!(tracker.refresh_foreground_at(t1 + Duration::from_millis(500)));
+    assert!(!tracker.refresh_foreground_at(t1 + WINDOWS_SENSITIVE_COOLDOWN));
+    // Repeated inactive refresh MUST NOT emit duplicate log lines.
+    assert!(!tracker.refresh_foreground_at(t1 + WINDOWS_SENSITIVE_COOLDOWN + Duration::from_secs(1)));
+
+    diag_log::flush();
+    diag_log::set_config_enabled(false);
+    diag_log::flush();
+
+    let log_path = diag_log::log_dir_for(&dir).join(diag_log::HOST_LOG_FILE);
+    let content = fs::read_to_string(&log_path).expect("runtime-diag.log must exist");
+    let current_tid = format!(
+        " tid={} ",
+        unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }
+    );
+    let privacy_lines: Vec<&str> = content
+        .lines()
+        .filter(|line| {
+            line.contains(&current_tid) && line.contains("cat=privacy event=sensitive_context")
+        })
+        .collect();
+    assert_eq!(
+        privacy_lines.len(),
+        2,
+        "expected exactly 2 edge transitions for current test thread (true then false), got:\n{content}"
+    );
+    assert!(
+        privacy_lines[0].ends_with("cat=privacy event=sensitive_context active=true"),
+        "unexpected enter event line: {}",
+        privacy_lines[0]
+    );
+    assert!(
+        privacy_lines[1].ends_with("cat=privacy event=sensitive_context active=false"),
+        "unexpected leave event line: {}",
+        privacy_lines[1]
+    );
+    for line in &privacy_lines {
+        assert!(!line.contains("9876"), "client PID leaked: {line}");
+        assert!(!line.contains("4444"), "HWND hex leaked: {line}");
+        assert!(!line.contains("17476"), "HWND dec leaked: {line}");
+        assert!(!line.contains("321"), "context_id leaked: {line}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

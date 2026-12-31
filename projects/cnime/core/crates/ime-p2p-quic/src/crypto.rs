@@ -253,6 +253,11 @@ pub struct TrustedPeer {
     pub mdns_secret: Option<[u8; MDNS_SECRET_BYTES]>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub hub_only: bool,
+    /// `true` when this peer was present in the most recently applied verified `PeerDirectory`
+    /// (including promoted `!hub_only` QR peers). Reset to `false` when absent from a refreshed
+    /// `PeerDirectory` or on `clear_hub_account_state()`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub in_cloud_directory: bool,
     pub protocol_version: u16,
     /// Dual-signed `Ed25519` handshake subkey unlocking `HybridBalanced` without QR re-scan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -278,6 +283,8 @@ impl fmt::Debug for TrustedPeer {
                 "mdns_secret",
                 &self.mdns_secret.as_ref().map(|_| "<redacted>"),
             )
+            .field("hub_only", &self.hub_only)
+            .field("in_cloud_directory", &self.in_cloud_directory)
             .field("protocol_version", &self.protocol_version)
             .field("has_ed25519_pubkey", &self.ed25519_pubkey.is_some())
             .field("peer_caps", &self.peer_caps)
@@ -346,6 +353,55 @@ fn is_zero_i64(v: &i64) -> bool {
 pub struct CachedLanPeerAddrs {
     pub device_id: [u8; 16],
     pub addrs: Vec<String>,
+}
+
+/// Migrates cached ML-DSA-87-authenticated LAN endpoints when a trusted peer's `device_id`
+/// smoothly upgrades from a local QR random UUID to its authoritative cloud `device_id`.
+/// Preserves endpoint ordering, deduplicates entries, and enforces `MAX_CACHED_LAN_ADDRS_PER_PEER`.
+pub fn migrate_cached_lan_addrs(
+    entries: &mut Vec<CachedLanPeerAddrs>,
+    old_id: [u8; 16],
+    new_id: [u8; 16],
+) -> bool {
+    if old_id == new_id || new_id == [0_u8; 16] {
+        return false;
+    }
+    let mut migrated_addrs: Vec<String> = Vec::new();
+    let mut had_old = false;
+    entries.retain(|entry| {
+        if entry.device_id == old_id {
+            had_old = true;
+            for addr in &entry.addrs {
+                if !migrated_addrs.contains(addr) {
+                    migrated_addrs.push(addr.clone());
+                }
+            }
+            false
+        } else {
+            true
+        }
+    });
+    if !had_old {
+        return false;
+    }
+    if let Some(target) = entries.iter_mut().find(|e| e.device_id == new_id) {
+        for addr in migrated_addrs {
+            if !target.addrs.contains(&addr) {
+                target.addrs.push(addr);
+            }
+        }
+        target.addrs.truncate(MAX_CACHED_LAN_ADDRS_PER_PEER);
+    } else if !migrated_addrs.is_empty() {
+        migrated_addrs.truncate(MAX_CACHED_LAN_ADDRS_PER_PEER);
+        if entries.len() >= MAX_CACHED_LAN_PEERS {
+            entries.remove(0);
+        }
+        entries.push(CachedLanPeerAddrs {
+            device_id: new_id,
+            addrs: migrated_addrs,
+        });
+    }
+    true
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -519,9 +575,31 @@ impl DeviceCredentialsBlob {
         self.sdr_relay_map_v3_sha384 = None;
         self.sdr_relay_map_v3_hub_url = None;
         self.trusted_peers.retain(|p| !p.hub_only);
+        for peer in &mut self.trusted_peers {
+            peer.in_cloud_directory = false;
+        }
         let remaining_ids: Vec<[u8; 16]> = self.trusted_peers.iter().map(|p| p.device_id).collect();
         self.cached_lan_addrs
             .retain(|c| remaining_ids.contains(&c.device_id));
+    }
+
+    /// Returns the exact count of currently trusted, non-revoked peers that belong to the linked
+    /// cloud account's verified `PeerDirectory` (covering both `hub_only` cloud peers and
+    /// promoted `!hub_only` QR peers while excluding pure local-only QR peers and self).
+    #[must_use]
+    pub fn trusted_cloud_peer_count(&self) -> usize {
+        if self.device_token.is_none() || self.dir_seq == 0 {
+            return 0;
+        }
+        self.trusted_peers
+            .iter()
+            .filter(|p| {
+                p.device_id != self.device_id
+                    && p.protocol_version == CNIME_NET_PROTOCOL_VERSION
+                    && (p.in_cloud_directory || p.hub_only)
+                    && !self.is_peer_revoked(&p.device_id, &p.pubkey_sha384)
+            })
+            .count()
     }
 
     /// Records a scoped Ed25519 revocation tombstone bound to `owner_pubkey_sha384` (48 B).
@@ -806,6 +884,7 @@ mod tests {
             mldsa87_pubkey: pc_a.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -867,6 +946,7 @@ mod tests {
             mldsa87_pubkey: pc_b.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: 3,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -926,6 +1006,8 @@ mod tests {
         let hub_peer_id = MlDsa87Identity::generate().unwrap();
         let qr_peer_id = MlDsa87Identity::generate().unwrap();
         let mut blob = DeviceCredentialsBlob::new_unlinked([0x01; 16], &self_id);
+        blob.device_token = Some([0xBB; DEVICE_TOKEN_BYTES]);
+        blob.dir_seq = 2;
         blob.trusted_peers.push(TrustedPeer {
             device_id: [0x02; 16],
             device_name: "Hub-PC".to_owned(),
@@ -935,6 +1017,7 @@ mod tests {
             mldsa87_pubkey: hub_peer_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: true,
+            in_cloud_directory: true,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: Some(hub_peer_id.ed25519_public_key_array()),
             peer_caps: vec!["minisdr_ime_v1".to_owned()],
@@ -949,11 +1032,13 @@ mod tests {
             mldsa87_pubkey: qr_peer_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: true,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: Some(qr_peer_id.ed25519_public_key_array()),
             peer_caps: vec!["minisdr_ime_v1".to_owned()],
             force_cnsa2_strict: false,
         });
+        assert_eq!(blob.trusted_cloud_peer_count(), 2);
         blob.sdr_relay_map_v3_seq = 4;
         blob.sdr_relay_map_v3_sha384 = Some(vec![0xAA; 48]);
         blob.sdr_relay_map_v3_hub_url = Some(DEFAULT_HUB_BASE_URL.to_owned());
@@ -961,6 +1046,8 @@ mod tests {
         blob.clear_hub_account_state();
         assert_eq!(blob.trusted_peers.len(), 1);
         assert_eq!(blob.trusted_peers[0].device_id, [0x03; 16]);
+        assert!(!blob.trusted_peers[0].in_cloud_directory);
+        assert_eq!(blob.trusted_cloud_peer_count(), 0);
         assert_eq!(
             blob.trusted_peers[0].ed25519_pubkey,
             Some(qr_peer_id.ed25519_public_key_array())

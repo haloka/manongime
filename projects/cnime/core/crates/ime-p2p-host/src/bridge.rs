@@ -63,7 +63,8 @@ use ime_p2p_quic::{
     format_sas_grouped, format_uuid, generate_mdns_secret, is_cgnat_100_64_ipv4,
     is_dev_loopback_hub_url, is_tailscale_ipv6, is_tun_vpn_interface_name,
     is_valid_relay_session_id, is_virtual_relay_ip, load_active_relay_map,
-    load_cached_sdr_relay_map_v3, local_sdr_capabilities, parse_uuid_bytes, read_envelope_frame,
+    load_cached_sdr_relay_map_v3, local_sdr_capabilities, migrate_cached_lan_addrs,
+    parse_uuid_bytes, read_envelope_frame,
     read_sdr_control_frame, read_sdr_stream_preamble, recv_cnip_datagram,
     resolve_stun_addrs_v4_only, resolve_udp_relay_addr, run_lan_discovery_responder, sanitize_caps,
     sanitize_device_name, send_cnip_datagram, sha384_bytes, spawn_cnur_v3_relay_client,
@@ -493,6 +494,58 @@ pub struct HubAccountStatusView {
     pub online_peers: usize,
     pub peers: Vec<HubPeerSummaryView>,
     pub pending_lua: Option<PendingLuaView>,
+    #[serde(default)]
+    pub dir_seq: u64,
+    #[serde(default)]
+    pub last_dir_sync_unix: i64,
+    #[serde(default)]
+    pub trusted_cloud_peers: usize,
+    #[serde(default)]
+    pub dir_sync_in_flight: bool,
+    #[serde(default)]
+    pub dir_sync_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir_sync_last_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir_sync_last_error: Option<String>,
+    #[serde(default)]
+    pub dir_sync_cooldown_remaining_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum HubDirectoryRefreshResult {
+    Triggered { prev_sync_seq: u64 },
+    InProgress { prev_sync_seq: u64 },
+    Cooldown { retry_after_secs: u64 },
+    NotLinked,
+    NotRunning,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HubDirSyncState {
+    last_attempt_at: Option<Instant>,
+    trigger_pending: bool,
+    in_flight: bool,
+    sync_seq: u64,
+    last_result_ok: Option<bool>,
+    last_error: Option<String>,
+}
+
+impl HubDirSyncState {
+    fn cooldown_remaining_secs(&self) -> u64 {
+        let Some(last) = self.last_attempt_at else {
+            return 0;
+        };
+        let elapsed = last.elapsed();
+        if elapsed >= PASSPORT_EMERGENCY_MIN_GAP {
+            return 0;
+        }
+        let rem = PASSPORT_EMERGENCY_MIN_GAP.saturating_sub(elapsed);
+        rem.as_secs()
+            .saturating_add(u64::from(rem.subsec_nanos() > 0))
+            .max(1)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -673,6 +726,7 @@ struct HostBridgeContext {
     callee_v3_dedup: Arc<Mutex<CalleeRelayInviteDedupCache>>,
     pairing_ui: Arc<Mutex<PairingUiRuntime>>,
     hub_runtime: Arc<Mutex<HubRuntimeSnapshot>>,
+    dir_sync: Arc<Mutex<HubDirSyncState>>,
     hub_link_state: Option<Arc<Mutex<HubLinkUiState>>>,
     pending_lua: Arc<Mutex<Option<PendingLuaView>>>,
     crdt_sync: Option<CrdtSyncHandler>,
@@ -1229,6 +1283,7 @@ impl P2pHostBridge {
                 peers: initial_peers,
                 ..HubRuntimeSnapshot::default()
             })),
+            dir_sync: Arc::new(Mutex::new(HubDirSyncState::default())),
             hub_link_state,
             pending_lua: Arc::new(Mutex::new(None)),
             crdt_sync,
@@ -1961,6 +2016,12 @@ impl P2pHostBridge {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let dir_sync = ctx
+            .dir_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let dir_sync_cooldown_remaining_secs = dir_sync.cooldown_remaining_secs();
         let Some(blob) = maybe_blob else {
             return Ok(HubAccountStatusView {
                 linked: false,
@@ -1973,12 +2034,22 @@ impl P2pHostBridge {
                 online_peers: connected_fps.len(),
                 peers: rt.peers,
                 pending_lua,
+                dir_seq: 0,
+                last_dir_sync_unix: 0,
+                trusted_cloud_peers: 0,
+                dir_sync_in_flight: dir_sync.in_flight || dir_sync.trigger_pending,
+                dir_sync_seq: dir_sync.sync_seq,
+                dir_sync_last_ok: dir_sync.last_result_ok,
+                dir_sync_last_error: dir_sync.last_error,
+                dir_sync_cooldown_remaining_secs,
             });
         };
+        let linked = blob.device_token.is_some();
         let peers = hub_peer_summaries_from_creds_with_online(&blob, &connected_fps, &rt.peers);
         let online_peers = peers.iter().filter(|p| p.online).count();
+        let trusted_cloud_peers = blob.trusted_cloud_peer_count();
         Ok(HubAccountStatusView {
-            linked: blob.device_token.is_some(),
+            linked,
             device_id_hex: format_uuid(&blob.device_id),
             self_device_name: ctx.pc_device_name.clone(),
             hub_base_url: blob.hub_base_url.clone(),
@@ -1988,7 +2059,54 @@ impl P2pHostBridge {
             online_peers,
             peers,
             pending_lua,
+            dir_seq: if linked { blob.dir_seq } else { 0 },
+            last_dir_sync_unix: if linked {
+                blob.passport_refreshed_at_unix
+            } else {
+                0
+            },
+            trusted_cloud_peers,
+            dir_sync_in_flight: dir_sync.in_flight || dir_sync.trigger_pending,
+            dir_sync_seq: dir_sync.sync_seq,
+            dir_sync_last_ok: dir_sync.last_result_ok,
+            dir_sync_last_error: dir_sync.last_error,
+            dir_sync_cooldown_remaining_secs,
         })
+    }
+
+    fn request_hub_directory_refresh(&self) -> io::Result<HubDirectoryRefreshResult> {
+        let Some(ctx) = &self.ctx else {
+            return Ok(HubDirectoryRefreshResult::NotRunning);
+        };
+        let linked = {
+            let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            ctx.env
+                .credentials
+                .load(&ctx.creds_path)?
+                .is_some_and(|b| b.device_token.is_some())
+        };
+        if !linked {
+            return Ok(HubDirectoryRefreshResult::NotLinked);
+        }
+        let prev_sync_seq = {
+            let mut st = ctx.dir_sync.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.in_flight || st.trigger_pending {
+                return Ok(HubDirectoryRefreshResult::InProgress {
+                    prev_sync_seq: st.sync_seq,
+                });
+            }
+            let cooldown = st.cooldown_remaining_secs();
+            if cooldown > 0 {
+                return Ok(HubDirectoryRefreshResult::Cooldown {
+                    retry_after_secs: cooldown,
+                });
+            }
+            st.trigger_pending = true;
+            ctx.passport_refresh_requested.store(true, Ordering::Release);
+            st.sync_seq
+        };
+        ctx.request_passport_refresh(false);
+        Ok(HubDirectoryRefreshResult::Triggered { prev_sync_seq })
     }
 
     fn respond_pending_lua(&self, accept: bool, expected_sha384_hex: &str) -> io::Result<bool> {
@@ -2037,6 +2155,9 @@ impl P2pHostBridge {
             *ctx.hub_runtime
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = HubRuntimeSnapshot::default();
+            *ctx.dir_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = HubDirSyncState::default();
             ctx.lan_responder_state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -2598,12 +2719,17 @@ impl P2pSwitch {
             let Some(mut blob) = self.env.credentials.load(&path)? else {
                 return Ok(false);
             };
+            let normalized_target: String = device_id_hex
+                .trim()
+                .chars()
+                .filter(|c| *c != '-')
+                .collect();
             let mut removed_fps = Vec::new();
             let mut removed_entries = Vec::new();
             let mut removed_device_ids = Vec::new();
             let before = blob.trusted_peers.len();
             blob.trusted_peers.retain(|peer| {
-                let matches = encode_hex(&peer.device_id).eq_ignore_ascii_case(device_id_hex);
+                let matches = encode_hex(&peer.device_id).eq_ignore_ascii_case(&normalized_target);
                 if matches {
                     let sha = if peer.pubkey_sha384.len() == SHA384_BYTES {
                         peer.pubkey_sha384.clone()
@@ -2647,6 +2773,15 @@ impl P2pSwitch {
                     *sec_slot = Zeroizing::new(*new_secret);
                 }
                 ctx.mdns_refresh_notify.notify_one();
+                {
+                    let mut rt = ctx
+                        .hub_runtime
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let empty = HashSet::new();
+                    rt.peers =
+                        hub_peer_summaries_from_creds_with_online(&blob, &empty, &rt.peers);
+                }
                 sync_trust_state_from_creds(ctx, &blob, &removed_fps, &[])
             } else {
                 Vec::new()
@@ -2690,11 +2825,21 @@ impl P2pSwitch {
                 online_peers: 0,
                 peers: Vec::new(),
                 pending_lua: None,
+                dir_seq: 0,
+                last_dir_sync_unix: 0,
+                trusted_cloud_peers: 0,
+                dir_sync_in_flight: false,
+                dir_sync_seq: 0,
+                dir_sync_last_ok: None,
+                dir_sync_last_error: None,
+                dir_sync_cooldown_remaining_secs: 0,
             });
         };
+        let linked = blob.device_token.is_some();
         let peers = hub_peer_summaries_from_creds(&blob);
+        let trusted_cloud_peers = blob.trusted_cloud_peer_count();
         Ok(HubAccountStatusView {
-            linked: blob.device_token.is_some(),
+            linked,
             device_id_hex: format_uuid(&blob.device_id),
             self_device_name: pc_name,
             hub_base_url: blob.hub_base_url.clone(),
@@ -2704,7 +2849,29 @@ impl P2pSwitch {
             online_peers: 0,
             peers,
             pending_lua: None,
+            dir_seq: if linked { blob.dir_seq } else { 0 },
+            last_dir_sync_unix: if linked {
+                blob.passport_refreshed_at_unix
+            } else {
+                0
+            },
+            trusted_cloud_peers,
+            dir_sync_in_flight: false,
+            dir_sync_seq: 0,
+            dir_sync_last_ok: None,
+            dir_sync_last_error: None,
+            dir_sync_cooldown_remaining_secs: 0,
         })
+    }
+
+    /// Manually triggers a Passport + PeerDirectory sync against `imehub`, guarded by the shared
+    /// 15-second emergency refresh cooldown (`PASSPORT_EMERGENCY_MIN_GAP`).
+    pub fn request_hub_directory_refresh(&self) -> io::Result<HubDirectoryRefreshResult> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            SwitchState::On(bridge) => bridge.request_hub_directory_refresh(),
+            _ => Ok(HubDirectoryRefreshResult::NotRunning),
+        }
     }
 
     /// Starts Hub account linking asynchronously on a background thread so the Win32 UI thread
@@ -2949,6 +3116,28 @@ impl P2pSwitch {
                                         &relay_map,
                                         *relay_map_envelope,
                                     );
+                                    let mut initial_v3_map: Option<VerifiedSdrRelayMapV3> = None;
+                                    if let Ok(v3_client) =
+                                        HubClient::new_with_timeout(&base_url, Duration::from_secs(2))
+                                        && let Ok((v3_map, v3_raw)) = v3_client
+                                            .fetch_sdr_relay_map_v3(
+                                                passport_zero.as_str(),
+                                                &client_keys,
+                                                allow_dev,
+                                            )
+                                    {
+                                        let hub_url_cur = blob.hub_base_url.clone();
+                                        if apply_verified_sdr_relay_map_v3(
+                                            &mut blob,
+                                            &hub_url_cur,
+                                            v3_raw,
+                                            &v3_map,
+                                        )
+                                        .is_ok()
+                                        {
+                                            initial_v3_map = Some(v3_map);
+                                        }
+                                    }
                                     blob.passport = Some((*passport_zero).clone());
                                     blob.passport_expires_at_unix = passport_expires_at_unix;
                                     blob.passport_refreshed_at_unix = now_unix_secs();
@@ -2959,7 +3148,22 @@ impl P2pSwitch {
                                         *ctx.pc_device_id
                                             .lock()
                                             .unwrap_or_else(PoisonError::into_inner) = final_id;
+                                        if let Some(v3_map) = initial_v3_map {
+                                            *ctx.sdr_relay_map_v3_cache
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner) =
+                                                Some((Instant::now(), v3_map));
+                                        }
                                         sync_lan_responder_from_blob(ctx, &blob);
+                                        {
+                                            let mut ds = ctx
+                                                .dir_sync
+                                                .lock()
+                                                .unwrap_or_else(PoisonError::into_inner);
+                                            ds.last_result_ok = Some(true);
+                                            ds.last_error = None;
+                                            ds.sync_seq = ds.sync_seq.wrapping_add(1);
+                                        }
                                         let evicted_fps: Vec<[u8; SHA384_BYTES]> = evicted_pubkeys
                                             .iter()
                                             .map(|pk| sha384_bytes(pk))
@@ -3532,6 +3736,7 @@ async fn handle_quarantined_connection(
         mldsa87_pubkey: peer_pubkey.to_vec(),
         mdns_secret: None,
         hub_only: false,
+        in_cloud_directory: false,
         protocol_version: CNIME_NET_PROTOCOL_VERSION,
         ed25519_pubkey: None,
         peer_caps: Vec::new(),
@@ -3552,10 +3757,32 @@ async fn handle_quarantined_connection(
                 "device credentials missing",
             ));
         };
+        let mut final_peer = new_peer;
+        let mut migrated_old_id: Option<[u8; 16]> = None;
+        if !blob.is_peer_revoked(&peer_device_id, &mobile_fp48)
+            && let Some(existing) = blob
+                .trusted_peers
+                .iter()
+                .find(|p| p.pubkey_sha384 == mobile_fp48.as_slice() && p.mldsa87_pubkey == peer_pubkey)
+        {
+            final_peer.ed25519_pubkey = existing.ed25519_pubkey;
+            final_peer.peer_caps = existing.peer_caps.clone();
+            final_peer.force_cnsa2_strict = existing.force_cnsa2_strict;
+            final_peer.in_cloud_directory = blob.device_token.is_some()
+                && blob.dir_seq > 0
+                && existing.device_id == peer_device_id
+                && (existing.in_cloud_directory || existing.hub_only);
+            if existing.device_id != peer_device_id {
+                migrated_old_id = Some(existing.device_id);
+            }
+        }
         blob.unrevoke_peer(&peer_device_id, &mobile_fp48);
         blob.trusted_peers
             .retain(|p| p.device_id != peer_device_id && p.pubkey_sha384 != mobile_fp48.as_slice());
-        blob.trusted_peers.push(new_peer);
+        blob.trusted_peers.push(final_peer);
+        if let Some(old_id) = migrated_old_id {
+            migrate_cached_lan_addrs(&mut blob.cached_lan_addrs, old_id, peer_device_id);
+        }
         creds_store_io.save(&creds_path_io, &blob)?;
         {
             let mut ut = unified_trust_io
@@ -6045,9 +6272,14 @@ fn sync_trust_state_from_creds(
         for peer in &cur.trusted_peers {
             if let Ok(fp) = <[u8; SHA384_BYTES]>::try_from(peer.pubkey_sha384.as_slice())
                 && new_fps.iter().any(|p| p == &fp)
-                && !names.iter().any(|(k, _)| k == &fp)
             {
-                names.push((fp, peer.device_name.clone()));
+                if let Some((_, slot)) = names.iter_mut().find(|(k, _)| k == &fp) {
+                    if !peer.device_name.is_empty() {
+                        *slot = peer.device_name.clone();
+                    }
+                } else {
+                    names.push((fp, peer.device_name.clone()));
+                }
             }
         }
         for (fp, name) in accepted_names {
@@ -6566,8 +6798,18 @@ fn apply_relay_invites(
         return;
     }
     if allowed_peers.is_empty() {
+        let mut refresh_triggered = false;
+        let passport_ok = !passport.trim().is_empty() && has_matching_linked_passport(ctx, passport);
         for inv in invites {
             log_invite_decision(inv, false, "untrusted");
+            if passport_ok
+                && !refresh_triggered
+                && let Ok(from_id) = parse_uuid_bytes(inv.from_device_id.trim())
+                && should_trigger_untrusted_peer_refresh(ctx, from_id)
+            {
+                ctx.request_passport_refresh(false);
+                refresh_triggered = true;
+            }
         }
         return;
     }
@@ -6609,6 +6851,7 @@ fn apply_relay_invites(
         UdpV3 {
             relay_id: String,
             udp_addr_raw: String,
+            token_arr: [u8; 8],
             token_b64: Zeroizing<String>,
             key_b64: Zeroizing<String>,
             obf_key_b64: Zeroizing<String>,
@@ -6708,15 +6951,6 @@ fn apply_relay_invites(
                         log_invite_decision(invite, false, "bad_target");
                         continue;
                     }
-                    let dedup_ok = ctx
-                        .callee_v3_dedup
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .check_and_insert(raw_sid, token_arr, Instant::now());
-                    if !dedup_ok {
-                        log_invite_decision(invite, false, "dedup");
-                        continue;
-                    }
                     let allow_dev = cfg!(test)
                         || relay_map.nodes.iter().any(|n| {
                             n.id == invite.relay_id.trim()
@@ -6725,6 +6959,7 @@ fn apply_relay_invites(
                     ResolvedInviteTarget::UdpV3 {
                         relay_id: invite.relay_id.trim().to_owned(),
                         udp_addr_raw: v3_addr.to_owned(),
+                        token_arr,
                         token_b64: Zeroizing::new(invite.udp_session_token_b64.clone()),
                         key_b64: Zeroizing::new(invite.udp_binding_key_b64.clone()),
                         obf_key_b64: Zeroizing::new(v3_obf_b64.to_owned()),
@@ -6784,6 +7019,11 @@ fn apply_relay_invites(
         };
         let Some(&peer_fp48) = allowed_peers.get(&from_id) else {
             log_invite_decision(invite, false, "untrusted");
+            if (passport_verified || has_matching_linked_passport(ctx, passport))
+                && should_trigger_untrusted_peer_refresh(ctx, from_id)
+            {
+                ctx.request_passport_refresh(false);
+            }
             continue;
         };
         if !passport_verified {
@@ -6803,7 +7043,21 @@ fn apply_relay_invites(
         }
         if !ctx.is_peer_fp_pinned(&peer_fp48) {
             log_invite_decision(invite, false, "untrusted");
+            if should_trigger_untrusted_peer_refresh(ctx, from_id) {
+                ctx.request_passport_refresh(false);
+            }
             continue;
+        }
+        if let ResolvedInviteTarget::UdpV3 { token_arr, .. } = &resolved_target {
+            let dedup_ok = ctx
+                .callee_v3_dedup
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .check_and_insert(raw_sid, *token_arr, Instant::now());
+            if !dedup_ok {
+                log_invite_decision(invite, false, "dedup");
+                continue;
+            }
         }
 
         let relay_id = NEXT_ACTIVE_RELAY_ID.fetch_add(1, Ordering::Relaxed);
@@ -6952,6 +7206,7 @@ fn apply_relay_invites(
             if let ResolvedInviteTarget::UdpV3 {
                 relay_id: v3_relay_id,
                 udp_addr_raw,
+                token_arr: _,
                 token_b64,
                 key_b64,
                 obf_key_b64,
@@ -7392,8 +7647,43 @@ fn spawn_hub_workers(
     });
 }
 
+fn should_trigger_untrusted_peer_refresh(ctx: &HostBridgeContext, from_id: [u8; 16]) -> bool {
+    let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let Ok(Some(blob)) = ctx.env.credentials.load(&ctx.creds_path) else {
+        return false;
+    };
+    blob.device_token.is_some()
+        && from_id != blob.device_id
+        && !blob.revoked_peer_ids.contains(&from_id)
+}
+
+fn handle_dir_updated_signal(ctx: &HostBridgeContext, remote_dir_seq: u64) -> bool {
+    let (linked, local_dir_seq) = {
+        let _g = ctx.creds_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        ctx.env
+            .credentials
+            .load(&ctx.creds_path)
+            .ok()
+            .flatten()
+            .map_or((false, 0), |b| (b.device_token.is_some(), b.dir_seq))
+    };
+    let should_refresh = linked && remote_dir_seq > local_dir_seq;
+    if should_refresh {
+        ctx.request_passport_refresh(false);
+    }
+    p2p_diag!(
+        ctx.diag_logger,
+        P2pDiagLevel::Info,
+        "dir_updated_received",
+        "remote_dir_seq={} local_dir_seq={} trigger_refresh={}",
+        remote_dir_seq,
+        local_dir_seq,
+        should_refresh
+    );
+    should_refresh
+}
+
 fn run_passport_refresh_worker(ctx: HostBridgeContext, stop_flag: Arc<AtomicBool>) {
-    let mut last_attempt: Option<Instant> = None;
     let mut proto_mismatch_cooldown_until: Option<Instant> = None;
     while !stop_flag.load(Ordering::Acquire) {
         let maybe_creds = {
@@ -7421,19 +7711,33 @@ fn run_passport_refresh_worker(ctx: HostBridgeContext, stop_flag: Arc<AtomicBool
                 || now.saturating_sub(blob.passport_refreshed_at_unix)
                     >= PASSPORT_REFRESH_INTERVAL_SECS;
             let due = force_requested || missing_passport || expiring_soon || stale_24h;
+            let last_attempt = ctx
+                .dir_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .last_attempt_at;
             let gap_ok =
                 last_attempt.is_none_or(|t| t.elapsed() >= PASSPORT_EMERGENCY_MIN_GAP);
             let proto_cooldown_active =
                 proto_mismatch_cooldown_until.is_some_and(|until| Instant::now() < until);
 
             if due && gap_ok && !proto_cooldown_active {
-                ctx.passport_refresh_requested
-                    .store(false, Ordering::Release);
-                last_attempt = Some(Instant::now());
+                {
+                    let mut ds = ctx.dir_sync.lock().unwrap_or_else(PoisonError::into_inner);
+                    ctx.passport_refresh_requested
+                        .store(false, Ordering::Release);
+                    ds.last_attempt_at = Some(Instant::now());
+                    ds.trigger_pending = false;
+                    ds.in_flight = true;
+                }
                 let bench_ms = i16::try_from(HOST_COMPUTE_TELEMETRY.infer_benchmark_ms())
                     .unwrap_or(200)
                     .clamp(0, i16::MAX);
                 let mut refresh_ok = false;
+                let mut sync_outcome: (bool, Option<String>) = (
+                    false,
+                    Some("无法初始化 imehub 客户端".to_owned()),
+                );
                 if let Ok(client) = HubClient::new(&blob.hub_base_url) {
                     match client.refresh_passport(
                         &token,
@@ -7448,6 +7752,7 @@ fn run_passport_refresh_worker(ctx: HostBridgeContext, stop_flag: Arc<AtomicBool
                             let mut self_revoked = false;
                             let mut to_disconnect = Vec::new();
                             let mut new_auth: Option<SignalAuthState> = None;
+                            let mut apply_err_msg: Option<String> = None;
                             if !stop_flag.load(Ordering::Acquire) {
                                 let _g = ctx
                                     .creds_lock
@@ -7547,13 +7852,21 @@ fn run_passport_refresh_worker(ctx: HostBridgeContext, stop_flag: Arc<AtomicBool
                                                     &cur,
                                                     &ctx.client_keys,
                                                 );
+                                            } else {
+                                                apply_err_msg = Some("保存本地设备凭据失败".to_owned());
                                             }
                                         }
-                                        Err(_) => {}
+                                        Err(err) => {
+                                            apply_err_msg = Some(err.to_string());
+                                        }
                                     }
                                 }
                             }
                             if self_revoked {
+                                sync_outcome = (
+                                    false,
+                                    Some("当前设备已在云端移除或凭证已撤销".to_owned()),
+                                );
                                 let _ = ctx.signal_auth_tx.send(None);
                                 ctx.cancel_all_relays();
                                 *ctx.hub_runtime
@@ -7561,7 +7874,12 @@ fn run_passport_refresh_worker(ctx: HostBridgeContext, stop_flag: Arc<AtomicBool
                                     .unwrap_or_else(PoisonError::into_inner) =
                                     HubRuntimeSnapshot::default();
                             } else if let Some(auth) = new_auth {
+                                sync_outcome = (true, None);
                                 let _ = ctx.signal_auth_tx.send(Some(auth));
+                            } else if let Some(msg) = apply_err_msg {
+                                sync_outcome = (false, Some(msg));
+                            } else {
+                                sync_outcome = (true, None);
                             }
                             for fp in &to_disconnect {
                                 ctx.disconnect_peer_fp48(fp);
@@ -7569,12 +7887,17 @@ fn run_passport_refresh_worker(ctx: HostBridgeContext, stop_flag: Arc<AtomicBool
                         }
                         Err(err) if err.is_unauthorized() => {
                             proto_mismatch_cooldown_until = None;
+                            sync_outcome = (
+                                false,
+                                Some("云账号认证已失效，请重新绑定 imehub".to_owned()),
+                            );
                             revoke_hub_token_and_hub_peers(&ctx, &token);
                         }
                         Err(err) if err.is_protocol_version_mismatch() => {
                             proto_mismatch_cooldown_until =
                                 Some(Instant::now() + NODE_PROTO_MISMATCH_COOLDOWN);
                             next_wait = NODE_PROTO_MISMATCH_COOLDOWN;
+                            sync_outcome = (false, Some(err.to_string()));
                             p2p_diag!(
                                 ctx.diag_logger,
                                 P2pDiagLevel::Warn,
@@ -7583,9 +7906,19 @@ fn run_passport_refresh_worker(ctx: HostBridgeContext, stop_flag: Arc<AtomicBool
                                 NODE_PROTO_MISMATCH_COOLDOWN.as_secs()
                             );
                         }
-                        Err(_) => {
+                        Err(err) => {
                             next_wait = PASSPORT_EMERGENCY_MIN_GAP;
+                            sync_outcome = (false, Some(err.to_string()));
                         }
+                    }
+                }
+                {
+                    let mut ds = ctx.dir_sync.lock().unwrap_or_else(PoisonError::into_inner);
+                    if ds.in_flight {
+                        ds.in_flight = false;
+                        ds.sync_seq = ds.sync_seq.wrapping_add(1);
+                        ds.last_result_ok = Some(sync_outcome.0);
+                        ds.last_error = sync_outcome.1;
                     }
                 }
                 // Offline disaster-recovery fallback: if `imehub` is unreachable and cloud nodes
@@ -7628,7 +7961,19 @@ fn run_passport_refresh_worker(ctx: HostBridgeContext, stop_flag: Arc<AtomicBool
                     .map(|u| u.saturating_duration_since(Instant::now()))
                     .unwrap_or(Duration::ZERO);
                 next_wait = gap_rem.max(proto_rem).max(Duration::from_millis(50));
+            } else {
+                // Defensive clear when no refresh is due and no wake request remains pending,
+                // preventing any race from stranding `trigger_pending == true`.
+                let mut ds = ctx.dir_sync.lock().unwrap_or_else(PoisonError::into_inner);
+                if ds.trigger_pending && !ctx.passport_refresh_requested.load(Ordering::Acquire) {
+                    ds.trigger_pending = false;
+                }
             }
+        } else {
+            ctx.dir_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .trigger_pending = false;
         }
 
         let (lock, cvar) = &*ctx.wake_hub;
@@ -8205,10 +8550,11 @@ async fn run_signal_ws_supervisor(
                         {
                             recent_bursts.pop_front();
                         }
-                        let (trusted, rate_limited, sent_targets) =
+                        let (trusted, rate_limited, sent_targets, trigger_untrusted_refresh) =
                             if recent_bursts.len() < MAX_PUNCH_BURSTS_PER_WINDOW {
                                 recent_bursts.push_back(now);
-                                let (allowed_ids, lan_key, self_id) = {
+                                let parsed_from_id = parse_uuid_bytes(sig.from_device_id.trim()).ok();
+                                let (allowed_ids, lan_key, self_id, is_linked, is_revoked) = {
                                     let _g = ctx
                                         .creds_lock
                                         .lock()
@@ -8220,10 +8566,14 @@ async fn run_signal_ws_supervisor(
                                         .flatten()
                                         .filter(|b| b.device_token.is_some())
                                         .map(|b| {
+                                            let rev = parsed_from_id
+                                                .is_some_and(|id| b.revoked_peer_ids.contains(&id));
                                             (
                                                 allowed_punch_device_ids(&b),
                                                 b.lan_discovery_key,
                                                 b.device_id,
+                                                true,
+                                                rev,
                                             )
                                         })
                                         .unwrap_or_default()
@@ -8236,10 +8586,17 @@ async fn run_signal_ws_supervisor(
                                     &ctx.stun_mux_slot,
                                     &rt_handle,
                                 );
-                                (is_trusted, false, sent)
+                                let should_refresh = !is_trusted
+                                    && is_linked
+                                    && !is_revoked
+                                    && parsed_from_id.is_some_and(|id| id != self_id);
+                                (is_trusted, false, sent, should_refresh)
                             } else {
-                                (false, true, 0)
+                                (false, true, 0, false)
                             };
+                        if trigger_untrusted_refresh {
+                            ctx.request_passport_refresh(false);
+                        }
                         p2p_diag!(
                             ctx.diag_logger,
                             P2pDiagLevel::Info,
@@ -8287,6 +8644,9 @@ async fn run_signal_ws_supervisor(
                             handle_signed_revocation_proof(&rev_ctx, &env);
                         })
                         .await;
+                    }
+                    Ok(SignalServerEvent::DirUpdated { dir_seq }) => {
+                        handle_dir_updated_signal(&ctx, dir_seq);
                     }
                     Ok(SignalServerEvent::Unknown) => {}
                     Err(err) => {
@@ -8585,6 +8945,7 @@ mod tests {
             mldsa87_pubkey: pk,
             mdns_secret: None,
             hub_only: true,
+            in_cloud_directory: true,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -8759,6 +9120,7 @@ mod tests {
             mldsa87_pubkey: qr_id.public_key_bytes().to_vec(),
             mdns_secret: Some(qr_secret),
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -8781,8 +9143,9 @@ mod tests {
                 make_dir_device(real_self_uuid, "My-PC", "windows", true, &self_id),
                 // Attacker tries to overwrite QR-paired device_id with attacker's pubkey -> REJECTED!
                 make_dir_device(qr_uuid, "Evil-Overwrite", "android", false, &attacker_id),
-                // Attacker tries to hijack QR-paired pubkey under a different device_id -> REJECTED!
-                make_dir_device([0x44; 16], "Evil-Clone", "android", false, &qr_id),
+                // Authoritative cloud directory promotes the same ML-DSA-87 QR peer to its cloud device_id
+                // while preserving !hub_only LAN trust and mdns_secret (P0-1 unified identity promotion).
+                make_dir_device([0x44; 16], "QR-Phone-Cloud", "android", false, &qr_id),
                 // Revoked pubkey under brand-new device_id -> REJECTED!
                 make_dir_device([0x55; 16], "Revoked-Reborn", "android", false, &revoked_id),
                 // Legitimate Hub-only peer rotates its pubkey -> old pubkey evicted, stays hub_only=true!
@@ -8802,8 +9165,20 @@ mod tests {
         assert_eq!(creds.dir_seq, 2);
         assert_eq!(creds.lan_discovery_key, Some([0x55; 32]));
 
-        let qr_after = creds.trusted_peers.iter().find(|p| p.device_id == qr_uuid).unwrap();
+        assert!(
+            creds
+                .trusted_peers
+                .iter()
+                .all(|p| p.mldsa87_pubkey != attacker_id.public_key_bytes()),
+            "same-device_id / different-pubkey collision must still be rejected"
+        );
+        let qr_after = creds
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == [0x44; 16])
+            .expect("unrevoked QR peer with identical ML-DSA-87 pubkey must smoothly upgrade device_id");
         assert!(!qr_after.hub_only);
+        assert_eq!(qr_after.device_name, "QR-Phone-Cloud");
         assert_eq!(qr_after.mldsa87_pubkey, qr_id.public_key_bytes());
         assert_eq!(qr_after.mdns_secret, Some(qr_secret));
 
@@ -8864,6 +9239,7 @@ mod tests {
             mldsa87_pubkey: phone_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -9412,6 +9788,7 @@ mod tests {
             mldsa87_pubkey: qr_peer_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -10850,6 +11227,7 @@ mod tests {
             mldsa87_pubkey: peer_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -11030,6 +11408,7 @@ mod tests {
             mldsa87_pubkey: qr_peer_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -11329,6 +11708,7 @@ mod tests {
             mldsa87_pubkey: peer_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -11940,6 +12320,7 @@ mod tests {
             mldsa87_pubkey: peer_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -13479,6 +13860,7 @@ mod tests {
             pubkey_sha384: sha384_bytes(&mob_pk).to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -13702,6 +14084,7 @@ mod tests {
             mldsa87_pubkey: mob_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -13873,6 +14256,7 @@ mod tests {
                 mldsa87_pubkey: mob_id_f.public_key_bytes().to_vec(),
                 mdns_secret: None,
                 hub_only: false,
+                in_cloud_directory: false,
                 protocol_version: CNIME_NET_PROTOCOL_VERSION,
                 ed25519_pubkey: None,
                 peer_caps: Vec::new(),
@@ -14101,6 +14485,7 @@ mod tests {
             mldsa87_pubkey: mob_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: Some(mob_ed),
             peer_caps: vec![ime_p2p_quic::CAP_MINISDR_IME_V1.to_owned()],
@@ -14682,6 +15067,7 @@ mod tests {
             mldsa87_pubkey: qr_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: Some(qr_ed),
             peer_caps: vec!["minisdr_ime_v1".to_owned()],
@@ -14696,6 +15082,7 @@ mod tests {
             mldsa87_pubkey: hub_a.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: true,
+            in_cloud_directory: true,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -15122,6 +15509,7 @@ mod tests {
             mldsa87_pubkey: mob_id.public_key_bytes().to_vec(),
             mdns_secret: None,
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -15272,6 +15660,1009 @@ mod tests {
         c1.close(0u32.into(), b"done");
         cli.close();
         srv.close();
+        bridge.stop();
+    }
+
+    #[test]
+    fn untrusted_punch_relay_invite_and_dir_updated_trigger_rate_limited_refresh_and_allow_cnur_v3() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let sk = ClientSigningKey::generate("ck-untrusted-wake").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+        let uid = [0x31; 16];
+        let pc_uuid = [0x32; 16];
+        let phone_local_uuid = [0x33; 16];
+        let phone_cloud_uuid = [0x34; 16];
+        let revoked_uuid = [0x35; 16];
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let phone_id = MlDsa87Identity::generate().unwrap();
+        let revoked_id = MlDsa87Identity::generate().unwrap();
+        let obf_key = [0x5A_u8; 32];
+        let obf_b64 = encode_b64url(&obf_key);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let now_ts = now_unix_secs();
+        let p1 = make_test_passport("p-wake-1", now_ts + 86_400 * 10);
+        let p2 = make_test_passport("p-wake-2", now_ts + 86_400 * 11);
+
+        let dir_v1 = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 1,
+            lan_discovery_key_b64: encode_b64url(&[0x61; 32]),
+            issued_at: now_ts,
+            devices: vec![make_dir_device(pc_uuid, "Host-PC", "windows", true, &pc_id)],
+        };
+        let dir_v1_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_v1, &[&sk]).unwrap();
+        let dir_v1_ver = verify_peer_directory(&dir_v1_env, &ks, Some(uid)).unwrap();
+
+        // Upgraded directory dir_seq=2 now includes `phone_cloud_uuid` with the SAME ML-DSA-87 pubkey
+        // as the locally QR-paired `phone_local_uuid`!
+        let dir_v2 = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 2,
+            lan_discovery_key_b64: encode_b64url(&[0x61; 32]),
+            issued_at: now_ts + 5,
+            devices: vec![
+                make_dir_device(pc_uuid, "Host-PC", "windows", true, &pc_id),
+                make_dir_device(phone_cloud_uuid, "Cloud-Phone", "android", false, &phone_id),
+            ],
+        };
+        let dir_v2_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_v2, &[&sk]).unwrap();
+
+        let rm_wire = RelayMapWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            map_seq: 1,
+            generated_at: now_ts,
+            nodes: vec![RelayMapNode {
+                id: "jp-test-1".to_owned(),
+                region: "jp".to_owned(),
+                signal_base_url: base_url.clone(),
+                relay_ws_base_url: base_url.replacen("http://", "ws://", 1),
+                stun_addrs: Vec::new(),
+                udp_relay_addr: "127.0.0.1:3478".to_owned(),
+                priority: 100,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            }],
+        };
+        let rm_env = sign_envelope(DOMAIN_RELAY_MAP, &rm_wire, &[&sk]).unwrap();
+        let rm_ver = verify_relay_map(&rm_env, &ks, true).unwrap();
+
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_hits_srv = Arc::clone(&refresh_hits);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let p2_srv = p2.clone();
+        let dir_v2_env_srv = dir_v2_env.clone();
+        let rm_env_srv = rm_env.clone();
+        let obf_b64_srv = obf_b64.clone();
+        let base_url_srv = base_url.clone();
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut held_signal_streams = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw = read_mock_http_request(&mut stream);
+                        let (req_line, _) = parse_mock_request_line_and_headers(&raw);
+                        if req_line.contains("/api/v1/ime/signal") {
+                            // Hold `/signal` handshake open so `run_signal_ws_supervisor` does not
+                            // fail with 404 and trigger spurious fallback passport refreshes.
+                            held_signal_streams.push(stream);
+                            continue;
+                        }
+                        if req_line.contains("/api/v1/ime/passport/refresh") {
+                            refresh_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            let body = serde_json::json!({
+                                "passport": p2_srv,
+                                "passport_expires_at": "2036-01-01T00:00:00Z",
+                                "peer_directory": dir_v2_env_srv,
+                                "relay_map": rm_env_srv,
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else if req_line.contains("/api/v1/sdr/relay-map") {
+                            let body = serde_json::json!({
+                                "version": 3,
+                                "map_seq": 1,
+                                "generated_at": now_ts,
+                                "expires_at": now_ts + 3600,
+                                "nodes": [{
+                                    "id": "jp-test-1",
+                                    "region": "jp",
+                                    "signal_base_url": base_url_srv,
+                                    "relay_ws_base_url": base_url_srv.replacen("http://", "ws://", 1),
+                                    "stun_addrs": [],
+                                    "udp_relay_addr": "127.0.0.1:3478",
+                                    "udp_relay_v3_addr": "127.0.0.1:3479",
+                                    "udp_v3_obf_key_b64": obf_b64_srv,
+                                    "priority": 100,
+                                    "protocol_version": CNIME_NET_PROTOCOL_VERSION
+                                }],
+                                "sigs": []
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-untrusted-wake-{}", std::process::id()));
+        let path = dir.join(store.credentials_filename());
+        let mut blob = DeviceCredentialsBlob::new_unlinked(pc_uuid, &pc_id);
+        blob.hub_base_url = base_url.clone();
+        blob.device_token = Some([0x7E; DEVICE_TOKEN_BYTES]);
+        blob.passport = Some(p1.clone());
+        blob.passport_expires_at_unix = now_ts + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_ts; // fresh (NOT due for 24h refresh!)
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: phone_local_uuid,
+            device_name: "QR-Phone".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: phone_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: phone_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            in_cloud_directory: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some([0x29; 32]),
+            peer_caps: vec!["minisdr_ime_v1".to_owned(), "cnur_v3".to_owned()],
+            force_cnsa2_strict: false,
+        });
+        blob.record_revoked_peer(revoked_uuid, &revoked_id.fingerprint_sha384());
+        apply_verified_peer_directory(&mut blob, &dir_v1_ver, true).unwrap();
+        let _ = apply_verified_relay_map(&mut blob, &rm_ver, rm_env.clone());
+        store.save(&path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge = P2pHostBridge::start_from_dir_with_env_and_diag(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            Arc::clone(&ks),
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+            None,
+        )
+        .expect("start bridge");
+        let ctx = bridge.ctx.clone().unwrap();
+
+        // 1) Revoked peer ID must NEVER trigger an untrusted refresh.
+        assert!(!should_trigger_untrusted_peer_refresh(&ctx, revoked_uuid));
+        assert!(should_trigger_untrusted_peer_refresh(&ctx, phone_cloud_uuid));
+
+        // 2) `dir_updated` with stale dir_seq <= local (1) must NOT trigger refresh.
+        assert!(!handle_dir_updated_signal(&ctx, 1));
+        assert!(!ctx.passport_refresh_requested.load(Ordering::Acquire));
+
+        // 3) Receiving an untrusted CNUR v3 relay_invite from `phone_cloud_uuid` MUST trigger
+        //    passport refresh, promote `phone_local_uuid -> phone_cloud_uuid` (preserving `!hub_only`
+        //    and `ed25519_pubkey`), and accept the immediate next `:3479 CNUR v3` invite!
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make_v3_invite = |sid: &str, tok: [u8; 8]| RelayInviteSignal {
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            transport: RelayTransportKind::Udp,
+            session_id: sid.to_owned(),
+            from_device_id: format_uuid(&phone_cloud_uuid),
+            relay_id: "jp-test-1".to_owned(),
+            ws_path: String::new(),
+            expires_in_s: 15,
+            sent_at: "2026-12-31T00:00:00Z".to_owned(),
+            udp_addr: "127.0.0.1:3479".to_owned(),
+            udp_session_token_b64: encode_b64url(&tok),
+            udp_binding_key_b64: encode_b64url(&[0x4B; 32]),
+            udp_max_payload_bytes: 1350,
+            udp_idle_timeout_s: 60,
+            tier: Some("ime_free".to_owned()),
+            server_unix_ms: Some(u64::try_from(now_ts.max(1)).unwrap() * 1000),
+            hard_expire_unix_ms: Some(u64::try_from(now_ts.max(1) + 1800).unwrap() * 1000),
+            hard_expire_in_ms: Some(1_800_000),
+            udp_v3_obf_key_b64: obf_b64.clone(),
+            legs: Some(vec![sdr_wire::PathLegDescriptor {
+                leg_id: 1,
+                kind: sdr_wire::PathLegKind::CnurV3,
+                relay_id: "jp-test-1".to_owned(),
+                udp_addr: Some("127.0.0.1:3479".to_owned()),
+                ws_path: None,
+                priority: 100,
+                max_quic_mtu: 1350,
+                directional_rate_bytes_per_sec: Some(1_000_000),
+                directional_burst_bytes: Some(1_000_000),
+                udp_session_token_b64: None,
+                udp_binding_key_b64: None,
+                udp_v3_obf_key_b64: Some(sdr_wire::RedactedSecretB64::new(obf_b64.clone())),
+                hard_expire_unix_ms: Some(u64::try_from(now_ts.max(1) + 1800).unwrap() * 1000),
+                hard_expire_in_ms: Some(1_800_000),
+            }]),
+        };
+
+        let stop_local = Arc::new(AtomicBool::new(false));
+        let empty_allowed = HashMap::new();
+        let inv1 = make_v3_invite("AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKK1", [1; 8]);
+        let inv_storm_2 = make_v3_invite("AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKK2", [2; 8]);
+        let inv_storm_3 = make_v3_invite("AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKK3", [3; 8]);
+        apply_relay_invites(
+            &ctx,
+            &[inv1, inv_storm_2, inv_storm_3],
+            &rm_ver,
+            &empty_allowed,
+            &p1,
+            rt.handle(),
+            &stop_local,
+        );
+
+        // Wait for background passport refresh worker to promote `phone_local_uuid -> phone_cloud_uuid`.
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        let mut promoted_ok = false;
+        while Instant::now() < wait_deadline {
+            let sync_done = !ctx.dir_sync.lock().unwrap().in_flight;
+            if sync_done
+                && let Ok(Some(cur)) = store.load(&path)
+                && cur.dir_seq == 2
+                && cur.trusted_peers.iter().any(|p| {
+                    p.device_id == phone_cloud_uuid
+                        && !p.hub_only
+                        && p.ed25519_pubkey == Some([0x29; 32])
+                })
+            {
+                promoted_ok = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            promoted_ok,
+            "untrusted relay_invite must trigger passport refresh and smoothly promote local QR peer to cloud device_id"
+        );
+        // Refresh storm suppression: 3 rapid untrusted invites must coalesce into 1 HTTP refresh!
+        assert_eq!(
+            refresh_hits.load(Ordering::Acquire),
+            1,
+            "rapid untrusted invites must coalesce into a single refresh within cooldown"
+        );
+
+        // Verify `hub_account_status` reflects updated `dir_seq=2`, `last_dir_sync_unix > 0`,
+        // `trusted_cloud_peers == 1`, and manual refresh immediately hits cooldown!
+        let status = bridge.hub_account_status().unwrap();
+        assert_eq!(status.dir_seq, 2);
+        assert!(status.last_dir_sync_unix > 0);
+        assert_eq!(status.trusted_cloud_peers, 1);
+        assert_eq!(status.dir_sync_last_ok, Some(true));
+        let manual_during_cool = bridge.request_hub_directory_refresh().unwrap();
+        assert!(
+            matches!(
+                manual_during_cool,
+                HubDirectoryRefreshResult::Cooldown { retry_after_secs } if retry_after_secs >= 1
+            ),
+            "manual refresh right after emergency refresh must respect shared cooldown, got {manual_during_cool:?}"
+        );
+
+        // After refresh, `allowed_relay_peers` immediately includes `phone_cloud_uuid` and
+        // accepts a fresh `:3479 CNUR v3` invite (reserving an active relay session)!
+        let cur_blob = store.load(&path).unwrap().unwrap();
+        let updated_allowed = allowed_relay_peers(&cur_blob);
+        assert!(updated_allowed.contains_key(&phone_cloud_uuid));
+        let inv_after = make_v3_invite("AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJKK4", [4; 8]);
+        let sid_after = inv_after.session_id.clone();
+        apply_relay_invites(
+            &ctx,
+            std::slice::from_ref(&inv_after),
+            &rm_ver,
+            &updated_allowed,
+            &p2,
+            rt.handle(),
+            &stop_local,
+        );
+        let accepted = ctx
+            .relay_state
+            .lock()
+            .unwrap()
+            .seen_sessions
+            .iter()
+            .any(|(s, _)| s == &sid_after);
+        assert!(
+            accepted,
+            "fresh :3479 CNUR v3 invite from promoted cloud_did must be accepted immediately after refresh"
+        );
+
+        // Wait past test cooldown (100ms) and verify manual refresh triggers cleanly, while an
+        // immediate back-to-back duplicate call coalesces into `InProgress` or `Cooldown` (never double `Triggered`)!
+        thread::sleep(PASSPORT_EMERGENCY_MIN_GAP + Duration::from_millis(30));
+        let manual_ok = bridge.request_hub_directory_refresh().unwrap();
+        assert!(
+            matches!(manual_ok, HubDirectoryRefreshResult::Triggered { .. }),
+            "manual refresh after cooldown must trigger, got {manual_ok:?}"
+        );
+        let manual_dup = bridge.request_hub_directory_refresh().unwrap();
+        assert!(
+            matches!(
+                manual_dup,
+                HubDirectoryRefreshResult::InProgress { .. }
+                    | HubDirectoryRefreshResult::Cooldown { .. }
+            ),
+            "back-to-back duplicate manual refresh must coalesce, got {manual_dup:?}"
+        );
+        // Verify promoted peer's display name refreshed in `peer_names`!
+        let peer_name_updated = ctx
+            .peer_names
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(fp, name)| *fp == phone_id.fingerprint_sha384() && name == "Cloud-Phone");
+        assert!(
+            peer_name_updated,
+            "sync_trust_state_from_creds must refresh peer display name on QR->cloud promotion"
+        );
+        // Also verify `dir_updated` with higher `dir_seq=3` returns true.
+        assert!(handle_dir_updated_signal(&ctx, 3));
+
+        done.store(true, Ordering::Release);
+        bridge.stop();
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn signal_ws_untrusted_punch_and_dir_updated_trigger_passport_refresh() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let sk = ClientSigningKey::generate("ck-sig-punch-wake").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+        let uid = [0x41; 16];
+        let pc_uuid = [0x42; 16];
+        let phone_local_uuid = [0x43; 16];
+        let phone_cloud_uuid = [0x44; 16];
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let phone_id = MlDsa87Identity::generate().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let now_ts = now_unix_secs();
+        let p1 = make_test_passport("p-sigwake-1", now_ts + 86_400 * 10);
+        let p2 = make_test_passport("p-sigwake-2", now_ts + 86_400 * 11);
+
+        let dir_v1 = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 1,
+            lan_discovery_key_b64: encode_b64url(&[0x71; 32]),
+            issued_at: now_ts,
+            devices: vec![make_dir_device(pc_uuid, "Host-PC", "windows", true, &pc_id)],
+        };
+        let dir_v1_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_v1, &[&sk]).unwrap();
+        let dir_v1_ver = verify_peer_directory(&dir_v1_env, &ks, Some(uid)).unwrap();
+
+        let dir_v2 = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 2,
+            lan_discovery_key_b64: encode_b64url(&[0x71; 32]),
+            issued_at: now_ts + 5,
+            devices: vec![
+                make_dir_device(pc_uuid, "Host-PC", "windows", true, &pc_id),
+                make_dir_device(phone_cloud_uuid, "Phone-Cloud", "android", false, &phone_id),
+            ],
+        };
+        let dir_v2_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_v2, &[&sk]).unwrap();
+
+        let rm_wire = RelayMapWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            map_seq: 1,
+            generated_at: now_ts,
+            nodes: vec![RelayMapNode {
+                id: "jp-sig-1".to_owned(),
+                region: "jp".to_owned(),
+                signal_base_url: base_url.clone(),
+                relay_ws_base_url: base_url.replacen("http://", "ws://", 1),
+                stun_addrs: Vec::new(),
+                udp_relay_addr: String::new(),
+                priority: 100,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            }],
+        };
+        let rm_env = sign_envelope(DOMAIN_RELAY_MAP, &rm_wire, &[&sk]).unwrap();
+        let rm_ver = verify_relay_map(&rm_env, &ks, true).unwrap();
+
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+        let refresh_hits_srv = Arc::clone(&refresh_hits);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done);
+        let p2_srv = p2.clone();
+        let dir_v2_env_srv = dir_v2_env.clone();
+        let rm_env_srv = rm_env.clone();
+        let phone_cloud_str = format_uuid(&phone_cloud_uuid);
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut ws_conns = Vec::new();
+            let mut pushed_punch = false;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done_srv.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let raw = read_mock_http_request(&mut stream);
+                        let (req_line, headers) = parse_mock_request_line_and_headers(&raw);
+                        if req_line.contains("/api/v1/ime/signal") {
+                            let ws_key = headers
+                                .iter()
+                                .find(|(k, _)| k == "sec-websocket-key")
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or_default();
+                            write_mock_ws_upgrade(&mut stream, &ws_key);
+                            write_mock_ws_text(
+                                &mut stream,
+                                r#"{"type":"welcome","node_id":"jp-sig-1","server_time":"2026-12-31T00:00:00Z","ping_interval_s":25}"#,
+                            );
+                            let _ = read_mock_ws_client_text(&mut stream);
+                            if !pushed_punch {
+                                pushed_punch = true;
+                                // First push untrusted punch from newly cloud-linked phone!
+                                let punch = serde_json::json!({
+                                    "type": "punch",
+                                    "from_device_id": phone_cloud_str,
+                                    "lan_addrs": [],
+                                    "ipv6_addrs": [],
+                                    "stun_ipv4": "203.0.113.55:41890",
+                                    "nat_type": "cone",
+                                    "sent_at": "2026-12-31T00:00:01Z"
+                                })
+                                .to_string();
+                                write_mock_ws_text(&mut stream, &punch);
+                            }
+                            ws_conns.push(stream);
+                        } else if req_line.contains("/api/v1/ime/passport/refresh") {
+                            refresh_hits_srv.fetch_add(1, Ordering::AcqRel);
+                            let body = serde_json::json!({
+                                "passport": p2_srv,
+                                "passport_expires_at": "2036-01-01T00:00:00Z",
+                                "peer_directory": dir_v2_env_srv,
+                                "relay_map": rm_env_srv,
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(ws_conns);
+        });
+
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-sig-punch-wake-{}", std::process::id()));
+        let path = dir.join(store.credentials_filename());
+        let mut blob = DeviceCredentialsBlob::new_unlinked(pc_uuid, &pc_id);
+        blob.hub_base_url = base_url;
+        blob.device_token = Some([0x7D; DEVICE_TOKEN_BYTES]);
+        blob.passport = Some(p1);
+        blob.passport_expires_at_unix = now_ts + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_ts;
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: phone_local_uuid,
+            device_name: "QR-Phone".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: phone_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: phone_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            in_cloud_directory: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some([0x39; 32]),
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        apply_verified_peer_directory(&mut blob, &dir_v1_ver, true).unwrap();
+        let _ = apply_verified_relay_map(&mut blob, &rm_ver, rm_env);
+        store.save(&path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge = P2pHostBridge::start_from_dir_with_env_and_diag(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            Arc::clone(&ks),
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+            None,
+        )
+        .expect("start bridge");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut upgraded = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(cur)) = store.load(&path)
+                && cur.dir_seq == 2
+                && cur
+                    .trusted_peers
+                    .iter()
+                    .any(|p| p.device_id == phone_cloud_uuid && !p.hub_only)
+            {
+                upgraded = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            upgraded,
+            "signal WS punch_received(trusted=false) must wake passport refresh and promote peer"
+        );
+        assert!(refresh_hits.load(Ordering::Acquire) >= 1);
+
+        done.store(true, Ordering::Release);
+        bridge.stop();
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn trusted_cloud_peers_exact_across_off_on_unpair_hyphenated_uuid_unlink_and_trigger_pending_safety() {
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-exact-cloud-peers-{}", std::process::id()));
+        let path = dir.join(store.credentials_filename());
+
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let local_qr_id = MlDsa87Identity::generate().unwrap();
+        let promoted_qr_id = MlDsa87Identity::generate().unwrap();
+        let hub_only_id = MlDsa87Identity::generate().unwrap();
+
+        let pc_uuid = [0x61; 16];
+        let local_qr_uuid = [0x62; 16];
+        let promoted_qr_uuid = [0x63; 16];
+        let hub_only_uuid = [0x64; 16];
+        let now_ts = now_unix_secs();
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(pc_uuid, &pc_id);
+        blob.device_token = Some([0x7E; DEVICE_TOKEN_BYTES]);
+        blob.user_id = Some([0x60; 16]);
+        blob.dir_seq = 5;
+        blob.passport = Some(make_test_passport("p-exact-1", now_ts + 86_400 * 10));
+        blob.passport_expires_at_unix = now_ts + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_ts;
+        // 1) Pure local-only QR peer (`hub_only=false, in_cloud_directory=false`) -> MUST NOT count!
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: local_qr_uuid,
+            device_name: "Pure-Local-Phone".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: local_qr_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: local_qr_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            in_cloud_directory: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        // 2) Promoted QR peer (`hub_only=false, in_cloud_directory=true`) -> MUST count!
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: promoted_qr_uuid,
+            device_name: "Promoted-Phone".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: promoted_qr_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: promoted_qr_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            in_cloud_directory: true,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        // 3) Cloud-only sibling (`hub_only=true, in_cloud_directory=true`) -> MUST count!
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: hub_only_uuid,
+            device_name: "Cloud-Laptop".to_owned(),
+            platform: PlatformKind::MacOS,
+            can_serve_compute: true,
+            pubkey_sha384: hub_only_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: hub_only_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: true,
+            in_cloud_directory: true,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        store.save(&path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let sw = P2pSwitch::new(dir.clone(), "127.0.0.1:0".parse().unwrap(), env);
+
+        // (a) SwitchState::Off must compute exact `trusted_cloud_peers == 2` (NOT `peers.len() == 3`)!
+        let st_off = sw.hub_account_status().unwrap();
+        assert_eq!(st_off.peers.len(), 3);
+        assert_eq!(
+            st_off.trusted_cloud_peers, 2,
+            "SwitchState::Off must exclude pure local-only QR peers from trusted_cloud_peers"
+        );
+
+        // (b) SwitchState::On immediately after startup (before any refresh) must ALSO report 2!
+        sw.apply(true);
+        let st_on = sw.hub_account_status().unwrap();
+        assert_eq!(st_on.peers.len(), 3);
+        assert_eq!(
+            st_on.trusted_cloud_peers, 2,
+            "SwitchState::On at startup must exclude pure local-only QR peers from trusted_cloud_peers"
+        );
+
+        // (c) `unpair_phone` with hyphenated UUID normalizes cleanly, updates `hub_runtime.peers`,
+        //     and immediately decrements `trusted_cloud_peers` from 2 -> 1!
+        let hyphenated_promoted = format_uuid(&promoted_qr_uuid);
+        assert!(
+            sw.unpair_phone(&hyphenated_promoted).unwrap(),
+            "unpair_phone must accept canonical hyphenated UUID"
+        );
+        let st_after_unpair = sw.hub_account_status().unwrap();
+        assert_eq!(st_after_unpair.peers.len(), 2);
+        assert!(
+            !st_after_unpair
+                .peers
+                .iter()
+                .any(|p| p.device_id_hex == hyphenated_promoted),
+            "unpaired peer must disappear from hub_account_status().peers immediately"
+        );
+        assert_eq!(
+            st_after_unpair.trusted_cloud_peers, 1,
+            "unpairing a cloud peer must decrement trusted_cloud_peers immediately"
+        );
+        {
+            let guard = sw.state.lock().unwrap();
+            if let SwitchState::On(ref bridge) = *guard {
+                let ctx = bridge.ctx.as_ref().unwrap();
+                let rt_peers = ctx.hub_runtime.lock().unwrap().peers.clone();
+                assert!(
+                    !rt_peers
+                        .iter()
+                        .any(|p| p.device_id_hex == hyphenated_promoted),
+                    "unpair_phone must refresh ctx.hub_runtime.peers immediately"
+                );
+
+                // (d) Verify `run_passport_refresh_worker` clears a stranded `trigger_pending`
+                //     when `!due` and `passport_refresh_requested == false` so manual refresh
+                //     never gets stuck returning `InProgress`!
+                ctx.passport_refresh_requested
+                    .store(false, Ordering::Release);
+                {
+                    let mut ds = ctx.dir_sync.lock().unwrap();
+                    ds.trigger_pending = true;
+                    ds.in_flight = false;
+                }
+                {
+                    let (lock, cvar) = &*ctx.wake_hub;
+                    let mut w = lock.lock().unwrap();
+                    *w = true;
+                    cvar.notify_all();
+                }
+                let wait_until = Instant::now() + Duration::from_secs(2);
+                let mut cleared = false;
+                while Instant::now() < wait_until {
+                    if !ctx.dir_sync.lock().unwrap().trigger_pending {
+                        cleared = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    cleared,
+                    "run_passport_refresh_worker must clear stranded trigger_pending when !due"
+                );
+            } else {
+                panic!("expected SwitchState::On");
+            }
+        }
+
+        // (e) `unlink_hub_account` drops `hub_only` peers, resets `trusted_cloud_peers == 0`,
+        //     and preserves pure local-only QR peer with `in_cloud_directory == false`.
+        assert!(sw.unlink_hub_account().unwrap());
+        let st_unlinked = sw.hub_account_status().unwrap();
+        assert!(!st_unlinked.linked);
+        assert_eq!(st_unlinked.trusted_cloud_peers, 0);
+        assert_eq!(st_unlinked.peers.len(), 1);
+        assert_eq!(
+            st_unlinked.peers[0].device_id_hex,
+            format_uuid(&local_qr_uuid)
+        );
+
+        sw.apply(false);
+    }
+
+    #[test]
+    fn empty_allowed_peers_untrusted_relay_invite_triggers_refresh_and_v3_dedup_ignores_untrusted() {
+        let sk = ClientSigningKey::generate("ck-empty-allowed-wake").unwrap();
+        let ks = Arc::new(ClientKeySet::new(vec![sk.public_key()]).unwrap());
+        let uid = [0x91; 16];
+        let pc_uuid = [0x92; 16];
+        let phone_cloud_uuid = [0x93; 16];
+        let other_peer_uuid = [0x94; 16];
+        let revoked_uuid = [0x95; 16];
+        let pc_id = MlDsa87Identity::generate().unwrap();
+        let other_id = MlDsa87Identity::generate().unwrap();
+        let revoked_id = MlDsa87Identity::generate().unwrap();
+        let obf_b64 = encode_b64url(&[0x6C_u8; 32]);
+        let now_ts = now_unix_secs();
+        let p1 = make_test_passport("p-empty-allowed-1", now_ts + 86_400 * 10);
+        let wrong_p = make_test_passport("p-wrong-passport", now_ts + 86_400 * 10);
+
+        let rm_wire = RelayMapWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            map_seq: 1,
+            generated_at: now_ts,
+            nodes: vec![RelayMapNode {
+                id: "jp-test-empty".to_owned(),
+                region: "jp".to_owned(),
+                signal_base_url: "http://127.0.0.1:1".to_owned(),
+                relay_ws_base_url: "ws://127.0.0.1:1".to_owned(),
+                stun_addrs: Vec::new(),
+                udp_relay_addr: "127.0.0.1:3478".to_owned(),
+                priority: 100,
+                protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            }],
+        };
+        let rm_env = sign_envelope(DOMAIN_RELAY_MAP, &rm_wire, &[&sk]).unwrap();
+        let rm_ver = verify_relay_map(&rm_env, &ks, true).unwrap();
+
+        let store = Arc::new(InMemoryCredentialsStore::default());
+        let dir = PathBuf::from(format!("mem-empty-allowed-{}", std::process::id()));
+        let path = dir.join(store.credentials_filename());
+        let mut blob = DeviceCredentialsBlob::new_unlinked(pc_uuid, &pc_id);
+        blob.hub_base_url = "http://127.0.0.1:1".to_owned();
+        blob.user_id = Some(uid);
+        blob.user_epoch = 1;
+        blob.dir_seq = 1;
+        blob.device_token = Some([0x77; DEVICE_TOKEN_BYTES]);
+        blob.passport = Some(p1.clone());
+        blob.passport_expires_at_unix = now_ts + 86_400 * 10;
+        blob.passport_refreshed_at_unix = now_ts;
+        blob.record_revoked_peer(revoked_uuid, &revoked_id.fingerprint_sha384());
+        let _ = apply_verified_relay_map(&mut blob, &rm_ver, rm_env.clone());
+        store.save(&path, &blob).unwrap();
+
+        let env = P2pPlatformEnv {
+            probe: Arc::new(DefaultSystemProbe::new(PlatformKind::Windows)),
+            credentials: store.clone(),
+            clipboard: Arc::new(NoopClipboardAdapter),
+        };
+        let mut bridge = P2pHostBridge::start_from_dir_with_env_and_diag(
+            &dir,
+            "127.0.0.1:0".parse().unwrap(),
+            env,
+            Arc::new(Mutex::new(())),
+            None,
+            None,
+            None,
+            None,
+            Arc::clone(&ks),
+            Arc::new(DEFAULT_FALLBACK_RELAY_MAP_URL.to_owned()),
+            None,
+        )
+        .expect("start bridge");
+        let ctx = bridge.ctx.clone().unwrap();
+
+        // Pause background signal/passport churn by draining initial state and setting recent attempt.
+        {
+            let mut ds = ctx.dir_sync.lock().unwrap();
+            ds.last_attempt_at = Some(Instant::now());
+            ds.trigger_pending = false;
+            ds.in_flight = false;
+        }
+        ctx.passport_refresh_requested
+            .store(false, Ordering::Release);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make_v3_inv = |from: [u8; 16], sid: &str, tok: [u8; 8]| RelayInviteSignal {
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            transport: RelayTransportKind::Udp,
+            session_id: sid.to_owned(),
+            from_device_id: format_uuid(&from),
+            relay_id: "jp-test-empty".to_owned(),
+            ws_path: String::new(),
+            expires_in_s: 15,
+            sent_at: "2026-12-31T00:00:00Z".to_owned(),
+            udp_addr: "127.0.0.1:3479".to_owned(),
+            udp_session_token_b64: encode_b64url(&tok),
+            udp_binding_key_b64: encode_b64url(&[0x4D; 32]),
+            udp_max_payload_bytes: 1350,
+            udp_idle_timeout_s: 60,
+            tier: Some("ime_free".to_owned()),
+            server_unix_ms: Some(u64::try_from(now_ts.max(1)).unwrap() * 1000),
+            hard_expire_unix_ms: Some(u64::try_from(now_ts.max(1) + 1800).unwrap() * 1000),
+            hard_expire_in_ms: Some(1_800_000),
+            udp_v3_obf_key_b64: obf_b64.clone(),
+            legs: Some(vec![sdr_wire::PathLegDescriptor {
+                leg_id: 1,
+                kind: sdr_wire::PathLegKind::CnurV3,
+                relay_id: "jp-test-empty".to_owned(),
+                udp_addr: Some("127.0.0.1:3479".to_owned()),
+                ws_path: None,
+                priority: 100,
+                max_quic_mtu: 1350,
+                directional_rate_bytes_per_sec: Some(1_000_000),
+                directional_burst_bytes: Some(1_000_000),
+                udp_session_token_b64: None,
+                udp_binding_key_b64: None,
+                udp_v3_obf_key_b64: Some(sdr_wire::RedactedSecretB64::new(obf_b64.clone())),
+                hard_expire_unix_ms: Some(u64::try_from(now_ts.max(1) + 1800).unwrap() * 1000),
+                hard_expire_in_ms: Some(1_800_000),
+            }]),
+        };
+
+        let stop_local = Arc::new(AtomicBool::new(false));
+        let empty_allowed: HashMap<[u8; 16], [u8; SHA384_BYTES]> = HashMap::new();
+
+        // 1. With empty allowed_peers, revoked sender or mismatched passport MUST NOT trigger refresh.
+        apply_relay_invites(
+            &ctx,
+            &[make_v3_inv(
+                revoked_uuid,
+                "EEEE111122223333444455556666777788889999001",
+                [0xA1; 8],
+            )],
+            &rm_ver,
+            &empty_allowed,
+            &p1,
+            rt.handle(),
+            &stop_local,
+        );
+        assert!(
+            !ctx.passport_refresh_requested.load(Ordering::Acquire),
+            "revoked sender must NOT trigger refresh when allowed_peers is empty"
+        );
+        apply_relay_invites(
+            &ctx,
+            &[make_v3_inv(
+                phone_cloud_uuid,
+                "EEEE111122223333444455556666777788889999002",
+                [0xA2; 8],
+            )],
+            &rm_ver,
+            &empty_allowed,
+            &wrong_p,
+            rt.handle(),
+            &stop_local,
+        );
+        assert!(
+            !ctx.passport_refresh_requested.load(Ordering::Acquire),
+            "mismatched passport must NOT trigger refresh when allowed_peers is empty"
+        );
+
+        // 2. With empty allowed_peers, unrevoked sibling with matching passport MUST trigger refresh!
+        let sid_shared = "EEEE111122223333444455556666777788889999003";
+        let tok_shared = [0xA3; 8];
+        apply_relay_invites(
+            &ctx,
+            &[make_v3_inv(phone_cloud_uuid, sid_shared, tok_shared)],
+            &rm_ver,
+            &empty_allowed,
+            &p1,
+            rt.handle(),
+            &stop_local,
+        );
+        assert!(
+            ctx.passport_refresh_requested.load(Ordering::Acquire),
+            "untrusted relay_invite with empty allowed_peers MUST trigger passport refresh"
+        );
+
+        // 3. With non-empty allowed_peers (containing only `other_peer_uuid`), an untrusted CNUR v3
+        //    invite from `phone_cloud_uuid` MUST trigger refresh AND MUST NOT pollute `callee_v3_dedup`.
+        ctx.passport_refresh_requested
+            .store(false, Ordering::Release);
+        let mut non_empty_allowed = HashMap::new();
+        non_empty_allowed.insert(other_peer_uuid, other_id.fingerprint_sha384());
+        apply_relay_invites(
+            &ctx,
+            &[make_v3_inv(phone_cloud_uuid, sid_shared, tok_shared)],
+            &rm_ver,
+            &non_empty_allowed,
+            &p1,
+            rt.handle(),
+            &stop_local,
+        );
+        assert!(
+            ctx.passport_refresh_requested.load(Ordering::Acquire),
+            "untrusted relay_invite with non-empty allowed_peers must trigger passport refresh"
+        );
+        assert!(
+            ctx.callee_v3_dedup
+                .lock()
+                .unwrap()
+                .check_and_insert(sid_shared, tok_shared, Instant::now()),
+            "untrusted CNUR v3 invite must NOT pollute callee_v3_dedup before trust verification"
+        );
+
+        // 4. Verify `hub_account_status().dir_sync_in_flight` reflects `trigger_pending == true`
+        //    immediately so UI buttons disable without waiting for worker wake-up.
+        {
+            let mut ds = ctx.dir_sync.lock().unwrap();
+            ds.trigger_pending = true;
+            ds.in_flight = false;
+        }
+        let st_pending = bridge.hub_account_status().unwrap();
+        assert!(
+            st_pending.dir_sync_in_flight,
+            "hub_account_status must report dir_sync_in_flight=true while trigger_pending is set"
+        );
+
         bridge.stop();
     }
 }

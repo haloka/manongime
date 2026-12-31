@@ -128,7 +128,7 @@ class QrScanActivity : Activity() {
                 )
                 addView(
                     TextView(this@QrScanActivity).apply {
-                        text = "对准电脑设置「关于 → 配对新手机」二维码"
+                        text = "对准电脑设置「多端协同与备份 → 配对新手机」二维码"
                         setTextColor(0xD9FFFFFF.toInt())
                         setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
                         gravity = Gravity.CENTER

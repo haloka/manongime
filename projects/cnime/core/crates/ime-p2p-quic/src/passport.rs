@@ -14,7 +14,7 @@ use zeroize::Zeroize;
 
 use crate::crypto::{
     DeviceCredentialsBlob, MLDSA87_PUBKEY_BYTES, PlatformKind, SHA384_BYTES, TrustedPeer,
-    encode_hex, sha384_bytes,
+    encode_hex, migrate_cached_lan_addrs, sha384_bytes,
 };
 use crate::hub::{
     RELAY_WS_PATH_PREFIX, extract_authority, format_uuid, is_valid_authority, is_valid_port,
@@ -797,6 +797,7 @@ pub fn verify_peer_directory(
             mldsa87_pubkey: pk_bytes,
             mdns_secret: None,
             hub_only: true,
+            in_cloud_directory: true,
             protocol_version: d.protocol_version,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -2192,13 +2193,33 @@ pub fn apply_verified_peer_directory(
     blob.peer_directory_sha384 = Some(dir.content_sha384.to_vec());
     blob.lan_discovery_key = Some(dir.lan_discovery_key);
 
+    let self_device_id = blob.device_id;
+    let initial_qr_identities: Vec<([u8; 16], Vec<u8>)> = blob
+        .trusted_peers
+        .iter()
+        .filter(|t| !t.hub_only)
+        .map(|t| (t.device_id, t.pubkey_sha384.clone()))
+        .collect();
     let dir_by_id: HashMap<[u8; 16], &VerifiedPeerDirectoryDevice> = dir
         .devices
         .iter()
         .filter(|d| {
-            d.device_id != blob.device_id && d.protocol_version == CNIME_NET_PROTOCOL_VERSION
+            d.device_id != self_device_id && d.protocol_version == CNIME_NET_PROTOCOL_VERSION
         })
         .map(|d| (d.device_id, d))
+        .collect();
+    let active_dir_pubkeys: std::collections::HashSet<Vec<u8>> = dir
+        .devices
+        .iter()
+        .filter(|d| {
+            d.device_id != self_device_id
+                && d.protocol_version == CNIME_NET_PROTOCOL_VERSION
+                && !blob.is_peer_revoked(&d.device_id, &d.trusted_peer.pubkey_sha384)
+                && !initial_qr_identities.iter().any(|(orig_id, orig_sha)| {
+                    *orig_id == d.device_id && orig_sha != &d.trusted_peer.pubkey_sha384
+                })
+        })
+        .map(|d| d.trusted_peer.pubkey_sha384.clone())
         .collect();
 
     let mut evicted_pubkeys = Vec::new();
@@ -2206,6 +2227,10 @@ pub fn apply_verified_peer_directory(
     let mut evicted_ids = Vec::new();
     let mut evicted_ed25519_tombstones: Vec<([u8; sdr_crypto::ED25519_PUBKEY_BYTES], Vec<u8>)> =
         Vec::new();
+    let mut preserved_relink_state: HashMap<
+        Vec<u8>,
+        (Option<[u8; sdr_crypto::ED25519_PUBKEY_BYTES]>, Vec<String>, bool),
+    > = HashMap::new();
     let revoked_peer_ids = &blob.revoked_peer_ids;
     let revoked_pubkey_sha384 = &blob.revoked_pubkey_sha384;
     blob.trusted_peers.retain(|existing| {
@@ -2221,16 +2246,31 @@ pub fn apply_verified_peer_directory(
             .is_some_and(|d| d.trusted_peer.pubkey_sha384 == existing.pubkey_sha384)
             && !is_revoked;
         if !still_active {
-            if let Ok(pk) =
-                <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(existing.mldsa87_pubkey.as_slice())
-            {
-                evicted_pubkeys.push(pk);
+            let same_pubkey_relinked =
+                !is_revoked && active_dir_pubkeys.contains(&existing.pubkey_sha384);
+            if same_pubkey_relinked {
+                let entry = preserved_relink_state
+                    .entry(existing.pubkey_sha384.clone())
+                    .or_insert_with(|| (None, Vec::new(), false));
+                if entry.0.is_none() {
+                    entry.0 = existing.ed25519_pubkey;
+                }
+                if entry.1.is_empty() && !existing.peer_caps.is_empty() {
+                    entry.1 = existing.peer_caps.clone();
+                }
+                entry.2 |= existing.force_cnsa2_strict;
+            } else {
+                if let Ok(pk) =
+                    <[u8; MLDSA87_PUBKEY_BYTES]>::try_from(existing.mldsa87_pubkey.as_slice())
+                {
+                    evicted_pubkeys.push(pk);
+                }
+                evicted_pubkey_sha384.push(existing.pubkey_sha384.clone());
+                if let Some(ed_pk) = existing.ed25519_pubkey {
+                    evicted_ed25519_tombstones.push((ed_pk, existing.pubkey_sha384.clone()));
+                }
             }
-            evicted_pubkey_sha384.push(existing.pubkey_sha384.clone());
             evicted_ids.push(existing.device_id);
-            if let Some(ed_pk) = existing.ed25519_pubkey {
-                evicted_ed25519_tombstones.push((ed_pk, existing.pubkey_sha384.clone()));
-            }
         }
         still_active
     });
@@ -2242,33 +2282,100 @@ pub fn apply_verified_peer_directory(
             .retain(|c| !evicted_ids.contains(&c.device_id));
     }
 
-    let self_device_id = blob.device_id;
+    // Reset cloud-directory membership on `!hub_only` peers before applying `dir.devices`,
+    // so only peers present and accepted in this verified directory are marked `in_cloud_directory`.
+    for peer in &mut blob.trusted_peers {
+        if !peer.hub_only {
+            peer.in_cloud_directory = false;
+        }
+    }
+
+    let mut seen_dir_pubkeys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     for d in dir.devices.iter().filter(|d| {
         d.device_id != self_device_id && d.protocol_version == CNIME_NET_PROTOCOL_VERSION
     }) {
         if blob.is_peer_revoked(&d.device_id, &d.trusted_peer.pubkey_sha384) {
             continue;
         }
-        // Reject any Hub entry colliding with a locally QR-paired (`!hub_only`) peer whose
-        // pubkey OR device_id disagrees.
-        let qr_conflict = blob.trusted_peers.iter().any(|t| {
-            !t.hub_only
-                && ((t.device_id == d.device_id
-                    && t.pubkey_sha384 != d.trusted_peer.pubkey_sha384)
-                    || (t.pubkey_sha384 == d.trusted_peer.pubkey_sha384
-                        && t.device_id != d.device_id))
-        });
-        if qr_conflict {
-            continue;
-        }
-        if let Some(local_qr) = blob.trusted_peers.iter_mut().find(|t| {
+        // Security redline: strictly reject any Hub entry colliding with a locally QR-paired
+        // (`!hub_only`) peer (current or pre-promotion) that has the SAME `device_id` but a
+        // DIFFERENT ML-DSA-87 public key.
+        let id_pubkey_conflict = blob.trusted_peers.iter().any(|t| {
             !t.hub_only
                 && t.device_id == d.device_id
+                && (t.pubkey_sha384 != d.trusted_peer.pubkey_sha384
+                    || t.mldsa87_pubkey != d.trusted_peer.mldsa87_pubkey)
+        }) || initial_qr_identities.iter().any(|(orig_id, orig_sha)| {
+            *orig_id == d.device_id && orig_sha != &d.trusted_peer.pubkey_sha384
+        });
+        if id_pubkey_conflict {
+            continue;
+        }
+        if !seen_dir_pubkeys.insert(d.trusted_peer.pubkey_sha384.clone()) {
+            continue;
+        }
+        // Smooth cloud promotion: if a local unrevoked `!hub_only` peer matches the authoritative
+        // cloud entry's ML-DSA-87 public key (`pubkey_sha384` + raw key bytes), upgrade its
+        // `device_id` from local random UUID to the cloud `device_id` in place while preserving
+        // `!hub_only` LAN trust, `mdns_secret`, bound `ed25519_pubkey`, `peer_caps`, and
+        // migrating `cached_lan_addrs`.
+        if let Some(local_idx) = blob.trusted_peers.iter().position(|t| {
+            !t.hub_only
                 && t.pubkey_sha384 == d.trusted_peer.pubkey_sha384
+                && t.mldsa87_pubkey == d.trusted_peer.mldsa87_pubkey
         }) {
-            local_qr.device_name = d.device_name.clone();
-            local_qr.platform = d.platform;
-            local_qr.can_serve_compute = d.can_serve_compute;
+            let old_id = blob.trusted_peers[local_idx].device_id;
+            if blob.is_peer_revoked(&old_id, &blob.trusted_peers[local_idx].pubkey_sha384) {
+                continue;
+            }
+            let mut merged_ed = blob.trusted_peers[local_idx].ed25519_pubkey;
+            let mut merged_caps = blob.trusted_peers[local_idx].peer_caps.clone();
+            let mut merged_strict = blob.trusted_peers[local_idx].force_cnsa2_strict;
+            for (idx, p) in blob.trusted_peers.iter().enumerate() {
+                if idx != local_idx
+                    && p.hub_only
+                    && p.pubkey_sha384 == d.trusted_peer.pubkey_sha384
+                {
+                    if merged_ed.is_none() {
+                        merged_ed = p.ed25519_pubkey;
+                    }
+                    if merged_caps.is_empty() {
+                        merged_caps = p.peer_caps.clone();
+                    }
+                    merged_strict |= p.force_cnsa2_strict;
+                }
+            }
+            if let Some((prev_ed, prev_caps, prev_strict)) =
+                preserved_relink_state.get(&d.trusted_peer.pubkey_sha384)
+            {
+                if merged_ed.is_none() {
+                    merged_ed = *prev_ed;
+                }
+                if merged_caps.is_empty() && !prev_caps.is_empty() {
+                    merged_caps = prev_caps.clone();
+                }
+                merged_strict |= *prev_strict;
+            }
+            {
+                let local_qr = &mut blob.trusted_peers[local_idx];
+                local_qr.device_id = d.device_id;
+                local_qr.device_name = d.device_name.clone();
+                local_qr.platform = d.platform;
+                local_qr.can_serve_compute = d.can_serve_compute;
+                local_qr.in_cloud_directory = true;
+                local_qr.protocol_version = d.protocol_version;
+                local_qr.ed25519_pubkey = merged_ed;
+                local_qr.peer_caps = merged_caps;
+                local_qr.force_cnsa2_strict = merged_strict;
+            }
+            blob.trusted_peers.retain(|p| {
+                !p.hub_only
+                    || (p.device_id != d.device_id
+                        && p.pubkey_sha384 != d.trusted_peer.pubkey_sha384)
+            });
+            if old_id != d.device_id {
+                migrate_cached_lan_addrs(&mut blob.cached_lan_addrs, old_id, d.device_id);
+            }
             continue;
         }
         let mut rotated_old_tombstone: Option<([u8; sdr_crypto::ED25519_PUBKEY_BYTES], Vec<u8>)> =
@@ -2311,7 +2418,19 @@ pub fn apply_verified_peer_directory(
             updated.force_cnsa2_strict = preserved_strict;
             *existing = updated;
         } else {
-            blob.trusted_peers.push(d.trusted_peer.clone());
+            let mut inserted = d.trusted_peer.clone();
+            if let Some((prev_ed, prev_caps, prev_strict)) =
+                preserved_relink_state.get(&d.trusted_peer.pubkey_sha384)
+            {
+                if inserted.ed25519_pubkey.is_none() {
+                    inserted.ed25519_pubkey = *prev_ed;
+                }
+                if inserted.peer_caps.is_empty() && !prev_caps.is_empty() {
+                    inserted.peer_caps = prev_caps.clone();
+                }
+                inserted.force_cnsa2_strict |= *prev_strict;
+            }
+            blob.trusted_peers.push(inserted);
         }
         if let Some((old_ed, old_sha)) = rotated_old_tombstone {
             blob.record_revoked_ed25519_tombstone(old_ed, &old_sha);
@@ -2834,5 +2953,579 @@ mod tests {
         assert!(reject_non_public_literal_host("::ffff:100.64.0.1").is_err());
         assert!(reject_non_public_literal_host("198.18.0.5").is_err());
         assert!(reject_non_public_literal_host("relay-jp1.socie.link").is_ok());
+    }
+
+    #[test]
+    fn peer_directory_smooth_cloud_promotion_and_security_boundaries() {
+        let sk = ClientSigningKey::generate("ck-promote").unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let peer_a = MlDsa87Identity::generate().unwrap();
+        let peer_imposter = MlDsa87Identity::generate().unwrap();
+        let peer_revoked = MlDsa87Identity::generate().unwrap();
+        let peer_hub_only = MlDsa87Identity::generate().unwrap();
+
+        let uid = [0x10_u8; 16];
+        let self_did = [0x11_u8; 16];
+        let peer_a_local_did = [0x21_u8; 16];
+        let peer_a_cloud_did = [0x22_u8; 16];
+        let peer_imposter_collision_did = [0x31_u8; 16];
+        let peer_revoked_local_did = [0x41_u8; 16];
+        let peer_revoked_cloud_did = [0x42_u8; 16];
+        let peer_hub_only_did = [0x51_u8; 16];
+        let lan_key = [0x7A_u8; 32];
+        let ed_subkey = [0x8B_u8; 32];
+        let mdns_sec = [0x9C_u8; 32];
+        let initial_caps = vec!["minisdr_ime_v1".to_owned(), "cnur_v3".to_owned()];
+
+        // 1) Flow ①: Local QR-paired peer A (`!hub_only`) with local random `device_id`,
+        //    bound `ed25519_pubkey`, `peer_caps`, `mdns_secret`, and `cached_lan_addrs`.
+        let mut blob = DeviceCredentialsBlob::new_unlinked(self_did, &self_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: peer_a_local_did,
+            device_name: "Local-QR-Name".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: peer_a.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: peer_a.public_key_bytes().to_vec(),
+            mdns_secret: Some(mdns_sec),
+            hub_only: false,
+            in_cloud_directory: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(ed_subkey),
+            peer_caps: initial_caps.clone(),
+            force_cnsa2_strict: true,
+        });
+        assert!(blob.record_authenticated_lan_addr(
+            peer_a_local_did,
+            "192.168.50.10:41890".parse().unwrap(),
+            false,
+        ));
+        // Also seed a second local `!hub_only` peer whose `device_id` will collide with imposter!
+        let local_victim = MlDsa87Identity::generate().unwrap();
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: peer_imposter_collision_did,
+            device_name: "Local-Pinned-Peer".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: local_victim.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: local_victim.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            in_cloud_directory: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        // Seed a locally revoked peer (revoked by local `device_id` + `pubkey_sha384`).
+        blob.record_revoked_peer(peer_revoked_local_did, &peer_revoked.fingerprint_sha384());
+
+        let make_dev_wire =
+            |did: [u8; 16], name: &str, plat: &str, compute: bool, id: &MlDsa87Identity| {
+                PeerDirectoryDeviceWire {
+                    device_id: format_uuid(&did),
+                    device_name: name.to_owned(),
+                    platform: plat.to_owned(),
+                    can_serve_compute: compute,
+                    mldsa87_pubkey_b64: BASE64_STD.encode(id.public_key_bytes()),
+                    pubkey_sha384_hex: encode_hex(&id.fingerprint_sha384()),
+                    passport_gen: 1,
+                    protocol_version: CNIME_NET_PROTOCOL_VERSION,
+                }
+            };
+
+        let dir_wire = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 1,
+            lan_discovery_key_b64: encode_b64url(&lan_key),
+            issued_at: 1_798_500_000,
+            devices: vec![
+                make_dev_wire(self_did, "Self-Host", "windows", true, &self_id),
+                // Peer A upgraded to cloud `device_id` with SAME ML-DSA-87 pubkey -> MUST promote!
+                make_dev_wire(peer_a_cloud_did, "Cloud-Name-A", "windows", true, &peer_a),
+                // Same `device_id` as `local_victim` but DIFFERENT pubkey -> MUST reject!
+                make_dev_wire(
+                    peer_imposter_collision_did,
+                    "Imposter-Host",
+                    "windows",
+                    true,
+                    &peer_imposter,
+                ),
+                // Revoked pubkey presenting a brand-new cloud `device_id` -> MUST NOT revive!
+                make_dev_wire(
+                    peer_revoked_cloud_did,
+                    "Revoked-Attempt",
+                    "android",
+                    false,
+                    &peer_revoked,
+                ),
+                // Normal cloud-only sibling device -> inserted as `hub_only = true`.
+                make_dev_wire(
+                    peer_hub_only_did,
+                    "Hub-Sibling",
+                    "macos",
+                    true,
+                    &peer_hub_only,
+                ),
+            ],
+        };
+        let env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_wire, &[&sk]).unwrap();
+        let verified = verify_peer_directory(&env, &ks, Some(uid)).unwrap();
+        apply_verified_peer_directory(&mut blob, &verified, true).unwrap();
+
+        // Peer A must have smoothly upgraded to `peer_a_cloud_did` with NO duplicate entries,
+        // preserving `!hub_only`, `mdns_secret`, `ed25519_pubkey`, `peer_caps`, and `force_cnsa2_strict`.
+        let matching_a: Vec<&TrustedPeer> = blob
+            .trusted_peers
+            .iter()
+            .filter(|p| p.pubkey_sha384 == peer_a.fingerprint_sha384())
+            .collect();
+        assert_eq!(matching_a.len(), 1, "must not duplicate promoted QR peer");
+        let promoted = matching_a[0];
+        assert_eq!(promoted.device_id, peer_a_cloud_did);
+        assert_eq!(promoted.device_name, "Cloud-Name-A");
+        assert_eq!(promoted.platform, PlatformKind::Windows);
+        assert!(promoted.can_serve_compute);
+        assert!(!promoted.hub_only, "promoted QR peer must retain !hub_only LAN trust");
+        assert_eq!(promoted.mdns_secret, Some(mdns_sec));
+        assert_eq!(promoted.ed25519_pubkey, Some(ed_subkey));
+        assert_eq!(promoted.peer_caps, initial_caps);
+        assert!(promoted.force_cnsa2_strict);
+
+        // `cached_lan_addrs` must have migrated from `peer_a_local_did` -> `peer_a_cloud_did`!
+        assert!(
+            !blob
+                .cached_lan_addrs
+                .iter()
+                .any(|c| c.device_id == peer_a_local_did)
+        );
+        let migrated_lan = blob
+            .cached_lan_addrs
+            .iter()
+            .find(|c| c.device_id == peer_a_cloud_did)
+            .expect("cached_lan_addrs must migrate to promoted cloud device_id");
+        assert_eq!(migrated_lan.addrs, vec!["192.168.50.10:41890".to_owned()]);
+
+        // Same `device_id` with different pubkey MUST still be strictly rejected!
+        let victim = blob
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == peer_imposter_collision_did)
+            .expect("local pinned peer must remain intact");
+        assert_eq!(victim.pubkey_sha384, local_victim.fingerprint_sha384());
+        assert!(
+            !blob
+                .trusted_peers
+                .iter()
+                .any(|p| p.pubkey_sha384 == peer_imposter.fingerprint_sha384())
+        );
+
+        // Revoked device MUST NOT revive even with a new cloud `device_id`!
+        assert!(
+            !blob
+                .trusted_peers
+                .iter()
+                .any(|p| p.pubkey_sha384 == peer_revoked.fingerprint_sha384()
+                    || p.device_id == peer_revoked_cloud_did)
+        );
+
+        // Cloud-only sibling exists with `hub_only = true`.
+        let hub_peer = blob
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == peer_hub_only_did)
+            .expect("hub_only peer should be added");
+        assert!(hub_peer.hub_only);
+
+        // 2) Flow ③: Unlink cloud account (`clear_hub_account_state`) preserves promoted `!hub_only`
+        //    peer, its `ed25519_pubkey`, `mdns_secret`, and migrated `cached_lan_addrs`, while
+        //    stripping `hub_only` peers!
+        blob.clear_hub_account_state();
+        assert!(
+            !blob
+                .trusted_peers
+                .iter()
+                .any(|p| p.device_id == peer_hub_only_did),
+            "unlink must remove hub_only peers"
+        );
+        let retained_a = blob
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == peer_a_cloud_did)
+            .expect("unlink must keep promoted !hub_only peer for LAN direct");
+        assert!(!retained_a.hub_only);
+        assert_eq!(retained_a.ed25519_pubkey, Some(ed_subkey));
+        assert_eq!(retained_a.mdns_secret, Some(mdns_sec));
+        assert!(
+            blob.cached_lan_addrs
+                .iter()
+                .any(|c| c.device_id == peer_a_cloud_did),
+            "unlink must preserve cached LAN addrs of retained !hub_only peer"
+        );
+
+        // 3) Flow ④: Explicit revocation of promoted peer prevents re-addition on subsequent
+        //    directory refresh (even with bumped `dir_seq`).
+        blob.record_revoked_peer(peer_a_cloud_did, &peer_a.fingerprint_sha384());
+        blob.trusted_peers.retain(|p| p.device_id != peer_a_cloud_did);
+        let mut dir_wire2 = dir_wire;
+        dir_wire2.dir_seq = 2;
+        dir_wire2.issued_at += 60;
+        let env2 = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_wire2, &[&sk]).unwrap();
+        let verified2 = verify_peer_directory(&env2, &ks, Some(uid)).unwrap();
+        apply_verified_peer_directory(&mut blob, &verified2, true).unwrap();
+        assert!(
+            !blob
+                .trusted_peers
+                .iter()
+                .any(|p| p.pubkey_sha384 == peer_a.fingerprint_sha384()
+                    || p.device_id == peer_a_cloud_did),
+            "revoked peer must never revive on PeerDirectory refresh"
+        );
+    }
+
+    #[test]
+    fn peer_directory_rejects_post_promotion_old_id_collision_duplicate_pubkey_and_preserves_relinked_subkey() {
+        let sk = ClientSigningKey::generate("ck-adv-promote").unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let uid = [0x91_u8; 16];
+        let self_did = [0x92_u8; 16];
+        let qr_old_did = [0xA1_u8; 16];
+        let qr_cloud_did = [0xA2_u8; 16];
+        let qr_dup_did = [0xA3_u8; 16];
+        let hub_old_did = [0xB1_u8; 16];
+        let hub_new_did = [0xB2_u8; 16];
+
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let peer_a = MlDsa87Identity::generate().unwrap();
+        let imposter = MlDsa87Identity::generate().unwrap();
+        let peer_relinked = MlDsa87Identity::generate().unwrap();
+        let relinked_ed = [0xE5_u8; 32];
+
+        let mut blob = DeviceCredentialsBlob::new_unlinked(self_did, &self_id);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: qr_old_did,
+            device_name: "QR-Local".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: peer_a.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: peer_a.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            in_cloud_directory: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: hub_old_did,
+            device_name: "Relinked-Old".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: peer_relinked.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: peer_relinked.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: true,
+            in_cloud_directory: true,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(relinked_ed),
+            peer_caps: vec!["cnur_v3".to_owned()],
+            force_cnsa2_strict: true,
+        });
+
+        let make_dev = |id: [u8; 16], name: &str, kp: &MlDsa87Identity| PeerDirectoryDeviceWire {
+            device_id: format_uuid(&id),
+            device_name: name.to_owned(),
+            platform: "windows".to_owned(),
+            can_serve_compute: true,
+            mldsa87_pubkey_b64: BASE64_STD.encode(kp.public_key_bytes()),
+            pubkey_sha384_hex: encode_hex(&kp.fingerprint_sha384()),
+            passport_gen: 1,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+        };
+        // 1) Duplicate pubkey in one PeerDirectory must be rejected outright by `verify_peer_directory`.
+        let dup_dir_wire = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 1,
+            lan_discovery_key_b64: encode_b64url(&[0x33_u8; 32]),
+            issued_at: 1_800_000_000,
+            devices: vec![
+                make_dev(self_did, "Self", &self_id),
+                make_dev(qr_cloud_did, "Cloud-A", &peer_a),
+                make_dev(qr_dup_did, "Cloud-A-Dup", &peer_a),
+            ],
+        };
+        let dup_env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dup_dir_wire, &[&sk]).unwrap();
+        assert!(
+            matches!(
+                verify_peer_directory(&dup_env, &ks, Some(uid)),
+                Err(EnvelopeError::InvalidPayload(_))
+            ),
+            "verify_peer_directory must reject duplicate pubkey_sha384_hex"
+        );
+
+        // 2) Valid PeerDirectory with post-promotion old-ID collision and relinked active hub_only peer.
+        let dir_wire = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 1,
+            lan_discovery_key_b64: encode_b64url(&[0x33_u8; 32]),
+            issued_at: 1_800_000_000,
+            devices: vec![
+                make_dev(self_did, "Self", &self_id),
+                // First promotes peer_a from qr_old_did -> qr_cloud_did.
+                make_dev(qr_cloud_did, "Cloud-A", &peer_a),
+                // Post-promotion collision reusing qr_old_did with imposter pubkey must be REJECTED!
+                make_dev(qr_old_did, "Imposter-OldId", &imposter),
+                // Same unrevoked hub_only pubkey relinked under hub_new_did must preserve ed25519 & NOT tombstone it!
+                make_dev(hub_new_did, "Relinked-New", &peer_relinked),
+            ],
+        };
+        let env = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir_wire, &[&sk]).unwrap();
+        let verified = verify_peer_directory(&env, &ks, Some(uid)).unwrap();
+        apply_verified_peer_directory(&mut blob, &verified, true).unwrap();
+
+        let a_after = blob
+            .trusted_peers
+            .iter()
+            .find(|p| p.pubkey_sha384 == peer_a.fingerprint_sha384())
+            .expect("peer_a must be present");
+        assert_eq!(a_after.device_id, qr_cloud_did);
+        assert!(
+            !blob
+                .trusted_peers
+                .iter()
+                .any(|p| p.pubkey_sha384 == imposter.fingerprint_sha384()),
+            "imposter reusing pre-promotion QR device_id must be rejected"
+        );
+        let relinked_after = blob
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == hub_new_did)
+            .expect("relinked peer must be present under new device_id");
+        assert_eq!(relinked_after.ed25519_pubkey, Some(relinked_ed));
+        assert_eq!(relinked_after.peer_caps, vec!["cnur_v3".to_owned()]);
+        assert!(relinked_after.force_cnsa2_strict);
+        assert!(
+            !blob
+                .revoked_ed25519_tombstones
+                .iter()
+                .any(|t| t.ed25519_pubkey == relinked_ed),
+            "relinked active pubkey must NOT tombstone its own Ed25519 subkey"
+        );
+    }
+
+    #[test]
+    fn peer_directory_colliding_relink_evicts_old_hub_only_and_tracks_in_cloud_directory_across_four_flows() {
+        let sk = ClientSigningKey::generate("ck-4flows-collision").unwrap();
+        let ks = ClientKeySet::new(vec![sk.public_key()]).unwrap();
+        let uid = [0xC1_u8; 16];
+        let self_did = [0xC2_u8; 16];
+        let qr_local_only_did = [0xC3_u8; 16];
+        let hub_removed_old_did = [0xC4_u8; 16];
+        let flow2_cloud_did = [0xC5_u8; 16];
+
+        let self_id = MlDsa87Identity::generate().unwrap();
+        let qr_local_id = MlDsa87Identity::generate().unwrap();
+        let hub_removed_id = MlDsa87Identity::generate().unwrap();
+        let flow2_peer_id = MlDsa87Identity::generate().unwrap();
+        let hub_removed_ed = [0x5E_u8; 32];
+        let flow2_ed = [0x6F_u8; 32];
+
+        let make_dev = |id: [u8; 16], name: &str, kp: &MlDsa87Identity| PeerDirectoryDeviceWire {
+            device_id: format_uuid(&id),
+            device_name: name.to_owned(),
+            platform: "windows".to_owned(),
+            can_serve_compute: true,
+            mldsa87_pubkey_b64: BASE64_STD.encode(kp.public_key_bytes()),
+            pubkey_sha384_hex: encode_hex(&kp.fingerprint_sha384()),
+            passport_gen: 1,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+        };
+
+        // 1) Regression for `active_dir_pubkeys` collision edge case:
+        //    - Local `!hub_only` peer pinned at `qr_local_only_did` with `qr_local_id`.
+        //    - Existing `hub_only` peer pinned at `hub_removed_old_did` with `hub_removed_id` + `hub_removed_ed`.
+        //    - New directory removes `hub_removed_old_did`, and a colliding entry tries to bind
+        //      `hub_removed_id` under `qr_local_only_did` (same device_id as local QR peer, diff pubkey).
+        //    The colliding entry MUST be excluded from `active_dir_pubkeys`, so `hub_removed_old_did`
+        //    IS evicted AND `hub_removed_ed` IS tombstoned!
+        let mut blob = DeviceCredentialsBlob::new_unlinked(self_did, &self_id);
+        blob.device_token = Some([0xDD_u8; crate::crypto::DEVICE_TOKEN_BYTES]);
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: qr_local_only_did,
+            device_name: "Pure-Local-QR".to_owned(),
+            platform: PlatformKind::Android,
+            can_serve_compute: false,
+            pubkey_sha384: qr_local_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: qr_local_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: false,
+            in_cloud_directory: false,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: None,
+            peer_caps: Vec::new(),
+            force_cnsa2_strict: false,
+        });
+        blob.trusted_peers.push(TrustedPeer {
+            device_id: hub_removed_old_did,
+            device_name: "Removed-Hub-Peer".to_owned(),
+            platform: PlatformKind::Windows,
+            can_serve_compute: true,
+            pubkey_sha384: hub_removed_id.fingerprint_sha384().to_vec(),
+            mldsa87_pubkey: hub_removed_id.public_key_bytes().to_vec(),
+            mdns_secret: None,
+            hub_only: true,
+            in_cloud_directory: true,
+            protocol_version: CNIME_NET_PROTOCOL_VERSION,
+            ed25519_pubkey: Some(hub_removed_ed),
+            peer_caps: vec!["cnur_v3".to_owned()],
+            force_cnsa2_strict: false,
+        });
+
+        let dir1_wire = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 1,
+            lan_discovery_key_b64: encode_b64url(&[0x44_u8; 32]),
+            issued_at: 1_800_100_000,
+            devices: vec![
+                make_dev(self_did, "Self", &self_id),
+                // Collides with local QR peer's `device_id` using `hub_removed_id`'s pubkey!
+                make_dev(qr_local_only_did, "Colliding-Relink", &hub_removed_id),
+                // Flow ② peer added via cloud login first.
+                make_dev(flow2_cloud_did, "Flow2-Cloud-PC", &flow2_peer_id),
+            ],
+        };
+        let env1 = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir1_wire, &[&sk]).unwrap();
+        let ver1 = verify_peer_directory(&env1, &ks, Some(uid)).unwrap();
+        let out1 = apply_verified_peer_directory(&mut blob, &ver1, true).unwrap();
+        match out1 {
+            ApplyPeerDirOutcome::Applied {
+                evicted_pubkey_sha384,
+                ..
+            } => {
+                assert!(
+                    evicted_pubkey_sha384
+                        .iter()
+                        .any(|h| h.as_slice() == hub_removed_id.fingerprint_sha384().as_slice()),
+                    "removed hub_only peer whose pubkey collided with a local QR device_id must be evicted"
+                );
+            }
+            ApplyPeerDirOutcome::SelfRevoked { .. } => panic!("must not self-revoke"),
+        }
+        assert!(
+            !blob
+                .trusted_peers
+                .iter()
+                .any(|p| p.pubkey_sha384 == hub_removed_id.fingerprint_sha384()),
+            "colliding entry must be rejected and old hub_only peer removed"
+        );
+        assert!(
+            blob.revoked_ed25519_tombstones.iter().any(|t| {
+                t.ed25519_pubkey == hub_removed_ed
+                    && t.owner_pubkey_sha384 == hub_removed_id.fingerprint_sha384()
+            }),
+            "removed hub_only peer must still tombstone its Ed25519 subkey when relink target collides"
+        );
+        // Pure local-only QR peer MUST NOT be counted as a trusted cloud peer!
+        let local_qr = blob
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == qr_local_only_did)
+            .expect("local QR peer must stay intact");
+        assert!(!local_qr.in_cloud_directory);
+        assert_eq!(
+            blob.trusted_cloud_peer_count(),
+            1,
+            "only Flow2-Cloud-PC is in cloud directory; local-only QR peer must not be counted"
+        );
+
+        // 2) Flow ② (Cloud login first -> QR scan second):
+        //    Simulate in-band subkey + caps binding on `Flow2-Cloud-PC`, then local QR scan
+        //    upgrades `hub_only: true -> false` while preserving `ed25519_pubkey`, `peer_caps`,
+        //    `force_cnsa2_strict`, and `in_cloud_directory: true`.
+        {
+            let f2 = blob
+                .trusted_peers
+                .iter_mut()
+                .find(|p| p.device_id == flow2_cloud_did)
+                .expect("flow2 cloud peer");
+            assert!(f2.hub_only && f2.in_cloud_directory);
+            f2.ed25519_pubkey = Some(flow2_ed);
+            f2.peer_caps = vec!["minisdr_ime_v1".to_owned(), "cnur_v3".to_owned()];
+            f2.force_cnsa2_strict = true;
+            // QR scan upgrades `hub_only` -> `false` while preserving subkey/caps/cloud membership.
+            f2.hub_only = false;
+            f2.mdns_secret = Some([0xAB_u8; 32]);
+        }
+        // Subsequent directory refresh (dir_seq=2) keeps `!hub_only`, `ed25519_pubkey`, `peer_caps`,
+        // and `in_cloud_directory == true`.
+        let dir2_wire = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 2,
+            lan_discovery_key_b64: encode_b64url(&[0x44_u8; 32]),
+            issued_at: 1_800_100_060,
+            devices: vec![
+                make_dev(self_did, "Self", &self_id),
+                make_dev(flow2_cloud_did, "Flow2-Cloud-PC-Renamed", &flow2_peer_id),
+            ],
+        };
+        let env2 = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir2_wire, &[&sk]).unwrap();
+        let ver2 = verify_peer_directory(&env2, &ks, Some(uid)).unwrap();
+        apply_verified_peer_directory(&mut blob, &ver2, false).unwrap();
+        let f2_after = blob
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == flow2_cloud_did)
+            .expect("flow2 peer after refresh");
+        assert!(!f2_after.hub_only);
+        assert!(f2_after.in_cloud_directory);
+        assert_eq!(f2_after.device_name, "Flow2-Cloud-PC-Renamed");
+        assert_eq!(f2_after.ed25519_pubkey, Some(flow2_ed));
+        assert_eq!(
+            f2_after.peer_caps,
+            vec!["minisdr_ime_v1".to_owned(), "cnur_v3".to_owned()]
+        );
+        assert!(f2_after.force_cnsa2_strict);
+        assert_eq!(blob.trusted_cloud_peer_count(), 1);
+
+        // If Flow2 peer is later removed from cloud directory (dir_seq=3), its `!hub_only` LAN trust
+        // survives, while `in_cloud_directory` resets to `false` and cloud peer count drops to 0.
+        let dir3_wire = PeerDirectoryWire {
+            v: 2,
+            pv: CNIME_NET_PROTOCOL_VERSION,
+            uid: format_uuid(&uid),
+            user_epoch: 1,
+            dir_seq: 3,
+            lan_discovery_key_b64: encode_b64url(&[0x44_u8; 32]),
+            issued_at: 1_800_100_120,
+            devices: vec![make_dev(self_did, "Self", &self_id)],
+        };
+        let env3 = sign_envelope(DOMAIN_PEER_DIRECTORY, &dir3_wire, &[&sk]).unwrap();
+        let ver3 = verify_peer_directory(&env3, &ks, Some(uid)).unwrap();
+        apply_verified_peer_directory(&mut blob, &ver3, false).unwrap();
+        let f2_local = blob
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == flow2_cloud_did)
+            .expect("flow2 !hub_only peer survives cloud removal for LAN direct");
+        assert!(!f2_local.hub_only);
+        assert!(!f2_local.in_cloud_directory);
+        assert_eq!(blob.trusted_cloud_peer_count(), 0);
     }
 }

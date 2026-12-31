@@ -79,6 +79,7 @@ pub(crate) fn audit_window(
             else if matches!(action,DataAction::ListPairedPhones) {return Ok("[]".into());}
             else if matches!(action,DataAction::HubAccountStatus) {return Ok("{\"linked\":false,\"device_id_hex\":\"\",\"self_device_name\":\"PC\",\"hub_base_url\":\"https://imehub.socie.link\",\"stun_ipv4\":null,\"online_peers\":0,\"peers\":[],\"pending_lua\":null}".into());}
             else if matches!(action,DataAction::PollHubAccountLink) {return Ok("{\"state\":\"idle\"}".into());}
+            else if matches!(action,DataAction::RefreshHubDirectory) {return Ok("{\"status\":\"not_linked\"}".into());}
             else {recorded.fetch_add(1, Ordering::SeqCst);}
             Ok("隔离测试".into())
         })),

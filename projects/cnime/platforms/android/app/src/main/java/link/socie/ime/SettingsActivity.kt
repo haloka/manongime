@@ -46,6 +46,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import link.socie.ime.p2p.CollabPeerPresentation
 import link.socie.ime.p2p.CrdtV3SyncCommitHelper
 import link.socie.ime.p2p.LocalNetworkInterfaceCollector
 import link.socie.ime.p2p.MdnsPeerDiscovery
@@ -73,6 +74,7 @@ import uniffi.ime_ffi.inspectPairingQrVersion
 import uniffi.ime_ffi.isHubAccountLinked
 import uniffi.ime_ffi.listTrustedPeers
 import uniffi.ime_ffi.localNetProtocolVersion
+import uniffi.ime_ffi.mergeLinkedCredentials
 import uniffi.ime_ffi.removeTrustedPeer
 import uniffi.ime_ffi.startHubLink
 import uniffi.ime_ffi.unlinkHubAccount
@@ -91,6 +93,7 @@ class SettingsActivity : Activity() {
     private val collabRefreshSeq = AtomicLong(0L)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeHubCancelled: AtomicBoolean? = null
+    private var activeHubPollTrigger: (() -> Unit)? = null
     private var activePairingCancelled: AtomicBoolean? = null
     private var activePairingCancelFn: (() -> Unit)? = null
     private val openDialogs = ArrayList<Dialog>()
@@ -265,6 +268,11 @@ class SettingsActivity : Activity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (CollabPeerPresentation.isHubLinkedReturnUri(intent.data?.scheme, intent.data?.host)) {
+            selectTab(TAB_COLLAB, resetScroll = false)
+            handleHubLinkedDeepLinkReturn()
+            return
+        }
         val requestedTab = intent.getIntExtra(EXTRA_ACTIVE_TAB, -1)
         if (requestedTab in 0..3) {
             selectTab(requestedTab, resetScroll = true)
@@ -294,10 +302,16 @@ class SettingsActivity : Activity() {
             localNetProtocolVersion().toInt()
         }.getOrDefault(NetProtocolV2Ui.EXPECTED_NET_PROTOCOL_VERSION)
 
-        activeTabIndex = savedInstanceState?.getInt(
-            STATE_ACTIVE_TAB,
-            intent.getIntExtra(EXTRA_ACTIVE_TAB, TAB_APPEARANCE),
-        ) ?: intent.getIntExtra(EXTRA_ACTIVE_TAB, TAB_APPEARANCE)
+        val launchedFromHubReturn =
+            CollabPeerPresentation.isHubLinkedReturnUri(intent?.data?.scheme, intent?.data?.host)
+        activeTabIndex = if (launchedFromHubReturn) {
+            TAB_COLLAB
+        } else {
+            savedInstanceState?.getInt(
+                STATE_ACTIVE_TAB,
+                intent.getIntExtra(EXTRA_ACTIVE_TAB, TAB_APPEARANCE),
+            ) ?: intent.getIntExtra(EXTRA_ACTIVE_TAB, TAB_APPEARANCE)
+        }
         activeTabIndex = activeTabIndex.coerceIn(0, 3)
 
         if (savedInstanceState != null) {
@@ -397,6 +411,13 @@ class SettingsActivity : Activity() {
         selectTab(activeTabIndex, resetScroll = false)
         ImePrefs.registerListener(this, prefsSyncListener)
         ImePrefs.addActivePeerListener(activePeerSyncListener)
+        if (launchedFromHubReturn) {
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    handleHubLinkedDeepLinkReturn()
+                }
+            }
+        }
     }
 
     private fun configureSystemBars() {
@@ -1737,6 +1758,7 @@ class SettingsActivity : Activity() {
         ImePrefs.unregisterListener(this, prefsSyncListener)
         ImePrefs.removeActivePeerListener(activePeerSyncListener)
         activeHubCancelled?.set(true)
+        activeHubPollTrigger = null
         activePairingCancelled?.set(true)
         activePairingCancelFn?.let { cancelFn ->
             dispatchCancelSafe(cancelFn)
@@ -2121,7 +2143,7 @@ class SettingsActivity : Activity() {
         showSecureDialog(
             AlertDialog.Builder(this)
                 .setTitle("粘贴电脑配对链接")
-                .setMessage("在电脑设置「关于 → 配对新手机」点击「复制配对链接」后粘贴到此处（当前协议 ${NetProtocolV2Ui.formatProtocolVersionBadge(localProtoVersion)}）：")
+                .setMessage("在电脑设置「多端协同与备份 → 配对新手机」点击「复制配对链接」后粘贴到此处（当前协议 ${NetProtocolV2Ui.formatProtocolVersionBadge(localProtoVersion)}）：")
                 .setView(box)
                 .setPositiveButton("开始配对") { _, _ ->
                     val uri = input.text.toString().trim()
@@ -2362,7 +2384,7 @@ class SettingsActivity : Activity() {
                                     .setTitle("连接失败")
                                     .setMessage(
                                         "${detail}排查建议：\n" +
-                                            "1. 确认电脑设置「关于 / 手机协同」已开启监听；\n" +
+                                            "1. 确认电脑设置「多端协同与备份 → 手机协同」已开启监听；\n" +
                                             "2. 确认手机与电脑处于同一局域网网段（跨网请先绑定 imehub 账号）；\n" +
                                             "3. 若电脑刚升级版本，请确认 Windows 防火墙放行当前 MaNongImeHost。",
                                     )
@@ -2444,6 +2466,7 @@ class SettingsActivity : Activity() {
                     hubLinked = snapshot.hubLinked,
                     pendingLua = snapshot.pendingLua,
                     hasAnyPeer = snapshot.peers.isNotEmpty(),
+                    hasLocalQrPeers = snapshot.peers.any { !it.hubOnly },
                     lastFailReason = snapshot.lastFailReason,
                 )
             }
@@ -2583,9 +2606,51 @@ class SettingsActivity : Activity() {
         }
 
         val liveActive = if (localOnly) null else ImePrefs.activePeerSnapshot
+        val peerModels = peers.map { peer ->
+            CollabPeerPresentation.PeerItemModel(
+                deviceIdHex = peer.deviceIdHex,
+                deviceName = peer.deviceName,
+                platform = peer.platform,
+                fingerprintShort = peer.fingerprintShort,
+                canServeCompute = peer.canServeCompute,
+                hubOnly = peer.hubOnly,
+            )
+        }
+        val partitioned = CollabPeerPresentation.partitionByRole(peerModels)
+        var addedSections = 0
 
-        peers.forEachIndexed { idx, peer ->
-            val activeLive = liveActive?.takeIf { it.deviceIdHex.equals(peer.deviceIdHex, ignoreCase = true) }
+        if (partitioned.computeHosts.isEmpty()) {
+            val noComputeCard = ui.card()
+            noComputeCard.addView(
+                ui.cardHeader(
+                    title = "尚未发现算力电脑端",
+                    trailingView = ui.badge("等待桌面算力端", palette.sunkenBg, palette.inkMuted, palette.stroke),
+                ),
+            )
+            noComputeCard.addView(
+                ui.label(
+                    "同账号下仅检测到其他输入端设备，暂未发现可提供远程神经重排算力的 Windows / macOS 电脑。请在电脑端「多端协同与备份」扫码配对或登录同一 imehub 账号。",
+                    12.5f,
+                    palette.inkMuted,
+                ).apply { setLineSpacing(ui.dp(2f).toFloat(), 1f) },
+                ui.cardMarginParams(8f),
+            )
+            if (hubLinked) {
+                noComputeCard.addView(
+                    ui.pillButton("打开网络拓扑与排障 (imehub)", ButtonStyle.SECONDARY, compact = true) {
+                        openImeHubTopologyPage()
+                    },
+                    ui.cardMarginParams(10f),
+                )
+            }
+            peersContainer.addView(noComputeCard)
+            addedSections++
+        }
+
+        partitioned.computeHosts.forEach { peer ->
+            val activeLive = liveActive?.takeIf {
+                CollabPeerPresentation.deviceIdsMatch(it.deviceIdHex, peer.deviceIdHex)
+            }
             val isLive = activeLive != null
             val card = ui.card(
                 fill = if (isLive) palette.okBg else palette.cardBg,
@@ -2638,7 +2703,7 @@ class SettingsActivity : Activity() {
                         val ch = PeerChannelLabels.settingsChannelBadge(activeLive.channel)
                         ui.badge("● $ch · ${activeLive.rttMs} ms", palette.okChipBg, palette.okFg, palette.okBorder, mono = true)
                     }
-                    else -> ui.badge("${peer.platform} · 已信任", palette.sunkenBg, palette.inkMuted, palette.stroke)
+                    else -> ui.badge(CollabPeerPresentation.peerRoleBadgeText(peer), palette.sunkenBg, palette.inkMuted, palette.stroke)
                 }
                 addView(statusBadge)
             }
@@ -2675,7 +2740,7 @@ class SettingsActivity : Activity() {
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                 )
                 card.addView(statsRow, ui.cardMarginParams(10f))
-            } else if (!localOnly && peers.size == 1 && !hubLinked && currentAddr.isNotEmpty()) {
+            } else if (!localOnly && partitioned.computeHosts.size == 1 && !hubLinked && currentAddr.isNotEmpty()) {
                 card.addView(
                     ui.label("最近局域网地址：$currentAddr", 11.5f, palette.inkMuted, mono = true),
                     ui.cardMarginParams(8f),
@@ -2685,7 +2750,7 @@ class SettingsActivity : Activity() {
             val actionRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                if (!localOnly && activeLive == null) {
+                if (CollabPeerPresentation.shouldShowReconnectButton(peer, localOnly, isLive)) {
                     addView(
                         ui.pillButton("立即重连", ButtonStyle.SECONDARY, compact = true) {
                             val triggered = CnimeInputMethodService.triggerForceReconnectOnActiveService()
@@ -2712,67 +2777,141 @@ class SettingsActivity : Activity() {
                     )
                 }
                 addView(
-                    ui.pillButton("解除绑定", ButtonStyle.GHOST, compact = true) {
-                        confirmRemoveTrustedPeer(peer.deviceName, peer.deviceIdHex)
+                    ui.pillButton(CollabPeerPresentation.removeActionButtonLabel(peer), ButtonStyle.GHOST, compact = true) {
+                        confirmRemoveTrustedPeer(peer, hubLinked)
                     },
                 )
             }
             card.addView(actionRow, ui.cardMarginParams(10f))
 
-            peersContainer.addView(card, ui.cardMarginParams(if (idx == 0) 0f else 10f))
+            peersContainer.addView(card, ui.cardMarginParams(if (addedSections == 0) 0f else 10f))
+            addedSections++
+        }
+
+        if (partitioned.otherInputDevices.isNotEmpty()) {
+            val othersCard = ui.card(
+                fill = palette.sunkenBg,
+                stroke = palette.stroke,
+            )
+            othersCard.addView(
+                ui.cardHeader(
+                    title = "同账号其他输入端（${partitioned.otherInputDevices.size}）",
+                    trailingView = ui.badge("仅输入端", palette.cardBg, palette.inkMuted, palette.stroke),
+                ),
+            )
+            othersCard.addView(
+                ui.label(
+                    "以下设备不提供远程重排算力，无需手动重连；如需跨账号移除请前往 imehub 网页控制台。",
+                    12f,
+                    palette.inkMuted,
+                ).apply { setLineSpacing(ui.dp(2f).toFloat(), 1f) },
+                ui.cardMarginParams(6f),
+            )
+
+            partitioned.otherInputDevices.forEachIndexed { idx, inputPeer ->
+                if (idx > 0) {
+                    othersCard.addView(ui.divider(8f))
+                }
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    val infoCol = LinearLayout(this@SettingsActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(
+                            ui.label("${inputPeer.deviceName} · ${inputPeer.platform}", 13.5f, palette.ink, bold = true).apply {
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            },
+                        )
+                        addView(
+                            ui.label("输入端 · ${inputPeer.fingerprintShort}", 11f, palette.inkMuted, mono = true).apply {
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            },
+                            ui.cardMarginParams(2f),
+                        )
+                    }
+                    addView(
+                        infoCol,
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = ui.dp(8f)
+                        },
+                    )
+                    addView(
+                        ui.pillButton(
+                            CollabPeerPresentation.removeActionButtonLabel(inputPeer),
+                            ButtonStyle.GHOST,
+                            compact = true,
+                        ) {
+                            confirmRemoveTrustedPeer(inputPeer, hubLinked)
+                        },
+                    )
+                }
+                othersCard.addView(row, ui.cardMarginParams(if (idx == 0) 10f else 0f))
+            }
+            peersContainer.addView(othersCard, ui.cardMarginParams(if (addedSections == 0) 0f else 10f))
         }
     }
 
-    private fun confirmRemoveTrustedPeer(deviceName: String, targetDeviceId: String) {
-        trackDialog(
-            AlertDialog.Builder(this)
-                .setTitle("解除绑定")
-                .setMessage("确定移除「$deviceName」的信任公钥吗？")
-                .setPositiveButton("移除") { _, _ ->
-                    submitSafe(pairingExecutor) {
-                        val res = runCatching {
-                            val removed = credentialsStore.updateLocked { latestCreds, save ->
-                                if (latestCreds == null) return@updateLocked false
-                                val updated = removeTrustedPeer(latestCreds, targetDeviceId)
-                                try {
-                                    save(updated)
-                                } finally {
-                                    updated.fill(0)
-                                }
-                                // Always purge stale peer IP cache under storeLock so IME cannot keep probing a removed PC.
-                                File(applicationContext.filesDir, "p2p_peer_addr.txt").delete()
-                                true
+    private fun confirmRemoveTrustedPeer(peer: CollabPeerPresentation.PeerItemModel, hubLinked: Boolean) {
+        val copy = CollabPeerPresentation.removePeerDialogCopy(peer, hubLinked)
+        val builder = AlertDialog.Builder(this)
+            .setTitle(copy.title)
+            .setMessage(copy.message)
+            .setPositiveButton(copy.confirmLabel) { _, _ ->
+                submitSafe(pairingExecutor) {
+                    val res = runCatching {
+                        val removed = credentialsStore.updateLocked { latestCreds, save ->
+                            if (latestCreds == null) return@updateLocked false
+                            val updated = removeTrustedPeer(latestCreds, peer.deviceIdHex)
+                            try {
+                                save(updated)
+                            } finally {
+                                updated.fill(0)
                             }
-                            if (removed) {
-                                if (ImePrefs.activePeerSnapshot?.deviceIdHex?.equals(targetDeviceId, ignoreCase = true) == true) {
-                                    ImePrefs.activePeerSnapshot = null
-                                }
-                                ImePrefs.bumpP2pReloadSeq(applicationContext)
-                            }
-                            removed
+                            // Always purge stale peer IP cache under storeLock so IME cannot keep probing a removed PC.
+                            File(applicationContext.filesDir, "p2p_peer_addr.txt").delete()
+                            true
                         }
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            res.onSuccess { removed ->
-                                if (removed) {
-                                    refreshCollabSectionsAsync()
-                                    Toast.makeText(this@SettingsActivity, "已解除绑定", Toast.LENGTH_SHORT).show()
-                                }
-                            }.onFailure { err ->
-                                Toast.makeText(this@SettingsActivity, "解除绑定失败：${err.message}", Toast.LENGTH_LONG).show()
+                        if (removed) {
+                            if (CollabPeerPresentation.deviceIdsMatch(ImePrefs.activePeerSnapshot?.deviceIdHex, peer.deviceIdHex)) {
+                                ImePrefs.activePeerSnapshot = null
                             }
+                            ImePrefs.bumpP2pReloadSeq(applicationContext)
+                        }
+                        removed
+                    }
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        res.onSuccess { removed ->
+                            if (removed) {
+                                refreshCollabSectionsAsync()
+                                Toast.makeText(
+                                    this@SettingsActivity,
+                                    if (peer.hubOnly) "已在本机停用该云端设备" else "已移除本地配对",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }.onFailure { err ->
+                            Toast.makeText(this@SettingsActivity, "操作失败：${err.message}", Toast.LENGTH_LONG).show()
                         }
                     }
                 }
-                .setNegativeButton("取消", null)
-                .show(),
-        )
+            }
+            .setNegativeButton("取消", null)
+        if (copy.showManageCloudButton) {
+            builder.setNeutralButton("打开 imehub 管理") { _, _ ->
+                openImeHubTopologyPage()
+            }
+        }
+        trackDialog(builder.show())
     }
 
     private fun renderHubAndLuaSection(
         hubLinked: Boolean,
         pendingLua: PendingLuaProposalFfi?,
         hasAnyPeer: Boolean,
+        hasLocalQrPeers: Boolean,
         lastFailReason: String,
     ) {
         if (!::hubContainer.isInitialized) return
@@ -2852,8 +2991,8 @@ class SettingsActivity : Activity() {
                 )
                 if (hubLinked) {
                     addView(
-                        ui.pillButton("解绑账号", ButtonStyle.GHOST, compact = true) {
-                            confirmUnlinkHubAccount()
+                        ui.pillButton("解绑云账号", ButtonStyle.GHOST, compact = true) {
+                            confirmUnlinkHubAccount(hasLocalQrPeers)
                         },
                     )
                 }
@@ -2880,12 +3019,43 @@ class SettingsActivity : Activity() {
         }
     }
 
-    private fun confirmUnlinkHubAccount() {
+    private fun openAuthUrlInCustomTab(parsed: Uri) {
+        val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
+            val customTabsExtras = Bundle().apply {
+                putBinder("android.support.customtabs.extra.SESSION", null)
+            }
+            putExtras(customTabsExtras)
+            putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", palette.cardBg)
+            putExtra("android.support.customtabs.extra.TITLE_VISIBILITY", 1)
+        }
+        startActivity(intent)
+    }
+
+    private fun handleHubLinkedDeepLinkReturn() {
+        val pollNow = activeHubPollTrigger
+        if (pollNow != null) {
+            Toast.makeText(this, "已返回码农输入法，正在完成云账号绑定…", Toast.LENGTH_SHORT).show()
+            pollNow.invoke()
+            return
+        }
+        refreshCollabSectionsAsync()
+        if (ImePrefs.runModePref(this) != ImePrefs.RUN_MODE_LOCAL) {
+            val probed = CnimeInputMethodService.triggerForceReconnectOnActiveService()
+            Toast.makeText(
+                this,
+                if (probed) "已刷新云账号设备并开始探测算力端…" else "已刷新云账号绑定状态",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    private fun confirmUnlinkHubAccount(hasLocalQrPeers: Boolean) {
+        val copy = CollabPeerPresentation.unlinkHubDialogCopy(hasLocalQrPeers)
         trackDialog(
             AlertDialog.Builder(this)
-                .setTitle("解绑跨网账号")
-                .setMessage("解绑后将停用跨网 IPv6/打洞/中继连接与跨网心跳，已本地配对的局域网设备仍可保留。确定解绑吗？")
-                .setPositiveButton("解绑") { _, _ ->
+                .setTitle(copy.title)
+                .setMessage(copy.message)
+                .setPositiveButton(copy.confirmLabel) { _, _ ->
                     submitSafe(pairingExecutor) {
                         val res = runCatching {
                             val unlinked = credentialsStore.updateLocked { latest, save ->
@@ -2999,7 +3169,7 @@ class SettingsActivity : Activity() {
                                         return@pillButton
                                     }
                                     runCatching {
-                                        startActivity(Intent(Intent.ACTION_VIEW, parsed))
+                                        openAuthUrlInCustomTab(parsed)
                                     }.onFailure {
                                         Toast.makeText(this@SettingsActivity, "已复制授权码：$userCode", Toast.LENGTH_SHORT).show()
                                     }
@@ -3008,35 +3178,78 @@ class SettingsActivity : Activity() {
                             )
                         }
 
+                        var pendingPollRunnable: Runnable? = null
+                        val stopHubPolling = {
+                            cancelled.set(true)
+                            pendingPollRunnable?.let { mainHandler.removeCallbacks(it) }
+                            pendingPollRunnable = null
+                            if (activeHubCancelled === cancelled) {
+                                activeHubPollTrigger = null
+                            }
+                        }
+
                         val dlg = showSecureDialog(
                             AlertDialog.Builder(this)
                                 .setTitle("登录绑定 imehub 跨网账号")
                                 .setView(panel)
-                                .setNegativeButton("取消") { _, _ -> cancelled.set(true) }
-                                .setOnDismissListener { cancelled.set(true) }
+                                .setNegativeButton("取消") { _, _ -> stopHubPolling() }
+                                .setOnDismissListener { stopHubPolling() }
                                 .create(),
                         )
 
                         val deadlineMs = SystemClock.elapsedRealtime() + HUB_POLL_MAX_MS
                         var consecutiveFailures = 0
+                        val pollInFlight = AtomicBoolean(false)
+                        val repollRequested = AtomicBoolean(false)
 
-                        fun schedulePoll() {
+                        fun schedulePoll(immediate: Boolean = false) {
                             if (cancelled.get() || isFinishing || isDestroyed || !dlg.isShowing) return
                             if (SystemClock.elapsedRealtime() >= deadlineMs) {
-                                cancelled.set(true)
+                                stopHubPolling()
                                 dismissDialog(dlg)
                                 Toast.makeText(this@SettingsActivity, "绑定授权超时，请重新发起绑定", Toast.LENGTH_LONG).show()
                                 return
                             }
+                            pendingPollRunnable?.let { mainHandler.removeCallbacks(it) }
+                            pendingPollRunnable = null
+                            if (!immediate) {
+                                val r = Runnable {
+                                    pendingPollRunnable = null
+                                    schedulePoll(immediate = true)
+                                }
+                                pendingPollRunnable = r
+                                mainHandler.postDelayed(r, 2_000L)
+                                return
+                            }
+                            if (!pollInFlight.compareAndSet(false, true)) {
+                                repollRequested.set(true)
+                                return
+                            }
+                            repollRequested.set(false)
                             submitSafe(pairingExecutor) {
-                                if (cancelled.get()) return@submitSafe
+                                if (cancelled.get()) {
+                                    pollInFlight.set(false)
+                                    return@submitSafe
+                                }
                                 val outcome = runCatching {
                                     val polled = pending.pollOnce()
                                     if (polled is HubLinkPollOutcome.Linked) {
                                         try {
                                             if (!cancelled.get()) {
-                                                credentialsStore.updateLocked { _, save ->
-                                                    save(polled.updatedCredentialsJson)
+                                                credentialsStore.updateLocked { latestCreds, save ->
+                                                    if (latestCreds != null) {
+                                                        val merged = mergeLinkedCredentials(
+                                                            latestCreds,
+                                                            polled.updatedCredentialsJson,
+                                                        )
+                                                        try {
+                                                            save(merged)
+                                                        } finally {
+                                                            merged.fill(0)
+                                                        }
+                                                    } else {
+                                                        save(polled.updatedCredentialsJson)
+                                                    }
                                                 }
                                                 ImePrefs.bumpP2pReloadSeq(applicationContext)
                                             }
@@ -3047,25 +3260,30 @@ class SettingsActivity : Activity() {
                                     polled
                                 }
                                 runOnUiThread {
+                                    pollInFlight.set(false)
                                     if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
                                     outcome.onSuccess { res ->
                                         consecutiveFailures = 0
                                         when (res) {
                                             is HubLinkPollOutcome.Pending -> {
-                                                mainHandler.postDelayed({ schedulePoll() }, 2_000L)
+                                                val urgent = repollRequested.getAndSet(false)
+                                                schedulePoll(immediate = urgent)
                                             }
                                             is HubLinkPollOutcome.Expired -> {
-                                                cancelled.set(true)
+                                                stopHubPolling()
                                                 dismissDialog(dlg)
                                                 Toast.makeText(this@SettingsActivity, "绑定授权码已过期，请重试", Toast.LENGTH_LONG).show()
                                             }
                                             is HubLinkPollOutcome.Linked -> {
-                                                cancelled.set(true)
+                                                stopHubPolling()
                                                 dismissDialog(dlg)
                                                 refreshCollabSectionsAsync()
+                                                if (ImePrefs.runModePref(this@SettingsActivity) != ImePrefs.RUN_MODE_LOCAL) {
+                                                    CnimeInputMethodService.triggerForceReconnectOnActiveService()
+                                                }
                                                 Toast.makeText(
                                                     this@SettingsActivity,
-                                                    "已绑定跨网账号，发现 ${res.peerCount} 台同账号设备",
+                                                    "已绑定跨网账号，发现 ${res.peerCount} 台同账号设备，正在自动探测算力端…",
                                                     Toast.LENGTH_LONG,
                                                 ).show()
                                             }
@@ -3073,7 +3291,7 @@ class SettingsActivity : Activity() {
                                     }.onFailure { err ->
                                         val classified = NetProtocolV2Ui.formatHubOrRelayErrorDialog(err.message, localProtoVersion)
                                         if (classified.stopRetrying) {
-                                            cancelled.set(true)
+                                            stopHubPolling()
                                             dismissDialog(dlg)
                                             trackDialog(
                                                 AlertDialog.Builder(this@SettingsActivity)
@@ -3086,7 +3304,7 @@ class SettingsActivity : Activity() {
                                         }
                                         consecutiveFailures++
                                         if (consecutiveFailures >= HUB_POLL_MAX_CONSECUTIVE_FAILURES) {
-                                            cancelled.set(true)
+                                            stopHubPolling()
                                             dismissDialog(dlg)
                                             Toast.makeText(
                                                 this@SettingsActivity,
@@ -3094,13 +3312,26 @@ class SettingsActivity : Activity() {
                                                 Toast.LENGTH_LONG,
                                             ).show()
                                         } else {
-                                            mainHandler.postDelayed({ schedulePoll() }, 3_000L)
+                                            val retry = Runnable {
+                                                pendingPollRunnable = null
+                                                schedulePoll(immediate = true)
+                                            }
+                                            pendingPollRunnable = retry
+                                            mainHandler.postDelayed(retry, 3_000L)
                                         }
                                     }
                                 }
                             }
                         }
-                        mainHandler.postDelayed({ schedulePoll() }, 1_500L)
+                        activeHubPollTrigger = {
+                            mainHandler.post { schedulePoll(immediate = true) }
+                        }
+                        val firstPoll = Runnable {
+                            pendingPollRunnable = null
+                            schedulePoll(immediate = true)
+                        }
+                        pendingPollRunnable = firstPoll
+                        mainHandler.postDelayed(firstPoll, 1_500L)
                     }
                     .onFailure { err ->
                         val classified = NetProtocolV2Ui.formatHubOrRelayErrorDialog(err.message, localProtoVersion)

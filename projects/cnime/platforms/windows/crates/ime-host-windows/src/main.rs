@@ -233,7 +233,18 @@ impl WindowsSensitiveFocusTracker {
         }));
         let fg_hwnd = (self.foreground_hwnd_probe)();
         let effective = Self::recompute_locked(&mut inner, fg_hwnd, Instant::now());
-        inner.last_pushed_active = effective;
+        if effective != inner.last_pushed_active {
+            inner.last_pushed_active = effective;
+            diag_log::log_info(
+                "privacy",
+                "sensitive_context",
+                if effective {
+                    "active=true"
+                } else {
+                    "active=false"
+                },
+            );
+        }
         if let Some(sink) = inner.sink.as_ref() {
             sink(effective);
         }
@@ -302,6 +313,16 @@ impl WindowsSensitiveFocusTracker {
         let effective_active = Self::recompute_locked(inner, fg_hwnd, now);
         if effective_active != inner.last_pushed_active {
             inner.last_pushed_active = effective_active;
+            // SAFE-001: redacted edge-only diagnostic marker; zero plaintext, HWND, PID, or title.
+            diag_log::log_info(
+                "privacy",
+                "sensitive_context",
+                if effective_active {
+                    "active=true"
+                } else {
+                    "active=false"
+                },
+            );
             if let Some(sink) = inner.sink.as_ref() {
                 sink(effective_active);
             }
@@ -1733,6 +1754,10 @@ fn run_persistent(options: Options, runtime: PersistentRuntime) -> Result<(), Bo
                 DataAction::UnlinkHubAccount => {
                     let unlinked = switch_for_actions.unlink_hub_account()?;
                     Ok(format!("{{\"unlinked\":{unlinked}}}"))
+                }
+                DataAction::RefreshHubDirectory => {
+                    let result = switch_for_actions.request_hub_directory_refresh()?;
+                    serde_json::to_string(&result).map_err(io::Error::other)
                 }
                 DataAction::RespondPendingLua {
                     accept,

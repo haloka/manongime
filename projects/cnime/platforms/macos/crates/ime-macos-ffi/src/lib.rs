@@ -378,6 +378,7 @@ pub enum P2pActionPayload {
     StartHubLink,
     PollHubLink,
     UnlinkHub,
+    RefreshHubDirectory,
     RespondLua { accept: bool, expected_sha384_hex: String },
     ResetLegacyCredentials,
     InspectPairingQr { uri: String },
@@ -1952,7 +1953,7 @@ impl MacImeEngine {
             .listen;
         if !listening {
             return Err(MacFfiError::from(
-                "请先开启「允许已配对的手机连接」（局域网协同监听）后再登录 imehub 账本同步。".to_owned(),
+                "请先开启「允许已配对的手机连接」（局域网协同监听）后再登录 imehub 账号同步。".to_owned(),
             ));
         }
         let view = self.p2p_switch.start_hub_account_link()?;
@@ -1968,6 +1969,13 @@ impl MacImeEngine {
     pub fn hub_unlink(&self) -> Result<bool, MacFfiError> {
         self.ensure_collaboration_available()?;
         Ok(self.p2p_switch.unlink_hub_account()?)
+    }
+
+    pub fn hub_refresh_directory(&self) -> Result<String, MacFfiError> {
+        self.ensure_collaboration_available()?;
+        let res = self.p2p_switch.request_hub_directory_refresh()?;
+        Ok(serde_json::to_string(&res)
+            .unwrap_or_else(|_| r#"{"status":"not_running"}"#.to_owned()))
     }
 
     pub fn respond_pending_lua(
@@ -2273,6 +2281,12 @@ impl ControlDispatcher for MacImeEngine {
                         Ok(b) => ControlResponse::success(serde_json::json!({"unlinked": b}).to_string()),
                         Err(e) => ControlResponse::failure(e),
                     },
+                    Ok(P2pActionPayload::RefreshHubDirectory) => {
+                        match self.hub_refresh_directory() {
+                            Ok(s) => ControlResponse::success(s),
+                            Err(e) => ControlResponse::failure(e),
+                        }
+                    }
                     Ok(P2pActionPayload::RespondLua {
                         accept,
                         expected_sha384_hex,
@@ -3979,6 +3993,58 @@ mod tests {
 
         engine.shutdown();
         assert!(!engine.sensitive_input_active.load(Ordering::Acquire));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hub_refresh_directory_action_and_p2p_state_expose_sync_metadata() {
+        let dir = temp_test_dir("hub-dir-refresh");
+        let engine =
+            MacImeEngine::new_in_memory_for_tests(dir.to_string_lossy().into_owned()).unwrap();
+
+        // 1. Listener off -> refresh_hub_directory returns not_running.
+        let resp_off = engine.handle_control(ControlRequest::P2pAction {
+            action_json: r#"{"action":"refresh_hub_directory"}"#.to_owned(),
+        });
+        assert!(resp_off.ok, "unexpected error: {:?}", resp_off.error);
+        let parsed_off: serde_json::Value =
+            serde_json::from_str(&resp_off.payload_json).unwrap();
+        assert_eq!(parsed_off["status"], "not_running");
+
+        // 2. Listener on (but unlinked) -> returns not_linked, and p2p_state_json exposes dir metadata.
+        let mut cfg_json: serde_json::Value = serde_json::from_str(&engine.config_json()).unwrap();
+        cfg_json["preferences"]["collaboration"]["listen"] = serde_json::json!(true);
+        engine.update_config_json(cfg_json.to_string()).unwrap();
+
+        let resp_on = engine.handle_control(ControlRequest::P2pAction {
+            action_json: r#"{"action":"refresh_hub_directory"}"#.to_owned(),
+        });
+        assert!(resp_on.ok, "unexpected error: {:?}", resp_on.error);
+        let parsed_on: serde_json::Value =
+            serde_json::from_str(&resp_on.payload_json).unwrap();
+        assert_eq!(parsed_on["status"], "not_linked");
+
+        let state: serde_json::Value = serde_json::from_str(&engine.p2p_state_json()).unwrap();
+        let hub = &state["hub"];
+        assert!(hub.get("dir_seq").is_some(), "missing hub.dir_seq: {hub}");
+        assert!(
+            hub.get("last_dir_sync_unix").is_some(),
+            "missing hub.last_dir_sync_unix: {hub}"
+        );
+        assert!(
+            hub.get("trusted_cloud_peers").is_some(),
+            "missing hub.trusted_cloud_peers: {hub}"
+        );
+        assert!(
+            hub.get("dir_sync_in_flight").is_some(),
+            "missing hub.dir_sync_in_flight: {hub}"
+        );
+        assert!(
+            hub.get("dir_sync_cooldown_remaining_secs").is_some(),
+            "missing hub.dir_sync_cooldown_remaining_secs: {hub}"
+        );
+
+        engine.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -180,6 +180,7 @@ pub(crate) enum DataAction {
     StartHubAccountLink,
     PollHubAccountLink,
     UnlinkHubAccount,
+    RefreshHubDirectory,
     RespondPendingLua {
         accept: bool,
         expected_sha384_hex: String,
@@ -6286,5 +6287,89 @@ mod tests {
 
         drop(_destroy_guard);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hub_status_summary_and_manual_sync_feedback_display_dir_metadata() {
+        assert_eq!(format_hub_sync_time_at(0, 1_700_000_000), "尚未同步");
+        assert_eq!(format_hub_sync_time_at(1_700_000_000, 1_700_000_003), "刚刚");
+        assert_eq!(
+            format_hub_sync_time_at(1_700_000_000, 1_700_000_025),
+            "25 秒前"
+        );
+        assert_eq!(
+            format_hub_sync_time_at(1_700_000_000, 1_700_000_180),
+            "3 分钟前"
+        );
+        assert_eq!(
+            format_hub_sync_time_at(1_700_000_000, 1_700_007_200),
+            "2 小时前"
+        );
+
+        let synced = format_hub_status_summary(&json!({
+            "linked": true,
+            "hub_base_url": "https://imehub.socie.link",
+            "device_id_hex": "018f0000-1111-7222-8333-444455556666",
+            "dir_seq": 7,
+            "last_dir_sync_unix": 0,
+            "trusted_cloud_peers": 3,
+            "online_peers": 2,
+            "dir_sync_in_flight": false
+        }));
+        assert!(synced.contains("dir_seq=7"), "missing dir_seq: {synced}");
+        assert!(synced.contains("最近同步：尚未同步"), "missing sync time: {synced}");
+        assert!(
+            synced.contains("已信任云端设备 3 台"),
+            "missing trusted cloud peers: {synced}"
+        );
+        assert!(synced.contains("在线 2 台"), "missing online peers: {synced}");
+
+        let in_flight = format_hub_status_summary(&json!({
+            "linked": true,
+            "hub_base_url": "https://imehub.socie.link",
+            "device_id_hex": "018f0000-1111-7222-8333-444455556666",
+            "dir_seq": 8,
+            "trusted_cloud_peers": 4,
+            "dir_sync_in_flight": true
+        }));
+        assert!(
+            in_flight.contains("最近同步：同步中…"),
+            "missing in-flight sync marker: {in_flight}"
+        );
+
+        assert!(
+            format_hub_manual_sync_trigger_feedback(&json!({"status": "triggered", "prev_sync_seq": 2}))
+                .contains("已发起")
+        );
+        assert!(
+            format_hub_manual_sync_trigger_feedback(&json!({"status": "in_progress", "prev_sync_seq": 2}))
+                .contains("正在同步")
+        );
+        assert!(
+            format_hub_manual_sync_trigger_feedback(&json!({"status": "cooldown", "retry_after_secs": 11}))
+                .contains("11 秒")
+        );
+        assert!(
+            format_hub_manual_sync_trigger_feedback(&json!({"status": "not_linked"}))
+                .contains("尚未绑定")
+        );
+        assert!(
+            format_hub_manual_sync_trigger_feedback(&json!({"status": "not_running"}))
+                .contains("未启动")
+        );
+
+        assert_eq!(
+            desired_hub_poll_interval_ms_for_sync(false, false, true),
+            Some(HUB_LINK_POLL_INTERVAL_MS),
+            "in-flight directory sync or active cooldown must poll every 1000ms"
+        );
+        assert_eq!(
+            desired_hub_poll_interval_ms_for_sync(false, false, false),
+            Some(HUB_STATUS_POLL_INTERVAL_MS)
+        );
+        assert_eq!(
+            desired_hub_poll_interval_ms_for_sync(true, false, true),
+            None
+        );
     }
 }

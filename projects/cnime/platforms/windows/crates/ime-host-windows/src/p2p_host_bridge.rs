@@ -21,10 +21,10 @@ pub(crate) use ime_desktop_engine::{HOST_COMPUTE_TELEMETRY, spawn_primary_neural
 pub use ime_p2p_host::{
     ClipboardPlatformAdapter, ClipboardSyncState, CrdtSyncHandler, CrdtSyncV3Request,
     CrdtSyncV3Response, CredentialsStore, DEFAULT_P2P_PORT, HostSystemProbe, HubAccountStatusView,
-    HubLinkPollView, LuaApplyHandler, NodeIdChangeHandler, P2pDiagLevel, P2pDiagLogger,
-    P2pHostBridge, P2pPlatformEnv, PairedPhoneItem, PairingPollView, PairingTicketView,
-    PendingLuaView, SYNC_USERDATA_ACK_CHUNK_V3, SYNC_USERDATA_ACK_DONE_V3, SYNC_USERDATA_CHUNK_V3,
-    SYNC_USERDATA_DONE_V3, SYNC_USERDATA_NEED_FULL_V3, encode_hex,
+    HubDirectoryRefreshResult, HubLinkPollView, LuaApplyHandler, NodeIdChangeHandler,
+    P2pDiagLevel, P2pDiagLogger, P2pHostBridge, P2pPlatformEnv, PairedPhoneItem, PairingPollView,
+    PairingTicketView, PendingLuaView, SYNC_USERDATA_ACK_CHUNK_V3, SYNC_USERDATA_ACK_DONE_V3,
+    SYNC_USERDATA_CHUNK_V3, SYNC_USERDATA_DONE_V3, SYNC_USERDATA_NEED_FULL_V3, encode_hex,
     execute_crdt_sync_v3_on_userdata,
 };
 

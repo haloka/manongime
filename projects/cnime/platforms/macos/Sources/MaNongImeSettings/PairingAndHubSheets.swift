@@ -587,9 +587,28 @@ public struct HubAccountSheet: View {
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.accentColor.opacity(0.14)))
             }
-            Text(store.hubLinked ? "当前设备 (\(store.hubDeviceName)) 已绑定 imehub。" : "通过 Google 账号安全登录 imehub.socie.link，用于跨网络与已配对设备加密穿透和词频同步。")
+            Text(store.hubLinked ? "当前设备 (\(store.hubDeviceName)) 已绑定 imehub。解绑云账号仅退出跨网协同，保留已扫码建立的局域网本地配对。" : "通过 Google 账号安全登录 imehub.socie.link，用于跨网络与已配对设备加密穿透和词频同步。")
                 .font(.callout)
                 .foregroundColor(.secondary)
+
+            if store.hubLinked {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("目录版本：dir_seq=\(store.hubDirSeq)")
+                        .font(.system(size: 12, design: .monospaced))
+                    Text(
+                        "最近同步：\(store.hubDirSyncInFlight ? "同步中…" : SettingsStore.formatDirSyncTime(store.hubLastDirSyncUnix))"
+                    )
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    Text("已信任云端设备：\(store.hubTrustedCloudPeers) 台 · 在线 \(store.hubOnlinePeers) 台")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.accentColor.opacity(0.06))
+                .cornerRadius(6)
+            }
 
             if store.credentialsNeedsLocalUpgrade {
                 Text(store.credentialsUpgradeMessage)
@@ -633,7 +652,24 @@ public struct HubAccountSheet: View {
 
             HStack {
                 if store.hubLinked {
-                    Button("退出账号绑定", role: .destructive) {
+                    Button(
+                        store.hubDirSyncInFlight
+                            ? "同步中…"
+                            : (store.hubDirSyncCooldownRemainingSecs > 0
+                                ? "冷却 \(store.hubDirSyncCooldownRemainingSecs)s"
+                                : "同步云端设备")
+                    ) {
+                        refreshHubDirectoryAsync()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(
+                        isBusy
+                            || store.p2pDegraded
+                            || store.hubDirSyncInFlight
+                            || store.hubDirSyncCooldownRemainingSecs > 0
+                    )
+
+                    Button("解绑云账号", role: .destructive) {
                         unlinkHubAsync()
                     }
                     .disabled(isBusy)
@@ -667,12 +703,100 @@ public struct HubAccountSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 440)
+        .frame(width: 460)
+        .task {
+            store.refreshP2pState()
+            while !Task.isCancelled {
+                let intervalNs: UInt64 = store.hubLinked
+                    ? 1_000_000_000
+                    : 5_000_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
+                guard !Task.isCancelled else { break }
+                if store.hubLinked && !isBusy {
+                    store.refreshP2pState()
+                }
+            }
+        }
         .onDisappear {
             cancelAllTasks()
             userCode = ""
             verifyUrl = ""
             didOpenBrowser = false
+            isBusy = false
+        }
+    }
+
+    @MainActor
+    private func refreshHubDirectoryAsync() {
+        guard !isBusy else { return }
+        actionTask?.cancel()
+        isBusy = true
+        statusText = "正在发起云端设备目录同步..."
+        let client = store.client
+        let fallbackPrevSeq = store.hubDirSyncSeq
+        actionTask = Task { @MainActor in
+            let (reply, errMsg): (String?, String?) = await Task.detached(priority: .userInitiated) {
+                do {
+                    return (try client.p2pAction(["action": "refresh_hub_directory"]), nil)
+                } catch {
+                    return (nil, error.localizedDescription)
+                }
+            }.value
+            guard !Task.isCancelled else {
+                isBusy = false
+                return
+            }
+            if let errMsg {
+                isBusy = false
+                statusText = "目录同步失败：\(ProtocolVersionFormatting.formatNetworkError(errMsg, localPv: store.netProtocolVersion))"
+                return
+            }
+            guard let reply,
+                  let data = reply.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let status = obj["status"] as? String else {
+                isBusy = false
+                statusText = "目录同步返回异常，请稍后重试。"
+                return
+            }
+            switch status {
+            case "triggered", "in_progress":
+                let prevSeq = (obj["prev_sync_seq"] as? NSNumber)?.uint64Value ?? fallbackPrevSeq
+                statusText = "正在拉取最新云端设备目录..."
+                var completed = false
+                for _ in 0..<24 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    guard !Task.isCancelled else { break }
+                    store.refreshP2pState()
+                    if store.hubDirSyncSeq != prevSeq && !store.hubDirSyncInFlight {
+                        completed = true
+                        if store.hubDirSyncLastOk == true {
+                            statusText = "目录同步成功：dir_seq=\(store.hubDirSeq)，已信任云端设备 \(store.hubTrustedCloudPeers) 台。"
+                        } else {
+                            let rawErr = store.hubDirSyncLastError ?? "网络或服务端暂不可用"
+                            statusText = "目录同步失败：\(ProtocolVersionFormatting.formatNetworkError(rawErr, localPv: store.netProtocolVersion))"
+                        }
+                        break
+                    }
+                }
+                if !completed && !Task.isCancelled {
+                    store.refreshP2pState()
+                    statusText = "目录同步仍在后台进行，状态将自动刷新，也可稍后在协同设置页查看结果。"
+                }
+            case "cooldown":
+                let rem = max(1, (obj["retry_after_secs"] as? NSNumber)?.uint64Value ?? 15)
+                statusText = "同步冷却中，请 \(rem) 秒后再试。"
+                store.refreshP2pState()
+            case "not_linked":
+                statusText = "尚未绑定 imehub 账号，请先完成绑定。"
+                store.refreshP2pState()
+            case "not_running":
+                statusText = "请先开启「允许已配对的手机连接」以启动跨端协同服务。"
+                store.refreshP2pState()
+            default:
+                statusText = "无法触发目录同步（\(status)）。"
+                store.refreshP2pState()
+            }
             isBusy = false
         }
     }

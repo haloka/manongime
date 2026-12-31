@@ -337,9 +337,31 @@ public final class SettingsStore: ObservableObject {
     @Published public var hubLinked: Bool = false
     @Published public var hubDeviceName: String = ""
     @Published public var hubBaseUrl: String = "https://imehub.socie.link"
+    @Published public var hubDirSeq: UInt64 = 0
+    @Published public var hubLastDirSyncUnix: Int64 = 0
+    @Published public var hubTrustedCloudPeers: UInt64 = 0
+    @Published public var hubOnlinePeers: UInt64 = 0
+    @Published public var hubDirSyncInFlight: Bool = false
+    @Published public var hubDirSyncSeq: UInt64 = 0
+    @Published public var hubDirSyncLastOk: Bool? = nil
+    @Published public var hubDirSyncLastError: String? = nil
+    @Published public var hubDirSyncCooldownRemainingSecs: UInt64 = 0
     @Published public var pendingLuaFromDevice: String? = nil
     @Published public var pendingLuaScript: String? = nil
     @Published public var pendingLuaSha: String? = nil
+
+    nonisolated public static func formatDirSyncTime(
+        _ unixSecs: Int64,
+        nowUnix: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> String {
+        guard unixSecs > 0 else { return "尚未同步" }
+        let diff = max(0, nowUnix - unixSecs)
+        if diff < 5 { return "刚刚" }
+        if diff < 60 { return "\(diff) 秒前" }
+        if diff < 3600 { return "\(diff / 60) 分钟前" }
+        if diff < 86400 { return "\(diff / 3600) 小时前" }
+        return "\(diff / 86400) 天前"
+    }
 
     public let client = ControlClient()
     public let previewEngine: MacImeEngine?
@@ -549,6 +571,16 @@ public final class SettingsStore: ObservableObject {
             if let baseUrl = hub["hub_base_url"] as? String, !baseUrl.isEmpty {
                 hubBaseUrl = baseUrl
             }
+            hubDirSeq = (hub["dir_seq"] as? NSNumber)?.uint64Value ?? 0
+            hubLastDirSyncUnix = (hub["last_dir_sync_unix"] as? NSNumber)?.int64Value ?? 0
+            hubTrustedCloudPeers = (hub["trusted_cloud_peers"] as? NSNumber)?.uint64Value ?? 0
+            hubOnlinePeers = (hub["online_peers"] as? NSNumber)?.uint64Value ?? 0
+            hubDirSyncInFlight = (hub["dir_sync_in_flight"] as? Bool) ?? false
+            hubDirSyncSeq = (hub["dir_sync_seq"] as? NSNumber)?.uint64Value ?? 0
+            hubDirSyncLastOk = hub["dir_sync_last_ok"] as? Bool
+            hubDirSyncLastError = hub["dir_sync_last_error"] as? String
+            hubDirSyncCooldownRemainingSecs =
+                (hub["dir_sync_cooldown_remaining_secs"] as? NSNumber)?.uint64Value ?? 0
             if let pending = hub["pending_lua"] as? [String: Any] {
                 pendingLuaFromDevice = pending["from_device_name"] as? String
                 pendingLuaScript = pending["script"] as? String
@@ -561,6 +593,15 @@ public final class SettingsStore: ObservableObject {
         } else {
             hubLinked = false
             hubDeviceName = ""
+            hubDirSeq = 0
+            hubLastDirSyncUnix = 0
+            hubTrustedCloudPeers = 0
+            hubOnlinePeers = 0
+            hubDirSyncInFlight = false
+            hubDirSyncSeq = 0
+            hubDirSyncLastOk = nil
+            hubDirSyncLastError = nil
+            hubDirSyncCooldownRemainingSecs = 0
             pendingLuaFromDevice = nil
             pendingLuaScript = nil
             pendingLuaSha = nil

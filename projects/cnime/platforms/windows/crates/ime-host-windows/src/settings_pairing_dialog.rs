@@ -193,6 +193,7 @@ const IDC_HUB_LINK_OR_UNLINK: u16 = 3203;
 const IDC_HUB_OPEN_WEB: u16 = 3204;
 const IDC_HUB_REVIEW_LUA: u16 = 3205;
 const IDC_HUB_CLOSE: u16 = 3206;
+const IDC_HUB_SYNC_DIR: u16 = 3207;
 const IDT_HUB_POLL: usize = 4101;
 const HUB_LINK_POLL_INTERVAL_MS: u32 = 1000;
 const HUB_STATUS_POLL_INTERVAL_MS: u32 = 2000;
@@ -450,6 +451,31 @@ pub(crate) fn format_hub_peer_item_label(item: &Value) -> String {
     }
 }
 
+pub(crate) fn format_hub_sync_time_at(sync_unix: i64, now_unix: i64) -> String {
+    if sync_unix <= 0 {
+        return "尚未同步".to_owned();
+    }
+    let diff = now_unix.saturating_sub(sync_unix);
+    if diff < 5 {
+        "刚刚".to_owned()
+    } else if diff < 60 {
+        format!("{diff} 秒前")
+    } else if diff < 3600 {
+        format!("{} 分钟前", diff / 60)
+    } else if diff < 86400 {
+        format!("{} 小时前", diff / 3600)
+    } else {
+        format!("{} 天前", diff / 86400)
+    }
+}
+
+fn format_hub_sync_time(sync_unix: i64) -> String {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    format_hub_sync_time_at(sync_unix, now_unix)
+}
+
 pub(crate) fn format_hub_status_summary(v: &Value) -> String {
     let local_pv = ime_p2p_quic::local_net_protocol_version();
     let linked = v["linked"].as_bool().unwrap_or(false);
@@ -470,11 +496,20 @@ pub(crate) fn format_hub_status_summary(v: &Value) -> String {
         .map(|id| format!(" · 节点 {id}"))
         .unwrap_or_default();
     let online_peers = v["online_peers"].as_u64().unwrap_or(0);
+    let dir_seq = v["dir_seq"].as_u64().unwrap_or(0);
+    let last_dir_sync_unix = v["last_dir_sync_unix"].as_i64().unwrap_or(0);
+    let trusted_cloud_peers = v["trusted_cloud_peers"].as_u64().unwrap_or(0);
+    let dir_sync_in_flight = v["dir_sync_in_flight"].as_bool().unwrap_or(false);
+    let sync_time_str = if dir_sync_in_flight {
+        "同步中…".to_owned()
+    } else {
+        format_hub_sync_time(last_dir_sync_unix)
+    };
     let has_pending_lua = v.get("pending_lua").is_some_and(|x| !x.is_null());
 
     if linked {
         format!(
-            "账号已绑定（{hub_url}{node_suffix} · 协议 v{local_pv}）\r\n本机 ID：{dev_id}\r\nSTUN 映射：{stun}{nat_suffix}\r\n在线协同设备：{online_peers} 台{}",
+            "账号已绑定（{hub_url}{node_suffix} · 协议 v{local_pv}）\r\n本机 ID：{dev_id}\r\nSTUN 映射：{stun}{nat_suffix}\r\n设备目录：dir_seq={dir_seq} · 最近同步：{sync_time_str} · 已信任云端设备 {trusted_cloud_peers} 台 · 在线 {online_peers} 台{}",
             if has_pending_lua {
                 "\r\n[待审核] 收到来自手机的 Lua 规则更新，请点击「审核 Lua 规则」确认。"
             } else {
@@ -485,6 +520,20 @@ pub(crate) fn format_hub_status_summary(v: &Value) -> String {
         format!(
             "尚未绑定 imehub 跨网账号（{hub_url} · 本机协议 v{local_pv}）\r\n绑定后可通过 IPv6 直连或 QUIC 同端口 STUN 打洞在手机移动网络下协同输入，并跨端收敛个人词频。\r\n本机 ID：{dev_id}"
         )
+    }
+}
+
+pub(crate) fn format_hub_manual_sync_trigger_feedback(v: &Value) -> String {
+    match v["status"].as_str() {
+        Some("triggered") => "已发起云端设备目录同步，正在拉取最新列表…".to_owned(),
+        Some("in_progress") => "正在同步云端设备目录，请稍候…".to_owned(),
+        Some("cooldown") => {
+            let rem = v["retry_after_secs"].as_u64().unwrap_or(15).max(1);
+            format!("同步冷却中，请 {rem} 秒后再试。")
+        }
+        Some("not_linked") => "尚未绑定 imehub 账号，请先完成绑定。".to_owned(),
+        Some("not_running") => "跨端协同服务未启动，请先在设置中开启「启用手机协同」。".to_owned(),
+        _ => "无法触发目录同步，请稍后重试。".to_owned(),
     }
 }
 
@@ -1839,7 +1888,7 @@ fn phones_dialog_proc_inner(
             }
             dlg.mut_state.borrow_mut().list_hwnd = list;
 
-            for (id, title, x) in [(IDC_PHONES_UNPAIR, "解除绑定", 20), (IDC_PHONES_CLOSE, "关闭", 314)] {
+            for (id, title, x) in [(IDC_PHONES_UNPAIR, "移除本地配对", 20), (IDC_PHONES_CLOSE, "关闭", 314)] {
                 let w_title = wide(title);
                 let btn = unsafe {
                     CreateWindowExW(
@@ -1921,7 +1970,7 @@ fn phones_dialog_proc_inner(
                             let dev_id = item["device_id_hex"].as_str().unwrap_or_default().to_owned();
                             if confirm(
                                 hwnd,
-                                &format!("确定解除与「{name}」的绑定吗？解除后该手机将无法继续使用本机协同。"),
+                                &format!("确定移除本地配对「{name}」吗？\r\n移除后该设备将被本机拒绝直连；若该设备仍绑定在 imehub 云账号下，请前往网页控制台管理或撤销云端设备。"),
                             ) {
                                 let _ = dispatch_action_json(&dlg.service, DataAction::UnpairPhone(dev_id));
                                 if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
@@ -2347,25 +2396,39 @@ struct HubDialogMut {
     status_hwnd: HWND,
     list_hwnd: HWND,
     link_btn_hwnd: HWND,
+    sync_btn_hwnd: HWND,
     lua_btn_hwnd: HWND,
     linked: bool,
     polling: bool,
+    fast_status_poll: bool,
     browser_opened: bool,
     active_timer_ms: Option<u32>,
     last_status_text: String,
     last_peer_lines: Vec<String>,
     hub_base_url: String,
     pending_lua: Option<(String, String, String)>,
+    last_dir_sync_seq: u64,
+    awaiting_sync_seq: Option<u64>,
+    sync_feedback: Option<String>,
 }
 
-fn desired_hub_poll_interval_ms(closed: bool, polling_link: bool) -> Option<u32> {
+fn desired_hub_poll_interval_ms_for_sync(
+    closed: bool,
+    polling_link: bool,
+    sync_active_or_cooldown: bool,
+) -> Option<u32> {
     if closed {
         None
-    } else if polling_link {
+    } else if polling_link || sync_active_or_cooldown {
         Some(HUB_LINK_POLL_INTERVAL_MS)
     } else {
         Some(HUB_STATUS_POLL_INTERVAL_MS)
     }
+}
+
+#[cfg(test)]
+fn desired_hub_poll_interval_ms(closed: bool, polling_link: bool) -> Option<u32> {
+    desired_hub_poll_interval_ms_for_sync(closed, polling_link, false)
 }
 
 struct HubDialog {
@@ -2422,12 +2485,51 @@ impl HubDialog {
             .as_array()
             .map(|arr| arr.iter().map(format_hub_peer_item_label).collect())
             .unwrap_or_default();
+        let dir_seq = v["dir_seq"].as_u64().unwrap_or(0);
+        let trusted_cloud_peers = v["trusted_cloud_peers"].as_u64().unwrap_or(0);
+        let dir_sync_in_flight = v["dir_sync_in_flight"].as_bool().unwrap_or(false);
+        let dir_sync_seq = v["dir_sync_seq"].as_u64().unwrap_or(0);
+        let dir_sync_last_ok = v["dir_sync_last_ok"].as_bool();
+        let dir_sync_last_error = v["dir_sync_last_error"].as_str();
+        let cooldown_remaining = v["dir_sync_cooldown_remaining_secs"]
+            .as_u64()
+            .unwrap_or(0);
 
-        let (list_hwnd, link_btn_hwnd, lua_btn_hwnd, is_polling, peers_changed) = {
+        let (
+            list_hwnd,
+            link_btn_hwnd,
+            sync_btn_hwnd,
+            lua_btn_hwnd,
+            is_polling,
+            peers_changed,
+            sync_feedback,
+        ) = {
             let mut st = self.mut_state.borrow_mut();
             st.linked = linked;
             st.hub_base_url = hub_url.clone();
             st.pending_lua = pending_lua.clone();
+            st.last_dir_sync_seq = dir_sync_seq;
+            if !linked {
+                st.awaiting_sync_seq = None;
+                st.sync_feedback = None;
+            } else if let Some(prev_seq) = st.awaiting_sync_seq
+                && dir_sync_seq > prev_seq
+                && !dir_sync_in_flight
+            {
+                st.awaiting_sync_seq = None;
+                st.sync_feedback = Some(if dir_sync_last_ok == Some(true) {
+                    format!(
+                        "目录同步成功：dir_seq={dir_seq}，已信任云端设备 {trusted_cloud_peers} 台。"
+                    )
+                } else {
+                    let err_msg = format_hub_ui_error_message(
+                        dir_sync_last_error.unwrap_or("网络或服务端暂不可用"),
+                    );
+                    format!("目录同步失败：{err_msg}")
+                });
+            }
+            st.fast_status_poll =
+                linked && (dir_sync_in_flight || cooldown_remaining > 0 || st.awaiting_sync_seq.is_some());
             let peers_changed = st.last_peer_lines != peer_lines;
             if peers_changed {
                 st.last_peer_lines = peer_lines.clone();
@@ -2435,13 +2537,19 @@ impl HubDialog {
             (
                 st.list_hwnd,
                 st.link_btn_hwnd,
+                st.sync_btn_hwnd,
                 st.lua_btn_hwnd,
                 st.polling,
                 peers_changed,
+                st.sync_feedback.clone(),
             )
         };
 
-        let status_text = format_hub_status_summary(&v);
+        let mut status_text = format_hub_status_summary(&v);
+        if let Some(fb) = sync_feedback.as_deref() {
+            status_text.push_str("\r\n");
+            status_text.push_str(fb);
+        }
         if !is_polling {
             self.set_status_text(&status_text);
         }
@@ -2452,10 +2560,23 @@ impl HubDialog {
         } else {
             "绑定 imehub 账号"
         });
+        let sync_title_str = if dir_sync_in_flight {
+            "同步中…".to_owned()
+        } else if linked && cooldown_remaining > 0 {
+            format!("冷却 {cooldown_remaining}s")
+        } else {
+            "同步云端设备".to_owned()
+        };
+        let sync_title = wide(&sync_title_str);
         unsafe {
             let _ = EnableWindow(lua_btn_hwnd, pending_lua.is_some());
             let _ = EnableWindow(link_btn_hwnd, !is_polling || linked);
             let _ = SetWindowTextW(link_btn_hwnd, PCWSTR(link_title.as_ptr()));
+            let _ = EnableWindow(
+                sync_btn_hwnd,
+                linked && !is_polling && !dir_sync_in_flight && cooldown_remaining == 0,
+            );
+            let _ = SetWindowTextW(sync_btn_hwnd, PCWSTR(sync_title.as_ptr()));
         }
         if peers_changed {
             unsafe {
@@ -2473,6 +2594,7 @@ impl HubDialog {
                 }
             }
         }
+        self.sync_poll_timer(self.hwnd.get());
     }
 
     fn set_status_text(&self, text: &str) {
@@ -2498,7 +2620,11 @@ impl HubDialog {
         let (desired, current) = {
             let st = self.mut_state.borrow();
             (
-                desired_hub_poll_interval_ms(self.closed.get(), st.polling),
+                desired_hub_poll_interval_ms_for_sync(
+                    self.closed.get(),
+                    st.polling,
+                    st.fast_status_poll,
+                ),
                 st.active_timer_ms,
             )
         };
@@ -2532,6 +2658,7 @@ impl HubDialog {
         {
             let mut st = self.mut_state.borrow_mut();
             st.polling = false;
+            st.fast_status_poll = false;
             st.browser_opened = false;
             st.active_timer_ms = None;
         }
@@ -2551,7 +2678,7 @@ pub(crate) fn show_hub_account_dialog(
     let instance = unsafe { GetModuleHandleW(None) }.map_err(io::Error::other)?;
     ensure_dialog_class(HINSTANCE(instance.0), HUB_CLASS, Some(hub_dialog_proc))?;
 
-    let (x, y, w, h, dpi) = dialog_rect_for_parent(parent, 520, 420);
+    let (x, y, w, h, dpi) = dialog_rect_for_parent(parent, 616, 490);
     let bg_color = if dark { rgb(32, 32, 32) } else { rgb(249, 249, 248) };
     let list_bg_color = if dark { rgb(44, 44, 44) } else { rgb(255, 255, 255) };
     let bg_brush = unsafe { CreateSolidBrush(bg_color) };
@@ -2573,15 +2700,20 @@ pub(crate) fn show_hub_account_dialog(
             status_hwnd: HWND::default(),
             list_hwnd: HWND::default(),
             link_btn_hwnd: HWND::default(),
+            sync_btn_hwnd: HWND::default(),
             lua_btn_hwnd: HWND::default(),
             linked: false,
             polling: false,
+            fast_status_poll: false,
             browser_opened: false,
             active_timer_ms: None,
             last_status_text: String::new(),
             last_peer_lines: Vec::new(),
             hub_base_url: "https://imehub.socie.link".to_owned(),
             pending_lua: None,
+            last_dir_sync_seq: 0,
+            awaiting_sync_seq: None,
+            sync_feedback: None,
         }),
     });
     let ptr_raw = Rc::into_raw(Rc::clone(&dlg));
@@ -2704,8 +2836,8 @@ fn hub_dialog_proc_inner(
                     WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | STATIC_STYLE_LEFT),
                     scale(20, dpi),
                     scale(16, dpi),
-                    scale(464, dpi),
-                    scale(100, dpi),
+                    scale(560, dpi),
+                    scale(138, dpi),
                     Some(hwnd),
                     Some(HMENU(IDC_HUB_STATUS_LBL as usize as *mut _)),
                     Some(HINSTANCE(inst.0)),
@@ -2724,9 +2856,9 @@ fn hub_dialog_proc_inner(
                     w!(""),
                     WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | LBS_NOTIFY as u32),
                     scale(20, dpi),
-                    scale(124, dpi),
-                    scale(464, dpi),
-                    scale(185, dpi),
+                    scale(162, dpi),
+                    scale(560, dpi),
+                    scale(190, dpi),
                     Some(hwnd),
                     Some(HMENU(IDC_HUB_PEERS_LIST as usize as *mut _)),
                     Some(HINSTANCE(inst.0)),
@@ -2739,12 +2871,14 @@ fn hub_dialog_proc_inner(
             }
 
             let mut link_btn = HWND::default();
+            let mut sync_btn = HWND::default();
             let mut lua_btn = HWND::default();
             for (id, title, x, w_dp) in [
-                (IDC_HUB_LINK_OR_UNLINK, "绑定 imehub 账号", 20, 132),
-                (IDC_HUB_OPEN_WEB, "网页控制台", 160, 102),
-                (IDC_HUB_REVIEW_LUA, "审核 Lua 规则", 270, 122),
-                (IDC_HUB_CLOSE, "关闭", 400, 84),
+                (IDC_HUB_LINK_OR_UNLINK, "绑定 imehub 账号", 20, 136),
+                (IDC_HUB_SYNC_DIR, "同步云端设备", 164, 108),
+                (IDC_HUB_OPEN_WEB, "网页控制台", 280, 94),
+                (IDC_HUB_REVIEW_LUA, "审核 Lua 规则", 382, 114),
+                (IDC_HUB_CLOSE, "关闭", 504, 76),
             ] {
                 let w_title = wide(title);
                 let btn = unsafe {
@@ -2754,7 +2888,7 @@ fn hub_dialog_proc_inner(
                         PCWSTR(w_title.as_ptr()),
                         WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | BS_PUSHBUTTON as u32),
                         scale(x, dpi),
-                        scale(326, dpi),
+                        scale(368, dpi),
                         scale(w_dp, dpi),
                         scale(36, dpi),
                         Some(hwnd),
@@ -2769,6 +2903,8 @@ fn hub_dialog_proc_inner(
                 }
                 if id == IDC_HUB_LINK_OR_UNLINK {
                     link_btn = btn;
+                } else if id == IDC_HUB_SYNC_DIR {
+                    sync_btn = btn;
                 } else if id == IDC_HUB_REVIEW_LUA {
                     lua_btn = btn;
                 }
@@ -2778,6 +2914,7 @@ fn hub_dialog_proc_inner(
                 st.status_hwnd = status;
                 st.list_hwnd = list;
                 st.link_btn_hwnd = link_btn;
+                st.sync_btn_hwnd = sync_btn;
                 st.lua_btn_hwnd = lua_btn;
             }
             dlg.refresh();
@@ -2826,12 +2963,13 @@ fn hub_dialog_proc_inner(
             dlg.dpi.set(new_dpi);
             let font = replace_dialog_font(&dlg.font, pairing_font(scale(14, new_dpi), false));
             apply_dialog_dpi_rect(hwnd, lparam);
-            move_dialog_child(hwnd, IDC_HUB_STATUS_LBL, 20, 16, 464, 100, new_dpi, font);
-            move_dialog_child(hwnd, IDC_HUB_PEERS_LIST, 20, 124, 464, 185, new_dpi, font);
-            move_dialog_child(hwnd, IDC_HUB_LINK_OR_UNLINK, 20, 326, 132, 36, new_dpi, font);
-            move_dialog_child(hwnd, IDC_HUB_OPEN_WEB, 160, 326, 102, 36, new_dpi, font);
-            move_dialog_child(hwnd, IDC_HUB_REVIEW_LUA, 270, 326, 122, 36, new_dpi, font);
-            move_dialog_child(hwnd, IDC_HUB_CLOSE, 400, 326, 84, 36, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_STATUS_LBL, 20, 16, 560, 138, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_PEERS_LIST, 20, 162, 560, 190, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_LINK_OR_UNLINK, 20, 368, 136, 36, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_SYNC_DIR, 164, 368, 108, 36, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_OPEN_WEB, 280, 368, 94, 36, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_REVIEW_LUA, 382, 368, 114, 36, new_dpi, font);
+            move_dialog_child(hwnd, IDC_HUB_CLOSE, 504, 368, 76, 36, new_dpi, font);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, true);
             }
@@ -2936,7 +3074,10 @@ fn hub_dialog_proc_inner(
                             (st.linked, st.polling, st.link_btn_hwnd)
                         };
                         if linked {
-                            if confirm(hwnd, "确定解除本机的 imehub 账号绑定吗？") {
+                            if confirm(
+                                hwnd,
+                                "确定解除本机的 imehub 云账号绑定吗？\r\n解绑后将退出跨网云端协同，但已通过扫码建立的局域网本地配对会继续保留。",
+                            ) {
                                 let _ = dispatch_action_json(&dlg.service, DataAction::UnlinkHubAccount);
                                 if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
                                     dlg.refresh();
@@ -2964,6 +3105,38 @@ fn hub_dialog_proc_inner(
                                     let msg = format_hub_ui_error_message(&err.to_string());
                                     dlg.set_status_text(&msg);
                                     show_error(hwnd, &format!("发起 imehub 绑定失败：{msg}"));
+                                }
+                            }
+                        }
+                    }
+                    IDC_HUB_SYNC_DIR => {
+                        match dispatch_action_json(&dlg.service, DataAction::RefreshHubDirectory) {
+                            Ok(v) => {
+                                let fb = format_hub_manual_sync_trigger_feedback(&v);
+                                {
+                                    let mut st = dlg.mut_state.borrow_mut();
+                                    match v["status"].as_str() {
+                                        Some("triggered") | Some("in_progress") => {
+                                            let prev = v["prev_sync_seq"]
+                                                .as_u64()
+                                                .unwrap_or(st.last_dir_sync_seq);
+                                            st.awaiting_sync_seq = Some(prev);
+                                        }
+                                        _ => {}
+                                    }
+                                    st.sync_feedback = Some(fb);
+                                }
+                                if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                                    dlg.refresh();
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format_hub_ui_error_message(&err.to_string());
+                                dlg.mut_state.borrow_mut().sync_feedback =
+                                    Some(format!("目录同步触发失败：{msg}"));
+                                if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                                    dlg.refresh();
+                                    show_error(hwnd, &format!("同步云端设备失败：{msg}"));
                                 }
                             }
                         }

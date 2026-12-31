@@ -100,6 +100,7 @@ mod tests {
             mldsa87_pubkey: id.public_key_bytes().to_vec(),
             mdns_secret: Some(secret),
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),

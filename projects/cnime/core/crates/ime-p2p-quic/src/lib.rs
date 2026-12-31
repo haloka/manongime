@@ -23,7 +23,7 @@ pub use crypto::{
     MlDsa87Identity, POP_DOMAIN_PREFIX, POP_MESSAGE_V2_BYTES, PlatformKind, PqcManifestPayload,
     PqcSignedManifest, RevokedEd25519TombstoneWire, SHA384_BYTES, TrustedPeer, build_pop_message,
     encode_hex, extract_mldsa87_pubkey_from_cert, generate_device_id, generate_mdns_secret,
-    sha384_bytes, verify_link_pop, verify_mldsa87,
+    migrate_cached_lan_addrs, sha384_bytes, verify_link_pop, verify_mldsa87,
 };
 pub use protocol::{
     APP_ERR_HYBRID_SUBKEY_UNKNOWN, CAP_AA_DEDUP_V1, CAP_CNUR_V3, CAP_FEC_BURST_V1, CAP_HYB768,
@@ -520,6 +520,7 @@ mod tests {
             mldsa87_pubkey: pc_pk.to_vec(),
             mdns_secret: Some(secret),
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),
@@ -1412,6 +1413,7 @@ mod tests {
             mldsa87_pubkey: pk.to_vec(),
             mdns_secret: Some(secret),
             hub_only: false,
+            in_cloud_directory: false,
             protocol_version: CNIME_NET_PROTOCOL_VERSION,
             ed25519_pubkey: None,
             peer_caps: Vec::new(),

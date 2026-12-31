@@ -70,6 +70,9 @@ pub enum SignalServerEvent {
     UserRevoked {
         proof: SignedEnvelope,
     },
+    DirUpdated {
+        dir_seq: u64,
+    },
     Unknown,
 }
 
@@ -139,6 +142,8 @@ struct RawSignalFrame {
     legs: Option<Vec<sdr_wire::PathLegDescriptor>>,
     #[serde(default)]
     proof: Option<SignedEnvelope>,
+    #[serde(default)]
+    dir_seq: u64,
 }
 
 fn decode_signal_text(payload: &[u8]) -> Result<SignalServerEvent, RelayError> {
@@ -191,6 +196,9 @@ fn decode_signal_text(payload: &[u8]) -> Result<SignalServerEvent, RelayError> {
             })?;
             Ok(SignalServerEvent::UserRevoked { proof })
         }
+        "dir_updated" => Ok(SignalServerEvent::DirUpdated {
+            dir_seq: raw.dir_seq,
+        }),
         _ => Ok(SignalServerEvent::Unknown),
     }
 }
@@ -495,6 +503,12 @@ mod tests {
             s.write_all(&server_frame(OP_TEXT, rev_frame_json.as_bytes()))
                 .await
                 .unwrap();
+            s.write_all(&server_frame(
+                OP_TEXT,
+                br#"{"type":"dir_updated","dir_seq":9}"#,
+            ))
+            .await
+            .unwrap();
 
             let mut close_body = WS_CLOSE_SUPERSEDED.to_be_bytes().to_vec();
             close_body.extend_from_slice(b"superseded");
@@ -568,6 +582,12 @@ mod tests {
                 );
             }
             other => panic!("expected PeerRevoked, got {other:?}"),
+        }
+        match ws.next_event().await.unwrap() {
+            SignalServerEvent::DirUpdated { dir_seq } => {
+                assert_eq!(dir_seq, 9);
+            }
+            other => panic!("expected DirUpdated, got {other:?}"),
         }
         let close_err = ws.next_event().await.unwrap_err();
         assert!(close_err.is_ws_superseded());

@@ -874,6 +874,18 @@ impl HostBridgeContext {
         }
     }
 
+    fn has_live_conn_on_virtual_addr(&self, addr: SocketAddr) -> bool {
+        let target = normalize_virtual_addr(addr);
+        self.active_conns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(_, _, _, conn)| {
+                conn.close_reason().is_none()
+                    && normalize_virtual_addr(conn.remote_address()) == target
+            })
+    }
+
     fn release_active_port_mapping_async(&self) {
         let lease = self
             .active_port_mapping
@@ -7035,6 +7047,12 @@ fn apply_relay_invites(
                     peer_id_short_task,
                     relay_kid_task
                 );
+                let mut orphan_tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(25),
+                    Duration::from_secs(15),
+                );
+                orphan_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut close_reason = "bridge_ended";
                 loop {
                     tokio::select! {
                         biased;
@@ -7043,6 +7061,15 @@ fn apply_relay_invites(
                             v3_handle.abort();
                             mux_task.close_relay_slot_for_addr(virtual_addr);
                             break;
+                        }
+                        _ = orphan_tick.tick() => {
+                            if !relay_ctx.has_live_conn_on_virtual_addr(virtual_addr) {
+                                let _ = session_cancel_tx_task.send(true);
+                                v3_handle.abort();
+                                mux_task.close_relay_slot_for_addr(virtual_addr);
+                                close_reason = "orphan_no_quic";
+                                break;
+                            }
                         }
                         ev = v3_events.recv() => {
                             match ev {
@@ -7059,9 +7086,10 @@ fn apply_relay_invites(
                     relay_ctx.diag_logger,
                     P2pDiagLevel::Info,
                     "relay_bridge_closed",
-                    "peer_id_short={} relay_id={} transport=udp_v3 reason=bridge_ended",
+                    "peer_id_short={} relay_id={} transport=udp_v3 reason={}",
                     peer_id_short_task,
-                    relay_kid_task
+                    relay_kid_task,
+                    close_reason
                 );
                 return;
             }

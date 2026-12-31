@@ -508,6 +508,7 @@ pub struct CnurUdpRelayClient {
     next_rebind_seq: u64,
     peer_bound: bool,
     last_rx: Instant,
+    last_data_rx: Instant,
     last_rebind: Instant,
     early_rx: VecDeque<Vec<u8>>,
     keepalive_rebind_interval: Duration,
@@ -543,14 +544,16 @@ impl CnurUdpRelayClient {
             ));
         }
         let sock = bind_matching_udp_socket(creds.relay_addr).await?;
+        let now = Instant::now();
         let mut client = Self {
             sock,
             creds,
             rebind_seq: 0,
             next_rebind_seq: 1,
             peer_bound: false,
-            last_rx: Instant::now(),
-            last_rebind: Instant::now(),
+            last_rx: now,
+            last_data_rx: now,
+            last_rebind: now,
             early_rx: VecDeque::new(),
             keepalive_rebind_interval: CNUR_DEFAULT_KEEPALIVE_REBIND_INTERVAL,
             silence_rebind_threshold: CNUR_SILENCE_REBIND_THRESHOLD,
@@ -560,6 +563,7 @@ impl CnurUdpRelayClient {
         client
             .perform_bind_round(initial_seq, wait_for_peer_bound, timeout, &mut cancel_rx)
             .await?;
+        client.last_data_rx = Instant::now();
         Ok(client)
     }
 
@@ -705,7 +709,9 @@ impl CnurUdpRelayClient {
                             if let Ok(payload) =
                                 decode_data_frame(pkt, self.creds.session_token.as_bytes())
                             {
-                                self.last_rx = Instant::now();
+                                let rx_now = Instant::now();
+                                self.last_rx = rx_now;
+                                self.last_data_rx = rx_now;
                                 self.peer_bound = true;
                                 if self.early_rx.len() < CNUR_MAX_EARLY_DATA_FRAMES {
                                     self.early_rx.push_back(payload.to_vec());
@@ -827,7 +833,9 @@ impl CnurUdpRelayClient {
                             if let Ok(payload) =
                                 decode_data_frame(pkt, self.creds.session_token.as_bytes())
                             {
-                                self.last_rx = Instant::now();
+                                let rx_now = Instant::now();
+                                self.last_rx = rx_now;
+                                self.last_data_rx = rx_now;
                                 self.peer_bound = true;
                                 let _ = slot.inject_inbound_slice(payload);
                             }
@@ -885,7 +893,9 @@ impl CnurUdpRelayClient {
                 }
                 _ = tick.tick() => {
                     let now = Instant::now();
-                    if now.saturating_duration_since(self.last_rx) >= self.creds.idle_timeout {
+                    // Enforce idle_timeout on real peer DATA (not server BIND_ACK keepalives)
+                    // so an orphaned PC bridge never loops 30 minutes after the peer disconnects.
+                    if now.saturating_duration_since(self.last_data_rx) >= self.creds.idle_timeout {
                         return Err(RelayError::PongTimeout);
                     }
                     if let Some(ref mut pending) = pending_rebind {
@@ -1942,5 +1952,63 @@ mod tests {
         mux_handle.close_relay_slot_for_addr(vaddr_b);
         let _ = stub_stop_tx.send(true);
         let _ = stub_task.await;
+    }
+
+    #[tokio::test]
+    async fn cnur_v2_keepalive_bind_ack_does_not_prevent_data_idle_timeout() {
+        use crate::stun_mux::P2pStunMuxSocket;
+
+        let token_a = [0x91_u8; 16];
+        let key_a = [0xA1_u8; 32];
+        let token_b = [0x92_u8; 16];
+        let key_b = [0xA2_u8; 32];
+        let (relay_addr, _state, stop_tx, srv_handle) =
+            test_support::spawn_mock_cnur_relay_server(token_a, key_a, token_b, key_b).await;
+
+        let (_mux_sock, mux_handle) =
+            P2pStunMuxSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let slot = mux_handle.allocate_relay_slot().unwrap();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+
+        let mut client = CnurUdpRelayClient::bind_and_wait_peer(
+            CnurSessionCredentials {
+                relay_addr,
+                session_token: CnurSessionToken::new(token_a),
+                binding_key: CnurBindingKey::new(key_a),
+                max_payload_bytes: CNUR_MAX_DATA_PAYLOAD_BYTES,
+                idle_timeout: Duration::from_millis(750),
+            },
+            false,
+            Duration::from_secs(2),
+            cancel_rx.clone(),
+        )
+        .await
+        .expect("initial bind");
+        // Keepalive rebind runs every 200ms (receiving valid BIND_ACKs from server),
+        // yet zero DATA arrives -> pump MUST still exit with PongTimeout near 750ms!
+        client.set_test_rebind_timings(
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+            Duration::from_millis(200),
+        );
+
+        let started = Instant::now();
+        let bridge = spawn_udp_relay_bridge(mux_handle.clone(), slot, client, cancel_rx);
+        let res = tokio::time::timeout(Duration::from_secs(3), bridge)
+            .await
+            .expect("pump must exit on data idle timeout instead of looping on BIND_ACKs")
+            .expect("bridge join");
+        assert!(
+            matches!(res, Err(RelayError::PongTimeout)),
+            "expected PongTimeout on zero DATA despite BIND_ACK keepalives, got {res:?}"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(650),
+            "exited too early: {:?}",
+            started.elapsed()
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = srv_handle.await;
     }
 }
